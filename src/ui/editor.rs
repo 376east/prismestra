@@ -188,11 +188,33 @@ impl Editor {
                 d.enabled,
                 "Разрешение в профиле; само по себе не подключает оборудование.",
             ),
-            field("rate", "Частота", d.rate_hz, "1..144 Гц"),
+            field(
+                "rate",
+                "Частота",
+                d.rate_hz,
+                match d.driver {
+                    crate::devices::Driver::HomeAssistant => {
+                        "Home Assistant: один светильник, 1 Гц"
+                    }
+                    crate::devices::Driver::WledDdp => {
+                        "WLED: 1..60 Гц; максимум 1 МБ RGB/с на выход"
+                    }
+                    crate::devices::Driver::OpenRgb => {
+                        "OpenRGB: 1..60 Гц; предел зависит от контроллера"
+                    }
+                    _ => "1..144 Гц",
+                },
+            ),
             group,
             preset,
         ];
-        if matches!(d.driver, crate::devices::Driver::SkydimoSerial { .. }) {
+        if matches!(
+            d.driver,
+            crate::devices::Driver::SkydimoSerial { .. }
+                | crate::devices::Driver::WledDdp
+                | crate::devices::Driver::OpenRgb
+                | crate::devices::Driver::HomeAssistant
+        ) {
             let mut role = field(
                 "role",
                 "Назначение",
@@ -499,7 +521,12 @@ impl Editor {
         let mut target = device_setup::target(&self.document, &d.id);
         match key {
             "role" => {
-                if !matches!(d.driver, crate::devices::Driver::SkydimoSerial { .. }) {
+                if !matches!(
+                    d.driver,
+                    crate::devices::Driver::SkydimoSerial { .. }
+                        | crate::devices::Driver::WledDdp
+                        | crate::devices::Driver::OpenRgb
+                ) {
                     return Err("Для этого семейства нельзя сменить назначение".into());
                 }
                 let role = match value {

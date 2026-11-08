@@ -49,6 +49,46 @@ pub fn bound_factory(
     let keys = binding.endpoint_keys();
     let factory: Factory = match (device.driver, binding) {
         (
+            Driver::HomeAssistant,
+            Binding::HomeAssistant {
+                endpoint,
+                entity,
+                credential_id,
+            },
+        ) => Arc::new(move |cancel| {
+            Ok(Box::new(super::network::HomeAssistant::connect(
+                &endpoint,
+                &entity,
+                &credential_id,
+                &cancel,
+            )?))
+        }),
+        (
+            Driver::OpenRgb,
+            Binding::OpenRgb {
+                endpoint,
+                identity,
+                topology,
+            },
+        ) => Arc::new(move |cancel| {
+            Ok(Box::new(super::network::OpenRgb::connect(
+                endpoint,
+                &identity,
+                &topology,
+                device.leds,
+                &cancel,
+            )?))
+        }),
+        (Driver::WledDdp, Binding::WledDdp { endpoint }) => Arc::new(move |cancel| {
+            if cancel.cancelled() {
+                return Err("RGB output stopping".into());
+            }
+            Ok(Box::new(super::network::Wled::connect(
+                endpoint,
+                device.leds,
+            )?))
+        }),
+        (
             Driver::SkydimoSerial { model },
             Binding::Serial {
                 port,
@@ -121,7 +161,9 @@ pub fn bound_factory(
             Ok(Box::new(adapters::Ene::new(bus, address)?))
         }),
         _ => {
-            return Err("This device requires an unsupported or separate non-RGB controller".into());
+            return Err(
+                "This device requires an unsupported or separate non-RGB controller".into(),
+            );
         }
     };
     Ok((keys, factory))
