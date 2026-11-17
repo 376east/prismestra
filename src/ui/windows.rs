@@ -1,4 +1,4 @@
-//! Native UI. Hardware lighting requires an explicit private-bindings launch option.
+//! Native editor and persistent session. Hardware activation is an explicit user action.
 use super::{CONTENT_LEFT, MIN_HEIGHT, MIN_WIDTH, Page, View, paint::Painter, right_panel};
 use crate::{
     app::{
@@ -12,7 +12,7 @@ use crate::{
     schedule::{self, Target},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     ffi::OsString,
     fs::File,
@@ -20,6 +20,7 @@ use std::{
     mem::size_of,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    rc::Rc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
@@ -35,9 +36,17 @@ use windows_sys::Win32::{
     },
 };
 const TBM_GETPOS: u32 = WM_USER;
+mod brand_icon;
 mod connections;
+mod modern;
+mod native_forms;
+mod resident;
+pub(crate) use resident::shutdown_installed;
 mod runtime_client;
+mod web_shell;
+const MODERN_RETURN: i32 = 109;
 mod sources;
+mod startup_ack;
 use runtime_client::Client;
 const CLASS: &str = "PrismestraWindow";
 const NAV_SCENE: i32 = 101;
@@ -111,6 +120,7 @@ fn wall() -> i64 {
 #[derive(Default)]
 struct Options {
     native_lighting: Option<PathBuf>,
+    start_connected: bool,
     project: Option<PathBuf>,
     setup: Option<PathBuf>,
     scene: Option<PathBuf>,
@@ -122,12 +132,24 @@ struct Options {
     allow_sensor_discovery: bool,
     source_discovery_page: bool,
     selftest: bool,
+    classic_editor: bool,
 }
 fn options(args: Vec<OsString>) -> Result<Options, String> {
     let mut o = Options::default();
     let mut it = args.into_iter();
     while let Some(key) = it.next() {
         let key = key.to_str().ok_or("Invalid option encoding")?;
+        if key == "--start-connected" {
+            if o.start_connected {
+                return Err("Duplicate start-connected option".into());
+            }
+            o.start_connected = true;
+            continue;
+        }
+        if key == "--classic-editor" {
+            o.classic_editor = true;
+            continue;
+        }
         if key == "--selftest" {
             o.selftest = true;
             continue;
@@ -200,16 +222,17 @@ fn options(args: Vec<OsString>) -> Result<Options, String> {
                 })
             }
             _ => {
-                return Err(format!(
-                    "Unknown option{key}; no hardware mode exists in this preview UI"
-                ));
+                return Err(format!("Unknown option{key}"));
             }
         }
     }
     if o.project.is_some() && (o.setup.is_some() || o.scene.is_some()) {
         return Err("Useproject ORsetup+scene".into());
     }
-    if o.native_lighting.is_some() && (o.selftest || o.snapshot.is_some()) {
+    if o.start_connected && (o.project.is_none() || o.native_lighting.is_some()) {
+        return Err("Use --start-connected with --project and saved local connections".into());
+    }
+    if (o.native_lighting.is_some() || o.start_connected) && (o.selftest || o.snapshot.is_some()) {
         return Err("Native lighting is forbidden in snapshots and selftests".into());
     }
     if o.allow_sensor_discovery && (o.selftest || o.snapshot.is_some()) {
@@ -265,7 +288,7 @@ fn rates(current: u32) -> Vec<u32> {
     }
     values
 }
-fn default_scene() -> Scene {
+pub(crate) fn default_scene() -> Scene {
     Scene {
         effect: Effect::NoiseMap,
         colors: vec![0x120100, 0x480500, 0x961801, 0xe64005, 0xff7814],
@@ -368,7 +391,10 @@ fn project(o: &Options) -> Result<(Project, Option<Document>), String> {
         door: vec![],
     };
     for d in &setup.devices {
-        if d.driver == crate::devices::Driver::DoorBle {
+        if matches!(
+            d.driver,
+            crate::devices::Driver::DoorBle | crate::devices::Driver::SurplifeE1Pixels
+        ) {
             groups.door.push(d.id.clone());
         } else {
             groups.pc.push(d.id.clone());
@@ -473,6 +499,7 @@ impl Drop for Bitmap {
     }
 }
 struct App {
+    web_mode: bool,
     connections: connections::Editor,
     native_lighting: Option<crate::app::lighting_outputs::Local>,
     sources: sources::Editor,
@@ -605,6 +632,13 @@ impl App {
         Ok(())
     }
     fn build(&mut self, parent: HWND) -> Result<(), String> {
+        self.control(
+            parent,
+            MODERN_RETURN,
+            "BUTTON",
+            "Новый интерфейс",
+            BS_PUSHBUTTON as u32,
+        )?;
         for (id, text) in [
             (NAV_SCENE, "Сцена"),
             (NAV_DEVICES, "Устройства"),
@@ -772,7 +806,11 @@ impl App {
         Ok(())
     }
     fn h(&self, id: i32) -> HWND {
-        self.widgets[&id]
+        if self.widgets.is_empty() {
+            null_mut()
+        } else {
+            self.widgets[&id]
+        }
     }
     fn add(&self, id: i32, text: &str) {
         unsafe {
@@ -903,6 +941,7 @@ impl App {
         ] {
             self.pos(id, 16, y, 132, 32);
         }
+        self.pos(MODERN_RETURN, 16, 72, 156, 32);
         self.pos(OPEN, 16, h - 132, 132, 32);
         self.pos(SAVE, 16, h - 92, 132, 32);
         self.pos(EXPORT, 16, h - 172, 132, 32);
@@ -951,6 +990,14 @@ impl App {
         self.show_page();
     }
     fn show_page(&self) {
+        if self.web_mode {
+            for hwnd in self.widgets.values() {
+                unsafe {
+                    ShowWindow(*hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
         for id in [
             NAV_SCENE,
             NAV_DEVICES,
@@ -1023,17 +1070,24 @@ impl App {
     }
 
     fn request_close(&mut self) {
-        if let Err(error) = self.guard_connections_close() {
+        if !self.widgets.is_empty()
+            && let Err(error) = self.guard_connections_close()
+        {
             self.status = error;
             self.show_page();
             return;
         }
-        if let Err(error) = self.guard_sources_exit() {
+        if !self.widgets.is_empty()
+            && let Err(error) = self.guard_sources_exit()
+        {
             self.status = error;
             self.show_page();
             return;
         }
 
+        self.begin_shutdown();
+    }
+    fn begin_shutdown(&mut self) {
         self.sources.release_lighting();
         self.connections.scan.cancel();
         self.sources.scan.cancel();
@@ -1763,7 +1817,7 @@ impl App {
                         |s| {
                             s.error.map_or_else(
                                 || format!("RGB: передано кадров {}", s.submitted),
-                                |e| format!("Ошибка RGB: {e}"),
+                                |e| format!("Ошибка RGB (передано кадров {}): {e}", s.submitted),
                             )
                         },
                     )
@@ -1996,6 +2050,9 @@ impl App {
             self.set_check(DOOR_ON, groups[1]);
             changed = true;
         }
+        if self.widgets.is_empty() {
+            return Ok(changed);
+        }
         if self.page == Page::Lcd
             && let Some(entry) = self
                 .runtime
@@ -2118,9 +2175,40 @@ fn parse_time(s: &str) -> Result<u16, String> {
     }
     Ok(h * 60 + m)
 }
+// A receipt for rendering the final Stop view into an explicit print target.
+// Reset on every completed Stop so a previous editor/session cannot satisfy it.
+#[derive(Clone, Copy, Debug)]
+struct FinalStopRender {
+    epoch: u64,
+    hwnd: HWND,
+    invalidated: bool,
+    prints: u64,
+}
+impl Default for FinalStopRender {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            hwnd: null_mut(),
+            invalidated: false,
+            prints: 0,
+        }
+    }
+}
 struct State {
+    icon: brand_icon::Icon,
+    modern_enabled: bool,
+    webview: RefCell<Option<web_shell::WebShell>>,
+    modern_session: RefCell<Option<modern::Session>>,
     app: RefCell<Option<App>>,
     snapshot: bool,
+    resident: Cell<bool>,
+    editor_window: Rc<Cell<HWND>>,
+    shell_window: Cell<HWND>,
+    session_action: Cell<resident::Action>,
+    tray_enabled: Cell<bool>,
+    tray_registration: Cell<resident::TrayRegistration>,
+    pending_power: Cell<resident::PowerIntent>,
+    final_stop_render: Cell<FinalStopRender>,
 }
 fn dialog(hwnd: HWND, save: bool) -> Result<Option<PathBuf>, String> {
     profile_dialog(hwnd, save, false)
@@ -2425,19 +2513,61 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
     let state = unsafe { &*raw };
     if msg == WM_NCDESTROY {
+        let receipt = state.final_stop_render.get();
+        if receipt.hwnd == hwnd {
+            // HWND values can be reused; destruction revokes this window's receipt.
+            state.final_stop_render.set(FinalStopRender {
+                epoch: receipt.epoch,
+                ..FinalStopRender::default()
+            });
+        }
+        if state.editor_window.get() == hwnd {
+            state.editor_window.set(null_mut());
+        }
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         return unsafe { DefWindowProcW(hwnd, msg, w, l) };
     }
+    // The editor can exist briefly before its permanent shell has been created.
+    if msg == WM_POWERBROADCAST && state.resident.get() && state.shell_window.get().is_null() {
+        if matches!(w as u32, PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC)
+            && let Err(error) = resident::power_message(state, w as u32 == PBT_APMSUSPEND)
+        {
+            resident::report(state, error);
+        }
+        return 1;
+    }
     if msg == WM_DESTROY {
+        modern::close(state);
+        if let Ok(mut slot) = state.app.try_borrow_mut()
+            && let Some(app) = slot.as_mut()
+        {
+            app.widgets.clear();
+            app.buffer = None;
+            app.lcd_image = vec![];
+            app.ambient_image = vec![];
+            app.lcd_frame = (0, 0);
+            app.ambient_frame = (0, 0);
+        }
         unsafe {
             KillTimer(hwnd, 1);
-            PostQuitMessage(0);
+            if !state.resident.get() {
+                PostQuitMessage(0);
+            }
         }
         return 0;
     }
     if msg == WM_CLOSE {
+        if state.resident.get() {
+            if state.session_action.get() == resident::Action::None
+                && let Err(error) = resident::close_editor(state)
+            {
+                modern::close_failed(state, &error);
+                resident::report(state, error);
+            }
+            return 0;
+        }
         let active = match state.app.try_borrow() {
             Ok(slot) => slot.as_ref().is_some_and(|a| a.shutdown.active()),
             Err(_) => return 0,
@@ -2521,6 +2651,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         let dc = unsafe { BeginPaint(hwnd, &mut ps) };
         if let Ok(mut slot) = state.app.try_borrow_mut()
             && let Some(a) = slot.as_mut()
+            && !a.web_mode
             && let Err(e) = a.render(dc)
         {
             a.status = e;
@@ -2534,7 +2665,41 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if let Ok(slot) = state.app.try_borrow()
             && let Some(a) = slot.as_ref()
         {
-            let _ = a.painter.paint(w as HDC, a.width, a.height, &a.view());
+            let receipt = state.final_stop_render.get();
+            let rendered = a
+                .painter
+                .paint(w as HDC, a.width, a.height, &a.view())
+                .is_ok();
+            if rendered
+                && w != 0
+                && a.width > 0
+                && a.height > 0
+                && !a.web_mode
+                && receipt.epoch != 0
+                && receipt.hwnd == hwnd
+                && receipt.invalidated
+                && state.session_action.get() == resident::Action::None
+                && !a.shutdown.active()
+                && a.status.starts_with("Работа остановлена.")
+            {
+                let mut current = state.final_stop_render.get();
+                if current.epoch == receipt.epoch && current.hwnd == hwnd {
+                    current.prints = current.prints.wrapping_add(1).max(1);
+                    state.final_stop_render.set(current);
+                }
+            }
+        }
+        return 0;
+    }
+    if msg == WM_SIZE {
+        modern::resize(state, (l & 0xffff) as i32, ((l >> 16) & 0xffff) as i32);
+    }
+    if msg == WM_TIMER {
+        modern::maintain(state);
+    }
+    if msg == WM_COMMAND && (w & 0xffff) as i32 == MODERN_RETURN {
+        if let Err(error) = modern::return_to_editor(state) {
+            resident::report(state, error);
         }
         return 0;
     }
@@ -2584,7 +2749,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_HSCROLL => a.slider(l as HWND),
             WM_TIMER => match a.tick() {
                 Ok(changed) => {
-                    if a.close_ready() {
+                    if !state.resident.get() && a.close_ready() {
                         unsafe {
                             PostMessageW(hwnd, WM_CLOSE, 0, 0);
                         }
@@ -2599,7 +2764,8 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 Err(e) => Err(e),
             },
             WM_POWERBROADCAST => {
-                if !a.shutdown.active()
+                if !state.resident.get()
+                    && !a.shutdown.active()
                     && (w as u32 == PBT_APMSUSPEND || w as u32 == PBT_APMRESUMEAUTOMATIC)
                 {
                     a.runtime
@@ -2640,7 +2806,11 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     Err(e) => Err(e),
                 }
             }
-            _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
+            _ => {
+                // Default handling can synchronously reenter dispatch (e.g. SC_CLOSE).
+                drop(slot);
+                return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+            }
         };
         if let Err(e) = result {
             a.status = e;
@@ -2655,20 +2825,29 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
-struct Window(HWND);
+struct Window(Rc<Cell<HWND>>);
 impl Drop for Window {
     fn drop(&mut self) {
-        if unsafe { IsWindow(self.0) } != 0 {
+        let hwnd = self.0.get();
+        if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 {
             unsafe {
-                DestroyWindow(self.0);
+                DestroyWindow(hwnd);
             }
         }
     }
 }
 pub fn run(args: Vec<OsString>) -> Result<(), String> {
     let diagnostic = args.iter().any(|a| a == "--snapshot" || a == "--selftest");
+    let error_dir = args
+        .windows(2)
+        .find(|pair| pair[0] == "--state-dir")
+        .map(|pair| PathBuf::from(&pair[1]));
     let result = run_inner(args);
     if !diagnostic && let Err(error) = &result {
+        startup_ack::failed(error);
+        if let Some(dir) = error_dir {
+            let _ = std::fs::write(dir.join("startup-error.txt"), error);
+        }
         let message: String = error.chars().take(1000).collect();
         unsafe {
             MessageBoxW(
@@ -2685,9 +2864,18 @@ fn native_sources_allowed(snapshot: bool, selftest: bool) -> bool {
     !snapshot && !selftest
 }
 fn run_inner(args: Vec<OsString>) -> Result<(), String> {
-    let o = options(args)?;
+    let mut o = options(args)?;
     let state_dir = if let Some(path) = &o.state_dir {
         path.clone()
+    } else if o.selftest || o.snapshot.is_some() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "prismestra-diagnostic-{}-{stamp}",
+            std::process::id()
+        ))
     } else {
         std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -2701,6 +2889,18 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
         state_dir
     };
     std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+    if o.start_connected {
+        o.native_lighting = Some(state_dir.join("lighting-local.json"));
+    }
+    if o.selftest && o.snapshot.is_none() {
+        o.snapshot = Some(state_dir.join("diagnostics/selftest.png"));
+    }
+    let resident_mode = o.snapshot.is_none() && !o.selftest;
+    let _single_instance = if resident_mode {
+        Some(resident::Instance::acquire(&state_dir)?)
+    } else {
+        None
+    };
     // This process setting does not change Windows display resolution or other apps.
     if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } == 0 {
         return Err(last("Enable sharp per-monitor native UI"));
@@ -2732,6 +2932,7 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
         runtime.enable_autonomous_rgb()?;
     }
     if let Some(local) = &native_lighting {
+        runtime.configure_managed_backend(&state_dir, local)?;
         local.attach_missing(&mut runtime, &asset_root)?;
     } else {
         super::stand::attach_missing(&mut runtime, &asset_root, &feed)?;
@@ -2746,8 +2947,20 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
         return Err(last("Initialize native controls"));
     }
     let state = Box::new(State {
+        icon: brand_icon::Icon::new()?,
+        modern_enabled: !o.classic_editor && resident_mode,
+        webview: RefCell::new(None),
+        modern_session: RefCell::new(None),
         app: RefCell::new(None),
         snapshot: o.snapshot.is_some(),
+        resident: Cell::new(resident_mode),
+        editor_window: Rc::new(Cell::new(null_mut())),
+        shell_window: Cell::new(null_mut()),
+        session_action: Cell::new(resident::Action::None),
+        tray_enabled: Cell::new(false),
+        tray_registration: Cell::new(resident::TrayRegistration::default()),
+        pending_power: Cell::new(resident::PowerIntent::default()),
+        final_stop_render: Cell::new(FinalStopRender::default()),
     });
     let instance = unsafe { GetModuleHandleW(null()) };
     let class = wide(CLASS);
@@ -2755,6 +2968,8 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(proc),
         hInstance: instance,
+        hIcon: state.icon.handle(),
+        hIconSm: state.icon.handle(),
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         hbrBackground: unsafe { GetStockObject(WHITE_BRUSH) } as HBRUSH,
         lpszClassName: class.as_ptr(),
@@ -2805,8 +3020,10 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
     if raw.is_null() {
         return Err(last("Create preview window"));
     }
-    let window = Window(raw);
+    state.editor_window.set(raw);
+    let window = Window(state.editor_window.clone());
     let mut app = App {
+        web_mode: false,
         connections: connections::Editor::new(
             o.native_lighting
                 .clone()
@@ -2860,7 +3077,7 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
             app.open_connections()?;
         }
 
-        // Merely grant capabilities here; neither metadata nor readers run at load.
+        // Preview grants capabilities only; connected startup explicitly starts saved routes.
         let native_sources = native_sources_allowed(o.snapshot.is_some(), o.selftest);
         app.sources.native_allowed = native_sources;
         app.sources.scan_factory = (native_sources || o.allow_sensor_discovery)
@@ -2873,12 +3090,20 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
         if o.source_discovery_page {
             app.select_source_discovery();
         }
+        if o.start_connected && !app.source_scope_inputs()?.1.is_empty() {
+            app.start_bound_sources()?;
+        }
         Ok(())
     });
     // Keep fonts alive until the parent and any partially-created controls
     // are destroyed, including a control-construction failure.
     state.app.replace(Some(app));
     built?;
+    let _shell = if resident_mode {
+        Some(resident::Shell::create(&state, true)?)
+    } else {
+        None
+    };
     let mut client = RECT::default();
     unsafe {
         GetClientRect(raw, &mut client);
@@ -2915,6 +3140,7 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
         if o.selftest {
             selftest(raw, &state)?;
         }
+        let raw = state.editor_window.get();
         {
             let mut slot = state.app.borrow_mut();
             let app = slot.as_mut().unwrap();
@@ -3039,12 +3265,30 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
         drop(window);
         return Ok(());
     }
-    if unsafe { SetTimer(raw, 1, 16, None) } == 0 {
-        return Err(last("Start preview refresh"));
+    if crate::app::installed::session() == Some(crate::app::installed::Session::Autostart)
+        && let Err(error) = resident::close_editor(&state)
+    {
+        resident::report(&state, error);
     }
-    unsafe {
-        ShowWindow(raw, SW_SHOWNORMAL);
-        UpdateWindow(raw);
+    if !state.editor_window.get().is_null() {
+        // WebView2 initializes in a nested message pump before ShowWindow.
+        if unsafe { SetTimer(raw, 1, 16, None) } == 0 {
+            return Err(last("Start preview refresh"));
+        }
+        if let Err(error) = modern::open(&state)
+            && let Some(app) = state.app.borrow_mut().as_mut()
+        {
+            app.web_mode = false;
+            app.status = format!("Новый интерфейс недоступен: {error}");
+            app.show_page();
+        }
+        unsafe {
+            ShowWindow(raw, SW_SHOWNORMAL);
+            UpdateWindow(raw);
+        }
+    }
+    if !o.selftest {
+        startup_ack::ready();
     }
     let mut msg = MSG::default();
     loop {
@@ -3064,11 +3308,12 @@ fn run_inner(args: Vec<OsString>) -> Result<(), String> {
                 .is_some_and(|a| msg.hwnd == a.h(E_VALUE));
         if value_enter {
             unsafe {
-                SendMessageW(raw, WM_COMMAND, E_SET as usize, 0);
+                SendMessageW(state.editor_window.get(), WM_COMMAND, E_SET as usize, 0);
             }
             continue;
         }
-        if unsafe { IsDialogMessageW(raw, &msg) } == 0 {
+        let editor = state.editor_window.get();
+        if editor.is_null() || unsafe { IsDialogMessageW(editor, &msg) } == 0 {
             unsafe {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -3270,6 +3515,7 @@ fn selftest(hwnd: HWND, state: &State) -> Result<(), String> {
     if original_page == Page::Connections {
         connections::snapshot_scan(state)?;
     }
+    resident::exercise(state)?;
     Ok(())
 }
 
@@ -3769,6 +4015,27 @@ fn native_device_setup(hwnd: HWND, state: &State) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connected_startup_requires_a_profile_and_excludes_diagnostics_and_legacy_mode() {
+        assert!(!options(vec![]).unwrap().start_connected);
+        assert!(options(vec!["--start-connected".into()]).is_err());
+        let args = vec![
+            "--start-connected".into(),
+            "--project".into(),
+            "profile.json".into(),
+        ];
+        assert!(options(args.clone()).unwrap().start_connected);
+        for tail in [
+            vec!["--selftest"],
+            vec!["--snapshot", "screen.png"],
+            vec!["--native-lighting", "local.json"],
+            vec!["--start-connected"],
+        ] {
+            let mut rejected = args.clone();
+            rejected.extend(tail.into_iter().map(OsString::from));
+            assert!(options(rejected).is_err());
+        }
+    }
     #[test]
     fn native_lighting_requires_explicit_private_file_and_cannot_run_in_capture_tests() {
         for flag in ["--allow-nvidia-discovery", "--allow-sensor-discovery"] {
