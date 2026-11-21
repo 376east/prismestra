@@ -40,16 +40,24 @@ mod brand_icon;
 mod connections;
 mod first_run;
 mod modern;
+#[cfg(test)]
+pub(crate) use modern::device_activity_for;
 mod native_forms;
+mod portable;
 mod resident;
 pub(crate) use resident::{Instance, shutdown_installed};
 mod runtime_client;
+mod update_schedule;
+mod updates;
 mod web_shell;
 const MODERN_RETURN: i32 = 109;
 mod sources;
 mod startup_ack;
 use runtime_client::Client;
 const CLASS: &str = "PrismestraWindow";
+fn editor_ex_style(snapshot: bool) -> u32 {
+    WS_EX_CONTROLPARENT | if snapshot { 0 } else { WS_EX_APPWINDOW }
+}
 const PRODUCT_NAME: &str = "Prismestra";
 const NAV_SCENE: i32 = 101;
 const NAV_DEVICES: i32 = 102;
@@ -97,6 +105,7 @@ const COLOR_INDEX: i32 = 205;
 const COLOR_EDIT: i32 = 206;
 const PC_ON: i32 = 207;
 const DOOR_ON: i32 = 208;
+const APPLY_CAPTURE: i32 = 209;
 const SCHED_ON: i32 = 401;
 const SCHED_PAUSE: i32 = 402;
 const TIME_PC: i32 = 403;
@@ -686,9 +695,16 @@ impl App {
             "",
             CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
         )?;
-        for s in ["Мягкие угли / шум", "Дыхание", "Радуга"] {
-            self.add(EFFECT, s);
+        for &effect in Effect::ALL {
+            self.add(EFFECT, effect.label());
         }
+        self.control(
+            parent,
+            APPLY_CAPTURE,
+            "BUTTON",
+            "Применить источник",
+            BS_PUSHBUTTON as u32,
+        )?;
         self.control(
             parent,
             BRIGHT,
@@ -853,11 +869,10 @@ impl App {
     }
     fn sync(&mut self) {
         let p = self.runtime.project();
-        let index = match p.scene.effect {
-            Effect::NoiseMap => 0,
-            Effect::Breathing => 1,
-            Effect::RainbowWave => 2,
-        };
+        let index = Effect::ALL
+            .iter()
+            .position(|&effect| effect == p.scene.effect)
+            .unwrap_or_default();
         unsafe {
             SendMessageW(self.h(EFFECT), CB_SETCURSEL, index, 0);
             SendMessageW(self.h(BRIGHT), TBM_SETRANGE, 0, 100 << 16);
@@ -874,7 +889,28 @@ impl App {
             FIRST_LABEL + 1,
             &format!("Яркость · {}%", p.scene.brightness),
         );
-        self.set_text(FIRST_LABEL + 2, &format!("Скорость · {}", p.scene.speed));
+        let clock_label = match p.scene.effect {
+            effect if effect.uses_audio() => Some("Системный звук"),
+            Effect::DayNight => Some("Местное время"),
+            Effect::ThermalTint | Effect::ThermalGauge => Some("Источники температуры"),
+            _ => None,
+        };
+        let label = clock_label.map_or_else(
+            || format!("Скорость · {}", p.scene.speed),
+            |name| format!("Источник · {name}"),
+        );
+        self.set_text(FIRST_LABEL + 2, &label);
+        unsafe {
+            EnableWindow(self.h(SPEED), i32::from(clock_label.is_none()));
+            EnableWindow(
+                self.h(APPLY_CAPTURE),
+                i32::from(
+                    self.native_lighting.is_some()
+                        && p.scene.effect.needs_explicit_capture()
+                        && !self.runtime.read(Runtime::capture_authorized),
+                ),
+            );
+        }
         let rates = rates(p.scene.fps);
         let color_index = unsafe { SendMessageW(self.h(COLOR_INDEX), CB_GETCURSEL, 0, 0) }.max(0);
         unsafe {
@@ -975,6 +1011,7 @@ impl App {
         self.pos(SPEED, r, 318, 280, 28);
         self.pos(PC_ON, r, 522, 280, 28);
         self.pos(DOOR_ON, r, 554, 280, 28);
+        self.pos(APPLY_CAPTURE, r, 589, 280, 30);
         for (i, y) in [142, 220, 294, 368, 440].into_iter().enumerate() {
             self.pos(FIRST_LABEL + i as i32, r, y, 280, 22);
         }
@@ -1850,12 +1887,20 @@ impl App {
             },
         );
     }
-    fn changed_scene(&mut self, scene: Scene) -> Result<(), String> {
-        self.runtime.set_scene(scene)?;
+    fn update_scene(&mut self, scene: Scene, applied: bool) -> Result<(), String> {
+        if applied && self.native_lighting.is_some() {
+            self.runtime
+                .with(|runtime, _| runtime.apply_native_scene(scene))?;
+        } else {
+            self.runtime.set_scene(scene)?;
+        }
         self.dirty = true;
         self.status = "Сцена изменена и ещё не сохранена.".into();
         self.sync();
         Ok(())
+    }
+    fn changed_scene(&mut self, scene: Scene) -> Result<(), String> {
+        self.update_scene(scene, false)
     }
     fn command(&mut self, id: i32, notice: u16) -> Result<(), String> {
         if matches!(
@@ -1934,14 +1979,17 @@ impl App {
             }
             EFFECT if notice == CBN_SELCHANGE as u16 => {
                 let mut s = self.runtime.project().scene.clone();
-                s.effect = match unsafe { SendMessageW(self.h(EFFECT), CB_GETCURSEL, 0, 0) } {
-                    1 => Effect::Breathing,
-                    2 => Effect::RainbowWave,
-                    _ => Effect::NoiseMap,
-                };
+                let index = unsafe { SendMessageW(self.h(EFFECT), CB_GETCURSEL, 0, 0) };
+                s.effect = *Effect::ALL.get(index as usize).ok_or("Не выбран эффект")?;
                 let (lo, hi) = s.effect.limits();
                 s.speed = s.speed.clamp(lo, hi);
                 self.changed_scene(s)?;
+            }
+            APPLY_CAPTURE
+                if self.page == Page::Scene
+                    && self.runtime.project().scene.effect.needs_explicit_capture() =>
+            {
+                self.update_scene(self.runtime.project().scene.clone(), true)?;
             }
             FPS if notice == CBN_SELCHANGE as u16 => {
                 let index = unsafe { SendMessageW(self.h(FPS), CB_GETCURSEL, 0, 0) };
@@ -2256,6 +2304,7 @@ struct State {
     session_action: Cell<resident::Action>,
     tray_enabled: Cell<bool>,
     tray_registration: Cell<resident::TrayRegistration>,
+    update_schedule: RefCell<Option<update_schedule::Schedule>>,
     pending_power: Cell<resident::PowerIntent>,
     final_stop_render: Cell<FinalStopRender>,
 }
@@ -2278,7 +2327,22 @@ fn file_dialog(
     filter: &str,
     extension: &str,
 ) -> Result<Option<PathBuf>, String> {
+    file_dialog_named(hwnd, save, filter, extension, "")
+}
+
+fn file_dialog_named(
+    hwnd: HWND,
+    save: bool,
+    filter: &str,
+    extension: &str,
+    initial_name: &str,
+) -> Result<Option<PathBuf>, String> {
     let mut file = [0u16; 32768];
+    let name = wide(initial_name);
+    if name.len() > file.len() {
+        return Err("File name is too long".into());
+    }
+    file[..name.len()].copy_from_slice(&name);
     let filter = wide(filter);
     let mut o = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -2483,7 +2547,7 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
         let a = slot.as_mut().ok_or("UI не создан")?;
         let count = a.export_profile(&path)?;
         a.status = format!(
-            "Экспортирована копия профиля и файлов медиа: {count}. Привязки к оборудованию не включены."
+            "Профиль экспортирован. Медиафайлы в ZIP: {count}. «Мои сцены» и локальные привязки хранятся отдельно."
         );
         return Ok(());
     }
@@ -2939,6 +3003,11 @@ fn native_sources_allowed(snapshot: bool, selftest: bool) -> bool {
     !snapshot && !selftest
 }
 fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Result<(), String> {
+    let (args, portable_exe) = if installed.is_none() {
+        portable::resolve(args)?
+    } else {
+        (args, None)
+    };
     let mut o = options(args)?;
     let state_dir = if let Some(path) = &o.state_dir {
         path.clone()
@@ -2971,7 +3040,24 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
         o.snapshot = Some(state_dir.join("diagnostics/selftest.png"));
     }
     let resident_mode = o.snapshot.is_none() && !o.selftest;
-    let _portable_instance = if resident_mode && installed.is_none() {
+    let portable_instance = if let Some(exe) = portable_exe {
+        let state = state_dir
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let Some(instance) = resident::Instance::start_installed(
+            &state,
+            &exe,
+            crate::app::installed::Session::Interactive,
+        )?
+        else {
+            startup_ack::ready();
+            return Ok(());
+        };
+        Some(instance)
+    } else {
+        None
+    };
+    let _legacy_instance = if resident_mode && installed.is_none() && portable_instance.is_none() {
         Some(resident::Instance::acquire(&state_dir)?)
     } else {
         None
@@ -3043,6 +3129,12 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
         session_action: Cell::new(resident::Action::None),
         tray_enabled: Cell::new(false),
         tray_registration: Cell::new(resident::TrayRegistration::default()),
+        update_schedule: RefCell::new(if resident_mode && o.snapshot.is_none() && !o.selftest {
+            crate::app::installed::release_version()
+                .map(|version| update_schedule::Schedule::load(&state_dir, version))
+        } else {
+            None
+        }),
         pending_power: Cell::new(resident::PowerIntent::default()),
         final_stop_render: Cell::new(FinalStopRender::default()),
     });
@@ -3071,18 +3163,19 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
     } else {
         WS_OVERLAPPEDWINDOW
     } | WS_CLIPCHILDREN;
+    let ex_style = editor_ex_style(o.snapshot.is_some());
     let mut rect = RECT {
         left: 0,
         top: 0,
         right: px(w, dpi),
         bottom: px(h, dpi),
     };
-    if unsafe { AdjustWindowRectExForDpi(&mut rect, style, 0, WS_EX_CONTROLPARENT, dpi) } == 0 {
+    if unsafe { AdjustWindowRectExForDpi(&mut rect, style, 0, ex_style, dpi) } == 0 {
         return Err(last("Size native UI"));
     }
     let raw = unsafe {
         CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            ex_style,
             class.as_ptr(),
             wide(PRODUCT_NAME).as_ptr(),
             style,
@@ -3368,15 +3461,22 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
             app.status = format!("Новый интерфейс недоступен: {error}");
             app.show_page();
         }
-        unsafe {
-            ShowWindow(raw, SW_SHOWNORMAL);
-            UpdateWindow(raw);
+        if crate::app::installed::session() == Some(crate::app::installed::Session::Interactive) {
+            resident::activate_editor_window(raw)?;
+        } else {
+            unsafe {
+                ShowWindow(raw, SW_SHOWNORMAL);
+                UpdateWindow(raw);
+            }
         }
     }
     if !o.selftest {
         startup_ack::ready();
     }
-    if let Some((instance, _)) = &installed
+    if let Some(instance) = installed
+        .as_ref()
+        .map(|(instance, _)| instance)
+        .or(portable_instance.as_ref())
         && let Err(error) = instance.enable_activation(&state)
     {
         eprintln!("{error}");

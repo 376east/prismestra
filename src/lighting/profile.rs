@@ -63,13 +63,6 @@ fn effect_from_name(name: &str) -> ProfileResult<Effect> {
         _ => Err(fail("Unsupported scene effect class")),
     }
 }
-fn effect_name(effect: Effect) -> &'static str {
-    match effect {
-        Effect::NoiseMap => "NoiseMap",
-        Effect::Breathing => "Breathing",
-        Effect::RainbowWave => "RainbowWave",
-    }
-}
 /// Native indices: exactly one explicit main, legacy main, or sole eligible effect.
 pub fn indices(profile: &Value) -> ProfileResult<SceneIndices> {
     bounded(profile)?;
@@ -231,7 +224,7 @@ pub fn controls_from_json(controls: &Value) -> ProfileResult<Controls> {
     })
 }
 pub fn controls_to_json(controls: &Controls) -> Value {
-    json!({"effect_type":effect_name(controls.effect),"brightness":controls.brightness,"speed":controls.speed,"colors":controls.colors.iter().map(|c|c.rrggbb()).collect::<Vec<_>>(),"screen_brightness":controls.screen_brightness})
+    json!({"effect_type":controls.effect.class_name(),"brightness":controls.brightness,"speed":controls.speed,"colors":controls.colors.iter().map(|c|c.rrggbb()).collect::<Vec<_>>(),"screen_brightness":controls.screen_brightness})
 }
 pub fn read_controls(profile: &Value) -> ProfileResult<Controls> {
     let position = indices(profile)?;
@@ -301,6 +294,8 @@ pub fn compose_with_controls(
     controls: &Controls,
     noise_template: Option<&Value>,
 ) -> ProfileResult<Value> {
+    let class = controls.effect.class_name();
+    effect_from_name(class)?;
     let position = indices(profile)?;
     controls.validate().map_err(fail)?;
     let mut result = profile.clone();
@@ -314,7 +309,7 @@ pub fn compose_with_controls(
     if !main.get("CustomSettings").is_some_and(Value::is_object) {
         main["CustomSettings"] = json!({});
     }
-    main["EffectClassName"] = json!(effect_name(controls.effect));
+    main["EffectClassName"] = json!(class);
     main["Brightness"] = json!(controls.brightness);
     main["Speed"] = json!(
         controls

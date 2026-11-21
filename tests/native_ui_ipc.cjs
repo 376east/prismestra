@@ -5,10 +5,13 @@ const nodes=new Map(),commands=[],events={},rafQueue=[];
 class Node {constructor(){this.tagName='INPUT';this.validity={valid:true};this.dataset={};this.width=104;this.height=72;this.value='';this.disabled=false;this.innerHTML='';this.textContent='';}setAttribute(){}focus(){document.activeElement=this;}select(){}hasAttribute(name){return name==='data-target'&&this.dataset.target!==undefined;}before(){}append(){}addEventListener(){}setCustomValidity(){}reportValidity(){}showModal(){this.open=true;}close(){this.open=false;}getContext(){return {fillRect(){},clearRect(){},createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),putImageData:pixels=>{this.lastPixels=pixels;}};}}
 const find=s=>{if(!nodes.has(s))nodes.set(s,new Node());return nodes.get(s);};
 const main=find('#main');let mainMarkup='';Object.defineProperty(main,'innerHTML',{get:()=>mainMarkup,set:markup=>{mainMarkup=markup;for(const match of markup.matchAll(/<input id="(field-\d+)" data-field="([^"]*)" value="([^"]*)"/g)){const field=new Node();field.id=match[1];field.dataset.field=match[2];field.value=match[3];nodes.set('#'+match[1],field);}for(const match of markup.matchAll(/<input id="(native-field-\d+)" data-native-field="([^"]*)" data-native-kind="([^"]*)"[^>]*type="([^"]*)"[^>]*value="([^"]*)"/g)){const field=new Node();field.id=match[1];field.dataset.nativeField=match[2];field.dataset.nativeKind=match[3];field.type=match[4];field.value=match[5];nodes.set('#'+match[1],field);}if(markup.includes('data-local-discard')){const button=new Node();button.dataset.action='discard-page-fields';button.dataset.localDiscard='';nodes.set('local-discard',button);}for(const match of markup.matchAll(/<canvas data-library-preview="([^"]*)"/g)){const canvas=new Node();canvas.dataset.libraryPreview=match[1];nodes.set('library-canvas-'+match[1],canvas);}}});
-const document={querySelector:find,querySelectorAll:selector=>[...nodes.values()].filter(n=>selector==='[data-local-discard]'?n.dataset.localDiscard!==undefined:selector==='[data-library-preview]'?n.dataset.libraryPreview!==undefined:selector==='[data-native-kind="secret"]'?n.dataset.nativeKind==='secret':selector==='[data-native-control]'?(n.dataset.nativeField!==undefined||n.dataset.nativeAction!==undefined):n.dataset.action),getElementById:id=>find('#'+id),createElement:()=>new Node(),body:new Node(),activeElement:null,addEventListener:(name,fn)=>events[name]=fn};
+const document={querySelector:find,querySelectorAll:selector=>[...nodes.values()].filter(n=>selector==='[data-output-retry]'?n.dataset.outputRetry!==undefined:selector==='[data-local-discard]'?n.dataset.localDiscard!==undefined:selector==='[data-library-preview]'?n.dataset.libraryPreview!==undefined:selector==='[data-native-kind="secret"]'?n.dataset.nativeKind==='secret':selector==='[data-native-control]'?(n.dataset.nativeField!==undefined||n.dataset.nativeAction!==undefined):n.dataset.action),getElementById:id=>find('#'+id),createElement:()=>new Node(),body:new Node(),activeElement:null,addEventListener:(name,fn)=>events[name]=fn};
 const context=vm.createContext({document,window:{addEventListener:(name,fn)=>events[name]=fn,ipc:{postMessage:v=>commands.push(JSON.parse(v))}},requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:s=>s},structuredClone,setTimeout:()=>1,clearTimeout(){},console});
 vm.runInContext(source,context);
 assert.equal(commands[0].op,'snapshot');
+const exportMarkup=vm.runInContext('projectActions.innerHTML',context);
+assert.match(exportMarkup,/<button[^>]*data-action="export"[^>]*aria-describedby="profile-export-scope">Экспорт профиля<\/button>/);
+assert.match(exportMarkup,/<span id="profile-export-scope"[^>]*>[^<]*«Мои сцены» хранятся отдельно\.<\/span>/);
 const scene={effect:'noise_map',colors:[0xff0000,0x00ff00],brightness:80,speed:30,fps:48,temperature:0,tint:0,noise:{frequency:.055,amplitude:1,lacunarity:.75,persistence:.5,octaves:2,motion:1,motion_speed:1},noise_palette:'custom',rainbow_width:10};
 const initial={scene, draftScene:{...scene,brightness:65},library:[{id:'saved',name:'Живая сцена',scene}],devices:[],groups:{pc:true,door:false},native:true,pending:false,dirty:false,status:'Готово',error:null,profilePath:'C:\\sample.json',editor:null};
 context.payload={kind:'snapshot',state:initial};vm.runInContext('window.prismestraReceive(payload)',context);
@@ -194,6 +197,55 @@ const cleanSchedule={...structuredClone(recoveryForm),dirty:false,actions:[{id:4
 vm.runInContext('formStages.set("other-page",{kind:"native",page:"sources",id:999,value:"Keep me"})',context);events.click({target:{closest:()=>localDiscard}});assert.equal(commands.length,beforeLocalCancel,'local cancellation performs no backend operation');assert.equal(vm.runInContext('currentPageStaged()',context),false);assert.equal(vm.runInContext('formStages.get("other-page").value',context),'Keep me','other page edits preserved');assert.equal(find('#native-field-0').value,'10:00');assert.equal(find('local-discard').hidden,true);assert.equal(vm.runInContext('state.nativeForm.dirty',context),false);
 console.log('PASS: Schedule text-only draft has immediate local discard without rerender/RPC; current page clears, other page and backend stay untouched');
 
+// Binding Save can consume text typed in WebView before the native form is dirty.
+const bindingForm={...structuredClone(form),actions:[{id:1811,label:'Save binding',enabled:false,accepts_staged_text:true}]};
+context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm:bindingForm}};
+vm.runInContext('formStages.clear();view="connections";window.prismestraReceive(payload)',context);
+context.control={dataset:{nativeAction:'1811'}};
+const bindingSaveDisabled=()=>vm.runInContext('nativeControlDisabled(control)',context);
+assert.equal(bindingSaveDisabled(),true);
+const endpointField=find('#native-field-0');
+const beforeBindingEdit=commands.length;
+endpointField.value='192.0.2.27:4048';
+events.input({target:endpointField});
+events.change({target:endpointField});
+assert.equal(commands.length,beforeBindingEdit);
+assert.equal(bindingSaveDisabled(),false);
+context.payload={kind:'status',state:{nativeForm:{...bindingForm,actions:[{id:1811,label:'Save binding',enabled:false}]}}};
+vm.runInContext('window.prismestraReceive(payload)',context);
+assert.equal(bindingSaveDisabled(),true,'an unavailable host may not save locally staged input');
+context.payload={kind:'status',state:{nativeForm:bindingForm}};
+vm.runInContext('window.prismestraReceive(payload); send({op:"native_action",id:1811},true)',context);
+assert.equal(commands.length,beforeBindingEdit+1);
+assert.deepEqual(commands.at(-1),{op:'native_action',id:1811,fields:[{id:101,value:'192.0.2.27:4048'}],editor_fields:[]});
+assert.equal(bindingSaveDisabled(),true,'the save remains locked until the native acknowledgement');
+console.log('PASS: first click saves staged connection text only when the host can accept it');
+
+// The selected LCD can have a different index from its binding.
+const connectionDevices=['first-lcd','selected-lcd'].map(id=>({
+ id,label:'LCD',role:'lcd',driver:{type:'tt_lcd'},leds:0,rate_hz:30,enabled:false
+}));
+const connectionEditor={page:'lcd',index:0,targets:['LCD','LCD'],fields:[],dirty:false,deviceId:'selected-lcd'};
+context.payload={kind:'snapshot',state:{...structuredClone(initial),devices:connectionDevices,editor:connectionEditor}};
+vm.runInContext('formStages.clear();view="lcd";window.prismestraReceive(payload)',context);
+assert.ok(find('#main').innerHTML.includes('data-connection-device="selected-lcd"'));
+const repairButton=new Node();
+repairButton.dataset={view:'connections',connectionDevice:'selected-lcd'};
+events.click({target:{closest:()=>repairButton}});
+assert.deepEqual(commands.at(-1),{op:'page',page:'connections',device:'selected-lcd'});
+vm.runInContext('window.prismestraReceive({kind:"error",message:"Target unavailable"})',context);
+assert.equal(vm.runInContext('view',context),'lcd','a rejected target restores the source page');
+context.payload.state.editor.deviceId='draft-only';
+vm.runInContext('window.prismestraReceive(payload)',context);
+assert.ok(!find('#main').innerHTML.includes('data-connection-device'),'draft-only outputs cannot edit applied bindings');
+context.payload.state.editor.deviceId='selected-lcd';
+context.payload.state.editor.dirty=true;
+vm.runInContext('window.prismestraReceive(payload)',context);
+const beforeRepair=commands.length;
+events.click({target:{closest:()=>repairButton}});
+assert.equal(commands.length,beforeRepair,'targeted navigation keeps unsaved editor changes protected');
+console.log('PASS: repair opens the selected logical output and preserves navigation guards');
+
 // Command errors survive failed-followup snapshots/status, and clear only on a new command's successful ack.
 context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeAux:structuredClone(aux),editor:{page:'devices',index:0,targets:[],fields:[],dirty:false}}};vm.runInContext('formStages.clear();view="devices";window.prismestraReceive(payload)',context);const errorName=find('#native-field-0');errorName.value='UI test light';events.input({target:errorName});vm.runInContext('send({op:"native_action",id:410},true);window.prismestraReceive({kind:"error",message:"fixedLEDcount"});window.prismestraReceive(payload)',context);assert.equal(find('#native-error').hidden,false);assert.ok(find('#native-error').innerHTML.includes('fixedLEDcount'));assert.ok(find('#native-error').innerHTML.includes('discard-fields'),'failed command keeps local discard while text remains staged');
 vm.runInContext('window.prismestraReceive({kind:"status",state:{error:null,pending:false}})',context);assert.equal(find('#native-error').hidden,false,'periodic success cannot dismiss validation error');
@@ -230,6 +282,60 @@ events.click({target:{closest:()=>secondButton}});
 assert.equal(commands.length,beforePendingPage,'Do not send a card selection before native navigation is acknowledged');
 vm.runInContext('pendingView=null',context);
 console.log('PASS: device cards select by logical identity and the draft dropdown still uses indices');
+
+// A retry belongs to one saved row, request and profile scope.
+{
+ const button=new Node(), status=new Node(), help=new Node(), disabled=new Map();
+ button.dataset.outputRetry='rgb';
+ button.parentElement={querySelector:selector=>selector==='[data-retry-help]'?help:status};
+ button.setAttribute=(name,value)=>disabled.set(name,value);
+ nodes.set('openrgb-retry-test',button);
+ const device={id:'rgb',label:'OpenRGB',role:'canvas',leds:2,rate_hz:25,enabled:true};
+ const stateForScope=(scope,ticket,index=0)=>({
+  ...initial,devices:[device],draftDevices:[device],
+  editor:{page:'devices',index,targets:[device.label],fields:[],dirty:false},
+  deviceActivity:{retryScope:scope,retryTickets:{rgb:ticket},reasons:{rgb:'endpointLeaseBusy'}},
+ });
+ const receive=message=>{context.payload=message;vm.runInContext('window.prismestraReceive(payload)',context);};
+ const click=()=>events.click({target:{closest:()=>button}});
+ receive({kind:'snapshot',state:stateForScope('before','first',1)});
+ assert(button.hidden);
+ assert(help.hidden);
+ const beforeSelection=commands.length;
+ click();
+ assert.equal(commands.length,beforeSelection);
+ receive({kind:'snapshot',state:stateForScope('before','first')});
+ assert(!button.hidden);
+ assert.equal(help.hidden,false);
+ assert.match(help.textContent,/другим выходом Prismestra/);
+ button.focus();
+ const start=commands.length;
+ click();click();
+ const first=commands.at(-1);
+ assert.deepEqual(first,{op:'retry_output',id:'rgb',ticket:'first',request:first.request});
+ assert.equal(commands.length,start+1);
+ assert.equal(status.textContent,'Подключаемся…');
+ assert(help.hidden);
+ assert.equal(disabled.get('aria-disabled'),'true');
+ const reply=(id,request,scope,message)=>receive({kind:'output_retry',id,request,scope,status:'failed',message});
+ reply('wled',first.request,'before','wrong row');
+ reply('rgb',first.request,'older','wrong profile');
+ assert.equal(status.textContent,'Подключаемся…');
+ reply('rgb',first.request,'before','Identity changed');
+ assert.equal(status.textContent,'Identity changed');
+ receive({kind:'status',state:{deviceActivity:{retryScope:'before',retryTickets:{},reasons:{}}}});
+ assert(help.hidden);
+ receive({kind:'snapshot',state:stateForScope('after','next')});
+ click();
+ assert.equal(status.textContent,'Подключаемся…');
+ reply('rgb',first.request,'before','late response');
+ reply('rgb',first.request,'after','wrong request');
+ assert.equal(status.textContent,'Подключаемся…');
+ assert.equal(document.activeElement,button);
+ receive({kind:'snapshot',state:initial});
+ nodes.delete('openrgb-retry-test');
+}
+console.log('PASS: targeted OpenRGB retry, duplicate click suppression, isolated row error and stale replies');
 
 // An active device inspection announces transitions once and follows its logical ID.
 {
@@ -301,6 +407,8 @@ const receiveDeviceState = (kind, state) => {
 const hasCandidate = id => mainMarkup.includes(`data-candidate-id="${id}"`);
 receiveDeviceState('snapshot', foundState);
 assert.ok(hasCandidate(foundRgb.id) && hasCandidate(foundLcd.id), 'same-label candidates keep separate IDs');
+const discoveryAnnouncement = find('#device-discovery-announcement');
+assert.equal(discoveryAnnouncement.textContent, 'Найдено устройств: 2.');
 receiveDeviceState('status', {detail: 'Keep current candidates'});
 assert.ok(hasCandidate(foundRgb.id) && hasCandidate(foundLcd.id));
 receiveDeviceState('snapshot', {...foundState, devices: [{...foundRgb, leds: 1}], editor: {
@@ -310,8 +418,10 @@ assert.ok(!hasCandidate(foundRgb.id) && hasCandidate(foundLcd.id), 'applied ID r
 assert.ok(mainMarkup.includes('<option value="" disabled selected>Выберите устройство…</option>'));
 receiveDeviceState('status', candidateFixtures.cancelled);
 assert.ok(!hasCandidate(foundLcd.id), 'empty metadata removes stale candidate rows');
+assert.equal(discoveryAnnouncement.textContent, '');
 receiveDeviceState('status', candidateFixtures.replacement);
 assert.ok(hasCandidate(candidateFixtures.replacement.deviceCandidates[0].id));
+assert.equal(discoveryAnnouncement.textContent, 'Найдено устройство: Fixture.');
 console.log('PASS: candidate identity, applied precedence, metadata replacement, empty device selection');
 
 vm.runInContext('view="devices";state.editor={page:"devices",index:0,targets:["Strip"],fields:[],dirty:false};state.detail="Ошибка RGB: <test>";render()',context);
@@ -611,3 +721,58 @@ document.activeElement=appearanceButton;
 receiveDeviceState('snapshot',settingsState);
 assert.equal(document.activeElement,appearanceButton,'An asynchronous return does not steal focus moved by the user');
 console.log('PASS: Settings return focus waits for acknowledgement and respects user focus');
+
+// The provider catalog drives all scene labels and remains practical for a large effect list.
+{
+ const metadata=[{id:'noise_map',name:'Карта шума'},{id:'breathing',name:'Дыхание'},
+  ...Array.from({length:78},(_,i)=>({id:'extra_'+i,name:'Движение '+i}))];
+ metadata.at(-1).name='Край <света>';
+ const extraScene={...scene,effect:metadata.at(-1).id};
+ vm.runInContext('view="library";draft=null;search="";libraryEffect=""',context);
+ receiveDeviceState('snapshot',{...initial,scene:extraScene,effects:metadata,
+  library:[{id:'extra',name:'Край',scene:extraScene},{id:'noise',name:'Шум',scene}]});
+ assert.equal(find('#player-name').textContent,'Край <света>');
+ assert.equal(vm.runInContext('effects.extra_77',context),'Край <света>','the portable scene dialog reads the same labels');
+ assert.match(mainMarkup,/<option value="extra_77"[^>]*>Край &lt;света&gt;<\/option>/);
+ assert.doesNotMatch(mainMarkup,/<option value="breathing"/,'library filter only lists effects present in its scenes');
+ events.change({target:{id:'library-effect',value:'extra_77'}});
+ assert.match(mainMarkup,/data-edit="extra"/);
+ assert.doesNotMatch(mainMarkup,/data-edit="noise"/);
+
+ vm.runInContext('view="editor";draft.speed=1;render()',context);
+ assert.match(mainMarkup,/<label for="scene-effect">Эффект<\/label>/);
+ const effectOptions=Array.from(mainMarkup.matchAll(/<option value="((?:noise_map|breathing|extra_\d+))"/g),match=>match[1]);
+ assert.deepEqual(effectOptions,metadata.map(effect=>effect.id));
+ const select=find('#scene-effect'),advanced=find('#advanced-scene');
+ select.id='scene-effect';select.value='breathing';select.focus();advanced.open=true;
+ const previousMarkup=mainMarkup,beforeChoice=commands.length;
+ events.change({target:select});
+ assert.equal(mainMarkup,previousMarkup,'selection leaves the native picker and stage mounted');
+ assert.equal(document.activeElement,select);
+ assert.equal(commands.length,beforeChoice,'changing the effect is a draft edit');
+ assert.equal(vm.runInContext('draft.speed',context),10,'the effect-specific speed limit applies');
+ const parameters=find('#scene-parameters').innerHTML;
+ assert.match(parameters,/<details id="advanced-scene" open>/);
+ assert.doesNotMatch(parameters,/data-param="noise.frequency"/);
+ vm.runInContext('flushPreview()',context);
+ assert.equal(commands.at(-1).op,'preview_scene');
+ assert.equal(commands.at(-1).scene.effect,'breathing');
+ assert.equal(vm.runInContext('state.scene.effect',context),'extra_77');
+}
+console.log('PASS: 80 effect choices in provider order, shared escaped labels and filtering, focused draft-only effect preview');
+
+{
+ const camera={...scene,effect:'camera_color'};
+ const effects=[{id:'camera_color',name:'Цвет камеры',reactive:'camera',directColor:true}];
+ vm.runInContext('view="editor";draft=null',context);
+ const before=commands.filter(command=>command.op==='apply_scene').length;
+ receiveDeviceState('snapshot',{...initial,scene:camera,draftScene:null,effects,native:true,captureAuthorized:false});
+ assert.equal(find('#footer-apply').disabled,false,'a restored effect can be applied without editing it');
+ assert.equal(commands.filter(command=>command.op==='apply_scene').length,before,'restore cannot apply the input');
+ find('#footer-apply').onclick();
+ assert.equal(commands.at(-1).op,'apply_scene');
+ assert.equal(commands.at(-1).scene.effect,'camera_color');
+ receiveDeviceState('snapshot',{...initial,scene:camera,draftScene:null,effects,native:true,captureAuthorized:true});
+ assert.equal(find('#footer-apply').disabled,true,'an applied unchanged scene needs no second click');
+}
+console.log('PASS: restored capture is inert and can be explicitly applied without editing the effect');

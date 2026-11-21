@@ -1,57 +1,66 @@
 //! The installed helper's only authority comes from the protected machine policy.
+use super::backend_helper::{Identity, identity_from_handle};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{OsString, c_void},
+    ffi::OsString,
     fs::{self, File},
     io::{self, Read},
-    mem::{size_of, zeroed},
+    mem::size_of,
     net::{Ipv4Addr, SocketAddr},
-    os::windows::ffi::{OsStrExt, OsStringExt},
-    path::{Component, Path, PathBuf, Prefix},
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
     ptr::{addr_of, null, null_mut},
 };
 use windows_sys::{
     Win32::{
         Foundation::{
-            CloseHandle, GENERIC_ALL, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree,
+            ERROR_BAD_IMPERSONATION_LEVEL, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, HANDLE,
+            INVALID_HANDLE_VALUE, LUID, WAIT_TIMEOUT,
         },
         Security::{
-            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-            Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
-            CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateTokenEx,
-            GetAce, GetTokenInformation, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION,
-            PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_MAX_SID_SIZE, SecurityImpersonation,
-            SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+            CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, GetTokenInformation,
+            RevertToSelf, SECURITY_MAX_SID_SIZE, SecurityImpersonation, SetTokenInformation,
+            TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_IMPERSONATE,
             TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
-            TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenElevationType, TokenElevationTypeFull,
-            TokenElevationTypeLimited, TokenImpersonation, TokenIntegrityLevel, TokenLinkedToken,
-            TokenOwner, TokenSessionId, TokenStatistics, TokenUser, WinBuiltinAdministratorsSid,
-            WinInteractiveSid,
+            TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenElevation, TokenElevationType,
+            TokenElevationTypeFull, TokenElevationTypeLimited, TokenImpersonation,
+            TokenIntegrityLevel, TokenLinkedToken, TokenOwner, TokenPrimary, TokenSessionId,
+            TokenStatistics, TokenUser, WinBuiltinAdministratorsSid, WinInteractiveSid,
         },
-        Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-            FILE_WRITE_DATA, FILE_WRITE_EA, GetDriveTypeW, GetFileInformationByHandle,
-            OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
-        },
+        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
         System::{
-            Com::CoTaskMemFree,
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            EventLog::{
+                DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
+            },
             SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW},
             Threading::{
-                GetCurrentProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
-                QueryFullProcessImageNameW, SetThreadToken,
+                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+                SetThreadToken, WaitForSingleObject,
             },
         },
-        UI::Shell::{
-            FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
-            KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+        UI::{
+            Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles},
+            WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
         },
     },
-    core::GUID,
+    core::w,
+};
+
+#[path = "windows_protected_path.rs"]
+mod windows_protected_path;
+
+#[cfg(test)]
+use windows_protected_path::{ADMINISTRATORS, SYSTEM, TRUSTED_INSTALLER, privileged_sid};
+use windows_protected_path::{
+    Handle, checked_disk_path, error, known_folder, known_folder_for, protected_chain,
+    protected_entry, sid_string,
 };
 
 const POLICY_LIMIT: usize = 128 * 1024;
@@ -59,10 +68,6 @@ const MAX_FILES: usize = 1024;
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const RUNTIME: &str = "components/openrgb/runtime";
 const BACKEND: &str = "OpenRGB.exe";
-const ADMINISTRATORS: &str = "S-1-5-32-544";
-const SYSTEM: &str = "S-1-5-18";
-const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
@@ -111,7 +116,6 @@ fn valid_runtime_path(path: &str) -> bool {
 }
 
 pub(super) struct InstalledPolicy {
-    pub(super) state: PathBuf,
     pub(super) outbox: PathBuf,
     pub(super) config_dir: PathBuf,
     pub(super) backend: PathBuf,
@@ -136,7 +140,7 @@ impl InstalledPolicy {
             || token_sid(&full)? != sid
             || session(&token)? == 0
             || session(&token)? != session(&full)?
-            || !is_interactive_medium(&impersonation_token(&token)?)?
+            || !is_interactive_medium(&impersonation_token(&token).map_err(error)?)?
         {
             return Ok(None);
         }
@@ -152,22 +156,20 @@ impl InstalledPolicy {
         {
             return Ok(None);
         }
-        Self::load(&sid, expected_state, &executable)
+        Self::load(&sid, &executable)
     }
 
-    pub(super) fn helper() -> Result<(Self, HelperAuthority), String> {
-        let authority = HelperAuthority::current()?;
-        let state = authority.with_limited(current_state)??;
-        let policy = Self::load(&authority.sid, state, &authority.executable)?
+    pub(super) fn helper() -> Result<(Self, Vec<HelperAuthority>), String> {
+        let expected = ExpectedOwner::current()?;
+        let policy = Self::load(&expected.sid, &expected.executable)?
             .ok_or("Installed backend policy is missing")?;
         for directory in [&policy.config_dir, &policy.outbox] {
             visit_tree(directory, &mut 0, &mut |_, _| Ok(()))?;
         }
-        authority.set_creator_owner()?;
-        Ok((policy, authority))
+        Ok((policy, expected.candidates()?))
     }
 
-    fn load(sid: &str, state: PathBuf, executable: &Path) -> Result<Option<Self>, String> {
+    fn load(sid: &str, executable: &Path) -> Result<Option<Self>, String> {
         let program_data = known_folder(&FOLDERID_ProgramData)?;
         let program_files = known_folder(&FOLDERID_ProgramFiles)?;
         let policy_home = program_data.join("Prismestra").join("Policies").join(sid);
@@ -208,7 +210,6 @@ impl InstalledPolicy {
             }
         }
         Ok(Some(Self {
-            state,
             outbox,
             config_dir,
             backend: runtime.join(BACKEND),
@@ -219,34 +220,37 @@ impl InstalledPolicy {
     }
 }
 
-pub(super) struct HelperAuthority {
+struct ExpectedOwner {
     sid: String,
     session: u32,
     logon: LUID,
     executable: PathBuf,
     native_image: OsString,
-    limited: Handle,
 }
 
-impl HelperAuthority {
+impl ExpectedOwner {
     fn current() -> Result<Self, String> {
         let current = process_token(
             unsafe { GetCurrentProcess() },
             TOKEN_QUERY | TOKEN_DUPLICATE,
-        )?;
-        if !is_high_admin(&current)? {
+        )
+        .map_err(|err| authority_stage("open helper process token", err))?;
+        if !is_high_admin(&current)
+            .map_err(|err| authority_stage("validate elevated helper token", err))?
+        {
             return Err(
                 "Installed backend helper requires a split-token elevated administrator".into(),
             );
         }
         let sid = token_sid(&current)?;
         let session = session(&current)?;
-        let linked = linked_token(&current)?;
-        let limited = impersonation_token(&linked)?;
+        let linked = linked_token(&current)
+            .map_err(|err| authority_stage("get helper linked token", err))?;
         if session == 0
-            || session != self::session(&limited)?
-            || token_sid(&limited)? != sid
-            || !is_interactive_medium(&limited)?
+            || session != self::session(&linked)?
+            || token_sid(&linked)? != sid
+            || !is_medium_limited(&linked)
+                .map_err(|err| authority_stage("validate helper linked token", err))?
         {
             return Err(
                 "Installed backend helper requires its own interactive limited token".into(),
@@ -255,51 +259,185 @@ impl HelperAuthority {
         Ok(Self {
             sid,
             session,
-            logon: token_value::<TOKEN_STATISTICS>(&limited, TokenStatistics)?.AuthenticationId,
-            executable: std::env::current_exe().map_err(error)?,
+            logon: token_value::<TOKEN_STATISTICS>(&linked, TokenStatistics)?.AuthenticationId,
+            executable: process_image(unsafe { GetCurrentProcess() }, 0)?.into(),
             native_image: native_image(unsafe { GetCurrentProcess() })?,
-            limited,
         })
     }
 
-    pub(super) fn validate_parent(&self, process: HANDLE, image: &Path) -> Result<(), String> {
-        if image != self.executable || native_image(process)? != self.native_image {
-            return Err(
-                "Installed backend helper owner image differs from its installed executable".into(),
-            );
+    fn candidates(&self) -> Result<Vec<HelperAuthority>, String> {
+        let name = self
+            .executable
+            .file_name()
+            .ok_or("Missing installed backend helper executable name")?;
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(error(io::Error::last_os_error()));
         }
-        let token = process_token(process, TOKEN_QUERY | TOKEN_DUPLICATE)?;
-        let logon = token_value::<TOKEN_STATISTICS>(&token, TokenStatistics)?.AuthenticationId;
-        if token_sid(&token)? != self.sid
-            || session(&token)? != self.session
-            || logon.HighPart != self.logon.HighPart
-            || logon.LowPart != self.logon.LowPart
-            || !is_interactive_medium(&impersonation_token(&token)?)?
+        let snapshot = Handle(snapshot);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..PROCESSENTRY32W::default()
+        };
+        if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+            return Err(error(io::Error::last_os_error()));
+        }
+        let mut candidates = Vec::new();
+        let mut rejected = None;
+        loop {
+            let end = entry.szExeFile.iter().position(|&ch| ch == 0);
+            if entry.th32ProcessID != std::process::id()
+                && end.is_some_and(|end| {
+                    OsString::from_wide(&entry.szExeFile[..end]).eq_ignore_ascii_case(name)
+                })
+            {
+                match self.open_candidate(entry.th32ProcessID) {
+                    Ok(authority) if candidates.len() < 64 => candidates.push(authority),
+                    Ok(_) => return Err(error("too many authenticated owner process candidates")),
+                    Err(cause) => rejected = Some(cause),
+                }
+            }
+            if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+                let failure = io::Error::last_os_error();
+                if failure.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+                    return Err(error(failure));
+                }
+                break;
+            }
+        }
+        if candidates.is_empty() {
+            return Err(rejected.unwrap_or_else(|| error("installed owner process is unavailable")));
+        }
+        Ok(candidates)
+    }
+
+    fn open_candidate(&self, pid: u32) -> Result<HelperAuthority, String> {
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            return Err(authority_stage(
+                "open owner process",
+                error(io::Error::last_os_error()),
+            ));
+        }
+        let process = Handle(process);
+        let parent = identity_from_handle(process.0, pid, |handle, dos| {
+            // Compare kernel-reported names before opening any candidate image path.
+            if dos != self.executable || native_image(handle)? != self.native_image {
+                return Err(error(
+                    "owner image differs from the protected helper executable",
+                ));
+            }
+            Ok(())
+        })?;
+        let token = process_token(process.0, TOKEN_QUERY | TOKEN_DUPLICATE)
+            .map_err(|err| authority_stage("open owner process token", err))?;
+        let stats = token_value::<TOKEN_STATISTICS>(&token, TokenStatistics)?;
+        validate_owner_token(
+            &self.sid,
+            self.session,
+            self.logon,
+            &token_sid(&token)?,
+            session(&token)?,
+            &stats,
+            is_medium_limited(&token)?,
+        )?;
+        let limited = impersonation_token(&token).map_err(|failure| {
+            report_owner_token_failure(&failure);
+            authority_stage("duplicate owner primary token", error(failure))
+        })?;
+        if !is_interactive_medium(&limited)? {
+            return Err(error("owner token is not interactive limited medium"));
+        }
+        let authority = HelperAuthority {
+            process,
+            parent,
+            token_id: stats.TokenId,
+            limited,
+        };
+        authority.check_pid(pid)?;
+        Ok(authority)
+    }
+}
+
+fn validate_owner_token(
+    expected_sid: &str,
+    expected_session: u32,
+    expected_logon: LUID,
+    sid: &str,
+    session: u32,
+    stats: &TOKEN_STATISTICS,
+    medium_limited: bool,
+) -> Result<(), String> {
+    if sid != expected_sid
+        || session == 0
+        || session != expected_session
+        || stats.AuthenticationId.HighPart != expected_logon.HighPart
+        || stats.AuthenticationId.LowPart != expected_logon.LowPart
+        || stats.TokenType != TokenPrimary
+        || !medium_limited
+    {
+        return Err(error(
+            "owner does not have the expected interactive primary token",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) struct HelperAuthority {
+    process: Handle,
+    parent: Identity,
+    token_id: LUID,
+    limited: Handle,
+}
+
+impl HelperAuthority {
+    fn check_pid(&self, pid: u32) -> Result<(), String> {
+        if self.parent.pid != pid
+            || unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_TIMEOUT
         {
-            return Err(
-                "Installed backend helper owner has a different user, logon or session".into(),
-            );
+            return Err(error(
+                "owner process differs from the authenticated instance or has exited",
+            ));
         }
         Ok(())
     }
 
-    pub(super) fn with_limited<T>(&self, read: impl FnOnce() -> T) -> Result<T, String> {
-        if unsafe { SetThreadToken(null(), self.limited.0) } == 0 {
-            return Err(error(io::Error::last_os_error()));
+    pub(super) fn parent_identity(&self, pid: u32) -> Result<Identity, String> {
+        self.check_pid(pid)?;
+        let token = process_token(self.process.0, TOKEN_QUERY)?;
+        let stats = token_value::<TOKEN_STATISTICS>(&token, TokenStatistics)?;
+        if stats.TokenId.LowPart != self.token_id.LowPart
+            || stats.TokenId.HighPart != self.token_id.HighPart
+            || !is_medium_limited(&token)?
+        {
+            return Err(error("authenticated owner's primary token changed"));
         }
-        struct Revert;
-        impl Drop for Revert {
-            fn drop(&mut self) {
-                if unsafe { RevertToSelf() } == 0 {
-                    std::process::abort();
-                }
-            }
-        }
-        let _revert = Revert;
-        Ok(read())
+        self.check_pid(pid)?;
+        Ok(self.parent.clone())
     }
 
-    fn set_creator_owner(&self) -> Result<(), String> {
+    pub(super) fn state(&self) -> Result<PathBuf, String> {
+        let local =
+            self.with_limited(|| known_folder_for(&FOLDERID_LocalAppData, self.limited.0))??;
+        // Establish impersonation again after the shell call, before opening user paths.
+        self.with_limited(|| canonical_user_state_path(&local.join("Prismestra").join("state")))?
+            .map_err(|err| authority_stage("resolve state under owner token", err))
+    }
+
+    pub(super) fn with_limited<T>(&self, read: impl FnOnce() -> T) -> Result<T, String> {
+        self.check_pid(self.parent.pid)?;
+        let value = with_thread_token(&self.limited, read)?;
+        self.check_pid(self.parent.pid)?;
+        Ok(value)
+    }
+
+    pub(super) fn set_creator_owner(&self) -> Result<(), String> {
         let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_ADJUST_DEFAULT)?;
         let mut sid = well_known_sid(WinBuiltinAdministratorsSid)?;
         let owner = TOKEN_OWNER {
@@ -314,23 +452,23 @@ impl HelperAuthority {
             )
         } == 0
         {
-            return Err(error(io::Error::last_os_error()));
+            return Err(error(format_args!(
+                "SetTokenInformation(TokenOwner): {}",
+                io::Error::last_os_error()
+            )));
         }
         Ok(())
     }
 }
 
 fn native_image(process: HANDLE) -> Result<OsString, String> {
+    process_image(process, PROCESS_NAME_NATIVE)
+}
+
+fn process_image(process: HANDLE, flags: u32) -> Result<OsString, String> {
     let mut buffer = vec![0u16; 32768];
     let mut length = buffer.len() as u32;
-    if unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_NATIVE,
-            buffer.as_mut_ptr(),
-            &mut length,
-        )
-    } == 0
+    if unsafe { QueryFullProcessImageNameW(process, flags, buffer.as_mut_ptr(), &mut length) } == 0
     {
         return Err(error(io::Error::last_os_error()));
     }
@@ -356,198 +494,13 @@ fn canonical_user_state_path(path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(error)
 }
 
-fn error(e: impl std::fmt::Display) -> String {
-    format!("Installed backend authority: {e}")
-}
-
-fn known_folder(id: &GUID) -> Result<PathBuf, String> {
-    let mut raw = null_mut();
-    let result =
-        unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, null_mut(), &mut raw) };
-    if result < 0 || raw.is_null() {
-        if !raw.is_null() {
-            unsafe { CoTaskMemFree(raw.cast()) };
-        }
-        return Err(error(format!(
-            "Windows Known Folder lookup failed: {result:#x}"
-        )));
-    }
-    let path = unsafe { from_wide(raw) };
-    unsafe { CoTaskMemFree(raw.cast()) };
-    checked_disk_path(Path::new(&path))
-}
-
-unsafe fn from_wide(wide: *const u16) -> OsString {
-    let mut len = 0;
-    while unsafe { *wide.add(len) } != 0 {
-        len += 1;
-    }
-    OsString::from_wide(unsafe { std::slice::from_raw_parts(wide, len) })
-}
-
-fn checked_disk_path(path: &Path) -> Result<PathBuf, String> {
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return Err(error("expected a local disk path"));
-    };
-    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
-        return Err(error("network and device paths are forbidden"));
-    };
-    let Some(Component::RootDir) = components.next() else {
-        return Err(error("expected an absolute local disk path"));
-    };
-    let drive = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
-    if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 {
-        return Err(error("expected a fixed local disk"));
-    }
-    let mut result = PathBuf::from(OsString::from_wide(&drive[..3]));
-    for part in components {
-        let Component::Normal(part) = part else {
-            return Err(error("expected a normalized local disk path"));
-        };
-        let wide: Vec<_> = part.encode_wide().collect();
-        if wide.iter().any(|b| matches!(*b, 0 | 58))
-            || wide.last().is_some_and(|b| matches!(*b, 32 | 46))
-        {
-            return Err(error("filesystem aliases and streams are forbidden"));
-        }
-        result.push(part);
-    }
-    Ok(result)
-}
-
-fn protected_chain(path: &Path, system_root: &Path, optional: bool) -> Result<bool, String> {
-    let path = checked_disk_path(path)?;
-    let ancestors: Vec<_> = path.ancestors().collect();
-    for ancestor in ancestors.into_iter().rev() {
-        if optional {
-            match fs::symlink_metadata(ancestor) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(e) => return Err(error(e)),
-                Ok(_) => {}
-            }
-        }
-        let system_path = system_root.starts_with(ancestor);
-        let shared_data = ancestor == system_root
-            && system_root
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("ProgramData"));
-        let exception = if shared_data {
-            FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
-        } else if ancestor.parent().is_none() {
-            FILE_APPEND_DATA // Windows volume root permits creation of unrelated directories.
-        } else {
-            0
-        };
-        let directory = protected_entry(ancestor, system_path, exception)?;
-        if !directory && ancestor != path {
-            return Err(error("protected path ancestor is not a directory"));
-        }
-        // A stock ProgramData grants Users 0x116 on the directory itself.
-        // Its protected Microsoft child keeps it nonempty, which forbids
-        // assigning a reparse point. Neither path grants DELETE/DELETE_CHILD.
-        if shared_data && !protected_entry(&ancestor.join("Microsoft"), true, 0)? {
-            return Err(error("expected a protected Windows ProgramData anchor"));
-        }
-    }
-    Ok(true)
-}
-
-fn protected_entry(path: &Path, system_path: bool, exception: u32) -> Result<bool, String> {
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let file = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    };
-    if file == INVALID_HANDLE_VALUE {
-        return Err(error(format!(
-            "{}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        )));
-    }
-    let file = Handle(file);
-    let mut attributes: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-    if unsafe { GetFileInformationByHandle(file.0, &mut attributes) } == 0
-        || attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    {
-        return Err(error(format!("invalid protected path: {}", path.display())));
-    }
-    let mut owner: PSID = null_mut();
-    let mut dacl: *mut ACL = null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-    let result = unsafe {
-        GetSecurityInfo(
-            file.0,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    let _descriptor = LocalAllocation(descriptor.cast());
-    if result != 0 || owner.is_null() || dacl.is_null() {
-        return Err(error(format!(
-            "missing protected ACL on {}",
-            path.display()
-        )));
-    }
-    if !privileged_sid(&sid_string(owner)?, system_path) {
-        return Err(error(format!("untrusted owner of {}", path.display())));
-    }
-    let dangerous = (DELETE
-        | WRITE_DAC
-        | WRITE_OWNER
-        | FILE_DELETE_CHILD
-        | FILE_WRITE_ATTRIBUTES
-        | FILE_WRITE_EA
-        | FILE_WRITE_DATA
-        | FILE_APPEND_DATA
-        | GENERIC_WRITE
-        | GENERIC_ALL)
-        & !exception;
-    for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
-        let mut ace: *mut c_void = null_mut();
-        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
-            return Err(error("unable to read protected ACL entry"));
-        }
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        // System ancestors may have inheritance-only entries. Their descendants
-        // are checked individually, including inheritance on private directories.
-        if system_path && u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
-            continue;
-        }
-        match header.AceType {
-            1 => {} // ACCESS_DENIED_ACE_TYPE
-            0 if usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>() => {
-                let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                let sid = addr_of!(ace.SidStart).cast_mut().cast();
-                if ace.Mask & dangerous != 0 && !privileged_sid(&sid_string(sid)?, system_path) {
-                    return Err(error(format!(
-                        "unprivileged write grants on {}",
-                        path.display()
-                    )));
-                }
-            }
-            _ => {
-                return Err(error(format!(
-                    "unsupported ACL entry on {}",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0)
+fn authority_stage(stage: &str, error: String) -> String {
+    format!(
+        "Installed backend authority ({stage}): {}",
+        error
+            .strip_prefix("Installed backend authority: ")
+            .unwrap_or(&error)
+    )
 }
 
 pub(super) fn verify_status(path: &Path) -> Result<(), String> {
@@ -555,10 +508,6 @@ pub(super) fn verify_status(path: &Path) -> Result<(), String> {
         return Err(error("expected an installed helper status file"));
     }
     Ok(())
-}
-
-fn privileged_sid(sid: &str, system_path: bool) -> bool {
-    sid == ADMINISTRATORS || sid == SYSTEM || (system_path && sid == TRUSTED_INSTALLER)
 }
 
 fn visit_tree(
@@ -646,33 +595,179 @@ pub(super) fn windows_dirs() -> Result<(PathBuf, PathBuf), String> {
     ))
 }
 
-struct Handle(HANDLE);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) };
-    }
-}
-
-struct LocalAllocation(*mut c_void);
-impl Drop for LocalAllocation {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { LocalFree(self.0) };
-        }
-    }
-}
-
 fn process_token(process: HANDLE, access: u32) -> Result<Handle, String> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(process, access, &mut token) } == 0 {
-        return Err(error(io::Error::last_os_error()));
+        return Err(error(format_args!(
+            "OpenProcessToken: {}",
+            io::Error::last_os_error()
+        )));
     }
     Ok(Handle(token))
 }
 
+pub(super) fn process_user_sid(process: HANDLE) -> Result<String, String> {
+    token_sid(&process_token(process, TOKEN_QUERY)?)
+}
+
+pub(super) fn current_process_is_elevated() -> Result<bool, String> {
+    let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    token_is_elevated(&token)
+}
+
+fn token_is_elevated(token: &Handle) -> Result<bool, String> {
+    Ok(token_value::<TOKEN_ELEVATION>(token, TokenElevation)?.TokenIsElevated != 0)
+}
+
+fn with_thread_token<T>(token: &Handle, action: impl FnOnce() -> T) -> Result<T, String> {
+    if unsafe { SetThreadToken(null(), token.0) } == 0 {
+        return Err(error(format_args!(
+            "SetThreadToken(ordinary user): {}",
+            io::Error::last_os_error()
+        )));
+    }
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            if unsafe { RevertToSelf() } == 0 {
+                std::process::abort();
+            }
+        }
+    }
+    let _revert = Revert;
+    Ok(action())
+}
+
+pub(super) fn with_setup_user<T>(
+    action: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let token = process_token(
+        unsafe { GetCurrentProcess() },
+        TOKEN_QUERY | TOKEN_DUPLICATE,
+    )?;
+    let sid = token_sid(&token)?;
+    if !token_is_elevated(&token)?
+        && !member(
+            &impersonation_token(&token).map_err(error)?,
+            WinBuiltinAdministratorsSid,
+        )?
+    {
+        return action(&sid);
+    }
+    if elevation_type(&token)? != TokenElevationTypeFull {
+        return Err(
+            "Start Setup from the ordinary Windows account to configure per-user startup.".into(),
+        );
+    }
+    let impersonation = setup_impersonation(&token, &sid)?;
+    with_thread_token(&impersonation, || action(&sid))?
+}
+
+fn setup_impersonation(elevated: &Handle, sid: &str) -> Result<Handle, String> {
+    let linked = linked_token(elevated)?;
+    if elevation_type(&linked)? != TokenElevationTypeLimited || token_is_elevated(&linked)? {
+        return Err("Setup could not verify its linked limited token.".into());
+    }
+    let impersonation = setup_impersonation_or_desktop(impersonation_token(&linked), || {
+        setup_desktop_impersonation(elevated, &linked, sid)
+    })?;
+    if token_sid(&impersonation)? != sid || member(&impersonation, WinBuiltinAdministratorsSid)? {
+        return Err("Setup refused an unexpected user or elevated impersonation token.".into());
+    }
+    Ok(impersonation)
+}
+
+fn setup_impersonation_or_desktop<T>(
+    direct: Result<T, DuplicationError>,
+    desktop: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match direct {
+        Ok(token) => Ok(token),
+        Err(failure)
+            if failure.failure.raw_os_error() == Some(ERROR_BAD_IMPERSONATION_LEVEL as i32) =>
+        {
+            desktop()
+        }
+        Err(failure) => Err(error(failure)),
+    }
+}
+
+fn setup_desktop_impersonation(
+    elevated: &Handle,
+    linked: &Handle,
+    sid: &str,
+) -> Result<Handle, String> {
+    let session_id = session(elevated)?;
+    if session_id == 0
+        || session(linked)? != session_id
+        || token_sid(linked)? != sid
+        || !is_medium_limited(linked)?
+    {
+        return Err("Setup could not verify its linked limited token.".into());
+    }
+    let logon = token_value::<TOKEN_STATISTICS>(linked, TokenStatistics)?.AuthenticationId;
+
+    // A linked token may only permit identification. The desktop shell can
+    // supply a primary token, but only from the same authenticated logon.
+    let window = unsafe { GetShellWindow() };
+    let mut pid = 0;
+    if window.is_null() || unsafe { GetWindowThreadProcessId(window, &mut pid) } == 0 || pid == 0 {
+        return Err("Setup could not find the ordinary Windows desktop.".into());
+    }
+    let shell = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if shell.is_null() {
+        return Err(error(io::Error::last_os_error()));
+    }
+    let shell = Handle(shell);
+    let token = process_token(shell.0, TOKEN_QUERY | TOKEN_DUPLICATE)?;
+    validate_owner_token(
+        sid,
+        session_id,
+        logon,
+        &token_sid(&token)?,
+        session(&token)?,
+        &token_value::<TOKEN_STATISTICS>(&token, TokenStatistics)?,
+        is_medium_limited(&token)?,
+    )?;
+    let impersonation = impersonation_token(&token).map_err(error)?;
+    let mut current_pid = 0;
+    if !is_interactive_medium(&impersonation)?
+        || token_is_elevated(&impersonation)?
+        || unsafe { GetShellWindow() } != window
+        || unsafe { GetWindowThreadProcessId(window, &mut current_pid) } == 0
+        || current_pid != pid
+        || unsafe { WaitForSingleObject(shell.0, 0) } != WAIT_TIMEOUT
+    {
+        return Err("Setup could not verify the ordinary Windows desktop token.".into());
+    }
+    Ok(impersonation)
+}
+
+pub(super) fn current_process_has_admin_membership() -> Result<bool, String> {
+    let token = process_token(
+        unsafe { GetCurrentProcess() },
+        TOKEN_QUERY | TOKEN_DUPLICATE,
+    )?;
+    let impersonation = impersonation_token(&token).map_err(error)?;
+    member(&impersonation, WinBuiltinAdministratorsSid)
+}
+
 fn token_data(token: &Handle, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<usize>, String> {
     let mut length = 0;
-    unsafe { GetTokenInformation(token.0, class, null_mut(), 0, &mut length) };
+    if unsafe { GetTokenInformation(token.0, class, null_mut(), 0, &mut length) } == 0 {
+        let failure = io::Error::last_os_error();
+        if failure.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            return Err(error(format_args!(
+                "GetTokenInformation(class {class}, size): {failure}"
+            )));
+        }
+    }
     if length == 0 || length > 65536 {
         return Err(error("invalid Windows token information size"));
     }
@@ -687,28 +782,38 @@ fn token_data(token: &Handle, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<usiz
         )
     } == 0
     {
-        return Err(error(io::Error::last_os_error()));
+        return Err(error(format_args!(
+            "GetTokenInformation(class {class}, data): {}",
+            io::Error::last_os_error()
+        )));
     }
     Ok(data)
 }
 
 fn token_value<T: Copy>(token: &Handle, class: TOKEN_INFORMATION_CLASS) -> Result<T, String> {
-    let data = token_data(token, class)?;
-    if data.len() * size_of::<usize>() < size_of::<T>() {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let capacity = size_of::<T>() as u32;
+    let mut length = 0;
+    // Some fixed-size token classes return ERROR_BAD_LENGTH for a size-only query.
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            class,
+            value.as_mut_ptr().cast(),
+            capacity,
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(error(format_args!(
+            "GetTokenInformation(class {class}, data): {}",
+            io::Error::last_os_error()
+        )));
+    }
+    if length != capacity {
         return Err(error("unexpected Windows token information size"));
     }
-    Ok(unsafe { data.as_ptr().cast::<T>().read() })
-}
-
-fn sid_string(sid: PSID) -> Result<String, String> {
-    let mut text = null_mut();
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
-        return Err(error(io::Error::last_os_error()));
-    }
-    let _text = LocalAllocation(text.cast());
-    unsafe { from_wide(text) }
-        .into_string()
-        .map_err(|_| error("invalid SID"))
+    Ok(unsafe { value.assume_init() })
 }
 
 fn token_sid(token: &Handle) -> Result<String, String> {
@@ -737,7 +842,62 @@ fn linked_token(token: &Handle) -> Result<Handle, String> {
     Ok(Handle(linked.LinkedToken))
 }
 
-fn impersonation_token(token: &Handle) -> Result<Handle, String> {
+struct DuplicationError {
+    failure: io::Error,
+    token_type: Option<i32>,
+    impersonation_level: Option<i32>,
+}
+
+impl std::fmt::Display for DuplicationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DuplicateTokenEx(SecurityImpersonation, ")?;
+        match (self.token_type, self.impersonation_level) {
+            (_, Some(level)) => write!(f, "source impersonation level {level}")?,
+            (Some(kind), None) => write!(f, "source token type {kind}")?,
+            (None, None) => f.write_str("source token type unavailable")?,
+        }
+        write!(f, "): {}", self.failure)
+    }
+}
+
+impl DuplicationError {
+    fn event_data(&self) -> String {
+        let number = |value: Option<i32>| value.map_or_else(|| "unknown".into(), |n| n.to_string());
+        format!(
+            "stage=duplicate_helper_owner_token api=DuplicateTokenEx win32={} token_type={} impersonation_level={}",
+            number(self.failure.raw_os_error()),
+            number(self.token_type),
+            number(self.impersonation_level),
+        )
+    }
+}
+
+fn report_owner_token_failure(failure: &DuplicationError) {
+    // The scheduled GUI executable may start without stderr. This fixed event
+    // carries numeric token metadata only and does not need a profile path.
+    let source = unsafe { RegisterEventSourceW(null(), w!("Prismestra Installed Backend")) };
+    if source.is_null() {
+        return;
+    }
+    let data: Vec<u16> = failure.event_data().encode_utf16().chain([0]).collect();
+    let strings = [data.as_ptr()];
+    unsafe {
+        ReportEventW(
+            source,
+            EVENTLOG_ERROR_TYPE,
+            0,
+            1,
+            null_mut(),
+            1,
+            0,
+            strings.as_ptr(),
+            null(),
+        );
+        DeregisterEventSource(source);
+    }
+}
+
+fn impersonation_token(token: &Handle) -> Result<Handle, DuplicationError> {
     let mut result = null_mut();
     if unsafe {
         DuplicateTokenEx(
@@ -750,7 +910,15 @@ fn impersonation_token(token: &Handle) -> Result<Handle, String> {
         )
     } == 0
     {
-        return Err(error(io::Error::last_os_error()));
+        let failure = io::Error::last_os_error();
+        let stats = token_value::<TOKEN_STATISTICS>(token, TokenStatistics).ok();
+        return Err(DuplicationError {
+            failure,
+            token_type: stats.map(|stats| stats.TokenType),
+            impersonation_level: stats
+                .filter(|stats| stats.TokenType == TokenImpersonation)
+                .map(|stats| stats.ImpersonationLevel),
+        });
     }
     Ok(Handle(result))
 }
@@ -770,7 +938,10 @@ fn member(token: &Handle, kind: i32) -> Result<bool, String> {
     let mut sid = well_known_sid(kind)?;
     let mut result = 0;
     if unsafe { CheckTokenMembership(token.0, sid.as_mut_ptr().cast(), &mut result) } == 0 {
-        return Err(error(io::Error::last_os_error()));
+        return Err(error(format_args!(
+            "CheckTokenMembership(well-known SID type {kind}): {}",
+            io::Error::last_os_error()
+        )));
     }
     Ok(result != 0)
 }
@@ -779,18 +950,301 @@ fn is_high_admin(token: &Handle) -> Result<bool, String> {
     Ok(elevation_type(token)? == TokenElevationTypeFull
         && integrity(token)? == 0x3000
         && session(token)? != 0
-        && member(&impersonation_token(token)?, WinBuiltinAdministratorsSid)?)
+        && member(
+            &impersonation_token(token).map_err(error)?,
+            WinBuiltinAdministratorsSid,
+        )?)
 }
 
 fn is_interactive_medium(token: &Handle) -> Result<bool, String> {
+    Ok(is_medium_limited(token)? && member(token, WinInteractiveSid)?)
+}
+
+fn is_medium_limited(token: &Handle) -> Result<bool, String> {
     Ok(elevation_type(token)? == TokenElevationTypeLimited
-        && (0x2000..0x3000).contains(&integrity(token)?)
-        && member(token, WinInteractiveSid)?)
+        && (0x2000..0x3000).contains(&integrity(token)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Child, Command, Stdio};
+    use windows_sys::Win32::Security::{SecurityIdentification, TokenElevationTypeDefault};
+
+    #[test]
+    fn owner_requires_exact_sid_session_logon_and_limited_primary() {
+        let sid = "S-1-5-21-42";
+        let logon = LUID {
+            LowPart: 39,
+            HighPart: 1,
+        };
+        let mut stats = TOKEN_STATISTICS {
+            AuthenticationId: logon,
+            TokenType: TokenPrimary,
+            ..Default::default()
+        };
+        let validate =
+            |sid_found: &str, session_found, stats: &TOKEN_STATISTICS, medium_limited| {
+                validate_owner_token(
+                    sid,
+                    7,
+                    logon,
+                    sid_found,
+                    session_found,
+                    stats,
+                    medium_limited,
+                )
+            };
+        assert!(validate(sid, 7, &stats, true).is_ok());
+        assert!(validate("S-1-5-21-43", 7, &stats, true).is_err());
+        assert!(validate(sid, 0, &stats, true).is_err());
+        assert!(validate(sid, 8, &stats, true).is_err());
+        assert!(validate(sid, 7, &stats, false).is_err());
+        stats.AuthenticationId.LowPart += 1;
+        assert!(validate(sid, 7, &stats, true).is_err());
+        stats.AuthenticationId.LowPart = logon.LowPart;
+        stats.AuthenticationId.HighPart += 1;
+        assert!(validate(sid, 7, &stats, true).is_err());
+        stats.AuthenticationId = logon;
+        stats.TokenType = TokenImpersonation;
+        stats.ImpersonationLevel = SecurityIdentification;
+        assert!(validate(sid, 7, &stats, true).is_err());
+    }
+
+    #[test]
+    fn setup_uses_the_desktop_only_after_an_impersonation_level_error() {
+        let failure = |code| DuplicationError {
+            failure: io::Error::from_raw_os_error(code),
+            token_type: None,
+            impersonation_level: None,
+        };
+        assert_eq!(
+            setup_impersonation_or_desktop(Ok(1), || panic!("direct token does not need a shell")),
+            Ok(1)
+        );
+        assert_eq!(
+            setup_impersonation_or_desktop(
+                Err(failure(ERROR_BAD_IMPERSONATION_LEVEL as i32)),
+                || Ok(2),
+            ),
+            Ok(2)
+        );
+        let denied = setup_impersonation_or_desktop::<()>(Err(failure(5)), || {
+            panic!("access denied must not trigger the desktop fallback")
+        });
+        assert!(denied.unwrap_err().contains("DuplicateTokenEx"));
+    }
+
+    #[test]
+    #[ignore = "read-only check for the interactive limited administrator and its desktop shell"]
+    fn setup_recovers_the_ordinary_desktop_from_an_identification_link() {
+        let current = process_token(
+            unsafe { GetCurrentProcess() },
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+        )
+        .unwrap();
+        assert_eq!(elevation_type(&current).unwrap(), TokenElevationTypeLimited);
+        assert!(!token_is_elevated(&current).unwrap());
+        let elevated = linked_token(&current).unwrap();
+        assert_eq!(elevation_type(&elevated).unwrap(), TokenElevationTypeFull);
+        let linked = linked_token(&elevated).unwrap();
+        let expected = token_value::<TOKEN_STATISTICS>(&linked, TokenStatistics).unwrap();
+        assert_eq!(expected.TokenType, TokenImpersonation);
+        assert_eq!(expected.ImpersonationLevel, SecurityIdentification);
+        assert_eq!(
+            impersonation_token(&linked)
+                .err()
+                .unwrap()
+                .failure
+                .raw_os_error(),
+            Some(ERROR_BAD_IMPERSONATION_LEVEL as i32),
+        );
+
+        let sid = token_sid(&current).unwrap();
+        let ordinary = setup_impersonation(&elevated, &sid).unwrap();
+        let actual = token_value::<TOKEN_STATISTICS>(&ordinary, TokenStatistics).unwrap();
+        assert_eq!(
+            actual.AuthenticationId.HighPart,
+            expected.AuthenticationId.HighPart
+        );
+        assert_eq!(
+            actual.AuthenticationId.LowPart,
+            expected.AuthenticationId.LowPart
+        );
+        assert_eq!(token_sid(&ordinary).unwrap(), sid);
+        assert!(!member(&ordinary, WinBuiltinAdministratorsSid).unwrap());
+        assert!(setup_impersonation(&elevated, "S-1-5-18").is_err());
+    }
+
+    #[test]
+    #[ignore = "owned test child, held by a parent with a private stdin pipe"]
+    fn installed_owner_child() {
+        let _ = io::stdin().read(&mut [0]);
+    }
+
+    struct OwnerChild(Child);
+
+    impl OwnerChild {
+        fn start() -> Self {
+            Self(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "app::installed_policy::tests::installed_owner_child",
+                        "--ignored",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+    }
+
+    impl Drop for OwnerChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn retained_handle_rejects_wrong_image_pid_and_restarted_owner() {
+        let mut child = OwnerChild::start();
+        let pid = child.0.id();
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        assert!(!handle.is_null());
+        let handle = Handle(handle);
+        let parent = identity_from_handle(handle.0, pid, |_, _| Ok(())).unwrap();
+        assert!(identity_from_handle(handle.0, std::process::id(), |_, _| Ok(())).is_err());
+
+        let token = process_token(handle.0, TOKEN_QUERY | TOKEN_DUPLICATE).unwrap();
+        let stats = token_value::<TOKEN_STATISTICS>(&token, TokenStatistics).unwrap();
+        let mut expectation = ExpectedOwner {
+            sid: token_sid(&token).unwrap(),
+            session: session(&token).unwrap(),
+            logon: stats.AuthenticationId,
+            executable: process_image(handle.0, 0).unwrap().into(),
+            native_image: OsString::from("incorrect native image"),
+        };
+        assert!(
+            expectation
+                .open_candidate(pid)
+                .err()
+                .unwrap()
+                .contains("owner image")
+        );
+        expectation.native_image = native_image(handle.0).unwrap();
+        if expectation.session != 0 && is_medium_limited(&token).unwrap() {
+            let verified = expectation.open_candidate(pid).unwrap();
+            assert_eq!(verified.parent_identity(pid).unwrap(), parent);
+            assert_eq!(
+                token_value::<TOKEN_STATISTICS>(&verified.limited, TokenStatistics)
+                    .unwrap()
+                    .ImpersonationLevel,
+                SecurityImpersonation,
+            );
+            let local = verified
+                .with_limited(|| known_folder_for(&FOLDERID_LocalAppData, verified.limited.0))
+                .unwrap()
+                .unwrap();
+            assert!(local.is_absolute());
+            eprintln!(
+                "native limited child: primary token admitted and explicit known folder resolved under impersonation"
+            );
+        }
+
+        // The lifetime test also runs on accounts without a split token.
+        let limited = impersonation_token(&token).map_err(error).unwrap();
+        let authority = HelperAuthority {
+            process: handle,
+            parent,
+            token_id: stats.TokenId,
+            limited,
+        };
+        assert!(authority.check_pid(pid).is_ok());
+        let restart = OwnerChild::start();
+        assert!(authority.check_pid(restart.0.id()).is_err());
+        assert!(
+            authority
+                .with_limited(|| {
+                    drop(child.0.stdin.take());
+                    assert!(child.0.wait().unwrap().success());
+                })
+                .is_err()
+        );
+        assert!(authority.check_pid(pid).is_err());
+        assert!(
+            authority
+                .with_limited(|| panic!("exited owner must not authorize file access"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn split_token_can_query_its_linked_token() {
+        let token = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY).unwrap();
+        let mode = elevation_type(&token).unwrap();
+        let expected = match mode {
+            mode if mode == TokenElevationTypeDefault => return,
+            mode if mode == TokenElevationTypeFull => TokenElevationTypeLimited,
+            mode if mode == TokenElevationTypeLimited => TokenElevationTypeFull,
+            _ => panic!("unexpected token elevation type {mode}"),
+        };
+        let linked = linked_token(&token).unwrap();
+        assert_eq!(elevation_type(&linked).unwrap(), expected);
+        assert_eq!(token_sid(&linked).unwrap(), token_sid(&token).unwrap());
+    }
+
+    #[test]
+    fn reads_current_token_elevation() {
+        assert!(current_process_is_elevated().is_ok());
+    }
+
+    #[test]
+    fn identification_token_cannot_be_used_for_limited_file_access() {
+        let token = process_token(
+            unsafe { GetCurrentProcess() },
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+        )
+        .unwrap();
+        let mut identification = null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateTokenEx(
+                    token.0,
+                    TOKEN_QUERY | TOKEN_DUPLICATE,
+                    null(),
+                    SecurityIdentification,
+                    TokenImpersonation,
+                    &mut identification,
+                )
+            },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        let failure = impersonation_token(&Handle(identification)).err().unwrap();
+        assert!(
+            failure
+                .to_string()
+                .contains("DuplicateTokenEx(SecurityImpersonation, source impersonation level 1)")
+        );
+        assert_eq!(failure.failure.raw_os_error(), Some(1346));
+        assert_eq!(
+            failure.event_data(),
+            "stage=duplicate_helper_owner_token api=DuplicateTokenEx win32=1346 token_type=2 impersonation_level=1"
+        );
+    }
 
     #[test]
     fn policy_accepts_only_exact_sid_ipv4_loopback_and_unambiguous_runtime_pins() {

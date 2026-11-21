@@ -124,6 +124,11 @@ impl Worker {
     }
 
     pub(crate) fn poll_inventory(&mut self) -> Option<Discovery> {
+        // The next inventory must be applied to the map that is being prepared.
+        // Leave it in the scan until the caller has collected the current plan.
+        if self.task.is_some() {
+            return None;
+        }
         let scan = self.scan.as_mut()?;
         let result = scan.poll();
         if scan.probes.is_empty() {
@@ -614,7 +619,18 @@ fn assemble(
         let mut device = preset.device_with_leds(&id, points)?;
         device.enabled = true;
         device.rate_hz = 25;
-        device.label = format!("Surplife E1 · {points} LED");
+        let label = format!("Surplife E1 · {points} LED");
+        device.label = label.clone();
+        let mut number = 1;
+        while setup
+            .devices
+            .iter()
+            .chain(mapped.iter().map(|entry| &entry.device))
+            .any(|existing| existing.label == device.label)
+        {
+            number += 1;
+            device.label = format!("{label} · {number}");
+        }
         let binding = Binding::Ble { address };
         binding.validate(&device)?;
         remaining_points -= points;
@@ -1131,38 +1147,10 @@ fn place(id: &str, points: &[(usize, usize)], tile: Tile) -> Vec<Point> {
 }
 
 fn save_lcd_media(root: &Path) -> Result<AssetId, String> {
-    use image::{
-        Delay, Frame, Rgba, RgbaImage,
-        codecs::gif::{GifEncoder, Repeat},
-    };
-    let mut media = Vec::new();
-    {
-        let mut encoder = GifEncoder::new_with_speed(&mut media, 10);
-        encoder
-            .set_repeat(Repeat::Infinite)
-            .map_err(|e| e.to_string())?;
-        for phase in 0..16i32 {
-            let offset = 8 * (8 - (phase - 8).abs());
-            let image = RgbaImage::from_fn(96, 96, |x, y| {
-                let glow = (112 - (x as i32 - 16 - offset).abs() - (y as i32 - 48).abs()).max(0);
-                Rgba([
-                    20 + (glow / 2) as u8,
-                    12 + (glow / 3) as u8,
-                    42 + glow as u8,
-                    255,
-                ])
-            });
-            encoder
-                .encode_frame(Frame::from_parts(
-                    image,
-                    0,
-                    0,
-                    Delay::from_numer_denom_ms(120, 1),
-                ))
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Store::new(root.to_path_buf())?.put(&media, crate::lcd::media::MAX_SOURCE)
+    Store::new(root.to_path_buf())?.put(
+        crate::lcd::media::BUILTIN_KALEIDOSCOPE_GIF,
+        crate::lcd::media::MAX_SOURCE,
+    )
 }
 
 #[cfg(test)]
@@ -1303,6 +1291,293 @@ mod tests {
 
     fn endpoint() -> SocketAddr {
         "127.0.0.1:17422".parse().unwrap()
+    }
+
+    fn scan_fixture(
+        progressive: bool,
+        openrgb: Result<Discovery, String>,
+        lcd: Result<Discovery, String>,
+        ble: Result<Discovery, String>,
+    ) -> Discovery {
+        let mut scan = Scan {
+            cancel: Cancellation::default(),
+            probes: Vec::new(),
+            inventory: Discovery::default(),
+            updated: false,
+            progressive,
+        };
+        scan.spawn("OpenRGB", move || openrgb);
+        scan.spawn("TT LCD", move || lcd);
+        scan.spawn("Surplife E1", move || ble);
+        let mut worker = Worker {
+            scan: Some(scan),
+            task: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut inventory = None;
+        while !worker.is_idle() {
+            if let Some(update) = worker.poll_inventory() {
+                inventory = Some(update);
+            }
+            assert!(Instant::now() < deadline, "fixture scan did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        inventory.expect("fixture scan produced no inventory")
+    }
+
+    #[test]
+    fn progressive_inventory_waits_for_the_map_already_being_built() {
+        let (document, local) = empty();
+        let initial = Discovery {
+            ble_pixels: vec![(0x1122_3344_5501, 3)],
+            ..Default::default()
+        };
+        let first = assemble(document, local, endpoint(), initial.clone(), || {
+            panic!("the BLE fixture must not create LCD media")
+        })
+        .unwrap();
+        let first_device = first.document.lighting.setup.devices[0].clone();
+        let (release, hold) = std::sync::mpsc::channel();
+        let task = Task {
+            cancel: Cancellation::default(),
+            thread: thread::spawn(move || {
+                hold.recv().map_err(|error| error.to_string())?;
+                Ok(first)
+            }),
+        };
+        let mut scan = Scan {
+            cancel: Cancellation::default(),
+            probes: Vec::new(),
+            inventory: initial,
+            updated: false,
+            progressive: true,
+        };
+        scan.spawn("OpenRGB", || {
+            Ok(Discovery {
+                controllers: vec![controller("Keyboard")],
+                ..Default::default()
+            })
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !scan.probes[0].1.is_finished() {
+            assert!(Instant::now() < until, "late probe did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut worker = Worker {
+            scan: Some(scan),
+            task: Some(task),
+        };
+        assert!(worker.poll().is_none());
+        assert!(
+            worker.poll_inventory().is_none(),
+            "worker delivered a new inventory while its first map was pending"
+        );
+
+        release.send(()).unwrap();
+        let first = loop {
+            if let Some(first) = worker.poll() {
+                break first.unwrap();
+            }
+            assert!(Instant::now() < until, "first map did not finish");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let inventory = worker.poll_inventory().expect("late inventory was lost");
+        let complete = assemble(first.document, first.local, endpoint(), inventory, || {
+            panic!("the BLE/OpenRGB fixture must not create LCD media")
+        })
+        .unwrap();
+        assert_eq!(complete.document.lighting.setup.devices.len(), 2);
+        assert!(
+            complete
+                .document
+                .lighting
+                .setup
+                .devices
+                .contains(&first_device)
+        );
+        assert!(worker.is_idle());
+        assert!(worker.poll_inventory().is_none());
+    }
+
+    #[test]
+    fn first_run_matrix_maps_only_available_local_devices() {
+        use devices::Driver::{OpenRgb, SurplifeE1Pixels, TtLcd};
+
+        let address = 0x1234_5678_9abc;
+        let path = r"\\?\hid#vid_264a&pid_233c&mi_01#stand#{synthetic-interface}";
+        let keyboard = controller("Keyboard");
+        let asset = AssetId::try_from("0".repeat(64)).unwrap();
+        for (case, drivers, rgb_failed) in [
+            ("no devices", vec![], false),
+            ("only BLE", vec![SurplifeE1Pixels], false),
+            ("only LCD", vec![TtLcd], false),
+            ("only OpenRGB", vec![OpenRgb], false),
+            ("BLE and LCD", vec![SurplifeE1Pixels, TtLcd], false),
+            ("OpenRGB and BLE", vec![OpenRgb, SurplifeE1Pixels], false),
+            ("OpenRGB and LCD", vec![OpenRgb, TtLcd], false),
+            (
+                "BLE and LCD with failed OpenRGB",
+                vec![SurplifeE1Pixels, TtLcd],
+                true,
+            ),
+            (
+                "all local families",
+                vec![OpenRgb, SurplifeE1Pixels, TtLcd],
+                false,
+            ),
+        ] {
+            let (document, local) = empty();
+            let (rgb_found, lcd_found, ble_found) = (
+                drivers.contains(&OpenRgb),
+                drivers.contains(&TtLcd),
+                drivers.contains(&SurplifeE1Pixels),
+            );
+            let inventory = scan_fixture(
+                true,
+                if rgb_failed {
+                    Err("fixture backend unavailable".into())
+                } else {
+                    Ok(Discovery {
+                        controllers: rgb_found.then(|| keyboard.clone()).into_iter().collect(),
+                        ..Default::default()
+                    })
+                },
+                Ok(Discovery {
+                    lcd_paths: lcd_found.then(|| path.to_owned()).into_iter().collect(),
+                    ..Default::default()
+                }),
+                Ok(Discovery {
+                    ble_pixels: ble_found.then_some((address, 3)).into_iter().collect(),
+                    ..Default::default()
+                }),
+            );
+            let mut media_requests = 0;
+            let plan = assemble(document.clone(), local, endpoint(), inventory, || {
+                media_requests += 1;
+                Ok(asset.clone())
+            })
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            let lighting = &plan.document.lighting;
+            assert_eq!(plan.changed, !drivers.is_empty(), "{case}");
+            assert_eq!(lighting.setup.devices.len(), drivers.len(), "{case}");
+            assert_eq!(plan.local.devices.len(), drivers.len(), "{case}");
+            assert_eq!(plan.issues.len(), usize::from(rgb_failed), "{case}");
+            if rgb_failed {
+                assert_eq!(plan.issues[0], "OpenRGB: fixture backend unavailable");
+            }
+            assert_eq!(media_requests, usize::from(lcd_found), "{case}");
+            assert_eq!(plan.document.lcd.len(), usize::from(lcd_found), "{case}");
+            assert_eq!(lighting.scene, document.lighting.scene, "{case}");
+            if drivers.is_empty() {
+                assert_eq!(plan.document, document);
+                let outputs = plan
+                    .local
+                    .prepare(&plan.document, &std::env::temp_dir())
+                    .unwrap();
+                assert!(outputs.rgb.is_empty() && outputs.lcd.is_empty());
+                assert!(outputs.capture.is_none());
+            }
+            assert_eq!(
+                lighting.setup.canvas.points.len(),
+                3 * (usize::from(rgb_found) + usize::from(ble_found)),
+                "{case}"
+            );
+            for (device, driver) in lighting.setup.devices.iter().zip(drivers) {
+                assert!(device.enabled, "{case}");
+                assert_eq!(device.driver, driver, "{case}");
+                let expected_binding = match driver {
+                    OpenRgb => Binding::OpenRgb {
+                        endpoint: endpoint(),
+                        identity: devices::openrgb::identity(&keyboard),
+                        topology: devices::openrgb::topology(&keyboard),
+                    },
+                    SurplifeE1Pixels => Binding::Ble { address },
+                    TtLcd => Binding::Hid { path: path.into() },
+                    _ => unreachable!(),
+                };
+                assert_eq!(plan.local.devices[&device.id], expected_binding, "{case}");
+                let group = if driver == SurplifeE1Pixels {
+                    &lighting.groups.door
+                } else {
+                    &lighting.groups.pc
+                };
+                assert!(group.contains(&device.id), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn absent_and_failed_local_probes_preserve_saved_network_devices() {
+        use crate::schedule::Target;
+
+        let (mut document, mut local) = empty();
+        let ha_endpoint = "http://ha.example.test:8123";
+        for (preset, id, enabled, x, binding) in [
+            (
+                "home-assistant-light",
+                "saved-ha",
+                true,
+                7,
+                Binding::HomeAssistant {
+                    endpoint: ha_endpoint.into(),
+                    entity: "light.office".into(),
+                    credential_id: devices::home_assistant::credential_id(ha_endpoint).unwrap(),
+                },
+            ),
+            (
+                "wled-ddp",
+                "saved-wled",
+                false,
+                25,
+                Binding::WledDdp {
+                    endpoint: "192.0.2.10:4048".parse().unwrap(),
+                    controller: None,
+                },
+            ),
+        ] {
+            let mut device = device_setup::preset(preset)
+                .unwrap()
+                .device_with_leds(id, 1)
+                .unwrap();
+            device.label = format!("Fixture {id}");
+            device.enabled = enabled;
+            document = device_setup::add(
+                &document,
+                device,
+                Target::Pc,
+                Some(device_setup::Layout::Line {
+                    x0: x,
+                    y0: 4,
+                    x1: x,
+                    y1: 4,
+                }),
+            )
+            .unwrap();
+            local.devices.insert(id.into(), binding);
+        }
+
+        let original_local = serde_json::to_value(&local).unwrap();
+        for openrgb in [Ok(Discovery::default()), Err("fixture SDK failed".into())] {
+            let failed = openrgb.is_err();
+            let inventory = scan_fixture(
+                false,
+                openrgb,
+                Ok(Discovery::default()),
+                Ok(Discovery::default()),
+            );
+            let plan = assemble(
+                document.clone(),
+                local.clone(),
+                endpoint(),
+                inventory,
+                || unreachable!("no LCD was discovered"),
+            )
+            .unwrap();
+            assert!(!plan.changed);
+            assert_eq!(plan.issues.len(), usize::from(failed));
+            assert_eq!(plan.document, document);
+            assert_eq!(serde_json::to_value(plan.local).unwrap(), original_local);
+        }
     }
 
     #[test]
@@ -1584,7 +1859,11 @@ mod tests {
 
     #[test]
     fn empty_installed_profile_reaches_first_sdk6_frame_and_saves_map() {
+        use crate::app::runtime::{OpenRgbRetryStatus, OutputActivity};
         use crate::app::{installed, managed_backend, runtime::Runtime};
+        use crate::runtime::output::{Lease, Phase};
+        use crate::ui::windows::device_activity_for;
+        use std::net::UdpSocket;
 
         let (_fixture, profile, state, _) = installed::tests::fresh_profile();
         let document = Document::load(&profile).unwrap();
@@ -1636,12 +1915,45 @@ mod tests {
         assert_eq!(plan.document.lighting.setup.devices.len(), 1);
         assert_eq!(plan.document.lighting.setup.canvas.points.len(), 2);
         assert_eq!(plan.local.devices.len(), 1);
+        let rgb_id = plan.document.lighting.setup.devices[0].id.clone();
+        let wled = UdpSocket::bind("127.0.0.1:0").unwrap();
+        wled.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let setup = &mut plan.document.lighting.setup;
+        setup.devices.push(Device {
+            id: "wled".into(),
+            label: "Explicitly selected loopback WLED".into(),
+            driver: devices::Driver::WledDdp,
+            leds: 1,
+            ..setup.devices[0].clone()
+        });
+        setup.canvas.points.push(Point {
+            device: "wled".into(),
+            led: 0,
+            x: 0,
+            y: setup.canvas.height,
+        });
+        setup.canvas.height += 1;
+        plan.document.lighting.groups.pc.push("wled".into());
+        plan.local.devices.insert(
+            "wled".into(),
+            Binding::WledDdp {
+                endpoint: wled.local_addr().unwrap(),
+                controller: None,
+            },
+        );
 
         let mut runtime = Runtime::new(document, None).unwrap();
         let outputs = plan
             .local
             .prepare(&plan.document, &state.join("assets"))
             .unwrap();
+        let rgb_keys = outputs
+            .rgb
+            .iter()
+            .find(|(id, _, _)| id == &rgb_id)
+            .unwrap()
+            .1
+            .clone();
         let revision = runtime
             .request_startup_outputs_for(&state, None, &plan.local, plan.document.clone(), outputs)
             .unwrap();
@@ -1686,6 +1998,110 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&local).unwrap(),
             serde_json::to_value(&plan.local).unwrap()
+        );
+        let mut datagram = [0; 64];
+        assert_eq!(wled.recv(&mut datagram).unwrap(), 13);
+        let neighbor = runtime.host().status("wled").unwrap();
+        let first = runtime.host().status(&rgb_id).unwrap();
+        assert_eq!(first.phase, Phase::Ready);
+        assert!(runtime.openrgb_retry_ticket(&rgb_id).is_none());
+        let ipc = |runtime: &Runtime| device_activity_for(runtime, true, false, 1);
+        assert_eq!(ipc(&runtime)["reasons"], serde_json::json!({}));
+        let step = |runtime: &mut Runtime, now| runtime.tick(now, 1_700_000_000).unwrap();
+        let wait_until = |runtime: &mut Runtime, now, done: &dyn Fn(&Runtime) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                step(runtime, now);
+                if done(runtime) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no expected recovery transition");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut now = crate::clock::monotonic_us() + 50_000;
+        peer.set_paused(true);
+        wait_until(&mut runtime, now, &|runtime| {
+            runtime.host().status(&rgb_id).unwrap().phase == Phase::Failed
+        });
+        for delay in [1_000_000, 5_000_000] {
+            step(&mut runtime, now);
+            let generation = runtime.host().status(&rgb_id).unwrap().generation;
+            now += delay;
+            wait_until(&mut runtime, now, &|runtime| {
+                let state = runtime.host().status(&rgb_id).unwrap();
+                state.generation != generation && state.phase == Phase::Failed
+            });
+        }
+        step(&mut runtime, now);
+        assert_eq!(ipc(&runtime)["reasons"], serde_json::json!({}));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let competing_lease = loop {
+            step(&mut runtime, now);
+            if let Ok(lease) = Lease::acquire(rgb_keys.clone()) {
+                break lease;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "failed worker did not release its lease"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(Lease::acquire(rgb_keys).is_err());
+        peer.set_paused(false);
+        let before_conflict = peer.calls.lock().unwrap().len();
+        now += 15_000_000;
+        step(&mut runtime, now);
+        let rgb = runtime
+            .document()
+            .lighting
+            .setup
+            .devices
+            .iter()
+            .find(|device| device.id == rgb_id)
+            .unwrap();
+        let activity = runtime.output_activity(rgb);
+        assert!(
+            matches!(activity,OutputActivity::Unavailable(Some(ref error)) if error.contains("still owned by another output"))
+        );
+        assert_eq!(peer.calls.lock().unwrap().len(), before_conflict);
+        let activity = ipc(&runtime);
+        assert_eq!(
+            activity["reasons"],
+            serde_json::json!({ (rgb_id.clone()): "endpointLeaseBusy" })
+        );
+        assert_eq!(activity["retryTickets"].as_object().unwrap().len(), 1);
+        assert!(activity["retryTickets"][rgb_id.as_str()].is_string());
+        assert_eq!(
+            device_activity_for(&runtime, false, false, 1)["reasons"],
+            serde_json::json!({})
+        );
+        let ticket = runtime
+            .openrgb_retry_ticket(&rgb_id)
+            .expect("automatically created binding can retry");
+        eprintln!(
+            "last automatic attempt blocked by a held external-output lease; SDK commands=0, manual token present"
+        );
+        drop(competing_lease);
+        assert!(runtime.request_openrgb_retry(&rgb_id, ticket));
+        assert!(!runtime.request_openrgb_retry(&rgb_id, ticket));
+        wait_until(&mut runtime, now + 50_000, &|runtime| {
+            runtime.openrgb_retry_status(&rgb_id, ticket) == OpenRgbRetryStatus::Submitted
+        });
+        let after = runtime.host().status("wled").unwrap();
+        assert_eq!(after.generation, neighbor.generation);
+        assert!(after.submitted > neighbor.submitted);
+        let activity = ipc(&runtime);
+        assert_eq!(activity["reasons"], serde_json::json!({}));
+        assert_eq!(activity["retryTickets"], serde_json::json!({}));
+        assert_eq!(wled.recv(&mut datagram).unwrap(), 13);
+        assert_eq!(runtime.output_revision(), revision);
+        let calls = peer.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|call| call.1 == 1101).count(), 2);
+        drop(calls);
+        eprintln!(
+            "auto-assigned external OpenRGB: {rgb_id}, first generation {}, retry submitted, WLED generation {} retained, frames {} -> {}",
+            first.generation, after.generation, neighbor.submitted, after.submitted
         );
         runtime.stop();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2166,6 +2582,45 @@ mod tests {
         .unwrap();
         assert!(!rerun.changed);
         assert_eq!(rerun.document, document);
+    }
+
+    #[test]
+    fn e1_same_capacity_labels_are_distinct_and_saved_labels_stay_put() {
+        let (document, local) = empty();
+        let (left, right, third) = (0x1234_5678_9abc, 0x1234_5678_9abd, 0x1234_5678_9abe);
+        let plan = assemble(
+            document,
+            local,
+            endpoint(),
+            Discovery {
+                ble_pixels: vec![(right, 153), (left, 153)],
+                ..Default::default()
+            },
+            || unreachable!(),
+        )
+        .unwrap();
+        let devices = &plan.document.lighting.setup.devices;
+        assert_eq!(devices[0].label, "Surplife E1 · 153 LED");
+        assert_eq!(devices[1].label, "Surplife E1 · 153 LED · 2");
+        let previous = devices.clone();
+        let plan = assemble(
+            plan.document,
+            plan.local,
+            endpoint(),
+            Discovery {
+                ble_pixels: vec![(third, 153)],
+                ..Default::default()
+            },
+            || unreachable!(),
+        )
+        .unwrap();
+        let devices = &plan.document.lighting.setup.devices;
+        assert_eq!(&devices[..2], &previous);
+        assert_eq!(devices[2].label, "Surplife E1 · 153 LED · 3");
+        assert_eq!(plan.document.lighting.setup.canvas.points.len(), 3 * 153);
+        for (device, address) in devices.iter().zip([left, right, third]) {
+            assert_eq!(plan.local.devices[&device.id], Binding::Ble { address });
+        }
     }
 
     #[test]

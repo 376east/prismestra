@@ -33,6 +33,9 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const OPEN: u32 = 1;
 const STOP: u32 = 2;
 const EXIT: u32 = 3;
+const CHECK_UPDATES: u32 = 4;
+const TOGGLE_UPDATES: u32 = 5;
+const VIEW_UPDATE: u32 = 6;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static INSTALLED_EXIT_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -766,11 +769,27 @@ pub(super) fn close_editor(state: &State) -> Result<(), String> {
         Ok(())
     }
 }
-fn activate_editor_window(hwnd: HWND) {
+pub(super) fn activate_editor_window(hwnd: HWND) -> Result<(), String> {
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
+        // The first ShowWindow can inherit SW_HIDE from the resident's
+        // STARTUPINFO. An explicit editor request must make the window visible.
+        if IsWindowVisible(hwnd) == 0
+            && SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ) == 0
+        {
+            return Err(last("Show editor"));
+        }
+        UpdateWindow(hwnd);
         if SetForegroundWindow(hwnd) == 0 && IsWindowVisible(hwnd) != 0 {
             FlashWindowEx(&FLASHWINFO {
                 cbSize: size_of::<FLASHWINFO>() as u32,
@@ -781,6 +800,7 @@ fn activate_editor_window(hwnd: HWND) {
             });
         }
     }
+    Ok(())
 }
 
 pub(super) fn open_requested_editor(state: &State) -> Result<(), String> {
@@ -798,7 +818,7 @@ pub(super) fn open_editor(state: &State) -> Result<(), String> {
     let existing = state.editor_window.get();
     if !existing.is_null() {
         if !state.snapshot {
-            activate_editor_window(existing);
+            activate_editor_window(existing)?;
         }
         return Ok(());
     }
@@ -824,18 +844,19 @@ pub(super) fn open_editor(state: &State) -> Result<(), String> {
         } else {
             WS_OVERLAPPEDWINDOW
         } | WS_CLIPCHILDREN;
+        let ex_style = super::editor_ex_style(state.snapshot);
         let mut rect = RECT {
             left: 0,
             top: 0,
             right: px(width, dpi),
             bottom: px(height, dpi),
         };
-        if unsafe { AdjustWindowRectExForDpi(&mut rect, style, 0, WS_EX_CONTROLPARENT, dpi) } == 0 {
+        if unsafe { AdjustWindowRectExForDpi(&mut rect, style, 0, ex_style, dpi) } == 0 {
             return Err(last("Size editor"));
         }
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_CONTROLPARENT,
+                ex_style,
                 wide(super::CLASS).as_ptr(),
                 wide(PRODUCT_NAME).as_ptr(),
                 style,
@@ -901,8 +922,8 @@ pub(super) fn open_editor(state: &State) -> Result<(), String> {
         app.status = format!("Новый интерфейс недоступен: {error}");
         app.show_page();
     }
-    unsafe {
-        if state.snapshot {
+    if state.snapshot {
+        unsafe {
             SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -912,13 +933,9 @@ pub(super) fn open_editor(state: &State) -> Result<(), String> {
                 0,
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_SHOWWINDOW,
             );
-        } else {
-            ShowWindow(hwnd, SW_SHOWNORMAL);
-            UpdateWindow(hwnd);
         }
-    }
-    if !state.snapshot {
-        activate_editor_window(hwnd);
+    } else {
+        activate_editor_window(hwnd)?;
     }
     Ok(())
 }
@@ -1015,6 +1032,12 @@ fn finish_stop(app: &mut App) -> Result<(), String> {
 }
 fn maintain(state: &State) -> Result<(), String> {
     maintain_tray(state);
+    if state.session_action.get() != Action::Exit
+        && let Ok(mut schedule) = state.update_schedule.try_borrow_mut()
+        && let Some(schedule) = schedule.as_mut()
+    {
+        schedule.tick();
+    }
     flush_power(state)?;
     let mut slot = state.app.try_borrow_mut().map_err(|_| "Сессия занята")?;
     let app = slot.as_mut().ok_or("Нет сессии")?;
@@ -1087,17 +1110,37 @@ fn tray_command(w: WPARAM, l: LPARAM) -> Option<TrayCommand> {
     }
 }
 
-fn create_tray_menu() -> Option<HMENU> {
+fn create_tray_menu(
+    updates: Option<(bool, Option<crate::app::release_check::Version>)>,
+) -> Option<HMENU> {
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return None;
     }
-    for (id, text) in [
-        (OPEN, "Открыть Prismestra"),
-        (STOP, "Остановить работу"),
-        (EXIT, "Выйти"),
-    ] {
-        if unsafe { AppendMenuW(menu, MF_STRING, id as usize, wide(text).as_ptr()) } == 0 {
+    let update_label = updates
+        .and_then(|(_, version)| version)
+        .map(|version| format!("Доступно обновление {}…", version.tag()));
+    let mut items = vec![
+        (OPEN, MF_STRING, "Открыть Prismestra"),
+        (CHECK_UPDATES, MF_STRING, "Проверить обновления…"),
+    ];
+    if let Some(label) = &update_label {
+        items.push((VIEW_UPDATE, MF_STRING, label));
+    }
+    if let Some((enabled, _)) = updates {
+        let flag = if enabled { MF_CHECKED } else { MF_UNCHECKED };
+        items.push((
+            TOGGLE_UPDATES,
+            MF_STRING | flag,
+            "Автоматически проверять обновления",
+        ));
+    }
+    items.extend([
+        (STOP, MF_STRING, "Остановить работу"),
+        (EXIT, MF_STRING, "Выйти"),
+    ]);
+    for (id, flags, text) in items {
+        if unsafe { AppendMenuW(menu, flags, id as usize, wide(text).as_ptr()) } == 0 {
             unsafe { DestroyMenu(menu) };
             return None;
         }
@@ -1133,7 +1176,12 @@ fn tray_menu_placement(
 }
 
 fn menu(state: &State, hwnd: HWND, anchor_to_icon: bool) {
-    let Some(menu) = create_tray_menu() else {
+    let updates = state
+        .update_schedule
+        .borrow()
+        .as_ref()
+        .map(|schedule| (schedule.enabled(), schedule.available()));
+    let Some(menu) = create_tray_menu(updates) else {
         return;
     };
     // In version 4, wParam is undefined for WM_CONTEXTMENU. Query the icon
@@ -1177,6 +1225,15 @@ fn menu(state: &State, hwnd: HWND, anchor_to_icon: bool) {
     }
     let result = match id as u32 {
         OPEN => open_editor(state),
+        CHECK_UPDATES => super::updates::start(None),
+        VIEW_UPDATE => updates
+            .and_then(|(_, version)| version)
+            .map_or(Ok(()), |version| super::updates::start(Some(version))),
+        TOGGLE_UPDATES => state
+            .update_schedule
+            .borrow_mut()
+            .as_mut()
+            .map_or(Ok(()), super::update_schedule::Schedule::toggle),
         STOP => request(state, Action::Stop, false),
         EXIT => request(state, Action::Exit, true),
         _ => Ok(()),
@@ -2152,9 +2209,9 @@ mod tests {
 
     #[test]
     fn native_tray_menu_marks_open_as_its_first_and_default_command() {
-        let menu = create_tray_menu().expect("native popup menu");
+        let menu = create_tray_menu(None).expect("native popup menu");
         let mut label = [0u16; 64];
-        let (first, default, length) = unsafe {
+        let (first, default, length, updates) = unsafe {
             let first = GetMenuItemID(menu, 0);
             let default = GetMenuDefaultItem(menu, 0, 0);
             let length = GetMenuStringW(
@@ -2164,14 +2221,37 @@ mod tests {
                 label.len() as i32,
                 MF_BYCOMMAND,
             );
+            let updates = GetMenuItemID(menu, 1);
             DestroyMenu(menu);
-            (first, default, length)
+            (first, default, length, updates)
         };
         assert_eq!((first, default), (OPEN, OPEN));
+        assert_eq!(updates, CHECK_UPDATES);
         assert_eq!(
             String::from_utf16_lossy(&label[..length as usize]),
             "Открыть Prismestra"
         );
+    }
+
+    #[test]
+    fn installed_update_menu_keeps_manual_check_and_reflects_background_setting() {
+        use crate::app::release_check::Version;
+        let version = Version::from_setup("0.1.0.8").unwrap();
+        for enabled in [true, false] {
+            let menu = create_tray_menu(Some((enabled, enabled.then_some(version)))).unwrap();
+            unsafe {
+                assert_eq!(GetMenuItemID(menu, 1), CHECK_UPDATES);
+                assert_eq!(
+                    GetMenuState(menu, TOGGLE_UPDATES, MF_BYCOMMAND) & MF_CHECKED != 0,
+                    enabled
+                );
+                assert_eq!(
+                    GetMenuItemID(menu, 2),
+                    if enabled { VIEW_UPDATE } else { TOGGLE_UPDATES }
+                );
+                DestroyMenu(menu);
+            }
+        }
     }
     #[test]
     fn tray_backoff_is_capped_and_repeated_timer_ticks_do_not_add_icons() {
@@ -2243,5 +2323,105 @@ mod tests {
         assert!(Instance::acquire(&dir).is_ok());
         // The filename may remain; only the OS handle determines ownership.
         assert!(Instance::acquire(&dir).is_ok());
+    }
+    // The test child has no app state, tray, or installer profile.
+    #[test]
+    fn editor_activation_after_sw_hide_startup() {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION,
+            STARTF_USESHOWWINDOW, STARTUPINFOW, TerminateProcess,
+        };
+        let exe = std::env::current_exe().unwrap();
+        let image: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut command = wide(&format!(
+            "\"{}\" --ignored --exact {module}::editor_activation_hidden_child",
+            exe.display()
+        ));
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: SW_HIDE as u16,
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        assert_ne!(
+            unsafe {
+                CreateProcessW(
+                    image.as_ptr(),
+                    command.as_mut_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    CREATE_NO_WINDOW,
+                    null(),
+                    null(),
+                    &startup,
+                    &mut process,
+                )
+            },
+            0,
+            "{}",
+            last("Start isolated editor visibility test")
+        );
+        unsafe { CloseHandle(process.hThread) };
+        let _child = Process(process.hProcess);
+        let wait = unsafe { WaitForSingleObject(process.hProcess, 10_000) };
+        if wait == WAIT_TIMEOUT {
+            unsafe {
+                TerminateProcess(process.hProcess, 1);
+                WaitForSingleObject(process.hProcess, 2_000);
+            }
+        }
+        assert_eq!(wait, WAIT_OBJECT_0, "Editor visibility child did not exit");
+        let mut code = 0;
+        assert_ne!(
+            unsafe { GetExitCodeProcess(process.hProcess, &mut code) },
+            0
+        );
+        assert_eq!(
+            code, 91,
+            "Expected the child to confirm both visibility checks (90 means first open stayed hidden)"
+        );
+    }
+
+    #[test]
+    #[ignore = "spawned only by the STARTUPINFO SW_HIDE test"]
+    fn editor_activation_hidden_child() {
+        use windows_sys::Win32::System::Threading::{
+            GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW,
+        };
+        let mut startup = STARTUPINFOW::default();
+        unsafe { GetStartupInfoW(&mut startup) };
+        assert_ne!(startup.dwFlags & STARTF_USESHOWWINDOW, 0);
+        assert_eq!(startup.wShowWindow, SW_HIDE as u16);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                -32000,
+                -32000,
+                320,
+                200,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        activate_editor_window(hwnd).unwrap();
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            std::process::exit(90);
+        }
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        activate_editor_window(hwnd).unwrap();
+        assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
+        unsafe { DestroyWindow(hwnd) };
+        std::process::exit(91);
     }
 }

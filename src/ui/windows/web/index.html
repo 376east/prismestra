@@ -29,6 +29,16 @@
           <div><h3>LCD</h3><canvas id="scene-file-lcd" aria-label="Область LCD" hidden></canvas><p id="scene-file-lcd-note"></p></div>
           <div><h3>Лента</h3><canvas id="scene-file-strip" aria-label="Цвета кромок" hidden></canvas><p id="scene-file-strip-note"></p></div>
         </div>
+        <button type="button" class="button" id="scene-file-lcd-layout-toggle" aria-expanded="false" aria-controls="scene-file-lcd-layout" hidden>GIF и температура</button>
+        <div id="scene-file-lcd-layout" hidden>
+          <p>Эскиз Prismestra Player · 51 °C, тестовое значение</p>
+          <div id="scene-file-lcd-layout-stage">
+            <canvas id="scene-file-lcd-layout-canvas" aria-label="Предпросмотр GIF и температуры"></canvas>
+            <button type="button" id="scene-file-lcd-layout-card" aria-label="Температурная карточка. Перемещение стрелками" aria-describedby="scene-file-lcd-layout-status"></button>
+          </div>
+          <p id="scene-file-lcd-layout-status" role="status"></p>
+          <p>Позиция действует до закрытия эскиза.</p>
+        </div>
       </div>
       <div class="scene-file-fields">
         <label for="scene-file-name">Название</label><input id="scene-file-name" type="text" maxlength="48">
@@ -87,6 +97,7 @@
   <label class="master-brightness"><span id="sun-icon"></span><input id="master-brightness" type="range" min="0" max="100" aria-label="Яркость сцены (черновик)"><output id="master-value"></output></label><button class="button primary" id="footer-apply" disabled>Применить</button>
 </footer>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
+<div id="device-discovery-announcement" class="sr-only" role="status" aria-atomic="true"></div>
 <div id="device-status-announcement" class="sr-only" role="status" aria-atomic="true"></div>
 <dialog id="name-dialog" aria-labelledby="dialog-title"><form id="name-form"><h2 id="dialog-title">Новая сцена</h2><label>Название<input id="scene-name" maxlength="48" required autocomplete="off"></label><p class="muted">Сцена сохраняет параметры RGB. Настройки устройств и LCD сохраняются отдельно в профиле.</p><div class="dialog-actions"><button type="button" id="cancel-name" class="button">Отмена</button><button type="submit" class="button primary">Сохранить</button></div></form></dialog>
 <dialog id="draft-switch" aria-labelledby="draft-switch-title" aria-describedby="draft-switch-description">

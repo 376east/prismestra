@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod output_preview;
+mod retry_output;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,14 +91,23 @@ enum Command {
     Open,
     Save,
     Export,
+    ExportEventSource {
+        format: crate::capture::event_bridge::ExportFormat,
+    },
     Page {
         page: String,
+        device: Option<String>,
     },
     SelectItem {
         index: usize,
     },
     SelectDevice {
         id: String,
+    },
+    RetryOutput {
+        id: String,
+        request: u32,
+        ticket: String,
     },
     SetField {
         key: String,
@@ -136,13 +146,15 @@ pub(super) struct Session {
     close_ready: bool,
     catalog: Catalog,
     catalog_view: BTreeMap<String, Value>,
-    built_in_card: Value,
+    built_in_cards: Vec<Value>,
     catalog_path: PathBuf,
     draft: Option<Draft>,
     draft_path: PathBuf,
     portable_preview: Option<scene_files::Running>,
+    lcd_layout_preview: Option<scene_files::Layout>,
     preview: Option<crate::runtime::scene::Renderer>,
     canvas: crate::devices::Canvas,
+    detailed_canvas: crate::devices::Canvas,
     last_send: Instant,
     last_native_send: Instant,
     context: u64,
@@ -150,6 +162,7 @@ pub(super) struct Session {
     configuration_error: Option<String>,
     snapshot_requested: bool,
     draft_map: output_preview::DraftRevision,
+    output_retries: BTreeMap<String, retry_output::Pending>,
 }
 impl Session {
     fn new(app: &App) -> Result<Self, String> {
@@ -157,30 +170,22 @@ impl Session {
         let catalog = Catalog::load(&catalog_path, &app.runtime.project().scene)?;
         let draft_path = app.state_dir.join("editor-scene-draft.json");
         let draft = Draft::load(&draft_path)?;
-        let canvas = crate::devices::Canvas {
-            width: 36,
-            height: 18,
-            points: (0..18)
-                .flat_map(|y| {
-                    (0..36).map(move |x| crate::devices::Point {
-                        device: "editor-preview".into(),
-                        led: (y * 36 + x) as usize,
-                        x,
-                        y,
-                    })
-                })
-                .collect(),
-        };
         let catalog_view = catalog
             .entries
             .iter()
             .map(|entry| (entry.id.clone(), scene_card(entry)))
             .collect();
-        let mut built_in_card = scene_card(&crate::ui::catalog::plum_dawn());
-        built_in_card["builtIn"] = json!(true);
+        let built_in_cards = crate::ui::catalog::built_in()
+            .into_iter()
+            .map(|entry| {
+                let mut card = scene_card(&entry);
+                card["builtIn"] = json!(true);
+                card
+            })
+            .collect();
         let mut result = Self {
             catalog_view,
-            built_in_card,
+            built_in_cards,
             close_request: None,
             close_id: 0,
             close_ready: false,
@@ -189,8 +194,10 @@ impl Session {
             draft,
             draft_path,
             portable_preview: None,
+            lcd_layout_preview: None,
             preview: None,
-            canvas,
+            canvas: preview_canvas(36, 18),
+            detailed_canvas: preview_canvas(96, 48),
             last_send: Instant::now(),
             last_native_send: Instant::now(),
             context: u64::MAX,
@@ -198,6 +205,7 @@ impl Session {
             configuration_error: None,
             snapshot_requested: false,
             draft_map: Default::default(),
+            output_retries: BTreeMap::new(),
         };
         let scene = result
             .draft
@@ -226,30 +234,60 @@ impl Session {
         Ok(())
     }
 }
-fn scene_card(entry: &crate::ui::catalog::Entry) -> Value {
-    let canvas = crate::devices::Canvas {
-        width: 24,
-        height: 12,
-        points: (0..12)
+fn preview_canvas(width: u32, height: u32) -> crate::devices::Canvas {
+    crate::devices::Canvas {
+        width,
+        height,
+        points: (0..height)
             .flat_map(|y| {
-                (0..24).map(move |x| crate::devices::Point {
-                    device: "thumbnail".into(),
-                    led: (y * 24 + x) as usize,
+                (0..width).map(move |x| crate::devices::Point {
+                    device: "preview".into(),
+                    led: (y * width + x) as usize,
                     x,
                     y,
                 })
             })
             .collect(),
+    }
+}
+
+fn scene_card(entry: &crate::ui::catalog::Entry) -> Value {
+    if entry.scene.effect.uses_audio()
+        || entry.scene.effect.uses_context()
+        || entry.scene.effect.uses_reactive()
+    {
+        return json!({"id":entry.id,"name":entry.name,"scene":entry.scene});
+    }
+    let (width, height) = if entry.scene.effect.uses_normalized_canvas() {
+        (48, 24)
+    } else {
+        (24, 12)
     };
+    let canvas = preview_canvas(width, height);
     let mut colors = Vec::new();
-    if let Ok(mut renderer) = crate::runtime::scene::Renderer::new(entry.scene.clone()) {
-        for _ in 0..8 {
+    let mut thumbnail_scene = entry.scene.clone();
+    let steps = if thumbnail_scene.effect.uses_normalized_canvas() {
+        // Sample a representative phase with one render, including brief effects like Lightning.
+        thumbnail_scene.speed = 22;
+        thumbnail_scene.fps = 1;
+        1
+    } else if thumbnail_scene.effect == crate::lighting::scene::Effect::Breathing {
+        // A 1.57 radian step samples the first breath near its peak.
+        // Only the thumbnail clock changes; the card still stores the original scene.
+        thumbnail_scene.speed = 157;
+        thumbnail_scene.fps = 1;
+        1
+    } else {
+        8
+    };
+    if let Ok(mut renderer) = crate::runtime::scene::Renderer::new(thumbnail_scene) {
+        for _ in 0..steps {
             if let Ok(frame) = renderer.step(&canvas) {
                 colors = frame.iter().map(|c| c.rrggbb()).collect::<Vec<_>>();
             }
         }
     }
-    json!({"id":entry.id,"name":entry.name,"scene":entry.scene,"preview":{"width":24,"height":12,"colors":colors}})
+    json!({"id":entry.id,"name":entry.name,"scene":entry.scene,"preview":{"width":width,"height":height,"colors":colors}})
 }
 fn assets(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
@@ -472,26 +510,60 @@ fn device_candidates(app: &App) -> Vec<first_run::DeviceCandidate<'_>> {
 }
 
 fn device_activity(app: &App) -> Value {
-    let labels = app.runtime.read(|runtime| {
-        runtime
-            .document()
-            .lighting
-            .setup
-            .devices
-            .iter()
-            .map(|device| {
-                let label = if app.native_lighting.is_none() && device.enabled {
-                    "Предпросмотр"
-                } else {
-                    output_activity_label(&runtime.output_activity(device))
-                };
-                (device.id.clone(), label)
-            })
-            .collect::<BTreeMap<_, _>>()
+    let active = app.native_lighting.is_some();
+    let mut value = app.runtime.read(|runtime| {
+        device_activity_for(runtime, active, active && busy(app), app.context_revision)
     });
+    value["found"] = json!(
+        app.newly_found_devices()
+            .map(|d| &d.label)
+            .collect::<Vec<_>>()
+    );
+    value
+}
+
+pub(crate) fn device_activity_for(
+    runtime: &crate::app::runtime::Runtime,
+    active: bool,
+    busy: bool,
+    context: u64,
+) -> Value {
+    use crate::app::runtime::OutputFailureReason;
+
+    let mut labels = BTreeMap::new();
+    let mut reasons = BTreeMap::new();
+    let mut tickets = BTreeMap::new();
+    for device in &runtime.document().lighting.setup.devices {
+        let activity = runtime.output_activity(device);
+        let reason = active
+            .then(|| runtime.output_failure_reason(device, &activity))
+            .flatten();
+        let label = if !active && device.enabled {
+            "Предпросмотр"
+        } else if matches!(
+            reason,
+            Some(OutputFailureReason::HomeAssistantAccessRequired)
+        ) {
+            "Проверьте доступ Home Assistant"
+        } else {
+            output_activity_label(&activity)
+        };
+        labels.insert(&device.id, label);
+        if let Some(reason) = reason {
+            reasons.insert(&device.id, reason);
+        }
+        if active
+            && !busy
+            && let Some(ticket) = runtime.openrgb_retry_ticket(&device.id)
+        {
+            tickets.insert(&device.id, retry_output::encode(context, ticket));
+        }
+    }
     json!({
         "labels": labels,
-        "found": app.newly_found_devices().map(|d| &d.label).collect::<Vec<_>>(),
+        "reasons": reasons,
+        "retryScope": context.to_string(),
+        "retryTickets": tickets,
     })
 }
 
@@ -528,18 +600,27 @@ fn snapshot(state: &State) -> Result<Value, String> {
     let mut session = state.modern_session.borrow_mut();
     let session = session.as_mut().ok_or("Нет интерфейса")?;
     let draft_map_revision = session.draft_map.observe(draft_map_input(app));
-    let editor=app.editor.as_ref().map(|e|json!({"page":page_name(e.page),"index":e.index,"deviceId":e.selected_output_id(),"targets":super::super::editor::Editor::targets(&e.document,e.page),"fields":e.fields().iter().map(|f|json!({"key":f.key,"label":f.label,"value":f.value,"hint":f.hint,"file":f.file,"choices":f.choices.iter().map(|(label,value)|json!({"label":if f.key=="group"{match value.as_str(){"pc"=>"Основной свет","door"=>"Дополнительный свет",_=>label.as_str()}}else{label.as_str()},"value":value})).collect::<Vec<_>>()})).collect::<Vec<_>>(),"dirty":app.editor_dirty}));
-    let library = std::iter::once(&session.built_in_card)
-        .chain(
-            session
-                .catalog
-                .entries
-                .iter()
-                .filter_map(|entry| session.catalog_view.get(&entry.id)),
-        )
+    let editor=app.editor.as_ref().map(|e|json!({"page":page_name(e.page),"index":e.index,"deviceId":e.selected_connection_device(),"targets":super::super::editor::Editor::targets(&e.document,e.page),"fields":e.fields().iter().map(|f|json!({"key":f.key,"label":f.label,"value":f.value,"hint":f.hint,"file":f.file,"choices":f.choices.iter().map(|(label,value)|json!({"label":if f.key=="group"{match value.as_str(){"pc"=>"Основной свет","door"=>"Дополнительный свет",_=>label.as_str()}}else{label.as_str()},"value":value})).collect::<Vec<_>>()})).collect::<Vec<_>>(),"dirty":app.editor_dirty}));
+    let library = session
+        .catalog
+        .entries
+        .iter()
+        .filter_map(|entry| session.catalog_view.get(&entry.id))
+        .chain(&session.built_in_cards)
         .collect::<Vec<_>>();
     let mut value = json!({"kind":"snapshot","state":{"scene":app.runtime.project().scene,"draftScene":session.draft.as_ref().map(|draft| &draft.scene),"draftOrigin":session.draft.as_ref().and_then(|draft| draft.origin.as_ref()),"library":library,"devices":app.runtime.document().lighting.setup.devices,"deviceCandidates":device_candidates(app),"deviceActivity":device_activity(app),"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error()),"profilePath":app.path.as_ref().map(|p|p.to_string_lossy()),"editor":editor,"nativeForm":native_forms::snapshot(app),"nativeAux":native_forms::aux_snapshot(app),"draftDevices":app.editor.as_ref().filter(|e|e.page==Page::Devices).map(|e|&e.document.lighting.setup.devices)}});
+    let effects = Effect::ALL
+        .iter()
+        .copied()
+        .map(|effect| json!({
+            "id":effect,"name":effect.label(),"audio":effect.uses_audio(),"context":effect.uses_context(),
+            "reactive":effect.reactive_source(),
+            "directColor":matches!(effect, Effect::CameraColor | Effect::CameraMotion | Effect::MediaAmbience)
+        }))
+        .collect::<Vec<_>>();
+    value["state"]["effects"] = json!(effects);
     value["state"]["draftMapRevision"] = json!(draft_map_revision);
+    value["state"]["captureAuthorized"] = json!(app.runtime.read(Runtime::capture_authorized));
     value["state"]["mapConnection"] = map_connection(app);
     let schedule = &app.runtime.project().schedule;
     value["state"]["schedule"] = json!({"enabled":schedule.enabled,"paused":schedule.paused});
@@ -607,6 +688,15 @@ fn stage_native(app: &mut App, fields: &[NativeValue]) -> Result<(), String> {
 }
 fn execute(state: &State, command: Command) -> Result<bool, String> {
     let hwnd = state.editor_window.get();
+    if let Command::RetryOutput {
+        id,
+        request,
+        ticket,
+    } = command
+    {
+        retry_output::request(state, id, request, &ticket)?;
+        return Ok(false);
+    }
     if let Command::SceneFile { request, operation } = command {
         scene_files::execute(state, hwnd, request, operation)?;
         return Ok(false);
@@ -780,6 +870,53 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             };
             modal_command(hwnd, state, id)?;
         }
+        Command::ExportEventSource { format } => {
+            use crate::capture::event_bridge::ExportFormat;
+            let game = format != ExportFormat::Connection;
+            let (filter, extension, name) = if game {
+                (
+                    "Game State Integration (*.cfg)\0*.cfg\0\0",
+                    "cfg",
+                    "gamestate_integration_prismestra.cfg",
+                )
+            } else {
+                (
+                    "JSON (*.json)\0*.json\0\0",
+                    "json",
+                    "prismestra-local-input.json",
+                )
+            };
+            if let Some(path) = super::file_dialog_named(hwnd, true, filter, extension, name)? {
+                if game {
+                    let valid_name = path
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .is_some_and(|value| {
+                            value
+                                .to_ascii_lowercase()
+                                .starts_with("gamestate_integration_")
+                        });
+                    let valid_extension = path
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .is_some_and(|value| value.eq_ignore_ascii_case("cfg"));
+                    if !valid_name || !valid_extension {
+                        return Err("Имя файла должно иметь вид gamestate_integration_*.cfg".into());
+                    }
+                }
+                let mut slot = state.app.try_borrow_mut().map_err(|_| "Редактор занят")?;
+                let app = slot.as_mut().ok_or("Нет сессии")?;
+                let content = app
+                    .runtime
+                    .read(|runtime| runtime.export_event_source(format))?;
+                crate::storage::atomic_write(&path, content.as_bytes(), 8192)
+                    .map_err(|e| e.to_string())?;
+                if format == ExportFormat::Connection {
+                    app.runtime.read(|runtime| runtime.allow_media_bridge())?;
+                }
+                app.status = "Настройки локального входа экспортированы.".into();
+            }
+        }
         Command::PreviewScene { scene, origin } => {
             let result = state
                 .modern_session
@@ -861,18 +998,37 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     if a.editor_dirty {
                         return Err("Примените или сбросьте параметры устройств".into());
                     }
-                    a.changed_scene(scene)?;
+                    a.update_scene(scene, true)?;
                 }
                 Command::Groups { pc, door } => {
                     a.runtime.set_group(Target::Pc, pc)?;
                     a.runtime.set_group(Target::Door, door)?;
                     a.sync();
                 }
-                Command::Page { page: requested } => {
+                Command::Page {
+                    page: requested,
+                    device,
+                } => {
                     let (next, id) = page(&requested)?;
+                    if let Some(device) = device.as_deref()
+                        && (next != Page::Connections
+                            || !a
+                                .runtime
+                                .document()
+                                .lighting
+                                .setup
+                                .devices
+                                .iter()
+                                .any(|d| d.id == device))
+                    {
+                        return Err("Выход недоступен для настройки подключения".into());
+                    }
                     if next != a.page {
                         native_forms::guard_close(a)?;
                         a.command(id, 0)?;
+                    }
+                    if let Some(device) = device.as_deref() {
+                        a.select_connection_device(device)?;
                     }
                 }
                 Command::SelectItem { index } => {
@@ -970,6 +1126,7 @@ pub(super) fn maintain(state: &State) {
             }
         }
     }
+    retry_output::maintain(state);
     if let (Ok(slot), Ok(mut sessions)) = (
         state.app.try_borrow(),
         state.modern_session.try_borrow_mut(),
@@ -1018,13 +1175,42 @@ pub(super) fn maintain(state: &State) {
         let frames = (session.last_send.elapsed().as_millis() / 50).min(1000) as u32;
         session.last_send += Duration::from_millis(u64::from(frames) * 50);
         let mut pixels = Vec::new();
+        let mut canvas = &session.canvas;
         if let Some(renderer) = session.preview.as_mut() {
+            if renderer.scene().effect.uses_audio() {
+                renderer.set_audio(app.runtime.read(|runtime| runtime.audio_input()));
+            }
+            if renderer.scene().effect.uses_reactive() {
+                renderer.set_reactive(
+                    app.runtime.read(|runtime| runtime.reactive_input()),
+                    crate::clock::monotonic_us(),
+                );
+            }
+            if renderer.scene().effect.uses_context() {
+                let effect = renderer.scene().effect;
+                let input = app.runtime.read(|runtime| {
+                    runtime.scene_context(effect, crate::clock::monotonic_us(), super::wall())
+                });
+                renderer.set_context(input);
+            }
+            if renderer.scene().effect.uses_normalized_canvas() {
+                canvas = &session.detailed_canvas;
+            }
             for _ in 0..frames.clamp(1, 8) {
-                pixels = renderer.step(&session.canvas)?;
+                pixels = renderer.step(canvas)?;
             }
         }
         let colors = pixels.iter().map(|c| c.rrggbb()).collect::<Vec<_>>();
-        let mut value = json!({"kind":"status","state":{"scene":app.runtime.project().scene,"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error()),"preview":{"width":36,"height":18,"colors":colors}}});
+        let mut value = json!({"kind":"status","state":{"scene":app.runtime.project().scene,"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error()),"preview":{"width":canvas.width,"height":canvas.height,"colors":colors}}});
+        if app.runtime.project().scene.effect.uses_audio() {
+            value["state"]["audioError"] = app.runtime.read(|runtime| json!(runtime.audio_error()));
+        }
+        value["state"]["reactiveError"] = if app.runtime.project().scene.effect.uses_reactive() {
+            app.runtime.read(|runtime| json!(runtime.reactive_error()))
+        } else {
+            Value::Null
+        };
+        value["state"]["captureAuthorized"] = json!(app.runtime.read(Runtime::capture_authorized));
         if session.last_native_send.elapsed() >= Duration::from_millis(250) {
             session.last_native_send = Instant::now();
             value["state"]["deviceCandidates"] = json!(device_candidates(app));
@@ -1070,4 +1256,45 @@ pub(super) fn return_to_editor(state: &State) -> Result<(), String> {
         app.show_page();
     }
     send(state, &snapshot(state)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lighting::scene::Effect;
+
+    #[test]
+    fn procedural_card_uses_a_dense_canvas_and_preserves_scene_settings() {
+        let mut entry = crate::ui::catalog::plum_dawn();
+        entry.scene.effect = Effect::PrismLattice;
+        let card = scene_card(&entry);
+        assert_eq!(card["preview"]["width"], 48);
+        assert_eq!(card["preview"]["height"], 24);
+        assert_eq!(card["preview"]["colors"].as_array().unwrap().len(), 48 * 24);
+        assert_eq!(card["scene"], serde_json::to_value(&entry.scene).unwrap());
+    }
+
+    #[test]
+    fn slow_breathing_card_shows_its_lit_phase_without_changing_scene_settings() {
+        let mut entry = crate::ui::catalog::plum_dawn();
+        entry.scene.effect = Effect::Breathing;
+        entry.scene.speed = 10;
+        entry.scene.fps = 144;
+        entry.scene.colors = vec![0x526681];
+        let saved = serde_json::to_value(&entry.scene).unwrap();
+        let card = scene_card(&entry);
+        let colors = card["preview"]["colors"].as_array().unwrap();
+        assert_eq!(colors.len(), 24 * 12);
+        assert!(colors.iter().all(|color| color.as_u64().unwrap() != 0));
+        assert_eq!(card["scene"], saved);
+
+        entry.scene.brightness = 0;
+        assert!(
+            scene_card(&entry)["preview"]["colors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|color| color.as_u64().unwrap() == 0)
+        );
+    }
 }
