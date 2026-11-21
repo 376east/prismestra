@@ -36,6 +36,9 @@ Name: "pawnio"; Description: "Enable supported RAM and motherboard lighting (sha
 #endif
 
 [Files]
+#ifndef LifecycleTest
+Source: "prerequisites\Prismestra-Setup-Probe.exe"; Flags: dontcopy solidbreak
+#endif
 Source: "payload\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 #ifndef LifecycleTest
 Source: "prerequisites\vc_redist.x64.exe"; Flags: dontcopy solidbreak
@@ -56,15 +59,13 @@ const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   ProductKey = 'Software\Prismestra\Installer\{#InstallerAppId}';
   VcKey = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
-  ProtectedModules = '$env:PSModulePath = $PSHOME + ''\Modules''; ';
 
 var
   RebootRequired: Boolean;
-
-function PowerShell: String;
-begin
-  Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-end;
+  VcRuntimeRestartRequired: Boolean;
+#ifndef LifecycleTest
+  WebViewProbeExtracted: Boolean;
+#endif
 
 function InstallPath: String;
 begin
@@ -76,36 +77,16 @@ begin
   Result := CompareText(InstallPath, ExpandConstant('{autopf}\{#ProductDirectory}')) = 0;
 end;
 
-function PSQuote(Value: String): String;
-begin
-  StringChangeEx(Value, '''', '''''', True);
-  Result := '''' + Value + '''';
-end;
+#include "guard-native.iss"
 
-function ScriptArgs(const Encoded, Action, Extra: String): String;
-begin
-  Result := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + ProtectedModules + '& ' +
-    '([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(' +
-    PSQuote(Encoded) + ')))) ' + PSQuote(Action) + ' ' + PSQuote(InstallPath) + Extra + '"';
-end;
-
-function GuardInstall(const Action: String): Boolean;
-var
-  Code: Integer;
-begin
-  Result := FixedInstallPath and ExecAndLogOutput(PowerShell,
-    ScriptArgs('{#GuardCode}', Action, ''), ExpandConstant('{sys}'), SW_HIDE,
-    ewWaitUntilTerminated, Code, nil) and (Code = 0);
-end;
-
-function OriginalUser(const Action, ExpectedSid: String): Boolean;
+function RunOriginalInstalledCommand(const Arguments: String): Boolean;
 var
   Code: Integer;
 begin
   try
-    Result := ExecAsOriginalUser(PowerShell,
-      ScriptArgs('{#UserCode}', Action, ' ' + PSQuote('{#StartupValue}') + ' ' + PSQuote(ExpectedSid)),
-      ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+    Result := GuardInstall('Check') and
+      ExecAsOriginalUser(InstallPath + '\Prismestra.exe', Arguments,
+        InstallPath, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
   except
     Log(GetExceptionMessage);
     Result := False;
@@ -141,6 +122,63 @@ begin
     (ComparePackedVersion(VersionNumber, PackVersionComponents(105, 0, 0, 0)) >= 0);
 end;
 
+function SetupProbePath: String;
+begin
+  if not WebViewProbeExtracted then begin
+    ExtractTemporaryFile('Prismestra-Setup-Probe.exe');
+    WebViewProbeExtracted := True;
+  end;
+  Result := ExpandConstant('{tmp}\Prismestra-Setup-Probe.exe');
+  if CompareText(GetSHA256OfFile(Result), '{#WebViewProbeSha256}') <> 0 then
+    RaiseException('Native Setup probe failed its SHA-256 check.');
+end;
+
+function RunOriginalSetupProbe(const Arguments: String; var Code: Integer): Boolean;
+var
+  Source, Suffix, Directory, Image: String;
+  Bytes: AnsiString;
+  Attempt, I: Integer;
+begin
+  Result := False;
+  try
+    Source := SetupProbePath;
+    { The elevated user's private temporary directory cannot be assumed readable
+      when the account used for UAC differs from Setup's original user. }
+    Suffix := Lowercase(ExtractFileName(ExpandConstant('{tmp}')));
+    if (Length(Suffix) < 8) or (Length(Suffix) > 40) or
+      (Copy(Suffix, 1, 3) <> 'is-') or (Copy(Suffix, Length(Suffix) - 3, 4) <> '.tmp') then Exit;
+    for I := 4 to Length(Suffix) - 4 do
+      if not (((Suffix[I] >= 'a') and (Suffix[I] <= 'z')) or ((Suffix[I] >= '0') and (Suffix[I] <= '9')))
+        then Exit;
+    if not GuardInstall('Check') then Exit;
+    Directory := ExpandConstant('{autopf}\Prismestra Setup Probe-') + Suffix;
+    Image := Directory + '\Prismestra-Setup-Probe.exe';
+    GuardPrepareDirectory(Directory, False);
+    try
+      if not LoadStringFromFile(Source, Bytes) or not SaveStringToFile(Image, Bytes, False) then Exit;
+      if CompareText(GetSHA256OfFile(Image), '{#WebViewProbeSha256}') <> 0 then Exit;
+      Result := ExecAsOriginalUser(Image, Arguments, ExpandConstant('{sys}'), SW_HIDE,
+        ewWaitUntilTerminated, Code);
+    finally
+      for Attempt := 1 to 5 do begin
+        if not FileExists(Image) or DeleteFile(Image) then Break;
+        Sleep(100);
+      end;
+      if not RemoveDir(Directory) then Log('Could not remove the protected Setup probe directory.');
+    end;
+  except
+    Log(GetExceptionMessage);
+    Result := False;
+  end;
+end;
+
+function OriginalUserWebViewReady: Boolean;
+var
+  Code: Integer;
+begin
+  Result := RunOriginalSetupProbe('', Code) and (Code = 0);
+end;
+
 function WebViewReady: Boolean;
 var
   Version: String;
@@ -148,7 +186,28 @@ begin
   Result := RegQueryStringValue(HKLM32,
     'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
     'pv', Version) and SupportedWebViewVersion(Version);
-  if not Result then Result := OriginalUser('WebView', '');
+  if not Result then Result := OriginalUserWebViewReady;
+end;
+
+procedure AppendReadySection(var Memo: String; const Section, NewLine: String);
+begin
+  if Section = '' then Exit;
+  if Memo <> '' then Memo := Memo + NewLine + NewLine;
+  Memo := Memo + Section;
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+begin
+  Result := '';
+  AppendReadySection(Result, MemoUserInfoInfo, NewLine);
+  AppendReadySection(Result, MemoDirInfo, NewLine);
+  AppendReadySection(Result, MemoTypeInfo, NewLine);
+  AppendReadySection(Result, MemoComponentsInfo, NewLine);
+  AppendReadySection(Result, MemoGroupInfo, NewLine);
+  AppendReadySection(Result, MemoTasksInfo, NewLine);
+  AppendReadySection(Result, 'Microsoft WebView2 Runtime:' + NewLine + Space +
+    'Setup installs the bundled runtime offline if it is needed.', NewLine);
 end;
 
 function PawnIOPresent: Boolean;
@@ -182,22 +241,44 @@ var
   Output: TExecOutput;
 begin
   Result := '';
-  if ExecAndCaptureOutput(PowerShell,
-    '-NoProfile -NonInteractive -Command "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"',
-    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) and
-    (Code = 0) and not Output.Error and (GetArrayLength(Output.StdOut) = 1) and
+  if VcRuntimeRestartRequired then begin
+    try
+      if not ExecAndCaptureOutput(SetupProbePath, '--current-sid',
+        ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) then Exit;
+    except
+      Log(GetExceptionMessage);
+      Exit;
+    end;
+  end else begin
+    if not GuardInstall('Check') or not ExecAndCaptureOutput(InstallPath + '\Prismestra.exe',
+      '--setup-current-user', ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) then Exit;
+  end;
+  if (Code = 0) and not Output.Error and (GetArrayLength(Output.StdOut) = 1) and
     ValidSID(Trim(Output.StdOut[0])) then Result := Trim(Output.StdOut[0]);
 end;
 
-function Policy(const Action, SID: String): Boolean;
+function ProbeOriginalUser(const SID: String): Boolean;
 var
   Code: Integer;
 begin
-  Result := ValidSID(SID) and GuardInstall('Check') and ExecAndLogOutput(PowerShell,
-    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + ProtectedModules +
-    '& ' + PSQuote(InstallPath + '\installer_policy.ps1') + ' -Action ' + PSQuote(Action) +
-    ' -InstallRoot ' + PSQuote(InstallPath) + ' -UserSid ' + PSQuote(SID) + '; exit $LASTEXITCODE"',
-    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, nil) and (Code = 0);
+  Result := False;
+  if not ValidSID(SID) then Exit;
+  if VcRuntimeRestartRequired then
+    Result := RunOriginalSetupProbe('--check-user ' + SID, Code) and (Code = 0)
+  else
+    Result := RunOriginalInstalledCommand('--setup-check-user ' + SID);
+end;
+
+function RunManagedPolicy(const Operation, SID: String): Boolean;
+var
+  Tool: String;
+  Code: Integer;
+begin
+  Tool := InstallPath + '\Prismestra-Setup-Policy.exe';
+  Result := ValidSID(SID) and FileExists(Tool) and
+    (GetSHA256OfFile(Tool) = '{#PolicyToolSha256}') and
+    ExecAndLogOutput(Tool, Operation + ' ' + SID, ExpandConstant('{sys}'),
+      SW_HIDE, ewWaitUntilTerminated, Code, nil) and (Code = 0);
 end;
 
 procedure InstallPolicy;
@@ -211,7 +292,7 @@ begin
     Exit;
   end;
   if not PawnIOPresent then Exit;
-  if not ValidSID(SID) or not OriginalUser('Probe', SID) then begin
+  if not ProbeOriginalUser(SID) then begin
     Log('Managed PC task needs matching ordinary and elevated identities; ordinary backend available.');
     Exit;
   end;
@@ -220,19 +301,20 @@ begin
     Log('Could not record managed PC policy ownership; no task provisioned.');
     Exit;
   end;
-  if not Policy('Install', SID) then
+  if not (GuardInstall('Check') and RunManagedPolicy('--install', SID)) then
     Log('Managed PC task unavailable; retained ownership intent for safe cleanup.');
 end;
 
 function LegacyStartup(const Action, SID: String): Boolean;
 var
+  Tool: String;
   Code: Integer;
 begin
-  Result := GuardInstall('Check') and ExecAndLogOutput(PowerShell,
-    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + ProtectedModules +
-    '& ' + PSQuote(InstallPath + '\retire-legacy-startup.ps1') +
-    ' -OriginalSid ' + PSQuote(SID) + ' -Action ' + PSQuote(Action) + '; exit $LASTEXITCODE"',
-    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, nil) and (Code = 0);
+  Tool := InstallPath + '\Prismestra-Legacy-Startup.exe';
+  Result := ValidSID(SID) and GuardInstall('Check') and FileExists(Tool) and
+    (GetSHA256OfFile(Tool) = '{#LegacyStartupToolSha256}') and
+    ExecAndLogOutput(Tool, Action + ' ' + SID, ExpandConstant('{sys}'), SW_HIDE,
+      ewWaitUntilTerminated, Code, nil) and (Code = 0);
 end;
 
 procedure RetireLegacyStartup;
@@ -240,7 +322,7 @@ var
   SID: String;
 begin
   SID := CurrentSID;
-  if not ValidSID(SID) or not OriginalUser('Probe', SID) then begin
+  if not ProbeOriginalUser(SID) then begin
     Log('Legacy startup migration requires matching original and elevated user identities.');
     Exit;
   end;
@@ -252,7 +334,7 @@ begin
     Log('Verified legacy source saved for next launch; profile preparation and prior task retirement require Setup after restart.');
     Exit;
   end;
-  if not OriginalUser('PrepareProfile', SID) then begin
+  if not RunOriginalInstalledCommand('--setup-prepare-installed ' + SID) then begin
     Log('Legacy profile could not be prepared as the original ordinary user; previous startup entries kept.');
     Exit;
   end;
@@ -277,7 +359,10 @@ begin
   if not VcRuntimeReady then begin
     if not InstallPrerequisite('vc_redist.x64.exe', '/install /quiet /norestart', Code) then
       Result := 'Could not start the offline Visual C++ installer.'
-    else if (Code = 3010) or (Code = 1641) then RebootRequired := True
+    else if (Code = 3010) or (Code = 1641) then begin
+      VcRuntimeRestartRequired := True;
+      RebootRequired := True;
+    end
     else if (Code <> 0) and (Code <> 1638) then
       Result := 'The required x64 Visual C++ runtime could not be installed.'
     else if not VcRuntimeReady then
@@ -316,6 +401,9 @@ end;
 procedure CurStepChanged(Step: TSetupStep);
 var
   StartupReady: Boolean;
+#ifndef LifecycleTest
+  ProbeCode: Integer;
+#endif
 begin
   if Step = ssPostInstall then begin
     if not GuardInstall('Check') then
@@ -325,11 +413,24 @@ begin
 #endif
     StartupReady := False;
     if WizardIsTaskSelected('autostart') then begin
-      StartupReady := OriginalUser('EnableStartup', '');
+      { The app imports the VC++ runtime, which may be unavailable until restart. }
+#ifndef LifecycleTest
+      if VcRuntimeRestartRequired then
+        StartupReady := RunOriginalSetupProbe('--enable-startup "' + InstallPath + '\Prismestra.exe"', ProbeCode) and
+          (ProbeCode = 0)
+      else
+#endif
+        StartupReady := RunOriginalInstalledCommand('--setup-enable-startup');
       if not StartupReady then
         Log('Could not enable sign-in startup for the original ordinary user.');
     end else begin
-      StartupReady := OriginalUser('DisableStartup', '');
+#ifndef LifecycleTest
+      if VcRuntimeRestartRequired then
+        StartupReady := RunOriginalSetupProbe('--disable-startup "' + InstallPath + '\Prismestra.exe"', ProbeCode) and
+          (ProbeCode = 0)
+      else
+#endif
+        StartupReady := RunOriginalInstalledCommand('--setup-disable-startup');
       if not StartupReady then
         Log('Could not check sign-in startup for the original ordinary user.');
     end;
@@ -339,7 +440,7 @@ begin
 #endif
   end;
   if (Step = ssDone) and not WizardSilent and not RebootRequired and
-    WizardIsTaskSelected('launch') and not OriginalUser('Launch', '') then
+    WizardIsTaskSelected('launch') and not RunOriginalInstalledCommand('--setup-launch-installed') then
     Log('Prismestra start deferred. Open it from the Start menu under your ordinary account.');
 end;
 
@@ -370,7 +471,7 @@ begin
       'Finish pending edits and exit it from the notification area before uninstalling.');
 #ifndef LifecycleTest
   if RegQueryStringValue(HKLM64, ProductKey, 'PolicySid', SID) then begin
-    if not Policy('Uninstall', SID) then
+    if not RunManagedPolicy('--uninstall', SID) then
       RaiseException('Could not remove the installer-owned managed PC policy.');
     RegDeleteValue(HKLM64, ProductKey, 'PolicySid');
     RegDeleteKeyIfEmpty(HKLM64, ProductKey);

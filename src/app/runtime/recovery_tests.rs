@@ -100,6 +100,7 @@ fn runtime() -> Runtime {
     )
     .unwrap()
 }
+#[track_caller]
 fn wait(mut check: impl FnMut() -> bool) {
     let until = Instant::now() + Duration::from_secs(4);
     while !check() {
@@ -497,6 +498,177 @@ fn startup_isolates_endpoint_contention_and_retries_the_returned_output() {
 
 #[cfg(windows)]
 #[test]
+fn first_start_lease_contention_exposes_one_manual_openrgb_retry() {
+    let mut runtime = runtime();
+    let mut document = runtime.document().clone();
+    document.lighting.setup.devices[0].driver = Driver::OpenRgb;
+    let local = crate::app::lighting_outputs::Local {
+        version: 1,
+        devices: [
+            (
+                "a".into(),
+                crate::devices::Binding::OpenRgb {
+                    endpoint: ([127, 0, 0, 207], 40491).into(),
+                    identity: "1".repeat(64),
+                    topology: "2".repeat(64),
+                },
+            ),
+            (
+                "b".into(),
+                crate::devices::Binding::WledDdp {
+                    endpoint: ([127, 0, 0, 207], 40492).into(),
+                    controller: None,
+                },
+            ),
+        ]
+        .into(),
+        monitors: Default::default(),
+        door_brightness: 60,
+    };
+    let state =
+        std::env::temp_dir().join(format!("prismestra-initial-lease-{}", std::process::id()));
+    let mut plan = local.prepare(&document, &state).unwrap();
+    let openrgb = Arc::new(Link::default());
+    let wled = Arc::new(Link::default());
+    plan.rgb[0].2 = factory_for(&openrgb, Driver::OpenRgb);
+    plan.rgb[1].2 = factory(&wled);
+    let held = crate::runtime::output::Lease::acquire(plan.rgb[0].1.clone()).unwrap();
+    runtime
+        .request_startup_outputs_for(&state, None, &local, document.clone(), plan)
+        .unwrap();
+
+    let mut now = 0;
+    working(&mut runtime, "b", &mut now);
+    let wled_generation = runtime.host.status("b").unwrap().generation;
+    assert!(runtime.openrgb_retry_ticket("a").is_none());
+    for delay in [1_000_000, 5_000_000, 15_000_000] {
+        assert!(matches!(
+            runtime.output_activity(&document.lighting.setup.devices[0]),
+            OutputActivity::Retrying(_)
+        ));
+        now += delay;
+        tick(&mut runtime, &mut now);
+        tick(&mut runtime, &mut now);
+    }
+    assert!(runtime.host.status("a").is_none());
+    assert_eq!(openrgb.calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        runtime.output_activity(&document.lighting.setup.devices[0]),
+        OutputActivity::Unavailable(Some(_))
+    ));
+
+    let activity = crate::ui::windows::device_activity_for(&runtime, true, false, 1);
+    assert_eq!(
+        activity["reasons"],
+        serde_json::json!({"a": "endpointLeaseBusy"})
+    );
+    assert_eq!(activity["retryTickets"].as_object().unwrap().len(), 1);
+    assert!(activity["retryTickets"]["a"].is_string());
+
+    let ticket = runtime
+        .openrgb_retry_ticket("a")
+        .expect("lease failure before the first worker still offers a retry");
+    assert!(!runtime.request_openrgb_retry("b", ticket));
+    assert!(runtime.request_openrgb_retry("a", ticket));
+    assert!(runtime.cancel_openrgb_retry("a", ticket));
+    assert!(!runtime.request_openrgb_retry("a", ticket));
+    let ticket = runtime.openrgb_retry_ticket("a").unwrap();
+    assert!(runtime.request_openrgb_retry("a", ticket));
+    assert!(!runtime.request_openrgb_retry("a", ticket));
+    tick(&mut runtime, &mut now);
+    assert!(matches!(
+        runtime.openrgb_retry_status("a", ticket),
+        OpenRgbRetryStatus::Failed(_)
+    ));
+    assert_eq!(openrgb.calls.load(Ordering::SeqCst), 0);
+
+    let next = runtime
+        .openrgb_retry_ticket("a")
+        .expect("a new one-shot request can retry after releasing the lease");
+    assert_ne!(ticket, next);
+    assert!(!runtime.request_openrgb_retry("a", ticket));
+    drop(held);
+    assert!(runtime.request_openrgb_retry("a", next));
+    working(&mut runtime, "a", &mut now);
+    assert_eq!(
+        runtime.openrgb_retry_status("a", next),
+        OpenRgbRetryStatus::Submitted
+    );
+    assert_eq!(openrgb.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(wled.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        runtime.host.status("b").unwrap().generation,
+        wled_generation
+    );
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+#[test]
+fn manual_retry_for_owned_openrgb_preserves_the_guard_and_neighbor() {
+    let mut runtime = runtime();
+    runtime.document.lighting.setup.devices[0].driver = Driver::OpenRgb;
+    let endpoint = ([127, 0, 0, 207], 40495).into();
+    runtime.managed_backend = Some(crate::app::backend_helper::Backend::software_ready(
+        endpoint, 1,
+    ));
+    runtime.managed_backend_ids.insert("a".into());
+    runtime.managed_backend_generation = 1;
+
+    let output = Arc::new(Link::default());
+    let neighbor = Arc::new(Link::default());
+    runtime
+        .attach_rgb("a", vec![], factory_for(&output, Driver::OpenRgb))
+        .unwrap();
+    runtime.enable_output_recovery("a").unwrap();
+    runtime.attach_rgb("b", vec![], factory(&neighbor)).unwrap();
+    let mut now = 0;
+    working(&mut runtime, "b", &mut now);
+    let neighbor_generation = runtime.host.status("b").unwrap().generation;
+
+    // Software readiness does not grant writes. Every attempt must use the
+    // original guard, which rejects this synthetic backend as an actual writer.
+    for delay in [1_000_000, 5_000_000, 15_000_000] {
+        wait(|| runtime.host.status("a").unwrap().phase == Phase::Failed);
+        tick(&mut runtime, &mut now);
+        let failed = runtime.host.status("a").unwrap().generation;
+        now += delay;
+        wait(|| {
+            tick(&mut runtime, &mut now);
+            runtime.host.status("a").unwrap().generation != failed
+        });
+    }
+    wait(|| runtime.host.status("a").unwrap().phase == Phase::Failed);
+    tick(&mut runtime, &mut now);
+    let ticket = runtime
+        .openrgb_retry_ticket("a")
+        .expect("owned output can retry");
+    let previous_backend =
+        runtime
+            .managed_backend
+            .replace(crate::app::backend_helper::Backend::software_ready(
+                endpoint, 1,
+            ));
+    assert!(!runtime.request_openrgb_retry("a", ticket));
+    runtime.managed_backend = previous_backend;
+    assert!(runtime.request_openrgb_retry("a", ticket));
+    assert!(!runtime.request_openrgb_retry("a", ticket));
+    let failed = runtime.host.status("a").unwrap().generation;
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        let status = runtime.host.status("a").unwrap();
+        status.generation != failed && status.phase == Phase::Failed
+    });
+    assert_eq!(output.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        runtime.host.status("b").unwrap().generation,
+        neighbor_generation
+    );
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+#[test]
 fn startup_registers_managed_outputs_on_commit_and_retries_on_new_inventory() {
     let mut runtime = runtime();
     let mut document = runtime.document().clone();
@@ -555,7 +727,12 @@ fn startup_registers_managed_outputs_on_commit_and_retries_on_new_inventory() {
         .unwrap();
     assert!(runtime.managed_backend_ids.is_empty());
     let mut now = 0;
-    working(&mut runtime, "b", &mut now);
+    // Queue the first frame without spending A's retry budget while B opens.
+    tick(&mut runtime, &mut now);
+    wait(|| {
+        let status = runtime.host.status("b").unwrap();
+        status.phase == Phase::Ready && status.submitted > 0
+    });
     assert_eq!(runtime.managed_backend_ids, BTreeSet::from(["a".into()]));
     wait(|| runtime.host.status("a").unwrap().phase == Phase::Failed);
     let initial_error = runtime.host.status("a").unwrap().error.unwrap();
@@ -950,6 +1127,118 @@ fn live_plan_native_discovery_keeps_ready_bindings_when_preparing_fresh_factorie
 
 #[cfg(windows)]
 #[test]
+fn startup_addition_preserves_exhausted_recovery_for_an_unchanged_rgb_binding() {
+    use crate::{app::lighting_outputs::Local, devices::Binding};
+
+    let mut runtime = runtime();
+    let mut applied = runtime.document().clone();
+    let state = std::env::temp_dir().join(format!(
+        "prismestra-startup-retained-recovery-{}",
+        std::process::id()
+    ));
+    let binding = |port| Binding::WledDdp {
+        endpoint: ([127, 0, 0, 207], port).into(),
+        controller: None,
+    };
+    let previous = Local {
+        version: 1,
+        devices: [("a".into(), binding(40511)), ("b".into(), binding(40512))].into(),
+        monitors: Default::default(),
+        door_brightness: 60,
+    };
+    let failed = Arc::new(Link::default());
+    let healthy = Arc::new(Link::default());
+    let discovered = Arc::new(Link::default());
+    failed.fail_open.store(true, Ordering::SeqCst);
+    let mut initial = previous.prepare(&applied, &state).unwrap();
+    initial.rgb[0].2 = factory(&failed);
+    initial.rgb[1].2 = factory(&healthy);
+    runtime
+        .request_startup_outputs_for(&state, None, &previous, applied.clone(), initial)
+        .unwrap();
+    let mut now = 0;
+    working(&mut runtime, "b", &mut now);
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        runtime.host.status("a").unwrap().phase == Phase::Failed
+    });
+    tick(&mut runtime, &mut now);
+    for delay in [1_000_000, 5_000_000, 15_000_000] {
+        let generation = runtime.host.status("a").unwrap().generation;
+        now += delay;
+        wait(|| {
+            tick(&mut runtime, &mut now);
+            let status = runtime.host.status("a").unwrap();
+            status.generation != generation && status.phase == Phase::Failed
+        });
+        tick(&mut runtime, &mut now);
+    }
+    let failed_generation = runtime.host.status("a").unwrap().generation;
+    let healthy_generation = runtime.host.status("b").unwrap().generation;
+    assert_eq!(failed.calls.load(Ordering::SeqCst), 4);
+    assert!(!runtime.output_recovery["a"].retry_scheduled());
+    // If discovery renews the exhausted budget, it will now wrongly start A.
+    failed.fail_open.store(false, Ordering::SeqCst);
+
+    let mut added = applied.lighting.setup.devices[1].clone();
+    added.id = "c".into();
+    applied.lighting.setup.devices.push(added);
+    applied.lighting.setup.canvas.width = 3;
+    applied.lighting.setup.canvas.points.push(Point {
+        device: "c".into(),
+        led: 0,
+        x: 2,
+        y: 0,
+    });
+    applied.lighting.groups.pc.push("c".into());
+    let mut local = previous.clone();
+    local.devices.insert("c".into(), binding(40513));
+    let mut candidate = local.prepare(&applied, &state).unwrap();
+    candidate.rgb[0].2 = factory(&failed);
+    candidate.rgb[1].2 = factory(&healthy);
+    candidate.rgb[2].2 = factory(&discovered);
+    runtime
+        .request_startup_outputs_for(&state, Some(&previous), &local, applied, candidate)
+        .unwrap();
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        runtime
+            .host
+            .status("c")
+            .is_some_and(|snapshot| snapshot.submitted > 0)
+    });
+    assert_eq!(
+        runtime.host.status("a").unwrap().generation,
+        failed_generation
+    );
+    assert_eq!(runtime.host.status("a").unwrap().phase, Phase::Failed);
+    assert_eq!(failed.calls.load(Ordering::SeqCst), 4);
+    assert!(!runtime.output_recovery["a"].retry_scheduled());
+    assert_eq!(
+        runtime.host.status("b").unwrap().generation,
+        healthy_generation
+    );
+    assert_eq!(healthy.calls.load(Ordering::SeqCst), 1);
+
+    // Explicit Apply may still renew recovery for the same binding.
+    runtime.request_outputs(runtime.output_plan()).unwrap();
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        runtime
+            .host
+            .status("a")
+            .is_some_and(|snapshot| snapshot.submitted > 0)
+    });
+    assert_eq!(failed.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        runtime.host.status("b").unwrap().generation,
+        healthy_generation
+    );
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+#[test]
 fn live_plan_native_discovery_keeps_ready_external_openrgb() {
     use crate::{app::lighting_outputs::Local, devices::Binding};
 
@@ -1101,6 +1390,11 @@ fn live_plan_keeps_unchanged_lcd_while_rgb_ownership_changes() {
     assert_plan_preserves_neighbor(PlanChange::MixedReplace);
 }
 
+#[test]
+fn live_plan_accepts_bound_lcd_rearrival_after_retry_budget_is_exhausted() {
+    assert_plan_preserves_neighbor(PlanChange::RecoverReturnedLcd);
+}
+
 #[derive(Debug)]
 enum PlanChange {
     Add,
@@ -1111,6 +1405,7 @@ enum PlanChange {
     Replace,
     RecoverNeighbor,
     RecoverLcd,
+    RecoverReturnedLcd,
     Cancel,
 }
 
@@ -1124,6 +1419,7 @@ impl PlanChange {
             | Self::MixedReplace
             | Self::RecoverNeighbor
             | Self::RecoverLcd
+            | Self::RecoverReturnedLcd
             | Self::Cancel => false,
         }
     }
@@ -1141,7 +1437,10 @@ fn assert_plan_preserves_neighbor(change: PlanChange) {
     let lcd_link = Arc::new(Link::default());
     let (mut runtime, lcd_assets) = if matches!(
         change,
-        PlanChange::MixedAdd | PlanChange::MixedReplace | PlanChange::RecoverLcd
+        PlanChange::MixedAdd
+            | PlanChange::MixedReplace
+            | PlanChange::RecoverLcd
+            | PlanChange::RecoverReturnedLcd
     ) {
         let (runtime, assets) =
             arrival_lcd_runtime(&format!("live-plan-{change:?}"), lcd_link.clone());
@@ -1350,7 +1649,8 @@ fn assert_plan_preserves_neighbor(change: PlanChange) {
         assert!(runtime.pending_configuration());
         assert_eq!(held.dropped.load(Ordering::SeqCst), 0);
     }
-    let recover_lcd = matches!(change, PlanChange::RecoverLcd);
+    let return_lcd = matches!(change, PlanChange::RecoverReturnedLcd);
+    let recover_lcd = return_lcd || matches!(change, PlanChange::RecoverLcd);
     if recover_lcd {
         let old = lcd_generation.unwrap();
         lcd_link.fail.store(true, Ordering::SeqCst);
@@ -1359,7 +1659,11 @@ fn assert_plan_preserves_neighbor(change: PlanChange) {
             runtime.lcd_status("lcd").unwrap().phase == lcd_worker::Phase::Failed
         });
         tick(&mut runtime, &mut now);
-        lcd_link.fail.store(false, Ordering::SeqCst);
+        if return_lcd {
+            exhaust_lcd_recovery_and_notify(&mut runtime, &lcd_link, &mut now);
+        } else {
+            lcd_link.fail.store(false, Ordering::SeqCst);
+        }
         now += 1_000_000;
         wait(|| {
             tick(&mut runtime, &mut now);
@@ -1395,7 +1699,7 @@ fn assert_plan_preserves_neighbor(change: PlanChange) {
         assert_eq!(runtime.lcd_status("lcd").unwrap().generation, generation);
         assert_eq!(
             lcd_link.calls.load(Ordering::SeqCst),
-            1 + usize::from(recover_lcd)
+            1 + usize::from(recover_lcd) + 3 * usize::from(return_lcd)
         );
     }
     held.release.store(true, Ordering::SeqCst);
@@ -1403,6 +1707,32 @@ fn assert_plan_preserves_neighbor(change: PlanChange) {
     if let Some(assets) = lcd_assets {
         remove_lcd_assets(runtime, assets);
     }
+}
+
+fn exhaust_lcd_recovery_and_notify(runtime: &mut Runtime, link: &Link, now: &mut u64) {
+    link.fail_open.store(true, Ordering::SeqCst);
+    for delay in [1_000_000, 5_000_000, 15_000_000] {
+        let old = runtime.lcd_status("lcd").unwrap().generation;
+        *now += delay;
+        wait(|| {
+            tick(runtime, now);
+            let status = runtime.lcd_status("lcd").unwrap();
+            status.generation != old && status.phase == lcd_worker::Phase::Failed
+        });
+        tick(runtime, now);
+    }
+    assert_eq!(link.calls.load(Ordering::SeqCst), 4);
+    runtime.lcd_interface_arrived("other-interface", true);
+    assert!(runtime.lcd_arrivals.is_empty());
+    assert!(runtime.pending_configuration());
+    link.fail_open.store(false, Ordering::SeqCst);
+    link.fail.store(false, Ordering::SeqCst);
+    runtime.lcd_interface_arrived("BOUND-INTERFACE", true);
+    assert!(
+        runtime.lcd_arrivals.contains("lcd"),
+        "live RGB plan lost the bound LCD arrival"
+    );
+    tick(runtime, now);
 }
 
 #[test]
@@ -1507,19 +1837,16 @@ impl crate::lcd::protocol::ReportTransport for Reports {
     }
 }
 
-fn arrival_lcd_runtime(name: &str, link: Arc<Link>) -> (Runtime, std::path::PathBuf) {
-    let mut runtime = runtime();
+const ARRIVAL_LCD_MEDIA: &[u8] = include_bytes!("../../lcd/fixtures/two-frame.apng");
+
+fn arrival_lcd_document(mut document: Document, name: &str) -> (Document, std::path::PathBuf) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("work")
         .join(format!("arrival-lcd-{}-{name}", std::process::id()));
     let media = Assets::new(dir.clone())
         .unwrap()
-        .put(
-            include_bytes!("../../lcd/fixtures/two-frame.apng"),
-            32 * 1024 * 1024,
-        )
+        .put(ARRIVAL_LCD_MEDIA, 32 * 1024 * 1024)
         .unwrap();
-    let mut document = runtime.document().clone();
     document.lighting.setup.devices.push(Device {
         id: "lcd".into(),
         label: "LCD".into(),
@@ -1538,7 +1865,12 @@ fn arrival_lcd_runtime(name: &str, link: Arc<Link>) -> (Runtime, std::path::Path
             ..lcd::Config::default()
         },
     });
-    runtime = Runtime::new(document.clone(), None).unwrap();
+    (document, dir)
+}
+
+fn arrival_lcd_runtime(name: &str, link: Arc<Link>) -> (Runtime, std::path::PathBuf) {
+    let (document, dir) = arrival_lcd_document(runtime().document().clone(), name);
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
     let root = dir.clone();
     let factory: LcdFactory = Arc::new(move |config, _| {
         link.calls.fetch_add(1, Ordering::SeqCst);
@@ -1601,14 +1933,25 @@ fn remove_lcd_assets(runtime: Runtime, dir: std::path::PathBuf) {
 
 #[test]
 fn appending_lcd_starts_its_first_frame_without_reopening_existing_rgb() {
-    let lcd = Arc::new(Link::default());
-    let (mut fixture, assets) = arrival_lcd_runtime("append-to-live", lcd);
-    let proposal = fixture.document().clone();
-    let lcd_outputs = fixture.output_plan().lcd;
-    drain(&mut fixture);
-    drop(fixture);
-
     let mut runtime = runtime();
+    let (proposal, assets) = arrival_lcd_document(runtime.document().clone(), "append-to-live");
+    // Prepare the media before timing the plan commit and the first report.
+    let prepared = Arc::new(
+        crate::lcd::media::prepare(
+            Arc::from(ARRIVAL_LCD_MEDIA),
+            proposal.lcd[0].config.rotation,
+            || false,
+        )
+        .unwrap(),
+    );
+    let lcd = Arc::new(Link::default());
+    let lcd_factory: LcdFactory = Arc::new(move |config, _| {
+        Ok((
+            lcd::Controller::with_prepared_test_media(config, prepared.clone())?,
+            Box::new(Reports(lcd.clone())),
+        ))
+    });
+
     let rgb = Arc::new(Link::default());
     runtime
         .attach_rgb("a", vec!["existing-rgb".into()], factory(&rgb))
@@ -1617,7 +1960,9 @@ fn appending_lcd_starts_its_first_frame_without_reopening_existing_rgb() {
     working(&mut runtime, "a", &mut now);
     let before = runtime.host.status("a").unwrap();
     let mut outputs = runtime.output_plan();
-    outputs.lcd = lcd_outputs;
+    outputs
+        .lcd
+        .push(("lcd".into(), vec!["hid:append-to-live".into()], lcd_factory));
     let revision = runtime.request_outputs_for(proposal, outputs).unwrap();
     wait(|| {
         tick(&mut runtime, &mut now);
@@ -1806,6 +2151,222 @@ fn bound_lcd_arrival_renews_exhausted_recovery_without_restarting_other_outputs(
     runtime.lcd_interface_arrived("bound-interface", true);
     assert!(runtime.lcd_arrivals.is_empty());
     assert_eq!(link.calls.load(Ordering::SeqCst), 5);
+    remove_lcd_assets(runtime, dir);
+}
+
+#[test]
+fn retry_lcd_after_frame_timeout_restores_the_gif_and_card_without_reopening_rgb() {
+    use crate::app::sensors;
+    use crate::lcd::{media, protocol::REPORT_BYTES};
+    use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+    use std::sync::atomic::AtomicU64;
+
+    struct TimedReports {
+        clock: Arc<AtomicU64>,
+        stall: Arc<AtomicBool>,
+        reports: usize,
+    }
+    impl crate::lcd::protocol::ReportTransport for TimedReports {
+        fn now_ms(&self) -> u64 {
+            self.clock.load(Ordering::SeqCst) + if self.reports == 3 { 3001 } else { 0 }
+        }
+        fn write_report(&mut self, _: &[u8; REPORT_BYTES], _: u64) -> Result<usize, String> {
+            if self.stall.load(Ordering::SeqCst) {
+                self.reports += 1;
+            }
+            Ok(REPORT_BYTES)
+        }
+        fn read_ack(&mut self, bytes: &mut [u8; 17], _: u64) -> Result<usize, String> {
+            assert_eq!(self.reports, 0, "a partial LCD frame must not reach ACK");
+            bytes.fill(0);
+            Ok(bytes.len())
+        }
+    }
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("work")
+        .join(format!("lcd-manual-retry-{}", std::process::id()));
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    let assets = Assets::new(dir.clone()).unwrap();
+    let mut gif = Vec::new();
+    {
+        let mut encoder = GifEncoder::new(&mut gif);
+        for color in [[30, 70, 120, 255], [95, 40, 75, 255]] {
+            encoder
+                .encode_frame(Frame::from_parts(
+                    RgbaImage::from_pixel(32, 32, Rgba(color)),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(200, 1),
+                ))
+                .unwrap();
+        }
+    }
+    let config = lcd::Config {
+        enabled: true,
+        media: Some(assets.put(&gif, media::MAX_SOURCE).unwrap()),
+        font: Some(
+            assets
+                .put(
+                    include_bytes!("../../ui/windows/web/assets/SourceSans3.ttf"),
+                    8 * 1024 * 1024,
+                )
+                .unwrap(),
+        ),
+        overlay_enabled: true,
+        gauge_style: crate::lcd::overlay::GaugeStyle::default(),
+        sources: vec![lcd::OverlaySource {
+            key: "gpu".into(),
+            label: "GPU".into(),
+        }],
+        ..Default::default()
+    };
+    let bare_frames = media::prepare(gif.into(), 0, || false).unwrap().frames;
+    let mut document = runtime().document().clone();
+    document.temperatures.sources.push(sensors::Source {
+        key: "gpu".into(),
+        value: sensors::Value::Sensor {
+            input: "gpu-slot".into(),
+        },
+    });
+    document.lighting.setup.devices.push(Device {
+        id: "lcd".into(),
+        label: "LCD".into(),
+        role: Role::Lcd,
+        driver: Driver::TtLcd,
+        leds: 0,
+        rate_hz: 25,
+        enabled: true,
+    });
+    document.lighting.groups.pc.push("lcd".into());
+    document.lcd.push(Lcd {
+        device: "lcd".into(),
+        config,
+    });
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    let clock = Arc::new(AtomicU64::new(0));
+    let stall = Arc::new(AtomicBool::new(false));
+    let lcd_opens = Arc::new(Link::default());
+    runtime
+        .attach_lcd(
+            "lcd",
+            vec!["hid:lcd-manual-retry-fixture".into()],
+            Arc::new({
+                let (dir, clock, stall, opens) =
+                    (dir.clone(), clock.clone(), stall.clone(), lcd_opens.clone());
+                move |config, _| {
+                    opens.calls.fetch_add(1, Ordering::SeqCst);
+                    if opens.fail_open.load(Ordering::SeqCst) {
+                        return Err("Stand LCD unavailable".into());
+                    }
+                    Ok((
+                        lcd::Controller::new(config, &Assets::new(dir.clone())?)?,
+                        Box::new(TimedReports {
+                            clock: clock.clone(),
+                            stall: stall.clone(),
+                            reports: 0,
+                        }),
+                    ))
+                }
+            }),
+        )
+        .unwrap();
+    runtime.enable_output_recovery("lcd").unwrap();
+    let rgb = Arc::new(Link::default());
+    runtime.attach_rgb("b", vec![], factory(&rgb)).unwrap();
+
+    let step = |runtime: &mut Runtime, now| {
+        clock.store(now / 1000, Ordering::SeqCst);
+        runtime.tick(now, 1_800_000_000).unwrap();
+    };
+    let temperature = |runtime: &mut Runtime, now| {
+        runtime
+            .accept_temperatures(
+                &[lcd::Sample {
+                    key: "gpu-slot".into(),
+                    celsius: 51.0,
+                    observed_ms: now / 1000,
+                }],
+                now,
+            )
+            .unwrap();
+    };
+    let frame = |runtime: &mut Runtime, now, count| {
+        wait(|| {
+            step(runtime, now);
+            runtime.lcd_status("lcd").unwrap().frames_sent >= count
+        });
+        runtime.lcd_status("lcd").unwrap().preview
+    };
+    let mut now = 1_000_000;
+    temperature(&mut runtime, now);
+    let first = frame(&mut runtime, now, 1);
+    now += 200_000;
+    let second = frame(&mut runtime, now, 2);
+    assert_ne!(first, second);
+    assert_ne!(first, bare_frames[0].jpeg);
+    assert_ne!(second, bare_frames[1].jpeg);
+    let rgb_before = runtime.host.status("b").unwrap();
+    assert!(rgb_before.submitted > 0);
+
+    stall.store(true, Ordering::SeqCst);
+    lcd_opens.fail_open.store(true, Ordering::SeqCst);
+    now += 200_000;
+    wait(|| {
+        step(&mut runtime, now);
+        runtime.lcd_status("lcd").unwrap().phase == lcd_worker::Phase::Failed
+    });
+    let failed = runtime.lcd_status("lcd").unwrap();
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("LCD frame exceeded 3 seconds; stream stopped")
+    );
+    assert_eq!(failed.preview, second);
+    assert!(!runtime.retry_lcd_output("lcd", failed.generation).unwrap());
+    for delay in [1_000_000, 5_000_000, 15_000_000] {
+        let prior = runtime.lcd_status("lcd").unwrap().generation;
+        wait(|| {
+            step(&mut runtime, now);
+            runtime.lcd["lcd"].is_reaped()
+        });
+        now += delay;
+        wait(|| {
+            step(&mut runtime, now);
+            let snapshot = runtime.lcd_status("lcd").unwrap();
+            snapshot.generation != prior && snapshot.phase == lcd_worker::Phase::Failed
+        });
+    }
+    now += 60_000_000;
+    wait(|| {
+        step(&mut runtime, now);
+        runtime.lcd["lcd"].is_reaped()
+    });
+    assert_eq!(lcd_opens.calls.load(Ordering::SeqCst), 4);
+    wait(|| runtime.host.status("b").unwrap().submitted > rgb_before.submitted);
+    let rgb_before_retry = runtime.host.status("b").unwrap().submitted;
+
+    stall.store(false, Ordering::SeqCst);
+    lcd_opens.fail_open.store(false, Ordering::SeqCst);
+    temperature(&mut runtime, now);
+    let exhausted = runtime.lcd_status("lcd").unwrap().generation;
+    assert!(!runtime.retry_lcd_output("lcd", failed.generation).unwrap());
+    assert!(
+        !runtime
+            .retry_lcd_output("b", rgb_before.generation)
+            .unwrap()
+    );
+    assert!(runtime.retry_lcd_output("lcd", exhausted).unwrap());
+    assert!(!runtime.retry_lcd_output("lcd", exhausted).unwrap());
+    assert_eq!(frame(&mut runtime, now, 1), first);
+    assert_eq!(frame(&mut runtime, now + 200_000, 2), second);
+    assert_eq!(lcd_opens.calls.load(Ordering::SeqCst), 5);
+    wait(|| runtime.host.status("b").unwrap().submitted > rgb_before_retry);
+    let rgb_after = runtime.host.status("b").unwrap();
+    assert_eq!(rgb_after.generation, rgb_before.generation);
+    assert!(rgb_after.submitted > rgb_before.submitted);
+    assert_eq!(rgb.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.document(), &document);
+    drain(&mut runtime);
     remove_lcd_assets(runtime, dir);
 }
 
@@ -2175,6 +2736,112 @@ fn resume_recovers_a_known_lcd_whose_endpoint_is_still_claimed() {
         runtime.host.status("b").unwrap().generation,
         healthy_generation
     );
+    drain(&mut runtime);
+    remove_lcd_assets(runtime, dir);
+}
+
+#[test]
+fn resume_restores_rgb_while_the_previous_lcd_write_is_still_draining() {
+    use crate::lcd::protocol::ReportTransport;
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+
+    struct HeldReports {
+        reports: Reports,
+        first: Option<(SyncSender<()>, Receiver<()>)>,
+    }
+
+    impl ReportTransport for HeldReports {
+        fn now_ms(&self) -> u64 {
+            self.reports.now_ms()
+        }
+
+        fn write_report(&mut self, data: &[u8; 1025], deadline: u64) -> Result<usize, String> {
+            if let Some((entered, release)) = self.first.take() {
+                entered.send(()).map_err(|error| error.to_string())?;
+                release
+                    .recv_timeout(Duration::from_secs(8))
+                    .map_err(|error| error.to_string())?;
+                return Err("old LCD write completed after suspend".into());
+            }
+            self.reports.write_report(data, deadline)
+        }
+
+        fn read_ack(&mut self, bytes: &mut [u8; 17], deadline: u64) -> Result<usize, String> {
+            self.reports.read_ack(bytes, deadline)
+        }
+    }
+
+    let (document, dir) = arrival_lcd_document(runtime().document().clone(), "resume-held-write");
+    let mut runtime = Runtime::new(document, None).unwrap();
+    let lcd = Arc::new(Link::default());
+    let rgb = Arc::new(Link::default());
+    let (entered, blocked) = mpsc::sync_channel(1);
+    let (release, finished) = mpsc::channel();
+    let gate = Mutex::new(Some((entered, finished)));
+    let root = dir.clone();
+    let sink = lcd.clone();
+    runtime
+        .attach_lcd(
+            "lcd",
+            vec![],
+            Arc::new(move |config, _| {
+                sink.calls.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    lcd::Controller::new(config, &Assets::new(root.clone())?)?,
+                    Box::new(HeldReports {
+                        reports: Reports(sink.clone()),
+                        first: gate.lock().unwrap().take(),
+                    }),
+                ))
+            }),
+        )
+        .unwrap();
+    runtime.attach_rgb("b", vec![], factory(&rgb)).unwrap();
+    runtime.enable_registered_output_recovery();
+    let mut now = 0;
+    working(&mut runtime, "b", &mut now);
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        blocked.try_recv().is_ok()
+    });
+    let old_lcd = runtime.lcd_status("lcd").unwrap().generation;
+    let old_rgb = runtime.host.status("b").unwrap().generation;
+    runtime.notify_power(true, now).unwrap();
+    runtime.notify_power(false, now).unwrap();
+    now += 7_000_000;
+    tick(&mut runtime, &mut now);
+    assert!(
+        runtime.refresh_started,
+        "a draining LCD blocked independent resume"
+    );
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        runtime
+            .host
+            .status("b")
+            .is_some_and(|snapshot| snapshot.generation != old_rgb && snapshot.submitted > 0)
+    });
+    assert!(!runtime.lcd["lcd"].is_reaped());
+    assert_eq!(runtime.lcd_status("lcd").unwrap().generation, old_lcd);
+    assert_eq!(lcd.calls.load(Ordering::SeqCst), 1);
+    #[cfg(windows)]
+    assert!(matches!(
+        runtime.output_activity(runtime.document().lighting.setup.devices.last().unwrap()),
+        OutputActivity::Retrying(error) if error == "Previous LCD owner is still stopping"
+    ));
+    let new_rgb = runtime.host.status("b").unwrap().generation;
+    release.send(()).unwrap();
+    now += 1_000_000;
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        runtime
+            .lcd_status("lcd")
+            .is_some_and(|snapshot| snapshot.generation != old_lcd && snapshot.frames_sent > 0)
+    });
+    assert_eq!(lcd.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(rgb.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.host.status("b").unwrap().generation, new_rgb);
+    assert_eq!(runtime.power.error(), None);
     drain(&mut runtime);
     remove_lcd_assets(runtime, dir);
 }

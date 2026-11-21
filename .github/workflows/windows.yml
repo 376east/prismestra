@@ -2,14 +2,25 @@ name: CI
 
 on:
   push:
+    branches: [master]
   pull_request:
   workflow_dispatch:
     inputs:
+      validation:
+        description: Run the full software suite or also build and test Setup
+        required: true
+        default: software
+        type: choice
+        options: [software, setup]
       installer_version:
         description: Four-part Windows installer version for a candidate build
         required: true
-        default: '0.1.0.7'
+        default: '0.1.0.8'
         type: string
+      publish_release:
+        description: Publish the tested Setup when running on an annotated release tag
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -19,8 +30,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  quick:
+    name: Quick checks
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Check embedded editor commands
+        run: |
+          node --check src/ui/windows/web/app.js
+          node tests/native_ui_ipc.cjs
+      - name: Check the OpenRGB cache contract
+        run: python scripts/test_openrgb_cache.py
+
   software:
-    name: Rust software checks
+    name: Full software checks
+    if: github.event_name == 'workflow_dispatch'
+    needs: quick
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -32,16 +62,32 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
-      - name: Check formatting
-        run: cargo fmt --all -- --check
       - name: Check release packaging boundaries
         run: python scripts/test_package_release.py
       - name: Check installer packaging boundaries
         run: python scripts/test_package_installer.py
+      - name: Test native installer policy checks
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo fmt --manifest-path scripts/installer/policy-tool/Cargo.toml -- --check
+          cargo test --locked --manifest-path scripts/installer/policy-tool/Cargo.toml --target x86_64-pc-windows-msvc
+          cargo clippy --locked --manifest-path scripts/installer/policy-tool/Cargo.toml --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+      - name: Exercise native policy provisioning on the disposable runner
+        if: >-
+          github.repository_id == '1450402221' && github.event_name == 'workflow_dispatch' &&
+          inputs.validation == 'setup' && runner.environment == 'github-hosted'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $env:PRISMESTRA_POLICY_FIXTURE_SID = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          cargo test --locked --manifest-path scripts/installer/policy-tool/Cargo.toml --target x86_64-pc-windows-msvc -- --ignored hosted_provisioning_fixture
       - name: Check legacy startup retirement without system changes
         run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/installer/test_legacy_startup.ps1
       - name: Check portable launchers without hardware
         run: python scripts/test_portable_launcher.py
+      - name: Check shell acceptance evidence
+        run: python scripts/test_shell_acceptance.py
       - name: Check local backend configuration without hardware
         run: python scripts/test_backend_setup.py
       - name: Check helper clock contract without hardware
@@ -50,10 +96,6 @@ jobs:
         run: python scripts/components/test_verify_openrgb_component.py
       - name: Check component packaging without executing binaries
         run: python scripts/components/test_package_openrgb_component.py
-      - name: Check embedded editor commands
-        run: |
-          node --check src/ui/windows/web/app.js
-          node tests/native_ui_ipc.cjs
       - name: Test without physical devices
         run: cargo test --locked -- --test-threads=1
       - name: Check Clippy
@@ -63,10 +105,7 @@ jobs:
     name: Build Windows Setup candidate
     if: >-
       github.repository_id == '1450402221' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' &&
-        (startsWith(github.ref, 'refs/tags/v') ||
-         startsWith(github.ref, 'refs/heads/codex/delivery-ci-'))))
+      github.event_name == 'workflow_dispatch' && inputs.validation == 'setup'
     # VS 2022 keeps linker output within the pinned VC runtime floor.
     runs-on: windows-2022
     timeout-minutes: 65
@@ -78,11 +117,59 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Select Visual Studio 2022
+        id: msvc
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vsdevcmd = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find Common7/Tools/VsDevCmd.bat
+          if ($LASTEXITCODE -ne 0 -or -not $vsdevcmd) { throw 'MSVC build tools were not found' }
+          "vsdevcmd=$vsdevcmd" >> $env:GITHUB_OUTPUT
+      - name: Fingerprint the OpenRGB build environment
+        id: openrgb
+        if: github.ref == 'refs/heads/master' && runner.environment == 'github-hosted'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          VSDEVCMD: ${{ steps.msvc.outputs.vsdevcmd }}
+          OPENRGB_INPUTS: ${{ hashFiles('components/openrgb/**', 'scripts/components/**', 'docs/openrgb-component-verification.md', 'scripts/build_windows_candidate.py', 'scripts/openrgb_cache.py', 'scripts/package_installer.py', 'scripts/package_release.py', 'scripts/installer/prerequisites.lock.json', '.gitattributes', '.github/workflows/windows.yml') }}
+        run: |
+          if (!$env:ImageOS -or !$env:ImageVersion -or $env:RUNNER_ARCH -ne 'X64') { throw 'Expected an exact hosted Windows x64 image' }
+          $selected = @{}
+          & $env:ComSpec /c ('call "' + $env:VSDEVCMD + '" -no_logo -arch=x64 -host_arch=x64 >NUL && set') | ForEach-Object {
+            if ($_ -match '^(VCToolsInstallDir|VCToolsVersion|WindowsSdkDir|WindowsSDKVersion)=(.+)$') {
+              $selected[$Matches[1]] = $Matches[2]
+            }
+          }
+          if ($LASTEXITCODE -ne 0 -or $selected.Count -ne 4) { throw 'MSVC or Windows SDK version could not be established' }
+          $compiler = Join-Path $selected.VCToolsInstallDir 'bin/Hostx64/x64'
+          $sdk = Join-Path (Join-Path $selected.WindowsSdkDir 'bin') ($selected.WindowsSDKVersion.TrimEnd('\') + '/x64')
+          $key = python scripts/openrgb_cache.py --inputs $env:OPENRGB_INPUTS --image "$env:ImageOS/${env:ImageVersion}" `
+            --toolchain "$($selected.VCToolsVersion)/$($selected.WindowsSDKVersion)" `
+            --tool vsdevcmd $env:VSDEVCMD --tool cl (Join-Path $compiler 'cl.exe') `
+            --tool link (Join-Path $compiler 'link.exe') --tool lib (Join-Path $compiler 'lib.exe') `
+            --tool rc (Join-Path $sdk 'rc.exe') --tool mt (Join-Path $sdk 'mt.exe') `
+            --tool 7z (Join-Path $env:ProgramFiles '7-Zip/7z.exe') `
+            --tool git (Get-Command git -CommandType Application | Select-Object -First 1).Source `
+            --tool powershell (Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe')
+          if ($LASTEXITCODE -ne 0 -or $key -cnotmatch '^openrgb-windows-x64-v1-[0-9a-f]{64}$') {
+            throw 'OpenRGB cache key could not be established'
+          }
+          "key=$key" >> $env:GITHUB_OUTPUT
+      - name: Restore verified OpenRGB component
+        if: steps.openrgb.outputs.key != ''
+        continue-on-error: true
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: ${{ runner.temp }}/prismestra-openrgb-cache
+          key: ${{ steps.openrgb.outputs.key }}
       - name: Build the installer and lifecycle inputs
         id: build
         shell: pwsh
         env:
           DISPATCH_VERSION: ${{ inputs.installer_version }}
+          VSDEVCMD: ${{ steps.msvc.outputs.vsdevcmd }}
+          OPENRGB_CACHE_KEY: ${{ steps.openrgb.outputs.key }}
           PRISMESTRA_VC_REDIST_X64_URL: ${{ vars.PRISMESTRA_VC_REDIST_X64_URL }}
           PRISMESTRA_WEBVIEW2_X64_URL: ${{ vars.PRISMESTRA_WEBVIEW2_X64_URL }}
         run: |
@@ -96,20 +183,29 @@ jobs:
               throw 'Expected vX.Y.Z or vX.Y.Z-preview.N'
             }
           } elseif (-not $version) {
-            $version = '0.1.0.7'
+            $version = '0.1.0.8'
           }
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vsdevcmd = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find Common7/Tools/VsDevCmd.bat
-          if (-not $vsdevcmd) { throw 'MSVC build tools were not found' }
           rustup toolchain install 1.99.1 --profile minimal
           if ($LASTEXITCODE) { throw 'Installing the candidate Rust toolchain failed' }
           $env:RUSTUP_TOOLCHAIN = '1.99.1'
           $output = Join-Path $env:RUNNER_TEMP prismestra-candidate
-          python scripts/build_windows_candidate.py --commit $env:GITHUB_SHA --version $version --vsdevcmd $vsdevcmd --output $output
+          $cacheArgs = @()
+          if ($env:OPENRGB_CACHE_KEY) {
+            $cacheArgs = @('--openrgb-cache', (Join-Path $env:RUNNER_TEMP 'prismestra-openrgb-cache'), '--openrgb-cache-key', $env:OPENRGB_CACHE_KEY)
+          }
+          python scripts/build_windows_candidate.py --commit $env:GITHUB_SHA --version $version --vsdevcmd $env:VSDEVCMD --output $output @cacheArgs
           if ($LASTEXITCODE) { throw 'Building the Windows candidate failed' }
           "candidate=prismestra-compiled-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
           "fixtures=prismestra-lifecycle-inputs-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
           "sums_sha256=$((Get-FileHash (Join-Path $output 'candidate/SHA256SUMS.txt')).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "openrgb_cache_ready=$(Test-Path -LiteralPath (Join-Path $output 'openrgb-cache-ready') -PathType Leaf)" >> $env:GITHUB_OUTPUT
+      - name: Save verified OpenRGB component
+        if: steps.build.outputs.openrgb_cache_ready == 'True'
+        continue-on-error: true
+        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: ${{ runner.temp }}/prismestra-openrgb-cache
+          key: ${{ steps.openrgb.outputs.key }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ steps.build.outputs.candidate }}
@@ -154,7 +250,7 @@ jobs:
           name: ${{ needs.package.outputs.candidate }}
           path: ${{ runner.temp }}/candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: matrix.test == 'upgrade-fixtures'
+        if: matrix.test == 'upgrade-fixtures' || matrix.test == 'standard-user'
         with:
           name: ${{ needs.package.outputs.fixtures }}
           path: ${{ runner.temp }}/fixtures
@@ -174,6 +270,10 @@ jobs:
         run: |
           $candidate = ./scripts/installer/verify_candidate.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256
           $baseline = Get-Content -LiteralPath scripts/installer/upgrade-baseline.lock.json -Raw | ConvertFrom-Json
+          $manifest = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'candidate/install-manifest.json') -Raw | ConvertFrom-Json
+          if ([version]$manifest.installer_version -le [version]$baseline.version) {
+            throw 'The candidate installer version must exceed the published upgrade baseline.'
+          }
           $previous = Join-Path $env:RUNNER_TEMP $baseline.file
           Invoke-WebRequest -Uri $baseline.source -OutFile $previous -TimeoutSec 180
           ./scripts/installer/test_offline_setup.ps1 -PreviousInstaller $previous -Installer $candidate.Setup -Sha256 $candidate.SetupSha256 -Commit $env:GITHUB_SHA -ManifestSha256 $candidate.ManifestSha256 -ReportDirectory evidence -DisposableRunner
@@ -184,7 +284,9 @@ jobs:
           SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
         run: |
           $candidate = ./scripts/installer/verify_candidate.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256
-          ./scripts/installer/test_standard_user.ps1 -Installer $candidate.Setup -InstallerSha256 $candidate.SetupSha256 -ManifestSha256 $candidate.ManifestSha256 -Commit $env:GITHUB_SHA -ReportDirectory evidence -DisposableRunner
+          $fixtures = Join-Path $env:RUNNER_TEMP fixtures
+          $probeSha = (Get-Content -LiteralPath (Join-Path $fixtures 'webview-probe.sha256') -Raw).Trim()
+          ./scripts/installer/test_standard_user.ps1 -Installer $candidate.Setup -InstallerSha256 $candidate.SetupSha256 -ManifestSha256 $candidate.ManifestSha256 -Commit $env:GITHUB_SHA -ReportDirectory evidence -WebViewProbe (Join-Path $fixtures 'Prismestra-Setup-Probe.exe') -WebViewProbeSha256 $probeSha -DisposableRunner
       - name: Exercise repair, upgrade and retention in an isolated namespace
         if: matrix.test == 'upgrade-fixtures'
         shell: pwsh
@@ -209,7 +311,9 @@ jobs:
   candidate:
     name: Retain verified Windows candidate
     needs: [software, package, installer]
-    if: github.ref_type != 'tag'
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.validation == 'setup' &&
+      (!inputs.publish_release || !startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
@@ -238,7 +342,9 @@ jobs:
   publish:
     name: Publish the tested Windows Setup
     needs: [software, package, installer]
-    if: github.repository_id == '1450402221' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.repository_id == '1450402221' && github.event_name == 'workflow_dispatch' &&
+      inputs.validation == 'setup' && inputs.publish_release && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-2025
     timeout-minutes: 15
     permissions:

@@ -10,6 +10,14 @@ pub(crate) enum OutputActivity {
     Unavailable(Option<String>),
 }
 
+#[cfg(windows)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum OutputFailureReason {
+    EndpointLeaseBusy,
+    HomeAssistantAccessRequired,
+}
+
 pub type RgbOutput = (String, Vec<String>, RgbFactory);
 pub type LcdOutput = (String, Vec<String>, LcdFactory);
 #[derive(Clone, Default)]
@@ -103,8 +111,8 @@ impl Runtime {
             Some(error) if retry_scheduled => OutputActivity::Retrying(error),
             error => OutputActivity::Unavailable(error),
         };
-        if let Some(error) = recovery.and_then(|state| state.start_error.clone()) {
-            return failed_activity(Some(error));
+        if let Some(error) = recovery.and_then(|state| state.start_error.as_ref()) {
+            return failed_activity(Some(error.message().into()));
         }
         let (phase, frames, error) = if is_lcd {
             let Some(status) = self.lcd_status(id) else {
@@ -134,6 +142,40 @@ impl Runtime {
             Phase::Failed => failed_activity(error),
             Phase::Stopping | Phase::Stopped => OutputActivity::Unavailable(error),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn output_failure_reason(
+        &self,
+        device: &crate::devices::Device,
+        activity: &OutputActivity,
+    ) -> Option<OutputFailureReason> {
+        use crate::{devices::Driver, runtime::output::OutputStartError};
+
+        if device.driver == Driver::HomeAssistant
+            && matches!(activity, OutputActivity::Unavailable(_))
+            && self.rgb_requires_action(&device.id)
+        {
+            return Some(OutputFailureReason::HomeAssistantAccessRequired);
+        }
+
+        (device.driver == Driver::OpenRgb
+            && !self.managed_backend_ids.contains(&device.id)
+            && matches!(
+                activity,
+                OutputActivity::Retrying(_) | OutputActivity::Unavailable(Some(_))
+            )
+            && self
+                .rgb_specs
+                .get(&device.id)
+                .is_some_and(|spec| spec.action_required_error.is_none())
+            && self.output_recovery.get(&device.id).is_some_and(|state| {
+                matches!(
+                    state.start_error,
+                    Some(OutputStartError::EndpointLeaseBusy(_))
+                )
+            }))
+        .then_some(OutputFailureReason::EndpointLeaseBusy)
     }
 
     /// Retain factories, not live handles. Reversion also drains current owners first.
@@ -168,12 +210,21 @@ impl Runtime {
         document: Document,
         outputs: OutputPlan,
     ) -> Result<u64, String> {
+        self.request_output_plan(document, outputs, None)
+    }
+
+    pub(super) fn request_output_plan(
+        &mut self,
+        document: Document,
+        outputs: OutputPlan,
+        startup_managed_ids: Option<BTreeSet<String>>,
+    ) -> Result<u64, String> {
         outputs.validate(&document)?;
         let revision = self
             .output_revision
             .checked_add(1)
             .ok_or("Output revision exhausted")?;
-        self.request_document_to(document, None, Some(outputs))?;
+        self.request_document_to(document, None, Some(outputs), startup_managed_ids)?;
         Ok(revision)
     }
 }
