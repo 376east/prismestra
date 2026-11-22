@@ -21,7 +21,11 @@ Installed releases, profiles, private captures, rollback backups and raw accepta
 
 ## Check and build
 
-Pull requests and pushes to `master` run formatting and embedded editor checks. Start full validation only at the product owner’s explicit request. In GitHub Actions, dispatch CI with `software` for the full software suite or `setup` to also build and test the installer. Run the following commands when checking a full build locally on Windows with the MSVC Rust toolchain:
+Pull requests and pushes to `master` run formatting and embedded editor checks. Start full validation only at the product owner’s explicit request. In GitHub Actions, dispatch CI with `software` for the full software suite or `setup` to also build and test the installer.
+
+The manual `openrgb` mode on hosted `master` warms only the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Release tags can read an exact entry from `master` when their own ref has no matching cache entry. Restored archives always pass the bundle validator before use.
+
+Run the following commands when checking a full build locally on Windows with the MSVC Rust toolchain:
 
 ```powershell
 cargo fmt --all -- --check
@@ -69,6 +73,6 @@ The output must be new. The packager checks input pins, required sources/notices
 
 ## Installations and private task configuration
 
-The shipped portable setup is `scripts/portable/Configure OpenRGB.ps1` and `Launch Prismestra.ps1`. An optional authorized helper must use [the protocol2 clock contract](startup-recovery.md); `scripts/windows/Helper Clock.ps1` provides the launcher-side clock check without creating a task or starting a process.
+The portable ZIP starts from `Prismestra.exe` and includes `Configure OpenRGB.ps1` for explicitly provisioning a managed local backend. The historical `Launch Prismestra.ps1` remains in source for compatibility tests and older packages. An optional authorized helper must use [the protocol2 clock contract](startup-recovery.md). The development script `scripts/windows/Helper Clock.ps1` checks the launcher-side clock without creating a task or starting a process.
 
 The maintained general installer is described in [Windows installation](windows-installer.md); its lifecycle and privilege tests are separate release gates. Workstation-specific activation/rollback receipts are evidence, not a supported installer to copy for another user's PC. Do not promote old scripts containing fixed paths, PIDs, application versions or permission grants. Keep running installations unchanged when reorganizing source files; update a release through its separately checked update path.

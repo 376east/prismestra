@@ -2,9 +2,11 @@
 
 Prismestra can own a local OpenRGB SDK server without its window or tray icon. Executable, configuration directory and numeric loopback endpoint are machine settings; device models/counts and personal paths are not compiled in. Remote or manually managed servers remain external.
 
-The Windows installer bundles and configures a private backend automatically, including its protected authorization policy. Its first-run coordinator can discover devices before saved bindings exist. See [the installed startup path](windows-installer.md). The manual configuration below applies to source builds and older portable packages.
+The Windows installer bundles and configures a private backend automatically, including its protected authorization policy. Its first-run coordinator can discover devices before saved bindings exist. See [the installed startup path](windows-installer.md). In portable mode, Connections uses an existing managed configuration or connects to an external server. Creating the managed configuration for a new portable folder is a separate step.
 
 ## Configure a portable backend
+
+For a new or ordinary-user portable configuration, exit the resident session and open a Windows shortcut to the extracted `Prismestra.exe` with `--configure-portable-openrgb "C:\Apps\OpenRGB\OpenRGB.exe" "C:\Lighting\OpenRGB-config"`. An optional final argument sets a numeric loopback endpoint. Confirm the displayed endpoint and SHA-256 to save. Leave any configured helper task in place. If a proposed change would affect that configuration, Prismestra leaves both files intact so that the task's authorization can be reviewed separately.
 
 Select an OpenRGB SDK6 executable and an isolated configuration directory. Disable unrelated plugins and detectors for devices driven directly by Prismestra. Exit any server using the intended endpoint. From the extracted Prismestra folder, substitute your paths:
 
@@ -12,7 +14,7 @@ Select an OpenRGB SDK6 executable and an isolated configuration directory. Disab
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Configure OpenRGB.ps1" -Executable "C:\Apps\OpenRGB\OpenRGB.exe" -ConfigDirectory "C:\Lighting\OpenRGB-config"
 ```
 
-Setup pins the EXE SHA256 in `data/state/managed-openrgb.json`. Options: `-StateDirectory`, `-Endpoint` (numeric IPv4/bracketed IPv6) and explicit `-Force` replacement. It never executes a backend, installs drivers, registers tasks or requests elevation. Use Connections discovery and save the profile/bindings, then `Start saved scene.cmd`. Explicit discovery can start the backend before binding identities exist; it waits in its worker. Saving bindings alone does not activate lights. Connected startup starts the backend only for enabled matching OpenRGB bindings.
+Setup pins the EXE SHA256 in `data/state/managed-openrgb.json`. The available options are `-StateDirectory`, `-Endpoint` (numeric IPv4/bracketed IPv6) and explicit `-Force` replacement. It never executes a backend, installs drivers, registers tasks or requests elevation. Use Connections discovery and save the profile and bindings, then use the [portable EXE shortcut for connected startup](portable-launch.md#first-setup). Explicit discovery can start the backend before binding identities exist. It waits in its worker. Saving bindings alone does not activate lights. Connected startup starts the backend only for enabled matching OpenRGB bindings.
 
 To return to an external server, exit Prismestra, remove the managed configuration or set `enabled` to false while retaining its other fields, then restart. Do not run two servers on one endpoint.
 

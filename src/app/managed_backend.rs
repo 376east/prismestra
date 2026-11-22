@@ -1,5 +1,5 @@
 //! Explicit, application-owned headless OpenRGB process. Never adopts a listener.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -24,7 +24,10 @@ const POLL: Duration = Duration::from_millis(100);
 // to finish before falling back to termination of the owned child only.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug, Deserialize)]
+#[cfg(windows)]
+pub(crate) mod provision;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     version: u32,
@@ -40,6 +43,10 @@ pub struct Config {
 
 impl Config {
     pub fn read_optional(state_dir: &Path) -> Result<Option<Self>, String> {
+        Ok(Self::read_saved(state_dir)?.filter(|config| config.enabled))
+    }
+
+    fn read_saved(state_dir: &Path) -> Result<Option<Self>, String> {
         let path = state_dir.join("managed-openrgb.json");
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -59,7 +66,7 @@ impl Config {
         let config: Self =
             serde_json::from_slice(&bytes).map_err(|e| format!("Managed OpenRGB config: {e}"))?;
         config.validate()?;
-        Ok(config.enabled.then_some(config))
+        Ok(Some(config))
     }
 
     pub fn endpoint(&self) -> SocketAddr {
@@ -548,10 +555,10 @@ fn spawn_owned(command: &mut Command, image: File) -> Result<OwnedChild, String>
 fn spawn_owned(_: &mut Command, _: File) -> Result<OwnedChild, String> {
     Err("Managed backend requires Windows".into())
 }
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
+impl OwnedChild {
+    fn shutdown(&mut self) -> bool {
         if matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
+            return true;
         }
         let cooperative = self.running && self.child.stdin.is_some();
         // The sole parent write-end is the lease. EOF requests the component's
@@ -561,7 +568,7 @@ impl Drop for OwnedChild {
             let deadline = Instant::now() + self.shutdown_grace;
             while Instant::now() < deadline {
                 match self.child.try_wait() {
-                    Ok(Some(_)) => return,
+                    Ok(Some(_)) => return true,
                     Ok(None) => thread::sleep(Duration::from_millis(10)),
                     Err(_) => break,
                 }
@@ -576,10 +583,17 @@ impl Drop for OwnedChild {
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
-                break;
+                return true;
             }
             thread::sleep(Duration::from_millis(5));
         }
+        false
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -728,12 +742,19 @@ fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) {
             MonitorTiming::default(),
             |endpoint, pid| probe_owned_sdk(endpoint, pid, &|| state.cancel.load(Ordering::SeqCst)),
         );
-        drop(owned);
+        let exited = owned.shutdown();
         {
             let mut snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
             snapshot.ready = false;
-            snapshot.backend_pid = None;
+            if exited {
+                snapshot.backend_pid = None;
+            }
         }
+        if !exited {
+            state.detail("Managed OpenRGB exit could not be confirmed; restart blocked");
+            return;
+        }
+        drop(owned);
         if !state.cancel.load(Ordering::SeqCst) {
             state.wait(retry.delay());
         }
@@ -1761,7 +1782,7 @@ mod tests {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let owned = spawn_owned(&mut command, regular_file(&image).unwrap()).unwrap();
+            let mut owned = spawn_owned(&mut command, regular_file(&image).unwrap()).unwrap();
             assert_eq!(owned.shutdown_grace, Duration::from_secs(30));
             let deadline = Instant::now() + Duration::from_secs(5);
             while !ready.exists() && Instant::now() < deadline {
@@ -1771,7 +1792,7 @@ mod tests {
             let handle = unsafe { OpenProcess(0x0010_0000, 0, owned.child.id()) };
             assert!(!handle.is_null());
             let began = Instant::now();
-            drop(owned);
+            assert!(owned.shutdown());
             assert!(began.elapsed() >= Duration::from_millis(delay_ms));
             assert!(began.elapsed() < Duration::from_millis(delay_ms) + Duration::from_secs(2));
             assert_eq!(fs::read(&exit).unwrap(), b"clean EOF");
@@ -1800,7 +1821,7 @@ mod tests {
         let handle = unsafe { OpenProcess(0x0010_0000, 0, owned.child.id()) };
         assert!(!handle.is_null());
         let began = Instant::now();
-        drop(owned);
+        assert!(owned.shutdown());
         assert!(began.elapsed() >= Duration::from_millis(100));
         assert!(began.elapsed() < Duration::from_secs(2));
         assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, 0);
