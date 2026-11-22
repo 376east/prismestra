@@ -1,7 +1,6 @@
 """Package one clean Windows commit with licenses and offline-buildable source."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import zipfile
+
+from component_archive import sha256
 
 
 LICENSE_CHOICES = {
@@ -67,17 +68,9 @@ def write_zip(folder, destination):
                 archive.write(path, (Path(folder.name) / path.relative_to(folder)).as_posix())
 
 
-def sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def copy_launch_files(source, binary):
     """Use an explicit allowlist; never copy a workstation's data or bindings."""
     files = {
-        "Launch Prismestra.ps1": source / "scripts/portable/Launch Prismestra.ps1",
-        "Open Prismestra.cmd": source / "scripts/portable/Open Prismestra.cmd",
-        "Start saved scene.cmd": source / "scripts/portable/Start saved scene.cmd",
         "Configure OpenRGB.ps1": source / "scripts/portable/Configure OpenRGB.ps1",
         "managed-openrgb.md": source / "docs/managed-openrgb.md",
         "PORTABLE-LAUNCH.md": source / "docs/portable-launch.md",
@@ -111,6 +104,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--include-upgrade-route-probe", action="store_true")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     clean_commit(repo, args.expected_commit)
@@ -143,9 +137,12 @@ def main():
                               "--format-version", "1", cwd=source, env=build_env))
     packages = inventory(metadata)
     build = stage / "build"
+    targets = ["--bin", "pc-control-ui"]
+    if args.include_upgrade_route_probe:
+        targets += ["--example", "setup_upgrade_routes"]
     subprocess.run(["cargo", "build", "--release", "--locked", "--offline",
-                    "--target", target, "--target-dir", str(build),
-                    "--bin", "pc-control-ui"], cwd=source, env=build_env, check=True)
+                    "--target", target, "--target-dir", str(build), *targets],
+                   cwd=source, env=build_env, check=True)
     clean_commit(repo, args.expected_commit)
     binary = stage / "binary" / "Prismestra"
     binary.mkdir(parents=True)
@@ -211,7 +208,7 @@ def main():
         "Use `--portable --classic-editor` in the shortcut target for the classic editor.\n\n"
         "Closing the editor leaves the session in the tray. "
         "Use its menu to reopen the editor, stop outputs or exit. "
-        "A second launch with the same settings directory shows a tray hint.\n\n"
+        "A second launch from the same package reopens the existing editor.\n\n"
         "Inspect and configure a supported connection before activating hardware. "
         "Keep your existing fan and pump control software.\n\n"
         "Device support and limitations: https://github.com/376east/prismestra/blob/"

@@ -33,17 +33,10 @@ For devices using the OpenRGB adapter, configure [managed local OpenRGB](managed
 
 The package retains the Windows x64, Visual C++ v14 and WebView2 requirements described in `START-HERE.md`. To use the classic editor, add `--portable --classic-editor` to the Windows shortcut target. Add `--start-connected` there when you want to activate the saved connections.
 
-Keep the application and its data together when updating. Exit the session first, back up your data, and replace program files while preserving `data`.
+Keep the application and its data together when updating. Exit the session first, back up your data, and replace program files while preserving `data`. This retains local bindings, managed OpenRGB configuration and any authorized task reference. Managed backend paths and existing task actions refer to specific locations on this PC. Review them before starting from a different location.
 
-## Compatibility with the previous launchers
+## Moving an existing shortcut
 
-From the extracted folder:
+Replace a shortcut to **Open Prismestra.cmd** with one to `Prismestra.exe`. For **Start saved scene.cmd**, add `--portable --start-connected` to the EXE shortcut target. Exit any running session in that folder before switching modes. Keep the existing `data` folder next to the executable.
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Launch Prismestra.ps1" -Check
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Launch Prismestra.ps1" -Connected -Check
-```
-
-The previous launchers remain available while existing tasks are verified. Their `-Check` option reports planned executable and arguments without starting Prismestra or contacting devices. The previous launcher waits up to 15 seconds for native-core startup acknowledgement. Direct portable launch uses the GUI process itself as the entry point.
-
-[Native entry point](../src/ui/windows/portable.rs) · [Startup and validation](../src/ui/windows.rs) · [Previous launcher](../scripts/portable/Launch%20Prismestra.ps1) · [Windows CI](../.github/workflows/windows.yml)
+[Native entry point](../src/ui/windows/portable.rs) · [Startup and validation](../src/ui/windows.rs) · [Windows CI](../.github/workflows/windows.yml)

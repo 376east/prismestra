@@ -91,6 +91,55 @@
   </div>
 </dialog>
 <script src="output-map.js"></script>
+<dialog id="alice-dialog" aria-labelledby="alice-title">
+  <h2 id="alice-title">Алиса · Кабинет</h2>
+  <button type="button" class="button" data-action="alice-sign-in">Войти через Яндекс ID</button>
+  <p>Яндекс запросит чтение каталога и управление. Из Prismestra команда уйдёт только выбранной лампе.</p>
+  <p id="alice-status" role="status" aria-live="polite"></p>
+  <div id="alice-choice" hidden>
+    <label for="alice-lamp">Лампа</label>
+    <select id="alice-lamp"><option value="">Выберите лампу</option></select>
+    <label for="alice-brightness">Яркость, %</label>
+    <input id="alice-brightness" type="number" min="1" max="100" step="1" value="40">
+    <button type="button" class="button primary" id="alice-apply" data-action="alice-apply" disabled>Установить яркость один раз</button>
+  </div>
+  <div class="dialog-actions"><button type="button" class="button" data-action="alice-close">Закрыть</button></div>
+</dialog>
+<dialog id="argb-dialog" aria-labelledby="argb-title" aria-describedby="argb-label">
+  <h2 id="argb-title">Каналы ARGB</h2>
+  <p id="argb-label"></p>
+  <form id="argb-form">
+    <label for="argb-channel">Канал контроллера</label>
+    <select id="argb-channel" class="native-target"></select>
+    <div id="argb-options" hidden>
+      <p id="argb-current"></p>
+      <label for="argb-template">Шаблон устройства</label>
+      <select id="argb-template" class="native-target"></select>
+      <label for="argb-count">Число адресуемых LED</label>
+      <input id="argb-count" type="number" step="1" required aria-describedby="argb-range argb-splitter">
+      <p id="argb-range"></p>
+      <p id="argb-splitter">Сплиттер передаёт один сигнал на все ветки. Укажите число адресов самой длинной ветки. Цвета на одинаковых позициях повторятся.</p>
+    </div>
+    <div id="argb-preview" hidden>
+      <p>Схема адресации</p>
+      <div id="argb-dots" aria-hidden="true"></div>
+      <p id="argb-summary"></p>
+    </div>
+    <p id="argb-read-only" hidden>Доступен предпросмотр. Сохранение числа LED пока недоступно.</p>
+    <p id="argb-status" role="status" aria-atomic="true"></p>
+    <div class="dialog-actions">
+      <button id="argb-close" type="button" class="button" autofocus>Закрыть</button>
+      <button id="argb-save" type="submit" class="button primary" hidden>Сохранить</button>
+    </div>
+  </form>
+</dialog>
+<script src="argb-channel.js"></script>
+<dialog id="library-preview-dialog" aria-labelledby="library-preview-title" aria-describedby="library-preview-description">
+  <h2 id="library-preview-title"></h2>
+  <div id="library-preview-art" class="art-wrap"></div>
+  <p id="library-preview-description">Предпросмотр сцены</p>
+  <form method="dialog" class="dialog-actions"><button class="button primary" autofocus>Закрыть</button></form>
+</dialog>
 <footer class="player" aria-label="Воспроизведение сцены">
   <button class="player-scene" id="open-active" title="Открыть запущенную сцену"><canvas id="player-art" width="104" height="72"></canvas><span><strong id="player-name"></strong><small id="player-status"></small></span></button>
   <div class="transport"><button class="button" id="play">Выключить свет</button></div>

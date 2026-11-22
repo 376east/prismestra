@@ -162,98 +162,101 @@ fn output_activity_keeps_retry_reason_until_the_next_submission() {
     drain(&mut runtime);
 }
 
-#[test]
-fn surplife_reconnect_sends_all_153_distinct_colors_from_a_fresh_frame() {
-    use crate::{
-        lighting::{
-            door::{PIXEL_LEDS, pixel_payload_for_points},
-            scene::Effect,
-        },
-        runtime::adapters::Ble,
-        transport::ble::{self, Control},
-    };
+use crate::{
+    lighting::{
+        door::{PIXEL_LEDS, pixel_payload_for_points},
+        scene::Effect,
+    },
+    runtime::adapters::Ble,
+    transport::ble::{self, Control},
+};
 
-    #[derive(Default)]
-    struct Attempt {
-        probes: usize,
-        packets: Vec<Vec<u8>>,
-        first_frame: Vec<Rgb>,
-        dropped: bool,
+#[derive(Default)]
+struct Attempt {
+    probes: usize,
+    packets: Vec<Vec<u8>>,
+    first_frame: Vec<Rgb>,
+    dropped: bool,
+}
+
+struct E1Link {
+    attempt: usize,
+    inject_reconnect_faults: bool,
+    traces: Arc<Mutex<Vec<Attempt>>>,
+}
+
+impl Drop for E1Link {
+    fn drop(&mut self) {
+        self.traces.lock().unwrap()[self.attempt].dropped = true;
+    }
+}
+
+impl ble::Link for E1Link {
+    fn address(&self) -> Result<u64, String> {
+        Ok(if self.inject_reconnect_faults && self.attempt == 1 {
+            2
+        } else {
+            1
+        })
     }
 
-    struct E1Link {
-        attempt: usize,
-        traces: Arc<Mutex<Vec<Attempt>>>,
+    fn max_pdu(&self) -> Result<u32, String> {
+        Ok(200)
     }
 
-    impl Drop for E1Link {
-        fn drop(&mut self) {
-            self.traces.lock().unwrap()[self.attempt].dropped = true;
-        }
+    fn connected(&self) -> Result<bool, String> {
+        Ok(true)
     }
 
-    impl ble::Link for E1Link {
-        fn address(&self) -> Result<u64, String> {
-            Ok(if self.attempt == 1 { 2 } else { 1 })
-        }
+    fn write(&mut self, _: &[u8], _: &mut dyn Control) -> Result<(), String> {
+        panic!("E1 must not fall back to legacy output");
+    }
 
-        fn max_pdu(&self) -> Result<u32, String> {
-            Ok(200)
-        }
+    fn pixel_capacity(&mut self, _: &mut dyn Control) -> Result<usize, String> {
+        self.traces.lock().unwrap()[self.attempt].probes += 1;
+        let response = if self.inject_reconnect_faults && self.attempt == 2 {
+            br#"{"payload":"ea810100aa0b23240150f00064030000010098ffffffff01000001"}"#
+        } else {
+            br#"{"payload":"ea810100aa0b23240150f00064030000010099ffffffff01000001"}"#
+        };
+        ble::parse_pixel_capacity(response)?.ok_or_else(|| "Missing EA81".into())
+    }
 
-        fn connected(&self) -> Result<bool, String> {
-            Ok(true)
-        }
-
-        fn write(&mut self, _: &[u8], _: &mut dyn Control) -> Result<(), String> {
-            panic!("E1 must not fall back to legacy output");
-        }
-
-        fn pixel_capacity(&mut self, _: &mut dyn Control) -> Result<usize, String> {
-            self.traces.lock().unwrap()[self.attempt].probes += 1;
-            let response = if self.attempt == 2 {
-                br#"{"payload":"ea810100aa0b23240150f00064030000010098ffffffff01000001"}"#
-            } else {
-                br#"{"payload":"ea810100aa0b23240150f00064030000010099ffffffff01000001"}"#
-            };
-            ble::parse_pixel_capacity(response)?.ok_or_else(|| "Missing EA81".into())
-        }
-
-        fn write_e1_pixels(
-            &mut self,
-            colors: &[Rgb],
-            brightness: i32,
-            sequence: u8,
-            control: &mut dyn Control,
-        ) -> Result<(), String> {
-            {
-                let mut traces = self.traces.lock().unwrap();
-                let attempt = &mut traces[self.attempt];
-                if attempt.packets.is_empty() {
-                    attempt.first_frame.extend_from_slice(colors);
-                }
+    fn write_e1_pixels(
+        &mut self,
+        colors: &[Rgb],
+        brightness: i32,
+        sequence: u8,
+        control: &mut dyn Control,
+    ) -> Result<(), String> {
+        {
+            let mut traces = self.traces.lock().unwrap();
+            let attempt = &mut traces[self.attempt];
+            if attempt.packets.is_empty() {
+                attempt.first_frame.extend_from_slice(colors);
             }
-            ble::write_e1_pixel_frame(
-                colors,
-                brightness,
-                sequence,
-                self.max_pdu()?,
-                control,
-                &mut |packet, _| {
-                    let mut traces = self.traces.lock().unwrap();
-                    let packets = &mut traces[self.attempt].packets;
-                    packets.push(packet.to_vec());
-                    if self.attempt == 0 && packets.len() == 2 {
-                        return Err("Fixture disconnected during fragment 2".into());
-                    }
-                    Ok(())
-                },
-            )
         }
+        ble::write_e1_pixel_frame(
+            colors,
+            brightness,
+            sequence,
+            self.max_pdu()?,
+            control,
+            &mut |packet, _| {
+                let mut traces = self.traces.lock().unwrap();
+                let packets = &mut traces[self.attempt].packets;
+                packets.push(packet.to_vec());
+                if self.inject_reconnect_faults && self.attempt == 0 && packets.len() == 2 {
+                    return Err("Fixture disconnected during fragment 2".into());
+                }
+                Ok(())
+            },
+        )
     }
+}
 
+fn surplife_project() -> Project {
     let mut project = runtime().document().lighting.clone();
-    project.setup.devices.truncate(1);
     project.setup.devices[0].driver = Driver::SurplifeE1Pixels;
     project.setup.devices[0].leds = PIXEL_LEDS;
     project.setup.canvas.width = PIXEL_LEDS as u32;
@@ -265,10 +268,23 @@ fn surplife_reconnect_sends_all_153_distinct_colors_from_a_fresh_frame() {
             y: 0,
         })
         .collect();
-    project.groups.pc.clear();
+    project.setup.canvas.width += 1;
+    project.setup.canvas.points.push(Point {
+        device: "b".into(),
+        led: 0,
+        x: PIXEL_LEDS as u32,
+        y: 0,
+    });
+    project.groups.pc.retain(|id| id != "a");
     project.groups.door.push("a".into());
     project.scene.colors.fill(0xff0000);
     project.scene.brightness = 100;
+    project
+}
+
+#[test]
+fn surplife_reconnect_sends_all_153_distinct_colors_from_a_fresh_frame() {
+    let project = surplife_project();
     let mut runtime = Runtime::new(Document::from_lighting(project).unwrap(), None).unwrap();
     let traces = Arc::new(Mutex::new(Vec::<Attempt>::new()));
     let factory_traces = traces.clone();
@@ -286,6 +302,7 @@ fn surplife_reconnect_sends_all_153_distinct_colors_from_a_fresh_frame() {
                 };
                 let link = E1Link {
                     attempt,
+                    inject_reconnect_faults: true,
                     traces: factory_traces.clone(),
                 };
                 Ok(Box::new(Ble::with_e1(link, 1, 83, PIXEL_LEDS, &cancel)?))
@@ -374,6 +391,130 @@ fn surplife_reconnect_sends_all_153_distinct_colors_from_a_fresh_frame() {
         let single = pixel_payload_for_points(std::slice::from_ref(color), 83, 1).unwrap();
         assert_eq!(record, &single[9..], "restored point {index}");
     }
+}
+
+#[test]
+fn surplife_first_light_recovers_after_bluetooth_appears() {
+    surplife_first_light_after_adapter_arrival(false);
+}
+
+#[test]
+fn surplife_adapter_arrival_recovers_after_the_automatic_budget() {
+    surplife_first_light_after_adapter_arrival(true);
+}
+
+fn surplife_first_light_after_adapter_arrival(exhaust_budget: bool) {
+    const NO_ADAPTER: &str = "Windows не обнаружила Bluetooth-адаптер.";
+    let mut runtime =
+        Runtime::new(Document::from_lighting(surplife_project()).unwrap(), None).unwrap();
+    let adapter_present = Arc::new(AtomicBool::new(false));
+    let opens = Arc::new(AtomicUsize::new(0));
+    let traces = Arc::new(Mutex::new(Vec::<Attempt>::new()));
+    runtime
+        .attach_rgb(
+            "a",
+            vec!["ble:1".into()],
+            Arc::new({
+                let adapter_present = adapter_present.clone();
+                let opens = opens.clone();
+                let traces = traces.clone();
+                move |cancel| {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    if !adapter_present.load(Ordering::SeqCst) {
+                        return Err(NO_ADAPTER.into());
+                    }
+                    let attempt = {
+                        let mut traces = traces.lock().unwrap();
+                        let index = traces.len();
+                        traces.push(Attempt::default());
+                        index
+                    };
+                    let link = E1Link {
+                        attempt,
+                        inject_reconnect_faults: false,
+                        traces: traces.clone(),
+                    };
+                    Ok(Box::new(Ble::with_e1(link, 1, 83, PIXEL_LEDS, &cancel)?))
+                }
+            }),
+        )
+        .unwrap();
+    let independent = Arc::new(Link::default());
+    runtime
+        .attach_rgb("b", vec![], factory(&independent))
+        .unwrap();
+    runtime.enable_registered_output_recovery();
+
+    wait(|| runtime.host.status("a").unwrap().phase == Phase::Failed);
+    let initial = runtime.host.status("a").unwrap();
+    assert_eq!(initial.error.as_deref(), Some(NO_ADAPTER));
+    assert_eq!(initial.submitted, 0);
+    let mut now = 0;
+    tick(&mut runtime, &mut now);
+    wait(|| runtime.host.status("b").unwrap().submitted > 0);
+    let neighbor = runtime.host.status("b").unwrap();
+    assert_eq!(independent.frames.lock().unwrap()[0], [Rgb::new(255, 0, 0)]);
+
+    let mut scene = runtime.document().lighting.scene.clone();
+    scene.colors.fill(0x0000ff);
+    runtime.set_scene(scene).unwrap();
+    tick(&mut runtime, &mut now);
+    wait(|| independent.frames.lock().unwrap().last().unwrap() == &[Rgb::new(0, 0, 255)]);
+    assert!(traces.lock().unwrap().is_empty());
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+    let expected_opens = if exhaust_budget {
+        for (opens_so_far, delay) in [(2, 1_000_000), (3, 5_000_000), (4, 15_000_000)] {
+            now += delay;
+            wait(|| {
+                tick(&mut runtime, &mut now);
+                opens.load(Ordering::SeqCst) == opens_so_far
+                    && runtime.host.status("a").unwrap().phase == Phase::Failed
+                    && runtime.host.output_reaped("a")
+            });
+        }
+        now += 180_000_000;
+        tick(&mut runtime, &mut now);
+        assert_eq!(opens.load(Ordering::SeqCst), 4);
+        // A real arrival can still fail if the saved peripheral is unavailable.
+        runtime.bluetooth_adapter_arrived();
+        wait(|| {
+            tick(&mut runtime, &mut now);
+            opens.load(Ordering::SeqCst) == 5
+                && runtime.host.status("a").unwrap().phase == Phase::Failed
+                && runtime.host.output_reaped("a")
+        });
+        adapter_present.store(true, Ordering::SeqCst);
+        now += 180_000_000;
+        tick(&mut runtime, &mut now);
+        assert_eq!(opens.load(Ordering::SeqCst), 5);
+        runtime.bluetooth_adapter_arrived();
+        6
+    } else {
+        adapter_present.store(true, Ordering::SeqCst);
+        now += 1_000_000;
+        2
+    };
+    working(&mut runtime, "a", &mut now);
+    assert_ne!(
+        runtime.host.status("a").unwrap().generation,
+        initial.generation
+    );
+    let current_neighbor = runtime.host.status("b").unwrap();
+    assert_eq!(current_neighbor.generation, neighbor.generation);
+    assert!(current_neighbor.submitted > neighbor.submitted);
+    assert_eq!(independent.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(opens.load(Ordering::SeqCst), expected_opens);
+    drain(&mut runtime);
+
+    let traces = traces.lock().unwrap();
+    assert_eq!(traces.len(), 1);
+    let restored = &traces[0];
+    assert_eq!(restored.probes, 1);
+    assert_eq!(restored.first_frame, [Rgb::new(0, 0, 255); PIXEL_LEDS]);
+    assert!(restored.packets.len() >= 5);
+    assert_eq!(&restored.packets[0][..4], &[0x40, 0, 0, 0]);
+    assert_eq!(&restored.packets[4][..4], &[0x40, 0, 0x80, 4]);
 }
 
 #[cfg(windows)]
@@ -1839,13 +1980,18 @@ impl crate::lcd::protocol::ReportTransport for Reports {
 
 const ARRIVAL_LCD_MEDIA: &[u8] = include_bytes!("../../lcd/fixtures/two-frame.apng");
 
-fn arrival_lcd_document(mut document: Document, name: &str) -> (Document, std::path::PathBuf) {
+fn arrival_lcd_document(
+    mut document: Document,
+    name: &str,
+    source: &[u8],
+) -> (Document, std::path::PathBuf) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("work")
         .join(format!("arrival-lcd-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
     let media = Assets::new(dir.clone())
         .unwrap()
-        .put(ARRIVAL_LCD_MEDIA, 32 * 1024 * 1024)
+        .put(source, crate::lcd::media::MAX_SOURCE)
         .unwrap();
     document.lighting.setup.devices.push(Device {
         id: "lcd".into(),
@@ -1869,7 +2015,8 @@ fn arrival_lcd_document(mut document: Document, name: &str) -> (Document, std::p
 }
 
 fn arrival_lcd_runtime(name: &str, link: Arc<Link>) -> (Runtime, std::path::PathBuf) {
-    let (document, dir) = arrival_lcd_document(runtime().document().clone(), name);
+    let (document, dir) =
+        arrival_lcd_document(runtime().document().clone(), name, ARRIVAL_LCD_MEDIA);
     let mut runtime = Runtime::new(document.clone(), None).unwrap();
     let root = dir.clone();
     let factory: LcdFactory = Arc::new(move |config, _| {
@@ -1934,7 +2081,11 @@ fn remove_lcd_assets(runtime: Runtime, dir: std::path::PathBuf) {
 #[test]
 fn appending_lcd_starts_its_first_frame_without_reopening_existing_rgb() {
     let mut runtime = runtime();
-    let (proposal, assets) = arrival_lcd_document(runtime.document().clone(), "append-to-live");
+    let (proposal, assets) = arrival_lcd_document(
+        runtime.document().clone(),
+        "append-to-live",
+        ARRIVAL_LCD_MEDIA,
+    );
     // Prepare the media before timing the plan commit and the first report.
     let prepared = Arc::new(
         crate::lcd::media::prepare(
@@ -2474,6 +2625,96 @@ fn lcd_configuration_epoch_discards_old_arrivals_and_binding() {
 }
 
 #[test]
+fn reopened_scene_restores_the_saved_gif_without_restarting_rgb() {
+    use crate::lcd::{media, protocol::validate_jpeg};
+
+    let (document, dir) = arrival_lcd_document(
+        runtime().document().clone(),
+        "reopen-builtin-gif",
+        media::BUILTIN_KALEIDOSCOPE_GIF,
+    );
+    let path = dir.join("scene.json");
+    document.save(&path).unwrap();
+    let mut runtime = Runtime::new(Document::load(&path).unwrap(), None).unwrap();
+    let rgb = Arc::new(Link::default());
+    runtime.attach_rgb("a", vec![], factory(&rgb)).unwrap();
+    let mut now = 0;
+    working(&mut runtime, "a", &mut now);
+    let when_absent = runtime.host.status("a").unwrap();
+    assert!(runtime.lcd_status("lcd").is_none());
+    assert_eq!(runtime.document(), &document);
+
+    let lcd = Arc::new(Link {
+        fail_open: AtomicBool::new(true),
+        ..Link::default()
+    });
+    let opened = lcd.clone();
+    let root = dir.clone();
+    runtime
+        .attach_lcd(
+            "lcd",
+            vec!["hid:reopen-builtin-gif".into()],
+            Arc::new(move |config, _| {
+                opened.calls.fetch_add(1, Ordering::SeqCst);
+                if opened.fail_open.load(Ordering::SeqCst) {
+                    return Err("Stand LCD unavailable".into());
+                }
+                Ok((
+                    lcd::Controller::new(config, &Assets::new(root.clone())?)?,
+                    Box::new(Reports(opened.clone())),
+                ))
+            }),
+        )
+        .unwrap();
+    runtime.enable_output_recovery("lcd").unwrap();
+    wait(|| runtime.lcd_status("lcd").unwrap().phase == lcd_worker::Phase::Failed);
+    let failed = runtime.lcd_status("lcd").unwrap();
+    assert_eq!(failed.error.as_deref(), Some("Stand LCD unavailable"));
+    tick(&mut runtime, &mut now);
+    wait(|| runtime.host.status("a").unwrap().submitted > when_absent.submitted);
+    assert_eq!(lcd.calls.load(Ordering::SeqCst), 1);
+    let when_unavailable = runtime.host.status("a").unwrap();
+    assert_eq!(when_unavailable.generation, when_absent.generation);
+
+    lcd.fail_open.store(false, Ordering::SeqCst);
+    now += 1_000_000;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut first_jpeg = None;
+    let recovered = loop {
+        tick(&mut runtime, &mut now);
+        let snapshot = runtime.lcd_status("lcd").unwrap();
+        if snapshot.frames_sent > 0 {
+            if first_jpeg
+                .as_ref()
+                .is_some_and(|first| first != &snapshot.preview)
+            {
+                break snapshot;
+            }
+            if first_jpeg.is_none() {
+                validate_jpeg(&snapshot.preview).unwrap();
+                first_jpeg = Some(snapshot.preview);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Saved GIF did not resume animation"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    validate_jpeg(&recovered.preview).unwrap();
+    assert_ne!(recovered.generation, failed.generation);
+    assert_eq!(lcd.calls.load(Ordering::SeqCst), 2);
+    let after = runtime.host.status("a").unwrap();
+    assert_eq!(after.generation, when_absent.generation);
+    assert!(after.submitted > when_unavailable.submitted);
+    assert_eq!(rgb.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.document(), &document);
+    assert_eq!(Document::load(&path).unwrap(), document);
+    drain(&mut runtime);
+    remove_lcd_assets(runtime, dir);
+}
+
+#[test]
 fn recovery_lcd_reopens_after_real_frame_and_republishes_current_off() {
     let mut runtime = runtime();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2771,7 +3012,11 @@ fn resume_restores_rgb_while_the_previous_lcd_write_is_still_draining() {
         }
     }
 
-    let (document, dir) = arrival_lcd_document(runtime().document().clone(), "resume-held-write");
+    let (document, dir) = arrival_lcd_document(
+        runtime().document().clone(),
+        "resume-held-write",
+        ARRIVAL_LCD_MEDIA,
+    );
     let mut runtime = Runtime::new(document, None).unwrap();
     let lcd = Arc::new(Link::default());
     let rgb = Arc::new(Link::default());

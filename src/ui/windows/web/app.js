@@ -26,7 +26,6 @@ const glyphs = {
  sources:'<path d="M13 5h6a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-6M3 12h13m-4-4 4 4-4 4"/>',
  schedule:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
  edit:'<path d="m15 4 5 5M4 20l5-1L21 7a2 2 0 0 0-5-5L4 14Z"/>',
- play:'<path d="m9 5 11 7-11 7Z"/>',
  trash:'<path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6m4-6v6"/>',
  plus:'<path d="M12 5v14M5 12h14"/>',
  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2"/>',
@@ -38,6 +37,7 @@ let view = 'library', search = '', previewTimer = null, frame = null, commandPen
 const formStages = new Map();
 const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '';
+let sceneActivation = null, sceneActivationRequest = 0;
 let deviceInspection = null;
 let visibleCandidateIds = new Set();
 const outputRetries = new Map();
@@ -100,7 +100,7 @@ function receiveOutputRetry({id,request,scope,status,message}) {
  syncOutputRetries();
 }
 let settingsOpener = null, settingsFocusReturn = null;
-const busy = () => closing || !state || !!state.pending || commandPending || savedSceneRequest !== null;
+const busy = () => closing || !state || !!state.pending || commandPending || sceneActivation?.pending || savedSceneRequest !== null;
 const disabled = () => busy() ? 'disabled' : '';
 const changed = () => !!draft && !!state && !same(draft,state.scene);
 const sourceNeedsApply = () => !!state?.native && !!draft
@@ -113,7 +113,7 @@ function focusKey(node=document.activeElement) {
  if(!node) return null;
  if(node.id) return '#'+CSS.escape(node.id);
  if(node.dataset?.deviceId!==undefined)return deviceFocusKey(node.dataset.deviceId);
- for(const key of ['view','action','edit','apply','remove','field','param','color','target','group','asset','remove-color','native-field','native-action']) if(node.dataset?.[key] !== undefined) return `[data-${key}="${CSS.escape(node.dataset[key])}"]`;
+ for(const key of ['view','action','preview','edit','apply','remove','field','param','color','target','group','asset','remove-color','native-field','native-action']) if(node.dataset?.[key] !== undefined) return `[data-${key}="${CSS.escape(node.dataset[key])}"]`;
  return null;
 }
 function restoreFocus(key, selection) {
@@ -203,7 +203,7 @@ function syncControls(keepRetryFocus) {
  document.querySelectorAll('[data-mutation]').forEach(node=>{
   const disabled=controlDisabled(node);
   // Keep the row focusable across the command acknowledgement and list updates.
-  if(node.dataset.deviceId!==undefined)node.setAttribute('aria-disabled',String(disabled));
+  if(node.dataset.deviceId!==undefined||node.dataset.apply!==undefined)node.setAttribute('aria-disabled',String(disabled));
   else node.disabled=disabled;
  });
  document.querySelectorAll('[data-native-control]').forEach(node=>node.disabled=nativeControlDisabled(node));
@@ -215,6 +215,7 @@ function syncControls(keepRetryFocus) {
  $('#player-name').textContent=state?effectLabel(state.scene.effect):'Prismestra';
  $('#player-status').textContent=state?.status||'Подключение к приложению…';
  const runtimeDetail=$('#native-runtime-detail');if(runtimeDetail)runtimeDetail.textContent=state?.detail||'';
+ if(sceneActivation)syncSceneActivation(sceneActivation.id,sceneActivation);
  const audioSource=$('#scene-audio-source');
  if(audioSource)audioSource.textContent=state?.native
   ? state.audioError&&audioEffects.has(state.scene.effect)?'Системный звук недоступен. Повторяю подключение.'
@@ -259,14 +260,17 @@ function renderLibrary() {
  const effectIds=[...Object.keys(effects).filter(id=>available.has(id)),...Array.from(available).filter(id=>!Object.hasOwn(effects,id))];
  const options=effectIds.map(id=>effectOption(id,libraryEffect)).join('');
  const cards=list.slice(0,libraryLimit).map(item=>`<article class="scene-card ${same(item.scene,state.scene)?'selected':''}">
-   <div class="art-wrap"><button class="scene-preview" data-edit="${esc(item.id)}" aria-label="Открыть: ${esc(item.name)}" data-mutation ${disabled()}>
-    ${item.preview?`<canvas data-library-preview="${esc(item.id)}" aria-label="Предпросмотр: ${esc(item.name)}"></canvas>`:palette(item.scene)}
+   <div class="art-wrap"><button class="scene-preview" data-preview="${esc(item.id)}" aria-label="Предпросмотр: ${esc(item.name)}">
+    ${item.preview?`<canvas data-library-preview="${esc(item.id)}" aria-hidden="true"></canvas>`:palette(item.scene)}
+    <span class="scene-preview-label">Предпросмотр</span>
    </button></div>
    <div class="scene-body"><div class="scene-title"><h2>${esc(item.name)}</h2><small class="muted">${item.builtIn?'Шаблон · ':''}${esc(effectLabel(item.scene.effect))}</small></div>
-    <div class="card-actions"><button class="button" data-apply="${esc(item.id)}" aria-label="Применить: ${esc(item.name)}" title="Применить" data-mutation ${disabled()}>${icon('play')}</button>
-     <button class="button" data-edit="${esc(item.id)}" aria-label="Редактировать: ${esc(item.name)}" data-mutation ${disabled()}>${icon('edit')}</button>
+    <div class="card-actions"><button class="button primary" data-apply="${esc(item.id)}" aria-label="Включить сцену: ${esc(item.name)}" aria-disabled="${!!busy()}" data-mutation>Включить сцену</button>
+     <button class="icon-button" data-edit="${esc(item.id)}" aria-label="Редактировать: ${esc(item.name)}" title="Редактировать" data-mutation ${disabled()}>${icon('edit')}</button>
      ${item.builtIn?'':`<button class="icon-button" data-remove="${esc(item.id)}" aria-label="Удалить: ${esc(item.name)}" data-mutation ${disabled()}>${icon('trash')}</button>`}
     </div>
+    <div id="scene-activation-${esc(item.id)}" class="scene-activation-status" role="status" aria-atomic="true"></div>
+    <button id="scene-devices-${esc(item.id)}" class="button scene-devices" data-view="devices" hidden>Проверить устройства</button>
    </div>
   </article>`).join('');
  return heading('Сцены','Сцены сохраняют параметры RGB. Устройства и LCD сохраняются в профиле.',action(icon('plus')+' Новая сцена','new',true))+`
@@ -360,13 +364,16 @@ function sceneParameters() {
 function nativeProperties() {
  const editor=state.editor;
  if(!editor || editor.page!==view)return state.nativeAux?.page===view?renderNativeForm(state.nativeAux):'<div class="native-wait">Настройки загружаются…</div>';
+ const argb=view==='devices'&&state.argbDevice
+  ? '<button id="open-argb" class="button" data-action="open-argb" data-mutation>Каналы ARGB</button>' : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
   ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>Открыть подключение устройства</button>` : '';
- return `<section class="native-properties"><div class="native-inline"><label for="native-target">Объект</label><select id="native-target" class="native-target" data-target data-mutation ${disabled()}>${view==='devices'&&editor.index>=editor.targets.length?'<option value="" disabled selected>Выберите устройство…</option>':''}${editor.targets.map((name,i)=>`<option value="${i}" ${i===editor.index?'selected':''}>${esc(name)}</option>`).join('')}</select>${repair}</div><div class="parameter-panel"><p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(state.detail||'')}</p><div class="native-form">${editor.fields.map((field,i)=>`<div class="native-field"><label for="field-${i}">${esc(field.label)}</label>${field.choices?.length?`<select id="field-${i}" data-field="${esc(field.key)}" data-mutation ${disabled()}>${field.choices.map(choice=>`<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}>${esc(choice.label)}</option>`).join('')}</select>`:`<div class="native-field-file"><input id="field-${i}" data-field="${esc(field.key)}" value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>Выбрать…</button>`:''}</div>`}${field.hint?`<small>${esc(field.hint)}</small>`:''}</div>`).join('')||'<p class="muted">Параметров объекта нет.</p>'}</div><div class="native-property-actions">${action('Применить','apply-document',true,'data-needs-change="document"')}${action('Отменить изменения','revert-document')}${action('Повторить','retry-document')}</div></div></section>${state.nativeAux?.page===view?renderNativeForm(state.nativeAux):''}`;
+ return `<section class="native-properties"><div class="native-inline"><label for="native-target">Объект</label><select id="native-target" class="native-target" data-target data-mutation ${disabled()}>${view==='devices'&&editor.index>=editor.targets.length?'<option value="" disabled selected>Выберите устройство…</option>':''}${editor.targets.map((name,i)=>`<option value="${i}" ${i===editor.index?'selected':''}>${esc(name)}</option>`).join('')}</select>${repair}${argb}</div><div class="parameter-panel"><p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(state.detail||'')}</p><div class="native-form">${editor.fields.map((field,i)=>`<div class="native-field"><label for="field-${i}">${esc(field.label)}</label>${field.choices?.length?`<select id="field-${i}" data-field="${esc(field.key)}" data-mutation ${disabled()}>${field.choices.map(choice=>`<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}>${esc(choice.label)}</option>`).join('')}</select>`:`<div class="native-field-file"><input id="field-${i}" data-field="${esc(field.key)}" value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>Выбрать…</button>`:''}</div>`}${field.hint?`<small>${esc(field.hint)}</small>`:''}</div>`).join('')||'<p class="muted">Параметров объекта нет.</p>'}</div><div class="native-property-actions">${action('Применить','apply-document',true,'data-needs-change="document"')}${action('Отменить изменения','revert-document')}${action('Повторить','retry-document')}</div></div></section>${state.nativeAux?.page===view?renderNativeForm(state.nativeAux):''}`;
 }
 function deviceStatus(device) {
  if(!device)return '';
  const labels=state.deviceActivity?.labels;
+ if(state.deviceActivity?.reasons?.[device.id]==='endpointLeaseBusy')return 'Подключение занято другим выходом Prismestra';
  if(labels?.[device.id]==='Подключается' && outputRetries.get(device.id)?.awaitingActivity)return 'Кадры отправлены';
  if(labels&&Object.hasOwn(labels,device.id))return labels[device.id];
  return !device.enabled?'Выключено':state.native?'Недоступно':'Предпросмотр';
@@ -453,6 +460,7 @@ function renderSettings() {
  return heading('Настройки','Настройки локального профиля.')
   + `<div class="settings-sections">
     <section class="parameter-panel"><h2>Диагностика</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources','Источники температур')}</div></section>
+    <section class="parameter-panel"><h2>Алиса</h2><button class="button" data-action="alice-open">Подключить лампу кабинета</button></section>
     <section class="parameter-panel"><h2>Расписание</h2><p class="parameter-note">${schedule}</p><div class="settings-links">${pageButton('schedule','Управлять расписанием')}</div></section>
   </div>`;
 }
@@ -499,11 +507,12 @@ function render() {
  else {$('#main').innerHTML=view==='library'?renderLibrary():view==='editor'?renderScene():view==='devices'?renderDevices(candidates):renderProfilePage();$('.project-context').innerHTML=`<span>Локальный профиль</span><small title="${esc(state.profilePath||'')}">${esc(state.profilePath?.split(/[\\/]/).pop()||'Не сохранён')}</small>`;}
  document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{const staged=formStages.get(stageKey('native',input.dataset.nativeField));if(staged)input.value=staged.value;});
  if(view==='devices')window.outputMap?.mount(state,send,currentGenericStages);
- syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
+ stopCardMotion();syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
  if(returnKey)restoreFocus(returnKey);
  else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
  else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
  else restoreFocus(key,selection);
+ syncCardMotion();
  announceDeviceDiscovery(candidates);
  syncDeviceAnnouncement();
 }
@@ -524,6 +533,49 @@ function paintPixels(canvas,pixelsFrame) {
 function paintPreview() {paintPixels($('#stage'),frame);}
 function paintLibraryPreviews() {
  document.querySelectorAll('[data-library-preview]').forEach(canvas=>paintPixels(canvas,state?.library.find(item=>String(item.id)===canvas.dataset.libraryPreview)?.preview));
+}
+const reducedCardMotion=window.matchMedia?.('(prefers-reduced-motion: reduce)');
+let cardMotion=null, cardMotionTimer=null, cardRequest=0, lastCardRequest=-Infinity;
+function stopCardMotion() {
+ clearTimeout(cardMotionTimer);cardMotionTimer=null;
+ if(!cardMotion)return;
+ const {canvas,id}=cardMotion;
+ cardMotion=null;
+ if(canvas.isConnected)paintPixels(canvas,state?.library.find(item=>item.id===id)?.preview);
+}
+function syncCardMotion() {
+ const button=view==='library'&&!closing&&!document.hidden&&document.hasFocus?.()!==false&&!reducedCardMotion?.matches
+  ? $('.scene-card:hover .scene-preview')||$('.scene-card:focus-within .scene-preview')
+  : null;
+ const canvas=button?.querySelector?.('[data-library-preview]');
+ if(canvas===cardMotion?.canvas)return;
+ stopCardMotion();
+ if(!canvas)return;
+ cardMotion={canvas,id:button.dataset.preview,first:true,pending:null};
+ requestCardFrame();
+}
+function requestCardFrame() {
+ if(!cardMotion)return;
+ if(!cardMotion.canvas.isConnected||closing||document.hidden){stopCardMotion();return;}
+ const now=performance.now();
+ if(cardMotion.pending!==null&&now-lastCardRequest>=1000){
+  cardMotion.pending=null;cardMotion.first=true;
+ }
+ if(cardMotion.pending===null&&now-lastCardRequest>=125){
+  const request=++cardRequest;
+  if(!send({op:'card_preview',id:cardMotion.id,request,start:cardMotion.first})){
+   stopCardMotion();return;
+  }
+  cardMotion.pending=request;lastCardRequest=now;
+ }
+ cardMotionTimer=setTimeout(requestCardFrame,125);
+}
+function receiveCardFrame(message) {
+ if(!cardMotion||message.id!==cardMotion.id||message.request!==cardMotion.pending)return;
+ cardMotion.pending=null;
+ if(!message.frame)return;
+ cardMotion.first=false;
+ paintPixels(cardMotion.canvas,message.frame);
 }
 function changeView(next, source) {
  if(!Object.hasOwn(pages,next)||!outputPageAvailable(next)||next===view||closing||pendingView)return;
@@ -572,6 +624,37 @@ function openEntry(entry) {
  $('#draft-switch').showModal();
  $('#draft-stay').focus();
 }
+function previewLibraryEntry(entry) {
+ $('#library-preview-title').textContent=entry.name;
+ $('#library-preview-art').innerHTML=entry.preview?'<canvas aria-hidden="true"></canvas>':palette(entry.scene);
+ if(entry.preview)paintPixels($('#library-preview-art canvas'),entry.preview);
+ $('#library-preview-dialog').showModal();
+}
+function activateLibraryEntry(entry) {
+ if(busy())return;
+ const request=++sceneActivationRequest;
+ if(!send({op:'apply_scene',scene:clone(entry.scene),request}))return;
+ if(sceneActivation)syncSceneActivation(sceneActivation.id,null);
+ sceneActivation={request,id:entry.id,name:entry.name,pending:true,message:`Включаем «${entry.name}»…`};
+ syncControls();
+}
+function syncSceneActivation(id,result) {
+ const key=CSS.escape(id);
+ const status=$('#scene-activation-'+key);
+ const message=result?.message||'';
+ if(status&&status.textContent!==message)status.textContent=message;
+ const devices=$('#scene-devices-'+key);
+ if(devices)devices.hidden=!(result?.applied&&state?.native);
+}
+function receiveSceneActivation({request,status,message}) {
+ if(!sceneActivation?.pending||request!==sceneActivation.request)return;
+ if(status==='applied')sceneActivation.message=`Сцена «${sceneActivation.name}» применена.${message?' '+message:''}`;
+ else if(status==='failed')sceneActivation.message=`Не удалось включить «${sceneActivation.name}».${message?' '+message:''}`;
+ else return;
+ sceneActivation.pending=false;
+ sceneActivation.applied=status==='applied';
+ syncControls();
+}
 function closeDraftSwitch() {
  const id=draftSwitchId;
  draftSwitchId=null;
@@ -596,12 +679,16 @@ function nameDialog(mode) {
 window.prismestraReceive = message => {
  try {
   if(typeof message==='string')message=JSON.parse(message);
+  if(message.kind==='alice'){receiveAlice(message);return;}
   if(message.kind==='output_preview'){window.outputMap?.receive(message);return;}
+  if(message.kind==='argb_channels'){window.argbChannel?.receive(message);return;}
   if(message.kind==='output_retry'){receiveOutputRetry(message);return;}
+  if(message.kind==='scene_activation'){receiveSceneActivation(message);return;}
+  if(message.kind==='card_preview'){receiveCardFrame(message);return;}
   if(message.kind==='flush'){
    if(!Number.isSafeInteger(message.id)||message.id<0)throw Error('Некорректный запрос закрытия');
    if(window.sceneFile?.blockClose()){
-    window.ipc.postMessage(JSON.stringify({op:'close_ready',id:message.id,scene:null,form_dirty:true}));return;
+    window.ipc.postMessage(JSON.stringify({op:'close_ready',id:message.id,scene:null,blocked:true}));return;
    }
    stageText(document.activeElement);closing=true;clearTimeout(previewTimer);previewTimer=null;previewQueued=false;syncControls();
    window.ipc.postMessage(JSON.stringify({op:'close_ready',id:message.id,scene:draft,origin:draftOrigin,form_dirty:stagedDirty()}));return;
@@ -649,7 +736,10 @@ window.prismestraReceive = message => {
    followActiveScene();
    render();if(!busy())flushPreview();
   } else if(message.kind==='status'&&state) {
-   const foundChanged=view==='devices'&&Object.hasOwn(message.state,'deviceCandidates')&&!same(state.deviceCandidates,message.state.deviceCandidates);
+   const foundChanged=view==='devices'&&(
+    (Object.hasOwn(message.state,'deviceCandidates')&&!same(state.deviceCandidates,message.state.deviceCandidates)) ||
+    (Object.hasOwn(message.state,'argbDevice')&&state.argbDevice!==message.state.argbDevice)
+   );
    const nativeFormChanged=(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
    if(message.state.deviceActivity&&retryScope()!==message.state.deviceActivity.retryScope)outputRetries.clear();
    Object.assign(state,message.state);
@@ -660,8 +750,66 @@ window.prismestraReceive = message => {
    if(message.state.preview)frame=message.state.preview;
    if(nativeFormChanged||foundChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
   }
- }catch(e){awaitingCommandAck=false;closing=false;commandPending=false;showError('Ошибка ответа приложения: '+e.message);syncControls();}
+ }catch(e){
+  awaitingCommandAck=false;closing=false;commandPending=false;
+  showError('Ошибка ответа приложения: '+e.message);
+  syncControls();
+ }
 };
+let aliceTimer, aliceTicket;
+function aliceRequest(action, options={}) {
+ send({op:'alice',request:{action,...options}});
+}
+function aliceWait() {
+ clearTimeout(aliceTimer);
+ aliceTimer=setTimeout(()=>{if($('#alice-dialog')?.open)aliceRequest('status');},500);
+}
+function aliceSelection() {
+ const level=$('#alice-brightness');
+ $('#alice-apply').disabled=!aliceTicket || $('#alice-lamp').value==='' || !level.value || !level.checkValidity();
+}
+function receiveAlice(message) {
+ const dialog=$('#alice-dialog');
+ if(!dialog?.open)return;
+ clearTimeout(aliceTimer);
+ const signIn=dialog.querySelector('[data-action="alice-sign-in"]');
+ const status=$('#alice-status');
+ if(message.error){
+  status.textContent=message.error;
+  signIn.disabled=false;
+  aliceSelection();
+  return;
+ }
+ const state=message.state;
+ status.textContent=state.message;
+ signIn.disabled=state.busy;
+ if(aliceTicket!==state.ticket){
+  aliceTicket=state.ticket;
+  const picker=$('#alice-lamp');
+  picker.replaceChildren();
+  const placeholder=document.createElement('option');
+  placeholder.value='';
+  placeholder.textContent='Выберите лампу';
+  picker.append(placeholder);
+  state.lamps.forEach((label,index)=>{
+   const option=document.createElement('option');
+   option.value=String(index);
+   option.textContent=label;
+   picker.append(option);
+  });
+  $('#alice-choice').hidden=!state.lamps.length;
+ }
+ aliceSelection();
+ if(state.busy)aliceWait();
+}
+$('#alice-dialog')?.addEventListener('close',()=>{
+ clearTimeout(aliceTimer);
+ aliceTicket=undefined;
+ $('#alice-choice').hidden=true;
+ aliceRequest('cancel');
+});
+$('#alice-lamp')?.addEventListener('change',aliceSelection);
+$('#alice-brightness')?.addEventListener('input',aliceSelection);
 document.addEventListener('click',event=>{
  const b=event.target.closest('button');if(!b||b.disabled||(busy()&&b.hasAttribute('data-mutation')&&!recoveryAction(b.dataset.action)))return;
  if(b.id==='library-more'){
@@ -682,8 +830,9 @@ document.addEventListener('click',event=>{
  }
  if(b.dataset.nativeAction!==undefined)return void send({op:'native_action',id:b.dataset.nativeAction},true);
  if(b.dataset.view)return changeView(b.dataset.view,b);
+ if(b.dataset.preview!==undefined){const entry=state?.library.find(e=>e.id===b.dataset.preview);if(entry)previewLibraryEntry(entry);return;}
  if(b.dataset.edit){const entry=state.library.find(e=>e.id===b.dataset.edit);if(entry)openEntry(entry);return;}
- if(b.dataset.apply){const entry=state.library.find(e=>e.id===b.dataset.apply);if(entry)send({op:'apply_scene',scene:clone(entry.scene)},true);return;}
+ if(b.dataset.apply){const entry=state.library.find(e=>e.id===b.dataset.apply);if(entry)activateLibraryEntry(entry);return;}
  if(b.dataset.remove){const entry=state.library.find(e=>e.id===b.dataset.remove);if(entry&&!entry.builtIn){dialogReturn=focusKey();$('#remove-description').textContent=`Удалить сцену «${entry.name}» из профиля? Запущенный эффект продолжит работать.`;$('#remove-dialog').dataset.id=entry.id;$('#remove-dialog').showModal();$('#cancel-remove').focus();}return;}
  if(b.dataset.removeColor!==undefined){
   if(draft.colors.length>1){
@@ -706,6 +855,30 @@ document.addEventListener('click',event=>{
   return;
  }
  switch(b.dataset.action){
+ case 'alice-open':$('#alice-dialog').showModal();aliceRequest('status');break;
+ case 'alice-close':$('#alice-dialog').close();break;
+ case 'alice-sign-in':
+  b.disabled=true;
+  $('#alice-choice').hidden=true;
+  aliceTicket=undefined;
+  aliceRequest('sign_in');
+  break;
+ case 'alice-apply':{
+  const ticket=aliceTicket;
+  if(!ticket||$('#alice-lamp').value==='')break;
+  aliceTicket=undefined;
+  aliceSelection();
+  aliceRequest('apply',{ticket,lamp:Number($('#alice-lamp').value),brightness:Number($('#alice-brightness').value)});
+  break;
+ }
+ case 'open-argb': {
+  const device=state?.devices.find(item=>item.id===state.argbDevice);
+  if(device&&view==='devices')window.argbChannel?.open(device.id,device.label,{
+   list: request=>send({op:'argb_channels',...request}),
+   restoreFocus: ()=>restoreFocus('#open-argb'),
+  });
+  break;
+ }
  case 'focus-device-setup':$(`[data-native-field="${devicePresetField}"]`)?.focus();break;
  case 'new':case 'clone':case 'rename':return nameDialog(b.dataset.action);
  case 'save-scene':return nameDialog('save');
@@ -809,7 +982,11 @@ $('#save-status').before(projectActions);
 document.addEventListener('pointerdown',()=>{pointerGesture=true;},true);
 document.addEventListener('pointerup',()=>{pointerGesture=false;releaseGesture();},true);
 document.addEventListener('pointercancel',()=>{pointerGesture=false;releaseGesture();},true);
-document.addEventListener('focusin',()=>{syncDeviceAnnouncement();syncOutputRetries();});
+document.addEventListener('focusin',()=>{syncDeviceAnnouncement();syncOutputRetries();requestAnimationFrame(syncCardMotion);});
+for(const name of ['pointerover','pointerout','focusout','visibilitychange']){
+ document.addEventListener(name,()=>requestAnimationFrame(syncCardMotion));
+}
+reducedCardMotion?.addEventListener('change',syncCardMotion);
 document.addEventListener('keydown',event=>{
  if((event.key===' '||event.key==='Spacebar')&&event.target.closest('button'))keyGesture=true;
  if(event.key!=='Escape'||event.defaultPrevented||event.isComposing||!deviceInspection||
@@ -820,7 +997,7 @@ document.addEventListener('keydown',event=>{
 document.addEventListener('keyup',()=>{keyGesture=false;releaseGesture();},true);
 document.addEventListener('compositionstart',()=>{composing=true;},true);
 document.addEventListener('compositionend',()=>{composing=false;releaseGesture();},true);
-window.addEventListener('blur',()=>{pointerGesture=false;keyGesture=false;composing=false;releaseGesture();});
+window.addEventListener('blur',()=>{stopCardMotion();pointerGesture=false;keyGesture=false;composing=false;releaseGesture();});
 document.addEventListener('toggle',event=>{if(event.target.id==='advanced-scene')advancedOpen=event.target.open;},true);
 window.addEventListener('pagehide',()=>flushPreview(true));
 window.addEventListener('beforeunload',()=>flushPreview(true));

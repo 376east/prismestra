@@ -36,6 +36,7 @@ use windows_sys::Win32::{
     },
 };
 const TBM_GETPOS: u32 = WM_USER;
+mod alice;
 mod brand_icon;
 mod connections;
 mod first_run;
@@ -2674,7 +2675,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_CLOSE {
         if state.resident.get() {
             if state.session_action.get() == resident::Action::None
-                && let Err(error) = resident::close_editor(state)
+                && let Err(error) = resident::close_editor(state, true)
             {
                 modern::close_failed(state, &error);
                 resident::report(state, error);
@@ -3003,6 +3004,13 @@ fn native_sources_allowed(snapshot: bool, selftest: bool) -> bool {
     !snapshot && !selftest
 }
 fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Result<(), String> {
+    if installed.is_none()
+        && args
+            .first()
+            .is_some_and(|arg| arg == "--configure-portable-openrgb")
+    {
+        return portable::configure_openrgb(&args[1..]);
+    }
     let (args, portable_exe) = if installed.is_none() {
         portable::resolve(args)?
     } else {
@@ -3096,6 +3104,8 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
         runtime.configure_managed_backend(&state_dir, local)?;
         local.attach_missing(&mut runtime, &asset_root)?;
     } else {
+        #[cfg(test)]
+        webview_recovery_stand::attach_retry_lcd(&mut runtime, &asset_root, &feed)?;
         super::stand::attach_missing(&mut runtime, &asset_root, &feed)?;
     }
     runtime.tick(crate::clock::monotonic_us(), wall())?;
@@ -3315,6 +3325,9 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
         if o.selftest {
             #[cfg(test)]
             if webview_recovery_stand::enabled() {
+                if webview_recovery_stand::lcd_retry_enabled() {
+                    return webview_recovery_stand::exercise_lcd_retry(&state);
+                }
                 return webview_recovery_stand::exercise(&state);
             }
             selftest(raw, &state)?;
@@ -3445,7 +3458,7 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
         return Ok(());
     }
     if crate::app::installed::session() == Some(crate::app::installed::Session::Autostart)
-        && let Err(error) = resident::close_editor(&state)
+        && let Err(error) = resident::close_editor(&state, false)
     {
         resident::report(&state, error);
     }

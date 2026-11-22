@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+mod argb_channels;
 mod output_preview;
 mod retry_output;
 
@@ -34,6 +35,13 @@ struct NativeValue {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Snapshot,
+    Alice {
+        request: super::alice::Action,
+    },
+    ArgbChannels {
+        request: u32,
+        device: String,
+    },
     PreviewOutput {
         request: u32,
         device: String,
@@ -64,13 +72,21 @@ enum Command {
         origin: Option<Origin>,
         #[serde(default)]
         form_dirty: bool,
+        #[serde(default)]
+        blocked: bool,
     },
     ApplyScene {
         scene: Scene,
+        request: Option<u32>,
     },
     PreviewScene {
         scene: Scene,
         origin: Option<Origin>,
+    },
+    CardPreview {
+        id: String,
+        request: u32,
+        start: bool,
     },
     SaveScene {
         id: Option<String>,
@@ -140,13 +156,25 @@ struct CloseRequest {
 
 mod scene_files;
 
+const CARD_FRAME_INTERVAL: Duration = Duration::from_millis(125);
+
+struct CardMotion {
+    id: String,
+    renderer: crate::runtime::scene::Renderer,
+}
+
 pub(super) struct Session {
+    alice: super::alice::Session,
     close_request: Option<CloseRequest>,
     close_id: u32,
-    close_ready: bool,
+    close_ready: Option<(bool, bool)>,
+    close_deciding: bool,
     catalog: Catalog,
     catalog_view: BTreeMap<String, Value>,
     built_in_cards: Vec<Value>,
+    card_motion: Option<CardMotion>,
+    card_last_frame: Option<Instant>,
+    card_canvas: crate::devices::Canvas,
     catalog_path: PathBuf,
     draft: Option<Draft>,
     draft_path: PathBuf,
@@ -163,6 +191,7 @@ pub(super) struct Session {
     snapshot_requested: bool,
     draft_map: output_preview::DraftRevision,
     output_retries: BTreeMap<String, retry_output::Pending>,
+    argb_channels: Option<argb_channels::Pending>,
 }
 impl Session {
     fn new(app: &App) -> Result<Self, String> {
@@ -184,11 +213,16 @@ impl Session {
             })
             .collect();
         let mut result = Self {
+            alice: Default::default(),
             catalog_view,
             built_in_cards,
+            card_motion: None,
+            card_last_frame: None,
+            card_canvas: preview_canvas(48, 24),
             close_request: None,
             close_id: 0,
-            close_ready: false,
+            close_ready: None,
+            close_deciding: false,
             catalog,
             catalog_path,
             draft,
@@ -206,6 +240,7 @@ impl Session {
             snapshot_requested: false,
             draft_map: Default::default(),
             output_retries: BTreeMap::new(),
+            argb_channels: None,
         };
         let scene = result
             .draft
@@ -216,7 +251,7 @@ impl Session {
         Ok(result)
     }
     fn persist_draft(&mut self, scene: Scene, origin: Option<Origin>) -> Result<(), String> {
-        self.close_ready = false;
+        self.close_ready = None;
         let draft = Draft::new(scene, origin)?;
         draft.save(&self.draft_path)?;
         self.configure_preview(draft.scene.clone())?;
@@ -232,6 +267,47 @@ impl Session {
             self.preview = Some(crate::runtime::scene::Renderer::new(preview_scene)?);
         }
         Ok(())
+    }
+
+    fn card_frame(&mut self, id: &str, start: bool) -> Option<Value> {
+        let now = Instant::now();
+        if self
+            .card_last_frame
+            .is_some_and(|last| now.duration_since(last) < CARD_FRAME_INTERVAL)
+        {
+            return None;
+        }
+        if start {
+            self.card_motion = None;
+            let mut scene =
+                if let Some(entry) = self.catalog.entries.iter().find(|entry| entry.id == id) {
+                    entry.scene.clone()
+                } else {
+                    let card = self
+                        .built_in_cards
+                        .iter()
+                        .find(|card| card["id"].as_str() == Some(id))?;
+                    Scene::deserialize(&card["scene"]).ok()?
+                };
+            if !card_can_move(&scene) {
+                return None;
+            }
+            scene.fps = 8;
+            self.card_motion = Some(CardMotion {
+                id: id.into(),
+                renderer: crate::runtime::scene::Renderer::new(scene).ok()?,
+            });
+        }
+        let motion = self.card_motion.as_mut().filter(|motion| motion.id == id)?;
+        self.card_last_frame = Some(now);
+        let pixels = motion.renderer.step(&self.card_canvas).ok()?;
+        let colors = pixels
+            .into_iter()
+            .map(|pixel| pixel.rrggbb())
+            .collect::<Vec<_>>();
+        Some(
+            json!({"width":self.card_canvas.width,"height":self.card_canvas.height,"colors":colors}),
+        )
     }
 }
 fn preview_canvas(width: u32, height: u32) -> crate::devices::Canvas {
@@ -251,11 +327,12 @@ fn preview_canvas(width: u32, height: u32) -> crate::devices::Canvas {
     }
 }
 
+fn card_can_move(scene: &Scene) -> bool {
+    !(scene.effect.uses_audio() || scene.effect.uses_context() || scene.effect.uses_reactive())
+}
+
 fn scene_card(entry: &crate::ui::catalog::Entry) -> Value {
-    if entry.scene.effect.uses_audio()
-        || entry.scene.effect.uses_context()
-        || entry.scene.effect.uses_reactive()
-    {
+    if !card_can_move(&entry.scene) {
         return json!({"id":entry.id,"name":entry.name,"scene":entry.scene});
     }
     let (width, height) = if entry.scene.effect.uses_normalized_canvas() {
@@ -311,6 +388,10 @@ fn assets(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/output-map.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("web/output-map.js"),
+        ),
+        "/argb-channel.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("web/argb-channel.js"),
         ),
         "/ui.css" => ("text/css; charset=utf-8", include_bytes!("web/ui.css")),
         "/assets/SourceSans3.ttf" => ("font/ttf", include_bytes!("web/assets/SourceSans3.ttf")),
@@ -379,13 +460,15 @@ pub(super) fn prepare_close(state: &State, exit: bool, confirm: bool) -> Result<
         let Some(session) = slot.as_mut() else {
             return Ok(true);
         };
-        if session.close_ready {
-            return Ok(true);
+        if session.close_deciding {
+            return Ok(false);
+        }
+        if let Some(intent) = session.close_ready {
+            return Ok(intent == (exit, confirm));
         }
         if let Some(request) = session.close_request.as_mut() {
-            if exit {
+            if exit && request.confirm == confirm {
                 request.exit = true;
-                request.confirm = confirm;
             }
             if request.started.elapsed() > Duration::from_secs(2) {
                 session.close_request = None;
@@ -413,10 +496,100 @@ pub(super) fn prepare_close(state: &State, exit: bool, confirm: bool) -> Result<
 }
 pub(super) fn close_failed(state: &State, message: &str) {
     if let Some(session) = state.modern_session.borrow_mut().as_mut() {
-        session.close_ready = false;
+        session.close_ready = None;
         session.close_request = None;
     }
     let _ = send(state, &json!({"kind":"error","message":message}));
+}
+
+fn confirm_unapplied_close(hwnd: HWND, exit: bool) -> Result<bool, String> {
+    use windows_sys::Win32::UI::Controls::{
+        TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION,
+    };
+    use windows_sys::Win32::{
+        Foundation::FreeLibrary,
+        System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+    };
+    const DISCARD: i32 = 100;
+    let title = wide(if exit {
+        "Выход из Prismestra"
+    } else {
+        "Закрытие редактора"
+    });
+    let content = wide("Неприменённые значения настроек будут потеряны.");
+    let keep = wide("Вернуться к правкам");
+    let discard = wide(if exit {
+        "Выйти без применения"
+    } else {
+        "Закрыть без применения"
+    });
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: IDCANCEL,
+            pszButtonText: keep.as_ptr(),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: DISCARD,
+            pszButtonText: discard.as_ptr(),
+        },
+    ];
+    let dialog = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: hwnd,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: title.as_ptr(),
+        pszContent: content.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL,
+        ..Default::default()
+    };
+    let mut button = IDCANCEL;
+    // Only the GUI executable has the v6 Common Controls manifest. An eager
+    // import would prevent the ordinary Rust test executable from starting.
+    let status = unsafe {
+        let module = LoadLibraryExW(
+            wide("comctl32.dll").as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if module.is_null() {
+            None
+        } else {
+            let result =
+                GetProcAddress(module, c"TaskDialogIndirect".as_ptr().cast()).map(|entry| {
+                    let task_dialog: unsafe extern "system" fn(
+                        *const TASKDIALOGCONFIG,
+                        *mut i32,
+                        *mut i32,
+                        *mut i32,
+                    ) -> i32 = std::mem::transmute(entry);
+                    task_dialog(&dialog, &mut button, null_mut(), null_mut())
+                });
+            FreeLibrary(module);
+            result
+        }
+    };
+    if status.is_none_or(|status| status < 0) {
+        return Err("Не удалось показать подтверждение. Правки сохранены в редакторе.".into());
+    }
+    Ok(button == DISCARD)
+}
+
+fn needs_discard_confirmation(
+    blocked: bool,
+    form_dirty: bool,
+    interactive: bool,
+) -> Result<bool, String> {
+    if blocked {
+        return Err("Сначала завершите действие в открытом диалоге сцены.".into());
+    }
+    if form_dirty && !interactive {
+        return Err(
+            "Завершите ввод или отмените незавершённые значения перед закрытием редактора".into(),
+        );
+    }
+    Ok(form_dirty)
 }
 pub(super) fn close(state: &State) {
     // Drop outside all RefCell borrows: controller.Close may reenter the HWND.
@@ -554,9 +727,9 @@ pub(crate) fn device_activity_for(
         }
         if active
             && !busy
-            && let Some(ticket) = runtime.openrgb_retry_ticket(&device.id)
+            && let Some(ticket) = retry_output::wire_ticket(runtime, &device.id, context)
         {
-            tickets.insert(&device.id, retry_output::encode(context, ticket));
+            tickets.insert(&device.id, ticket);
         }
     }
     json!({
@@ -622,6 +795,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
     value["state"]["draftMapRevision"] = json!(draft_map_revision);
     value["state"]["captureAuthorized"] = json!(app.runtime.read(Runtime::capture_authorized));
     value["state"]["mapConnection"] = map_connection(app);
+    value["state"]["argbDevice"] = json!(argb_channels::available(app));
     let schedule = &app.runtime.project().schedule;
     value["state"]["schedule"] = json!({"enabled":schedule.enabled,"paused":schedule.paused});
     Ok(value)
@@ -688,6 +862,10 @@ fn stage_native(app: &mut App, fields: &[NativeValue]) -> Result<(), String> {
 }
 fn execute(state: &State, command: Command) -> Result<bool, String> {
     let hwnd = state.editor_window.get();
+    if let Command::ArgbChannels { request, device } = command {
+        argb_channels::request(state, device, request)?;
+        return Ok(false);
+    }
     if let Command::RetryOutput {
         id,
         request,
@@ -706,7 +884,11 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
         Command::Snapshot
             | Command::PreviewOutput { .. }
             | Command::PreviewScene { .. }
+            | Command::CardPreview { .. }
             | Command::CloseReady { .. }
+            | Command::Alice {
+                request: super::alice::Action::Status | super::alice::Action::Cancel
+            }
     ) {
         let slot = state.app.try_borrow().map_err(|_| "Редактор занят")?;
         if slot
@@ -717,13 +899,26 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
         }
     }
     match command {
+        Command::Alice { request } => {
+            let result = {
+                let mut slot = state.modern_session.borrow_mut();
+                slot.as_mut().ok_or("Нет интерфейса")?.alice.handle(request)
+            };
+            let message = match result {
+                Ok(value) => json!({"kind":"alice","state":value}),
+                Err(error) => json!({"kind":"alice","error":error}),
+            };
+            send(state, &message)?;
+            return Ok(false);
+        }
         Command::CloseReady {
             id,
             scene,
             origin,
             form_dirty,
+            blocked,
         } => {
-            let request = {
+            let (request, ask) = {
                 let mut slot = state.modern_session.borrow_mut();
                 let session = slot.as_mut().ok_or("Нет интерфейса")?;
                 if session
@@ -733,31 +928,47 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                 {
                     return Err("Устаревшее подтверждение закрытия".into());
                 }
-                if let Some(scene) = scene
-                    && let Err(error) = session.persist_draft(scene, origin)
-                {
-                    session.close_request = None;
-                    return Err(error);
+                let request = session.close_request.take().ok_or("Закрытие отменено")?;
+                if let Some(scene) = scene {
+                    session.persist_draft(scene, origin)?;
                 }
-                if form_dirty {
-                    session.close_request = None;
-                    return Err("Завершите ввод или отмените незавершённые значения перед закрытием редактора".into());
-                }
-                session.close_ready = true;
-                session.close_request.take().ok_or("Закрытие отменено")?
+                let ask = needs_discard_confirmation(blocked, form_dirty, request.confirm)?;
+                session.close_deciding = ask;
+                (request, ask)
             };
+            if ask {
+                let discard = confirm_unapplied_close(hwnd, request.exit);
+                let mut sessions = state.modern_session.borrow_mut();
+                let Some(session) = sessions
+                    .as_mut()
+                    .filter(|session| session.close_deciding && session.close_id == id)
+                else {
+                    return Ok(false);
+                };
+                session.close_deciding = false;
+                drop(sessions);
+                if !discard? {
+                    send(state, &json!({"kind":"close_cancelled"}))?;
+                    return Ok(false);
+                }
+            }
+            if let Some(session) = state.modern_session.borrow_mut().as_mut() {
+                session.close_ready = Some((request.exit, request.confirm));
+            }
             if request.exit {
                 let result = resident::request(state, resident::Action::Exit, request.confirm);
                 if result.is_err() || state.session_action.get() == resident::Action::None {
                     if let Some(session) = state.modern_session.borrow_mut().as_mut() {
-                        session.close_ready = false;
+                        session.close_ready = None;
                     }
                     let _ = send(state, &json!({"kind":"close_cancelled"}));
                 }
                 result?;
             } else {
                 unsafe {
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    if PostMessageW(hwnd, WM_CLOSE, 0, 0) == 0 {
+                        close_failed(state, "Не удалось закрыть редактор. Повторите попытку.");
+                    }
                 }
             }
             return Ok(false);
@@ -917,6 +1128,19 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                 app.status = "Настройки локального входа экспортированы.".into();
             }
         }
+        Command::CardPreview { id, request, start } => {
+            let frame = {
+                let mut slot = state.modern_session.borrow_mut();
+                slot.as_mut()
+                    .filter(|session| session.close_request.is_none())
+                    .and_then(|session| session.card_frame(&id, start))
+            };
+            send(
+                state,
+                &json!({"kind":"card_preview","id":id,"request":request,"frame":frame}),
+            )?;
+            return Ok(false);
+        }
         Command::PreviewScene { scene, origin } => {
             let result = state
                 .modern_session
@@ -994,11 +1218,26 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     stage_native(a, &fields)?;
                     native_forms::set_field(a, id, &value)?;
                 }
-                Command::ApplyScene { scene } => {
+                Command::ApplyScene { scene, request } => {
                     if a.editor_dirty {
                         return Err("Примените или сбросьте параметры устройств".into());
                     }
                     a.update_scene(scene, true)?;
+                    if let Some(request) = request {
+                        let message = if a.native_lighting.is_none() {
+                            Some("Режим предпросмотра.")
+                        } else if !a.runtime.group_on(Target::Pc)
+                            && !a.runtime.group_on(Target::Door)
+                        {
+                            Some("Свет выключен. Включите его в панели воспроизведения.")
+                        } else {
+                            None
+                        };
+                        send(
+                            state,
+                            &json!({"kind":"scene_activation","request":request,"status":"applied","message":message}),
+                        )?;
+                    }
                 }
                 Command::Groups { pc, door } => {
                     a.runtime.set_group(Target::Pc, pc)?;
@@ -1079,6 +1318,21 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
     }
     Ok(true)
 }
+fn scene_activation_request(command: Option<&Command>, raw: &str) -> Option<u32> {
+    match command {
+        Some(Command::ApplyScene { request, .. }) => *request,
+        Some(_) => None,
+        None => {
+            // A valid envelope can still carry an invalid scene.
+            let envelope: Value = serde_json::from_str(raw).ok()?;
+            if envelope.get("op")?.as_str()? != "apply_scene" {
+                return None;
+            }
+            u32::try_from(envelope.get("request")?.as_u64()?).ok()
+        }
+    }
+}
+
 pub(super) fn maintain(state: &State) {
     let messages = match state.webview.try_borrow() {
         Ok(slot) => match slot.as_ref() {
@@ -1096,7 +1350,7 @@ pub(super) fn maintain(state: &State) {
                 .is_some_and(|request| request.started.elapsed() > Duration::from_secs(2))
             {
                 session.close_request = None;
-                session.close_ready = false;
+                session.close_ready = None;
                 true
             } else {
                 false
@@ -1115,18 +1369,26 @@ pub(super) fn maintain(state: &State) {
     }
     let mut snapshot_needed = false;
     for message in messages {
-        let result = serde_json::from_str::<Command>(&message)
+        let command = serde_json::from_str::<Command>(&message);
+        let request = scene_activation_request(command.as_ref().ok(), &message);
+        let result = command
             .map_err(|e| format!("Некорректная команда интерфейса: {e}"))
             .and_then(|c| execute(state, c));
         match result {
             Ok(value) => snapshot_needed |= value,
             Err(message) => {
                 snapshot_needed = true;
-                let _ = send(state, &json!({"kind":"error","message":message}));
+                let reply = if let Some(request) = request {
+                    json!({"kind":"scene_activation","request":request,"status":"failed","message":message})
+                } else {
+                    json!({"kind":"error","message":message})
+                };
+                let _ = send(state, &reply);
             }
         }
     }
     retry_output::maintain(state);
+    argb_channels::maintain(state);
     if let (Ok(slot), Ok(mut sessions)) = (
         state.app.try_borrow(),
         state.modern_session.try_borrow_mut(),
@@ -1216,6 +1478,7 @@ pub(super) fn maintain(state: &State) {
             value["state"]["deviceCandidates"] = json!(device_candidates(app));
             if app.page == Page::Devices {
                 value["state"]["deviceActivity"] = device_activity(app);
+                value["state"]["argbDevice"] = json!(argb_channels::available(app));
             }
             value["state"]["mapConnection"] = map_connection(app);
             if let Some(form) = native_forms::snapshot(app) {
@@ -1262,6 +1525,35 @@ pub(super) fn return_to_editor(state: &State) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::lighting::scene::Effect;
+
+    #[test]
+    fn scene_activation_request_survives_a_rejected_scene_payload() {
+        let scene = crate::ui::catalog::plum_dawn().scene;
+        let valid = json!({"op":"apply_scene","scene":scene,"request":42}).to_string();
+        let command = serde_json::from_str::<Command>(&valid).unwrap();
+        assert_eq!(scene_activation_request(Some(&command), &valid), Some(42));
+
+        let invalid = r#"{"op":"apply_scene","scene":false,"request":42}"#;
+        assert!(serde_json::from_str::<Command>(invalid).is_err());
+        assert_eq!(scene_activation_request(None, invalid), Some(42));
+        assert_eq!(
+            scene_activation_request(None, r#"{"op":"preview_scene","request":42}"#),
+            None
+        );
+        assert_eq!(
+            scene_activation_request(None, r#"{"op":"apply_scene","request":"42"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn only_interactive_close_can_offer_to_discard_fields() {
+        assert_eq!(needs_discard_confirmation(false, false, false), Ok(false));
+        assert_eq!(needs_discard_confirmation(false, false, true), Ok(false));
+        assert_eq!(needs_discard_confirmation(false, true, true), Ok(true));
+        assert!(needs_discard_confirmation(false, true, false).is_err());
+        assert!(needs_discard_confirmation(true, false, true).is_err());
+    }
 
     #[test]
     fn procedural_card_uses_a_dense_canvas_and_preserves_scene_settings() {
