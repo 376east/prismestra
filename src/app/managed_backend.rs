@@ -47,6 +47,13 @@ impl Config {
     }
 
     fn read_saved(state_dir: &Path) -> Result<Option<Self>, String> {
+        Self::read_saved_with(state_dir, Self::validate)
+    }
+
+    fn read_saved_with(
+        state_dir: &Path,
+        validate: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<Option<Self>, String> {
         let path = state_dir.join("managed-openrgb.json");
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -65,7 +72,7 @@ impl Config {
         }
         let config: Self =
             serde_json::from_slice(&bytes).map_err(|e| format!("Managed OpenRGB config: {e}"))?;
-        config.validate()?;
+        validate(&config)?;
         Ok(Some(config))
     }
 
@@ -100,6 +107,24 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
+        self.validate_fields()?;
+        #[cfg(windows)]
+        if !self
+            .executable
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Err("Managed OpenRGB executable must have an .exe extension".into());
+        }
+        local_path(&self.executable)?;
+        local_path(&self.config_dir)?;
+        if !self.config_dir.is_dir() {
+            return Err("Managed OpenRGB config_dir must exist".into());
+        }
+        Ok(())
+    }
+
+    fn validate_fields(&self) -> Result<(), String> {
         if self.version != 1 || !self.endpoint.ip().is_loopback() || self.endpoint.port() == 0 {
             return Err(
                 "Managed OpenRGB requires version 1 and an explicit loopback endpoint".into(),
@@ -112,11 +137,6 @@ impl Config {
                 .all(|b| b.is_ascii_hexdigit())
         {
             return Err("Managed OpenRGB requires an explicit SHA-256 pin".into());
-        }
-        local_path(&self.executable)?;
-        local_path(&self.config_dir)?;
-        if !self.config_dir.is_dir() {
-            return Err("Managed OpenRGB config_dir must exist".into());
         }
         Ok(())
     }
@@ -197,6 +217,16 @@ pub struct Snapshot {
     pub detail: String,
     pub ready: bool,
     pub backend_pid: Option<u32>,
+    pub(super) populated_inventory_at: Option<Instant>,
+}
+
+impl Snapshot {
+    pub(super) fn has_recent_inventory(&self) -> bool {
+        self.ready
+            && self
+                .populated_inventory_at
+                .is_some_and(|at| at.elapsed() <= Duration::from_secs(10))
+    }
 }
 
 struct Shared {
@@ -211,6 +241,9 @@ pub struct Manager {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     endpoint: SocketAddr,
+    // Installed helpers retain admission through their terminal journal.
+    // Direct backends keep the lock on the worker, as before.
+    _ownership_lock: Option<File>,
 }
 
 struct InstalledLaunch {
@@ -221,12 +254,13 @@ struct InstalledLaunch {
 
 impl Manager {
     pub fn start(config: Config) -> Result<Self, String> {
-        Self::start_inner(config, None)
+        Self::start_inner(config, None, || Ok(()))
     }
 
     #[cfg(windows)]
     pub(super) fn start_installed(
         policy: &super::installed_policy::InstalledPolicy,
+        before_launch: impl FnOnce() -> Result<(), String>,
     ) -> Result<Self, String> {
         let (windows, system) = super::installed_policy::windows_dirs()?;
         let config = Config {
@@ -245,10 +279,15 @@ impl Manager {
                 system,
                 outbox: policy.outbox.clone(),
             }),
+            before_launch,
         )
     }
 
-    fn start_inner(config: Config, installed: Option<InstalledLaunch>) -> Result<Self, String> {
+    fn start_inner(
+        config: Config,
+        installed: Option<InstalledLaunch>,
+        before_launch: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Self, String> {
         config.validate()?;
         if !config.enabled {
             return Err("Managed OpenRGB is disabled".into());
@@ -293,10 +332,16 @@ impl Manager {
             });
             let state = shared.clone();
             let endpoint = config.endpoint;
+            let (worker_lock, ownership_lock) = if installed.is_some() {
+                (None, Some(lock))
+            } else {
+                (Some(lock), None)
+            };
+            before_launch()?;
             let worker = thread::Builder::new()
                 .name("managed-openrgb".into())
                 .spawn(move || {
-                    let _lock = lock;
+                    let _lock = worker_lock;
                     run(config, installed.as_ref(), &state);
                 })
                 .map_err(err)?;
@@ -304,6 +349,7 @@ impl Manager {
                 shared,
                 worker: Some(worker),
                 endpoint,
+                _ownership_lock: ownership_lock,
             })
         }
     }
@@ -344,12 +390,17 @@ impl Manager {
         self.shared.restarting.store(false, Ordering::SeqCst);
         self.shared.wake.notify_all();
     }
+
+    /// Signal the owner worker without waiting for the child to shut down.
+    pub(super) fn request_stop(&self) {
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        self.shared.wake.notify_all();
+    }
 }
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        self.shared.cancel.store(true, Ordering::SeqCst);
-        self.shared.wake.notify_all();
+        self.request_stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -741,11 +792,17 @@ fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) {
             &mut retry,
             MonitorTiming::default(),
             |endpoint, pid| probe_owned_sdk(endpoint, pid, &|| state.cancel.load(Ordering::SeqCst)),
+            |cause, pid, generation| {
+                if installed.is_some() {
+                    report_ready_change(cause, pid, generation);
+                }
+            },
         );
         let exited = owned.shutdown();
         {
             let mut snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
             snapshot.ready = false;
+            snapshot.populated_inventory_at = None;
             if exited {
                 snapshot.backend_pid = None;
             }
@@ -781,6 +838,56 @@ impl Default for MonitorTiming {
     }
 }
 
+impl MonitorTiming {
+    fn should_restart(
+        &self,
+        failure: &ProbeFailure,
+        ever_ready: bool,
+        ever_populated: bool,
+        unhealthy: u32,
+        uptime: Duration,
+    ) -> bool {
+        if matches!(failure, ProbeFailure::Unknown(_)) {
+            return false;
+        }
+        if !ever_ready {
+            return uptime >= self.startup_limit;
+        }
+        // A protocol handshake can precede the hardware scan. Allow one
+        // additional startup interval for an owned SDK that stalls on read
+        // before reporting any controllers. Anchor it to the child lifetime.
+        unhealthy >= 3
+            && (!matches!(failure, ProbeFailure::ReadTimeout)
+                || ever_populated
+                || uptime >= self.startup_limit.saturating_mul(2))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadyCause {
+    SdkProbeRecovered,
+    InventoryFingerprintChanged,
+}
+
+fn report_ready_change(cause: ReadyCause, backend_pid: u32, generation: u64) {
+    #[cfg(windows)]
+    {
+        let cause = match cause {
+            ReadyCause::SdkProbeRecovered => "sdk_probe_recovered",
+            ReadyCause::InventoryFingerprintChanged => "inventory_fingerprint_changed",
+        };
+        super::backend_diagnostics::queue_windows_event(
+            3,
+            format!(
+                "event=backend_ready_generation cause={cause} helper_pid={} backend_pid={backend_pid} manager_generation={generation}",
+                std::process::id()
+            ),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (cause, backend_pid, generation);
+}
+
 fn monitor_owned(
     config: &Config,
     state: &Shared,
@@ -788,6 +895,7 @@ fn monitor_owned(
     retry: &mut Retry,
     timing: MonitorTiming,
     mut probe: impl FnMut(SocketAddr, u32) -> Result<(), ProbeFailure>,
+    mut ready_changed: impl FnMut(ReadyCause, u32, u64),
 ) {
     let began = Instant::now();
     let mut ready = false;
@@ -814,26 +922,30 @@ fn monitor_owned(
             }
         }
         if let Err(failure) = probe(config.endpoint, owned.child.id()) {
-            let (confirmed, reason) = match failure {
-                ProbeFailure::Unknown(reason) => {
-                    unhealthy = 0;
-                    (false, reason)
-                }
-                ProbeFailure::Confirmed(reason) => {
-                    unhealthy += 1;
-                    (true, reason)
-                }
+            unhealthy = if matches!(failure, ProbeFailure::Unknown(_)) {
+                0
+            } else {
+                unhealthy + 1
+            };
+            let reason = match &failure {
+                ProbeFailure::Unknown(reason) | ProbeFailure::Confirmed(reason) => reason,
+                ProbeFailure::ReadTimeout => "SDK read response",
             };
             {
                 let mut snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
                 snapshot.ready = false;
+                snapshot.populated_inventory_at = None;
                 snapshot.detail = format!("Managed OpenRGB SDK unavailable: {reason}");
             }
             ready = false;
-            if confirmed
-                && state.restarting.load(Ordering::SeqCst)
-                && ((ever_ready && unhealthy >= 3)
-                    || (!ever_ready && began.elapsed() >= timing.startup_limit))
+            if state.restarting.load(Ordering::SeqCst)
+                && timing.should_restart(
+                    &failure,
+                    ever_ready,
+                    inventory.ever_populated,
+                    unhealthy,
+                    began.elapsed(),
+                )
             {
                 state.lifecycle(owned.child.id(), format!("SDK unhealthy; restarting owned child (failures={unhealthy}, ready_before={ever_ready}, uptime_ms={}, stage={reason})", began.elapsed().as_millis()));
                 break;
@@ -842,11 +954,18 @@ fn monitor_owned(
             unhealthy = 0;
             if !ready {
                 ready = true;
+                let recovered = ever_ready;
                 ever_ready = true;
-                let mut snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-                snapshot.ready = true;
-                snapshot.ready_generation = snapshot.ready_generation.saturating_add(1);
-                snapshot.detail = "Managed OpenRGB SDK ready".into();
+                let generation = {
+                    let mut snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                    snapshot.ready = true;
+                    snapshot.ready_generation = snapshot.ready_generation.saturating_add(1);
+                    snapshot.detail = "Managed OpenRGB SDK ready".into();
+                    snapshot.ready_generation
+                };
+                if recovered {
+                    ready_changed(ReadyCause::SdkProbeRecovered, owned.child.id(), generation);
+                }
             }
             if Instant::now() >= inventory_at {
                 inventory_at = Instant::now() + timing.inventory_interval;
@@ -855,12 +974,25 @@ fn monitor_owned(
                         if !state.cancel.load(Ordering::SeqCst)
                             && listener_owned(config.endpoint, owned.child.id()) =>
                     {
-                        inventory.observe(count, fingerprint, state)
+                        if let Some(generation) = inventory.observe(count, fingerprint, state) {
+                            ready_changed(
+                                ReadyCause::InventoryFingerprintChanged,
+                                owned.child.id(),
+                                generation,
+                            );
+                        }
                     }
-                    Err(e) if !state.cancel.load(Ordering::SeqCst) => state.detail(format!(
-                        "Managed OpenRGB SDK ready; inventory scan unavailable: {e}"
-                    )),
-                    _ => {}
+                    result => {
+                        let mut snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                        snapshot.populated_inventory_at = None;
+                        if let Err(e) = result
+                            && !state.cancel.load(Ordering::SeqCst)
+                        {
+                            snapshot.detail = format!(
+                                "Managed OpenRGB SDK ready; inventory scan unavailable: {e}"
+                            );
+                        }
+                    }
                 }
             }
             if began.elapsed() >= Duration::from_secs(60) {
@@ -925,18 +1057,23 @@ fn scan_inventory(
 
 struct InventoryWatch {
     last: [u8; 32],
+    ever_populated: bool,
 }
 impl Default for InventoryWatch {
     fn default() -> Self {
         Self {
             last: fingerprint(&[]),
+            ever_populated: false,
         }
     }
 }
 impl InventoryWatch {
-    fn observe(&mut self, count: usize, fingerprint: [u8; 32], state: &Shared) {
+    fn observe(&mut self, count: usize, fingerprint: [u8; 32], state: &Shared) -> Option<u64> {
+        self.ever_populated |= count > 0;
         let mut snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-        if self.last != fingerprint {
+        snapshot.populated_inventory_at = (count > 0).then(Instant::now);
+        let changed = self.last != fingerprint;
+        if changed {
             self.last = fingerprint;
             snapshot.ready_generation = snapshot.ready_generation.saturating_add(1);
         }
@@ -945,13 +1082,21 @@ impl InventoryWatch {
         } else {
             format!("Managed OpenRGB SDK ready; inventory {count} controllers")
         };
+        changed.then_some(snapshot.ready_generation)
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum ProbeFailure {
     Unknown(String),
     Confirmed(String),
+    ReadTimeout,
+}
+
+impl ProbeFailure {
+    fn sdk(stage: &str) -> Self {
+        Self::Confirmed(format!("SDK {stage}"))
+    }
 }
 
 fn check_owned_listener(endpoint: SocketAddr, pid: u32, stage: &str) -> Result<(), ProbeFailure> {
@@ -981,16 +1126,17 @@ fn probe_owned_sdk(
         return Err(ProbeFailure::Unknown("SDK probe cancelled".into()));
     }
     check_owned_listener(endpoint, pid, "ownership after SDK probe")?;
-    result.map_err(|stage| ProbeFailure::Confirmed(format!("SDK {stage}")))
+    result
 }
 
 // Same protocol6 negotiation as vendor/openrgb2/src/protocol/{mod,stream}.rs.
 // Its internal framing helpers are private; this probe sends only packet40 and
 // accepts exactly20bytes, without enumeration, client flags or device writes.
-fn probe_sdk(endpoint: SocketAddr, cancelled: &impl Fn() -> bool) -> Result<(), &'static str> {
-    let mut stream = TcpStream::connect_timeout(&endpoint, IO_LIMIT).map_err(|_| "connect")?;
+fn probe_sdk(endpoint: SocketAddr, cancelled: &impl Fn() -> bool) -> Result<(), ProbeFailure> {
+    let mut stream = TcpStream::connect_timeout(&endpoint, IO_LIMIT)
+        .map_err(|_| ProbeFailure::sdk("connect"))?;
     if stream.set_write_timeout(Some(IO_LIMIT)).is_err() {
-        return Err("configure timeouts");
+        return Err(ProbeFailure::sdk("configure timeouts"));
     }
     let mut request = [0u8; 20];
     request[..4].copy_from_slice(b"ORGB");
@@ -998,36 +1144,36 @@ fn probe_sdk(endpoint: SocketAddr, cancelled: &impl Fn() -> bool) -> Result<(), 
     request[12..16].copy_from_slice(&4u32.to_le_bytes());
     request[16..].copy_from_slice(&6u32.to_le_bytes());
     if stream.write_all(&request).is_err() {
-        return Err("write request");
+        return Err(ProbeFailure::sdk("write request"));
     }
     // A timed-out blocking receive can leave a Winsock connection indeterminate.
     // Poll a nonblocking socket so cancellation and partial replies share one deadline.
     stream
         .set_nonblocking(true)
-        .map_err(|_| "configure response socket")?;
+        .map_err(|_| ProbeFailure::sdk("configure response socket"))?;
     let mut response = [0u8; 20];
     let deadline = Instant::now() + SDK_READ_LIMIT;
     let mut offset = 0;
     while offset < response.len() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if cancelled() {
-            return Err("cancelled");
+            return Err(ProbeFailure::Unknown("SDK probe cancelled".into()));
         }
         if remaining.is_zero() {
-            return Err("read response");
+            return Err(ProbeFailure::ReadTimeout);
         }
         match stream.read(&mut response[offset..]) {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(remaining.min(POLL));
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Ok(0) | Err(_) => return Err("read response"),
+            Ok(0) | Err(_) => return Err(ProbeFailure::sdk("read response")),
             Ok(n) => offset += n,
         }
     }
     if response[..16] != request[..16] || u32::from_le_bytes(response[16..].try_into().unwrap()) < 6
     {
-        return Err("validate response");
+        return Err(ProbeFailure::sdk("validate response"));
     }
     Ok(())
 }
@@ -1036,6 +1182,38 @@ fn probe_sdk(endpoint: SocketAddr, cancelled: &impl Fn() -> bool) -> Result<(), 
 // closes the bind-to-spawn race: a foreign listener can never make us ready.
 #[cfg(windows)]
 pub fn listener_owner(endpoint: SocketAddr) -> Result<Option<u32>, String> {
+    query_listener(endpoint, false)
+}
+
+// Retry needs a free endpoint. A wildcard listener is a conflict, never
+// evidence that an OpenRGB child owns the exact address.
+#[cfg(windows)]
+pub(super) fn reserve_listener_conflict(endpoint: SocketAddr) -> Result<Option<u32>, String> {
+    reserve_listener_conflict_with(endpoint, query_listener)
+}
+
+#[cfg(windows)]
+fn reserve_listener_conflict_with(
+    endpoint: SocketAddr,
+    mut query: impl FnMut(SocketAddr, bool) -> Result<Option<u32>, String>,
+) -> Result<Option<u32>, String> {
+    let conflict = query(endpoint, true)?;
+    if let (None, SocketAddr::V4(v4)) = (conflict, endpoint) {
+        // The IPv6 table does not expose IPV6_V6ONLY. Treat a same-port
+        // IPv6 wildcard conservatively when retrying an IPv4 listener.
+        let mapped = SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port());
+        return query(mapped, true);
+    }
+    Ok(conflict)
+}
+
+#[cfg(not(windows))]
+pub(super) fn reserve_listener_conflict(_: SocketAddr) -> Result<Option<u32>, String> {
+    Err("Listener ownership requires Windows".into())
+}
+
+#[cfg(windows)]
+fn query_listener(endpoint: SocketAddr, accept_wildcard: bool) -> Result<Option<u32>, String> {
     #[link(name = "iphlpapi")]
     unsafe extern "system" {
         fn GetExtendedTcpTable(
@@ -1048,7 +1226,7 @@ pub fn listener_owner(endpoint: SocketAddr) -> Result<Option<u32>, String> {
         ) -> u32;
     }
     let family = if endpoint.is_ipv4() { 2 } else { 23 };
-    read_listener_owner(endpoint, |buffer, size| {
+    read_listener_owner(endpoint, accept_wildcard, |buffer, size| {
         let table = if buffer.is_empty() {
             std::ptr::null_mut()
         } else {
@@ -1062,6 +1240,7 @@ pub fn listener_owner(endpoint: SocketAddr) -> Result<Option<u32>, String> {
 #[cfg(windows)]
 fn read_listener_owner(
     endpoint: SocketAddr,
+    accept_wildcard: bool,
     mut read_table: impl FnMut(&mut [u32], &mut u32) -> u32,
 ) -> Result<Option<u32>, String> {
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
@@ -1094,7 +1273,7 @@ fn read_listener_owner(
                 let bytes = unsafe {
                     std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), size as usize)
                 };
-                return parse_listener_owner(endpoint, bytes);
+                return parse_listener_owner(endpoint, accept_wildcard, bytes);
             }
             ERROR_INSUFFICIENT_BUFFER if size > capacity && size <= MAX_TABLE_SIZE => {}
             ERROR_INSUFFICIENT_BUFFER => {
@@ -1113,7 +1292,11 @@ fn read_listener_owner(
 }
 
 #[cfg(windows)]
-fn parse_listener_owner(endpoint: SocketAddr, bytes: &[u8]) -> Result<Option<u32>, String> {
+fn parse_listener_owner(
+    endpoint: SocketAddr,
+    accept_wildcard: bool,
+    bytes: &[u8],
+) -> Result<Option<u32>, String> {
     let Some(count) = bytes.get(..4) else {
         return Err("Invalid OpenRGB listener ownership table".into());
     };
@@ -1138,7 +1321,11 @@ fn parse_listener_owner(endpoint: SocketAddr, bytes: &[u8]) -> Result<Option<u32
                     52,
                 )
             };
-        let matches = address == endpoint.ip()
+        let wildcard = accept_wildcard
+            && (address.is_unspecified()
+                || (endpoint.ip().to_canonical().is_ipv4()
+                    && address.to_canonical().is_unspecified()));
+        let matches = (address == endpoint.ip() || wildcard)
             && u16::from_be_bytes(row[port_offset..port_offset + 2].try_into().unwrap())
                 == endpoint.port();
         matches.then(|| u32::from_ne_bytes(row[pid_offset..pid_offset + 4].try_into().unwrap()))
@@ -1272,6 +1459,7 @@ mod tests {
             shared: state.clone(),
             worker: None,
             endpoint: listener.local_addr().unwrap(),
+            _ownership_lock: None,
         };
         let guard = manager.guard();
         assert!(guard().is_ok());
@@ -1333,6 +1521,23 @@ mod tests {
     }
 
     #[test]
+    fn cold_inventory_read_timeout_uses_only_the_bounded_startup_grace() {
+        let timing = MonitorTiming::default();
+        let read = ProbeFailure::ReadTimeout;
+        let hard = ProbeFailure::Confirmed("listener missing".into());
+        let unknown = ProbeFailure::Unknown("ownership table unreadable".into());
+
+        assert!(!timing.should_restart(&read, true, false, 3, Duration::from_millis(11_110)));
+        assert!(!timing.should_restart(&read, true, false, 9, Duration::from_millis(35_966)));
+        assert!(!timing.should_restart(&read, true, false, 9, Duration::from_millis(59_999)));
+        assert!(timing.should_restart(&read, true, false, 9, Duration::from_secs(60)));
+        assert!(timing.should_restart(&read, true, true, 3, Duration::from_millis(11_110)));
+        assert!(timing.should_restart(&hard, true, false, 3, Duration::from_millis(11_110)));
+        assert!(!timing.should_restart(&unknown, true, false, 9, Duration::from_secs(120)));
+        assert!(timing.should_restart(&read, false, false, 9, Duration::from_secs(30)));
+    }
+
+    #[test]
     fn loopback_probe_requires_exact_sdk_header_and_protocol() {
         for valid in [true, false] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1356,7 +1561,7 @@ mod tests {
                 if valid {
                     Ok(())
                 } else {
-                    Err("validate response")
+                    Err(ProbeFailure::sdk("validate response"))
                 }
             );
             server.join().unwrap();
@@ -1445,6 +1650,7 @@ mod tests {
             &mut owned,
             &mut Retry::default(),
             MonitorTiming {
+                startup_limit: Duration::ZERO, // Exercise the post-startup watchdog.
                 health_interval: Duration::ZERO,
                 inventory_interval: Duration::from_secs(60),
                 ..MonitorTiming::default()
@@ -1459,6 +1665,7 @@ mod tests {
                 }
                 probe_owned_sdk(endpoint, std::process::id(), &|| false)
             },
+            |_, _, _| panic!("the initial Ready and an unrecovered failure are not changes"),
         );
         server.join().unwrap();
         assert_eq!(probes, 7);
@@ -1482,12 +1689,88 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn reserve_detects_wildcards_without_claiming_exact_ownership() {
+        fn table_for(address: SocketAddr) -> Vec<u8> {
+            let mut table = vec![0u8; if address.is_ipv4() { 28 } else { 60 }];
+            table[..4].copy_from_slice(&1u32.to_ne_bytes());
+            let (port, pid) = match address.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    table[8..12].copy_from_slice(&ip.octets());
+                    (12, 24)
+                }
+                std::net::IpAddr::V6(ip) => {
+                    table[4..20].copy_from_slice(&ip.octets());
+                    (24, 56)
+                }
+            };
+            table[port..port + 2].copy_from_slice(&address.port().to_be_bytes());
+            table[pid..pid + 4].copy_from_slice(&42u32.to_ne_bytes());
+            table
+        }
+
+        for (endpoint, wildcard) in [
+            ("127.0.0.1:6742", "0.0.0.0:6742"),
+            ("[::1]:6742", "[::]:6742"),
+        ] {
+            let endpoint = endpoint.parse().unwrap();
+            let mut wildcard: SocketAddr = wildcard.parse().unwrap();
+            assert_eq!(
+                parse_listener_owner(endpoint, false, &table_for(wildcard)),
+                Ok(None)
+            );
+            assert_eq!(
+                parse_listener_owner(endpoint, true, &table_for(wildcard)),
+                Ok(Some(42))
+            );
+            wildcard.set_port(6743);
+            assert_eq!(
+                parse_listener_owner(endpoint, true, &table_for(wildcard)),
+                Ok(None)
+            );
+            assert_eq!(
+                parse_listener_owner(endpoint, false, &table_for(endpoint)),
+                Ok(Some(42))
+            );
+        }
+        let endpoint = "127.0.0.1:6742".parse().unwrap();
+        let unrelated = table_for("192.0.2.1:6742".parse().unwrap());
+        assert_eq!(parse_listener_owner(endpoint, true, &unrelated), Ok(None));
+        for address in [
+            "[::]:6742",
+            "[::ffff:0.0.0.0]:6742",
+            "[::ffff:127.0.0.1]:6742",
+        ] {
+            let ipv6 = table_for(address.parse().unwrap());
+            assert_eq!(
+                reserve_listener_conflict_with(endpoint, |target, wildcard| {
+                    if target.is_ipv4() {
+                        return Ok(None);
+                    }
+                    parse_listener_owner(target, wildcard, &ipv6)
+                }),
+                Ok(Some(42))
+            );
+        }
+        assert!(
+            reserve_listener_conflict_with(endpoint, |target, _| {
+                if target.is_ipv4() {
+                    Ok(None)
+                } else {
+                    Err("IPv6 table unavailable".into())
+                }
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn listener_table_retries_growth_and_checks_the_returned_size() {
         use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 
         let endpoint = "127.0.0.1:6742".parse().unwrap();
         let mut calls = 0;
-        let owner = read_listener_owner(endpoint, |buffer, size| {
+        let owner = read_listener_owner(endpoint, false, |buffer, size| {
             calls += 1;
             match calls {
                 1 => {
@@ -1522,7 +1805,7 @@ mod tests {
             (5, 4),
         ] {
             let mut reads = 0;
-            let result = read_listener_owner(endpoint, |buffer, returned| {
+            let result = read_listener_owner(endpoint, false, |buffer, returned| {
                 if buffer.is_empty() {
                     *returned = 4;
                     return ERROR_INSUFFICIENT_BUFFER;
@@ -1536,7 +1819,7 @@ mod tests {
         }
 
         let mut reads = 0;
-        let result = read_listener_owner(endpoint, |buffer, size| {
+        let result = read_listener_owner(endpoint, false, |buffer, size| {
             reads += usize::from(!buffer.is_empty());
             *size += 4;
             ERROR_INSUFFICIENT_BUFFER
@@ -1571,6 +1854,8 @@ mod tests {
             gate: Mutex::new(()),
         };
         let mut probes = 0;
+        let mut changes = Vec::new();
+        let pid = owned.child.id();
         monitor_owned(
             &config,
             &state,
@@ -1585,7 +1870,7 @@ mod tests {
                 probes += 1;
                 let snapshot = state.snapshot.lock().unwrap();
                 match probes {
-                    1..=3 | 7 => Err(ProbeFailure::Unknown("ownership table unreadable".into())),
+                    1..=3 | 10 => Err(ProbeFailure::Unknown("ownership table unreadable".into())),
                     4 => {
                         assert!(!snapshot.ready);
                         assert!(snapshot.detail.contains("ownership table unreadable"));
@@ -1595,18 +1880,31 @@ mod tests {
                         assert!(snapshot.ready);
                         Err(ProbeFailure::Confirmed("listener missing".into()))
                     }
-                    6 | 8..=10 => {
+                    7 => {
                         assert!(!snapshot.ready);
+                        Ok(())
+                    }
+                    6 | 9 | 11..=13 => {
+                        assert!(!snapshot.ready);
+                        Err(ProbeFailure::Confirmed("listener missing".into()))
+                    }
+                    8 => {
+                        assert!(snapshot.ready);
                         Err(ProbeFailure::Confirmed("listener missing".into()))
                     }
                     _ => panic!("confirmed listener loss did not trigger a restart"),
                 }
             },
+            |cause, pid, generation| {
+                assert!(state.snapshot.try_lock().is_ok());
+                changes.push((cause, pid, generation));
+            },
         );
-        assert_eq!(probes, 10);
+        assert_eq!(probes, 13);
+        assert_eq!(changes, [(ReadyCause::SdkProbeRecovered, pid, 2)]);
         let snapshot = state.snapshot.lock().unwrap();
         assert!(!snapshot.ready);
-        assert_eq!(snapshot.ready_generation, 1);
+        assert_eq!(snapshot.ready_generation, 2);
         assert!(snapshot.detail.contains("restarting owned child"));
         assert!(snapshot.detail.contains("stage=listener missing"));
     }
@@ -1657,6 +1955,45 @@ mod tests {
         assert!(Config::read_optional(&path).unwrap_err().contains("16 KiB"));
         fs::remove_file(config).unwrap();
         fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn saved_windows_config_requires_an_exe_extension() {
+        let directory = std::env::temp_dir().join(format!(
+            "prismestra-managed-extension-{}-{}",
+            std::process::id(),
+            crate::clock::monotonic_us()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let saved = directory.join("managed-openrgb.json");
+        let bytes = b"inert validation fixture";
+        let mut config = fixture();
+        config.config_dir = directory.clone();
+        config.expected_executable_sha256 = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        for (name, accepted) in [
+            ("Open RGB.ExE", true),
+            ("OpenRGB.cmd", false),
+            ("OpenRGB.bat", false),
+            ("OpenRGB.ps1", false),
+            ("OpenRGB", false),
+        ] {
+            config.executable = directory.join(name);
+            fs::write(&config.executable, bytes).unwrap();
+            fs::write(&saved, serde_json::to_vec(&config).unwrap()).unwrap();
+            let result = Config::read_optional(&directory);
+            if accepted {
+                assert_eq!(result.unwrap().as_ref(), Some(&config));
+            } else {
+                assert!(result.unwrap_err().contains(".exe extension"), "{name}");
+            }
+            fs::remove_file(&config.executable).unwrap();
+        }
+        fs::remove_file(saved).unwrap();
+        fs::remove_dir(directory).unwrap();
     }
 
     #[test]

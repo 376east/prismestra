@@ -9,48 +9,46 @@ use std::{
     io::{self, Read},
     mem::size_of,
     net::{Ipv4Addr, SocketAddr},
-    os::windows::ffi::OsStringExt,
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr::{addr_of, null, null_mut},
 };
-use windows_sys::{
-    Win32::{
-        Foundation::{
-            ERROR_BAD_IMPERSONATION_LEVEL, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, HANDLE,
-            INVALID_HANDLE_VALUE, LUID, WAIT_TIMEOUT,
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_BAD_IMPERSONATION_LEVEL, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, HANDLE,
+        INVALID_HANDLE_VALUE, LUID, WAIT_TIMEOUT,
+    },
+    Security::{
+        CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, GetTokenInformation,
+        RevertToSelf, SECURITY_MAX_SID_SIZE, SecurityImpersonation, SetTokenInformation,
+        TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_IMPERSONATE,
+        TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
+        TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenElevation, TokenElevationType,
+        TokenElevationTypeFull, TokenElevationTypeLimited, TokenImpersonation, TokenIntegrityLevel,
+        TokenLinkedToken, TokenLogonSid, TokenOwner, TokenPrimary, TokenSessionId, TokenStatistics,
+        TokenUser, WinBuiltinAdministratorsSid, WinInteractiveSid,
+    },
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    },
+    System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
         },
-        Security::{
-            CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, GetTokenInformation,
-            RevertToSelf, SECURITY_MAX_SID_SIZE, SecurityImpersonation, SetTokenInformation,
-            TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_IMPERSONATE,
-            TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
-            TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenElevation, TokenElevationType,
-            TokenElevationTypeFull, TokenElevationTypeLimited, TokenImpersonation,
-            TokenIntegrityLevel, TokenLinkedToken, TokenOwner, TokenPrimary, TokenSessionId,
-            TokenStatistics, TokenUser, WinBuiltinAdministratorsSid, WinInteractiveSid,
-        },
-        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-                TH32CS_SNAPPROCESS,
-            },
-            EventLog::{
-                DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
-            },
-            SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW},
-            Threading::{
-                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-                SetThreadToken, WaitForSingleObject,
-            },
-        },
-        UI::{
-            Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles},
-            WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
+        EventLog::EVENTLOG_ERROR_TYPE,
+        SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW},
+        Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+            SetThreadToken, WaitForSingleObject,
         },
     },
-    core::w,
+    UI::{
+        Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles},
+        WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
+    },
 };
 
 #[path = "windows_protected_path.rs"]
@@ -59,8 +57,8 @@ mod windows_protected_path;
 #[cfg(test)]
 use windows_protected_path::{ADMINISTRATORS, SYSTEM, TRUSTED_INSTALLER, privileged_sid};
 use windows_protected_path::{
-    Handle, checked_disk_path, error, known_folder, known_folder_for, protected_chain,
-    protected_entry, sid_string,
+    Handle, checked_disk_path, error, inspect_protected_handle, known_folder, known_folder_for,
+    protected_chain, protected_entry, sid_string,
 };
 
 const POLICY_LIMIT: usize = 128 * 1024;
@@ -397,6 +395,15 @@ pub(super) struct HelperAuthority {
 }
 
 impl HelperAuthority {
+    pub(super) fn ipc_logon_sid(&self) -> Result<String, String> {
+        self.parent_identity(self.parent.pid)?;
+        logon_sid(&self.limited)
+    }
+
+    pub(super) fn verified_parent(&self) -> &Identity {
+        &self.parent
+    }
+
     fn check_pid(&self, pid: u32) -> Result<(), String> {
         if self.parent.pid != pid
             || unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_TIMEOUT
@@ -508,6 +515,29 @@ pub(super) fn verify_status(path: &Path) -> Result<(), String> {
         return Err(error("expected an installed helper status file"));
     }
     Ok(())
+}
+
+pub(super) fn open_ipc_offer(path: &Path) -> Result<Option<File>, String> {
+    let parent = path.parent().ok_or("Missing protected IPC outbox")?;
+    let root = known_folder(&FOLDERID_ProgramData)?;
+    if !protected_chain(parent, &root, false)? {
+        return Err(error("missing protected IPC outbox"));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(failure) => return Err(error(failure)),
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(error)?;
+    if inspect_protected_handle(file.as_raw_handle(), path, false, 0, true)? {
+        return Err(error("expected a protected file"));
+    }
+    Ok(Some(file))
 }
 
 fn visit_tree(
@@ -821,6 +851,23 @@ fn token_sid(token: &Handle) -> Result<String, String> {
     sid_string(unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid })
 }
 
+fn logon_sid(token: &Handle) -> Result<String, String> {
+    let data = token_data(token, TokenLogonSid)?;
+    if data.len() * size_of::<usize>() < size_of::<TOKEN_GROUPS>() {
+        return Err(error("missing token logon SID"));
+    }
+    let groups = unsafe { &*data.as_ptr().cast::<TOKEN_GROUPS>() };
+    if groups.GroupCount != 1 {
+        return Err(error("unexpected token logon SID count"));
+    }
+    sid_string(groups.Groups[0].Sid)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_logon_sid() -> Result<String, String> {
+    logon_sid(&process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?)
+}
+
 fn session(token: &Handle) -> Result<u32, String> {
     token_value(token, TokenSessionId)
 }
@@ -875,26 +922,7 @@ impl DuplicationError {
 fn report_owner_token_failure(failure: &DuplicationError) {
     // The scheduled GUI executable may start without stderr. This fixed event
     // carries numeric token metadata only and does not need a profile path.
-    let source = unsafe { RegisterEventSourceW(null(), w!("Prismestra Installed Backend")) };
-    if source.is_null() {
-        return;
-    }
-    let data: Vec<u16> = failure.event_data().encode_utf16().chain([0]).collect();
-    let strings = [data.as_ptr()];
-    unsafe {
-        ReportEventW(
-            source,
-            EVENTLOG_ERROR_TYPE,
-            0,
-            1,
-            null_mut(),
-            1,
-            0,
-            strings.as_ptr(),
-            null(),
-        );
-        DeregisterEventSource(source);
-    }
+    super::backend_diagnostics::windows_event(1, EVENTLOG_ERROR_TYPE, &failure.event_data());
 }
 
 fn impersonation_token(token: &Handle) -> Result<Handle, DuplicationError> {

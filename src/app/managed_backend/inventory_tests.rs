@@ -18,7 +18,7 @@ impl Temp {
 }
 impl Drop for Temp {
     fn drop(&mut self) {
-        for name in ["control", "endpoint", "scans"] {
+        for name in ["control", "endpoint", "scans", "prismestra-manager.lock"] {
             let _ = fs::remove_file(self.0.join(name));
         }
         let _ = fs::remove_dir(&self.0);
@@ -40,7 +40,10 @@ fn scans(directory: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn fixture_manager(directory: &Path) -> (Manager, SocketAddr) {
+fn fixture_manager(
+    directory: &Path,
+    ready_changed: impl FnMut(ReadyCause, u32, u64) + Send + 'static,
+) -> (Manager, SocketAddr) {
     let state = Arc::new(Shared {
         snapshot: Mutex::new(Snapshot::default()),
         cancel: AtomicBool::new(false),
@@ -94,6 +97,7 @@ fn fixture_manager(directory: &Path) -> (Manager, SocketAddr) {
             |endpoint, pid| {
                 probe_owned_sdk(endpoint, pid, &|| child_state.cancel.load(Ordering::SeqCst))
             },
+            ready_changed,
         );
         drop(owned);
     });
@@ -103,9 +107,50 @@ fn fixture_manager(directory: &Path) -> (Manager, SocketAddr) {
             shared: state,
             worker: Some(worker),
             endpoint,
+            _ownership_lock: None,
         },
         endpoint,
     )
+}
+
+#[test]
+fn installed_stop_keeps_admission_locked_while_direct_releases_it_with_worker() {
+    let directory = Temp::new();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config {
+        version: 1,
+        enabled: true,
+        executable: std::env::current_exe().unwrap(),
+        config_dir: directory.0.clone(),
+        endpoint: occupied.local_addr().unwrap(),
+        expected_executable_sha256: "a".repeat(64),
+        graceful_shutdown: false,
+    };
+
+    let start_installed = || {
+        Manager::start_inner(
+            config.clone(),
+            Some(InstalledLaunch {
+                windows: directory.0.clone(),
+                system: directory.0.clone(),
+                outbox: directory.0.clone(),
+            }),
+            || Ok(()),
+        )
+    };
+    let installed = start_installed().unwrap();
+    installed.request_stop();
+    until(|| installed.worker.as_ref().unwrap().is_finished());
+    let refused = start_installed().err().unwrap();
+    assert!(refused.contains("ownership lock"), "{refused}");
+    drop(installed);
+    drop(start_installed().unwrap());
+
+    let direct = Manager::start(config.clone()).unwrap();
+    direct.request_stop();
+    until(|| direct.worker.as_ref().unwrap().is_finished());
+    drop(Manager::start(config).unwrap());
+    drop(direct);
 }
 
 #[test]
@@ -113,14 +158,22 @@ fn late_inventory_after_startup_budget_advances_generation_without_restarting_ch
     let directory = Temp::new();
     let control = directory.0.join("control");
     fs::write(&control, "0").unwrap();
-    let (manager, endpoint) = fixture_manager(&directory.0);
+    let (events, received) = std::sync::mpsc::channel();
+    let (manager, endpoint) = fixture_manager(&directory.0, move |cause, pid, generation| {
+        events.send((cause, pid, generation)).unwrap();
+    });
     until(|| manager.snapshot().ready && manager.snapshot().detail.contains("0 controllers"));
     let empty = manager.snapshot();
     assert_eq!(empty.ready_generation, 1);
+    assert!(!empty.has_recent_inventory());
     thread::sleep(Duration::from_millis(350)); // Longer than the same startup budget used by monitor.
     assert!(scans(&directory.0) >= 2);
     assert_eq!(manager.snapshot().backend_pid, empty.backend_pid);
     assert_eq!(manager.snapshot().ready_generation, empty.ready_generation);
+    assert!(matches!(
+        received.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
 
     fs::write(&control, "1").unwrap();
     until(|| manager.snapshot().ready_generation > empty.ready_generation);
@@ -128,6 +181,16 @@ fn late_inventory_after_startup_budget_advances_generation_without_restarting_ch
     assert_eq!(populated.ready_generation, empty.ready_generation + 1);
     assert_eq!(populated.backend_pid, empty.backend_pid);
     assert!(populated.detail.contains("inventory 1 controllers"));
+    assert!(populated.has_recent_inventory());
+    let pid = empty.backend_pid.unwrap();
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (
+            ReadyCause::InventoryFingerprintChanged,
+            pid,
+            populated.ready_generation
+        ),
+    );
     let stable_scan_target = scans(&directory.0) + 5;
     until(|| scans(&directory.0) >= stable_scan_target);
     assert_eq!(
@@ -139,6 +202,14 @@ fn late_inventory_after_startup_budget_advances_generation_without_restarting_ch
     until(|| manager.snapshot().ready_generation > populated.ready_generation);
     let topology = manager.snapshot();
     assert_eq!(topology.ready_generation, populated.ready_generation + 1);
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (
+            ReadyCause::InventoryFingerprintChanged,
+            pid,
+            topology.ready_generation
+        ),
+    );
     fs::write(&control, "color").unwrap(); // Identical topology; colors keep changing.
     let stable_scan_target = scans(&directory.0) + 5;
     until(|| scans(&directory.0) >= stable_scan_target);
@@ -155,6 +226,7 @@ fn late_inventory_after_startup_budget_advances_generation_without_restarting_ch
             .contains("inventory scan unavailable")
     });
     assert!(manager.snapshot().ready);
+    assert!(!manager.snapshot().has_recent_inventory());
     assert_eq!(manager.snapshot().backend_pid, empty.backend_pid);
     assert_eq!(
         manager.snapshot().ready_generation,
@@ -171,6 +243,10 @@ fn late_inventory_after_startup_budget_advances_generation_without_restarting_ch
         manager.snapshot().ready_generation,
         topology.ready_generation
     );
+    assert!(matches!(
+        received.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
 
     fs::write(&control, "stall").unwrap();
     let target = scans(&directory.0) + 1;

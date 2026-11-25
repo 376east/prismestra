@@ -3,6 +3,7 @@ use super::*;
 use crate::app::{
     first_run::{self, Plan, Worker},
     lighting_outputs::Local,
+    runtime::IntentReceipt,
 };
 use crate::devices::{Device, Role};
 use std::{thread::JoinHandle, time::Duration};
@@ -45,12 +46,36 @@ struct Applying {
     context: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CancellationReason {
+    ProfileDirty,
+    EditorDirty,
+    ProfileOpenPending,
+    ProfilePathChanged,
+    ContextChanged,
+    DocumentChanged,
+    ConnectionSwitching,
+    ConnectionEdits,
+    ConnectionScan,
+    ProfileImport,
+    Shutdown,
+    Error,
+}
+
 pub(super) struct Startup {
     installed: bool,
     phase: &'static str,
     report: Vec<u8>,
     reported_phase: &'static str,
+    reported_intent: Option<IntentReceipt>,
+    process_creation_filetime: Option<String>,
+    cancellation_reason: Option<CancellationReason>,
+    status_label: Option<(&'static str, String)>,
     discovery_issues: Vec<String>,
+    unconfigured_argb: Vec<crate::transport::openrgb::UnconfiguredArgb>,
+    unknown_openrgb_controller: bool,
+    observed_empty_search: bool,
     enabled: bool,
     initialized: bool,
     handover: Option<JoinHandle<Result<(), String>>>,
@@ -75,7 +100,17 @@ impl Startup {
             phase: if enabled { "starting" } else { "disabled" },
             report: Vec::new(),
             reported_phase: "",
+            reported_intent: None,
+            process_creation_filetime: enabled
+                .then(resident::current_creation_filetime)
+                .flatten()
+                .map(|time| time.to_string()),
+            cancellation_reason: None,
+            status_label: None,
             discovery_issues: Vec::new(),
+            unconfigured_argb: Vec::new(),
+            unknown_openrgb_controller: false,
+            observed_empty_search: false,
             enabled,
             initialized: false,
             handover: None,
@@ -93,14 +128,19 @@ impl Startup {
             next: Instant::now(),
         }
     }
-    pub(super) fn cancel(&mut self) {
+    pub(super) fn cancel(&mut self, reason: CancellationReason) {
+        if self.enabled {
+            self.cancellation_reason.get_or_insert(reason);
+        }
         self.enabled = false;
+        self.unconfigured_argb.clear();
+        self.unknown_openrgb_controller = false;
         self.phase = "cancelled";
         self.worker.cancel();
     }
     pub(super) fn cancel_for_import(&mut self) {
         if self.enabled {
-            self.cancel();
+            self.cancel(CancellationReason::ProfileImport);
         }
     }
     pub(super) fn drained(&self) -> bool {
@@ -108,6 +148,13 @@ impl Startup {
     }
     pub(super) fn configuring(&self) -> bool {
         self.applying.is_some() || self.restoring.is_some()
+    }
+
+    fn needs_report(&self, intent: IntentReceipt) -> bool {
+        self.installed
+            && (self.enabled
+                || self.reported_phase != self.phase
+                || self.reported_intent != Some(intent))
     }
 
     fn can_retry_search(&self, now: Instant) -> bool {
@@ -135,10 +182,13 @@ impl Startup {
             self.attempts = 0;
             self.search_limit = 1;
             self.next = now;
+            self.observed_empty_search = false;
         }
         self.enabled = true;
         self.phase = "discovering";
+        self.cancellation_reason = None;
         self.discovery_issues.clear();
+        self.unknown_openrgb_controller = false;
     }
 
     fn search_due(&self, now: Instant) -> bool {
@@ -146,6 +196,7 @@ impl Startup {
     }
 
     fn record_search_started(&mut self) {
+        self.unconfigured_argb.clear();
         if self.manual_between_passes {
             self.manual_started_since_automatic = true;
             self.early_manual_starts = self.early_manual_starts.saturating_add(1);
@@ -154,6 +205,29 @@ impl Startup {
             self.attempts += 1;
         }
         self.phase = "discovering";
+    }
+
+    fn record_empty_sdk_inventory(&mut self) -> bool {
+        if self.observed_empty_search || self.attempts >= self.search_limit {
+            return false;
+        }
+        self.observed_empty_search = true;
+        true
+    }
+
+    fn record_search_result(&mut self, empty: bool, now: Instant) {
+        self.phase = "discovered";
+        self.observed_empty_search = empty;
+        self.schedule_next_search(now);
+    }
+
+    fn empty_search_result(&self) -> Option<&'static str> {
+        match self.phase {
+            "complete" => Some("complete"),
+            "discovered" if self.attempts >= self.search_limit => Some("complete"),
+            _ if self.enabled && self.observed_empty_search => Some("continuing"),
+            _ => None,
+        }
     }
 
     fn schedule_next_search(&mut self, now: Instant) {
@@ -178,6 +252,46 @@ impl Startup {
 }
 
 impl App {
+    pub(super) fn startup_unconfigured_argb(
+        &self,
+    ) -> &[crate::transport::openrgb::UnconfiguredArgb] {
+        if self.path != self.first_run.path || self.context_revision != self.first_run.context {
+            return &[];
+        }
+        &self.first_run.unconfigured_argb
+    }
+
+    fn set_first_run_status(&mut self, label: &'static str, message: impl Into<String>) {
+        self.status = message.into();
+        self.first_run.status_label = Some((label, self.status.clone()));
+    }
+
+    pub(super) fn first_run_status_label(&self) -> Option<&'static str> {
+        // Other routes also write the shared status line.
+        self.first_run
+            .status_label
+            .as_ref()
+            .filter(|(_, message)| message == &self.status)
+            .map(|(label, _)| *label)
+    }
+
+    pub(super) fn startup_empty_search_result(&self) -> Option<&'static str> {
+        if self.path != self.first_run.path
+            || self.context_revision != self.first_run.context
+            || !self.runtime.document().lighting.setup.devices.is_empty()
+            || !self.first_run.unconfigured_argb.is_empty()
+        {
+            return None;
+        }
+        self.first_run.empty_search_result()
+    }
+
+    pub(super) fn startup_discovery_unknown_controller(&self) -> bool {
+        self.first_run.unknown_openrgb_controller
+            && self.path == self.first_run.path
+            && self.context_revision == self.first_run.context
+    }
+
     pub(super) fn can_retry_startup_discovery(&self) -> bool {
         self.first_run.can_retry_search(Instant::now())
             && self.runtime.document().lighting.setup.devices.is_empty()
@@ -204,26 +318,56 @@ impl App {
             self.context_revision,
             Instant::now(),
         );
-        self.status = "Ищу поддерживаемые устройства…".into();
+        self.set_first_run_status("searching", "Ищу поддерживаемые устройства…");
         Ok(())
     }
 
-    fn pending_plan_matches(&self, pending: &Applying) -> bool {
-        self.path.as_ref() == Some(&pending.path)
-            && self.context_revision == pending.context
-            && !self.dirty
-            && !self.editor_dirty
-            && self.pending_open.is_none()
-            && !self.connection_switching()
-            && self.guard_connections_close().is_ok()
-            && self.connections.scan.is_idle()
-            && (self.runtime.document() == &pending.previous_document
-                || self.runtime.document() == &pending.plan.document)
+    fn startup_cancel_reason(
+        &self,
+        path_changed: bool,
+        context: u64,
+        document_changed: impl FnOnce() -> bool,
+    ) -> Option<CancellationReason> {
+        use CancellationReason::*;
+        if self.dirty {
+            Some(ProfileDirty)
+        } else if self.editor_dirty {
+            Some(EditorDirty)
+        } else if self.pending_open.is_some() {
+            Some(ProfileOpenPending)
+        } else if path_changed {
+            Some(ProfilePathChanged)
+        } else if self.context_revision != context {
+            Some(ContextChanged)
+        } else if document_changed() {
+            Some(DocumentChanged)
+        } else if self.connection_switching() {
+            Some(ConnectionSwitching)
+        } else if self.guard_connections_close().is_err() {
+            Some(ConnectionEdits)
+        } else if !self.connections.scan.is_idle() {
+            Some(ConnectionScan)
+        } else {
+            None
+        }
+    }
+
+    fn pending_plan_cancel_reason(&self, pending: &Applying) -> Option<CancellationReason> {
+        self.startup_cancel_reason(
+            self.path.as_ref() != Some(&pending.path),
+            pending.context,
+            || {
+                self.runtime.document() != &pending.previous_document
+                    && self.runtime.document() != &pending.plan.document
+            },
+        )
     }
 
     pub(super) fn newly_found_devices(&self) -> impl Iterator<Item = &Device> {
         let proposal = self.first_run.applying.as_ref().filter(|pending| {
-            self.first_run.enabled && !self.shutdown.active() && self.pending_plan_matches(pending)
+            self.first_run.enabled
+                && !self.shutdown.active()
+                && self.pending_plan_cancel_reason(pending).is_none()
         });
         new_devices(
             &self.runtime.project().setup.devices,
@@ -231,7 +375,7 @@ impl App {
         )
     }
 
-    fn startup_output_labels(&mut self) {
+    pub(super) fn startup_output_labels(&mut self) {
         self.set_text(PC_ON, "Подсветка ПК");
         self.set_text(DOOR_ON, "Дополнительный свет");
         self.set_text(SCHED_ON, "Включить расписание подсветки");
@@ -241,17 +385,20 @@ impl App {
         let changed = match self.advance_first_run() {
             Ok(changed) => changed,
             Err(error) => {
-                self.first_run.cancel();
+                self.first_run.cancel(CancellationReason::Error);
                 self.first_run.phase = "error";
-                self.status = format!("Автонастройка: {error}");
+                self.set_first_run_status("failed", format!("Автонастройка: {error}"));
                 true
             }
         };
-        if self.first_run.installed
-            && (self.first_run.enabled || self.first_run.reported_phase != self.first_run.phase)
-        {
+        let intent = self.runtime.intent_receipt();
+        if self.first_run.needs_report(intent) {
             let report = serde_json::to_vec_pretty(&serde_json::json!({
                 "version": 1, "phase": self.first_run.phase,
+                "process_id": std::process::id(),
+                "process_creation_filetime": self.first_run.process_creation_filetime,
+                "cancellation_reason": self.first_run.cancellation_reason,
+                "intent": intent,
                 "attempt": self.first_run.attempts,
                 "early_manual_starts": self.first_run.early_manual_starts,
                 "native_outputs": self.native_lighting.is_some(),
@@ -271,6 +418,7 @@ impl App {
             {
                 self.first_run.report = bytes;
                 self.first_run.reported_phase = self.first_run.phase;
+                self.first_run.reported_intent = Some(intent);
             }
         }
         changed
@@ -312,7 +460,10 @@ impl App {
                     })
                     .map_err(|e| e.to_string())?,
             );
-            self.status = "Восстанавливаю сохранённую сцену и подключения…".into();
+            self.set_first_run_status(
+                "restoring",
+                "Восстанавливаю сохранённую сцену и подключения…",
+            );
             return Ok(true);
         }
         if let Some(job) = &self.first_run.handover {
@@ -325,20 +476,16 @@ impl App {
                 .unwrap()
                 .join()
                 .map_err(|_| "Не удалось завершить перенос сессии")??;
-            if self.dirty
-                || self.editor_dirty
-                || self.pending_open.is_some()
-                || self.path != self.first_run.path
-                || self.context_revision != self.first_run.context
-                || self.first_run.expected.as_ref() != Some(self.runtime.document())
-                || self.connection_switching()
-                || self.guard_connections_close().is_err()
-                || !self.connections.scan.is_idle()
-            {
-                self.first_run.cancel();
-                self.status =
-                    "Автовключение отменено: вы изменили профиль. Правки остаются в редакторе."
-                        .into();
+            if let Some(reason) = self.startup_cancel_reason(
+                self.path != self.first_run.path,
+                self.first_run.context,
+                || self.first_run.expected.as_ref() != Some(self.runtime.document()),
+            ) {
+                self.first_run.cancel(reason);
+                self.set_first_run_status(
+                    "cancelled",
+                    "Автовключение отменено: вы изменили профиль. Правки остаются в редакторе.",
+                );
                 return Ok(true);
             }
             // The bootstrap deliberately loaded migrated live sessions in preview until drain.
@@ -378,27 +525,26 @@ impl App {
             if !self.source_scope_inputs()?.1.is_empty() {
                 self.start_bound_sources()?;
             }
-            self.status =
-                "Сохранённые подключения восстановлены. Статусы передачи доступны в устройствах."
-                    .into();
+            self.set_first_run_status(
+                "restored",
+                "Сохранённые подключения восстановлены. Статусы передачи доступны в устройствах.",
+            );
             return Ok(true);
         }
         if self.first_run.applying.is_none()
-            && (self.dirty
-                || self.editor_dirty
-                || self.connection_switching()
-                || self.pending_open.is_some()
-                || self.context_revision != self.first_run.context
-                || self.first_run.expected.as_ref() != Some(self.runtime.document())
-                || self.guard_connections_close().is_err()
-                || !self.connections.scan.is_idle())
+            && let Some(reason) = self.startup_cancel_reason(false, self.first_run.context, || {
+                self.first_run.expected.as_ref() != Some(self.runtime.document())
+            })
         {
-            self.first_run.cancel();
-            self.status = "Автонастройка остановлена: сохраняю ваши текущие правки.".into();
+            self.first_run.cancel(reason);
+            self.set_first_run_status(
+                "cancelled",
+                "Автонастройка остановлена: сохраняю ваши текущие правки.",
+            );
             return Ok(true);
         }
         if let Some(pending) = &self.first_run.applying {
-            if !self.pending_plan_matches(pending) {
+            if let Some(reason) = self.pending_plan_cancel_reason(pending) {
                 let pending = self.first_run.applying.take().unwrap();
                 if self.path.as_ref() == Some(&pending.path)
                     && self.runtime.output_revision() == pending.revision
@@ -406,8 +552,8 @@ impl App {
                     self.native_lighting = Some(pending.plan.local);
                     self.dirty = true;
                 }
-                self.first_run.cancel();
-                self.status = "Автонастройка остановлена. Ваши правки остаются в редакторе; профиль не перезаписан.".into();
+                self.first_run.cancel(reason);
+                self.set_first_run_status("cancelled", "Автонастройка остановлена. Ваши правки остаются в редакторе; профиль не перезаписан.");
                 return Ok(true);
             }
             if self.runtime.pending_configuration() {
@@ -456,7 +602,7 @@ impl App {
                 self.open_connections()?;
             }
             self.refresh_connections();
-            self.status = format!(
+            self.set_first_run_status("applied", format!(
                 "На карте устройств: {}. Карта и сцена сохранены; проверяйте статусы передачи.{}",
                 self.runtime.document().lighting.setup.devices.len(),
                 if applied.plan.issues.is_empty() {
@@ -464,21 +610,28 @@ impl App {
                 } else {
                     format!(" {}", applied.plan.issues.join("; "))
                 }
-            );
+            ));
             self.first_run.schedule_next_search(Instant::now());
             return Ok(true);
         }
         if let Some(result) = self.first_run.worker.poll() {
             let plan = result?;
             self.first_run.discovery_issues = plan.issues.clone();
+            self.first_run.unknown_openrgb_controller = plan.unknown_openrgb_controller;
             if !plan.changed {
                 if !self.first_run.worker.is_idle() {
                     self.first_run.phase = "discovering";
-                    self.status = "Ищу остальные поддерживаемые устройства…".into();
+                    self.set_first_run_status(
+                        "searchingMore",
+                        "Ищу остальные поддерживаемые устройства…",
+                    );
                     return Ok(true);
                 }
-                self.first_run.phase = "discovered";
-                self.status = if self.runtime.document().lighting.setup.devices.is_empty() {
+                let empty = self.runtime.document().lighting.setup.devices.is_empty();
+                let needs_argb_setup = empty && !self.first_run.unconfigured_argb.is_empty();
+                let message = if needs_argb_setup {
+                    "Найдены контроллеры ARGB без настроенных LED. Откройте «Каналы ARGB» на вкладке «Устройства».".into()
+                } else if empty {
                     format!(
                         "Поддерживаемые устройства пока не найдены. {}",
                         plan.issues.join("; ")
@@ -488,7 +641,15 @@ impl App {
                 } else {
                     format!("Поиск устройств: {}", plan.issues.join("; "))
                 };
-                self.first_run.schedule_next_search(Instant::now());
+                let label = if needs_argb_setup {
+                    "unconfiguredArgb"
+                } else if empty {
+                    "empty"
+                } else {
+                    "noNewDevices"
+                };
+                self.set_first_run_status(label, message);
+                self.first_run.record_search_result(empty, Instant::now());
                 return Ok(true);
             }
             let outputs = plan.local.prepare(&plan.document, &self.asset_root)?;
@@ -510,11 +671,14 @@ impl App {
                 context: self.context_revision,
             });
             self.first_run.phase = "applying";
-            self.status = "Устройства найдены. Подключаю к общей сцене…".into();
+            self.set_first_run_status("applying", "Устройства найдены. Подключаю к общей сцене…");
             return Ok(true);
         }
         let endpoint = "127.0.0.1:17422".parse().unwrap();
         if let Some(inventory) = self.first_run.worker.poll_inventory() {
+            self.first_run
+                .unconfigured_argb
+                .clone_from(&inventory.unconfigured_argb);
             let local = self
                 .native_lighting
                 .clone()
@@ -533,13 +697,18 @@ impl App {
             return Ok(false);
         }
         if !self.first_run.worker.is_idle() {
-            return Ok(false);
+            return Ok(self.first_run.worker.take_empty_sdk_observation()
+                && self.runtime.document().lighting.setup.devices.is_empty()
+                && self.first_run.record_empty_sdk_inventory());
         }
         if self.first_run.complete_search() {
-            self.status = format!(
-                "Автопоиск завершён. Устройств на карте: {}. {}",
-                self.runtime.document().lighting.setup.devices.len(),
-                self.first_run.discovery_issues.join("; ")
+            self.set_first_run_status(
+                "complete",
+                format!(
+                    "Автопоиск завершён. Устройств на карте: {}. {}",
+                    self.runtime.document().lighting.setup.devices.len(),
+                    self.first_run.discovery_issues.join("; ")
+                ),
             );
             return Ok(true);
         }
@@ -561,7 +730,10 @@ impl App {
             .worker
             .start(endpoint, guard, local, progressive)?;
         self.first_run.record_search_started();
-        self.status = "Ищу поддерживаемые устройства. Сцена включится автоматически…".into();
+        self.set_first_run_status(
+            "searching",
+            "Ищу поддерживаемые устройства. Сцена включится автоматически…",
+        );
         Ok(true)
     }
 }
@@ -570,6 +742,59 @@ impl App {
 mod tests {
     use super::*;
     use crate::devices::Driver;
+
+    #[test]
+    fn sdk_empty_observation_surfaces_while_first_pass_is_still_discovering() {
+        let mut startup = Startup::new(true);
+        startup.initialized = true;
+        let due = startup.next;
+        startup.record_search_started();
+
+        assert_eq!(startup.empty_search_result(), None);
+        assert!(startup.record_empty_sdk_inventory());
+        assert_eq!(startup.empty_search_result(), Some("continuing"));
+        assert!(!startup.record_empty_sdk_inventory());
+        assert_eq!(startup.phase, "discovering");
+        assert_eq!((startup.attempts, startup.next), (1, due));
+        assert!(!startup.can_retry_search(due));
+        assert!(!startup.complete_search());
+    }
+
+    #[test]
+    fn empty_result_is_visible_before_the_automatic_search_finishes() {
+        let mut startup = Startup::new(true);
+        startup.initialized = true;
+        let start = startup.next;
+        // Model the empty SDK inventory window, without sleeping or opening adapters.
+        let probe_time = Duration::from_secs(6);
+        let mut pass_start = start;
+
+        assert_eq!(startup.empty_search_result(), None);
+        for attempt in 1..=STARTUP_SEARCHES {
+            assert!(startup.search_due(pass_start));
+            startup.record_search_started();
+            assert_eq!(startup.attempts, attempt);
+            assert_eq!(
+                startup.empty_search_result(),
+                (attempt > 1).then_some("continuing"),
+                "a later in-flight pass keeps the earlier empty observation"
+            );
+            let finished = pass_start + probe_time;
+            startup.record_search_result(true, finished);
+            if attempt < STARTUP_SEARCHES {
+                assert_eq!(startup.empty_search_result(), Some("continuing"));
+                assert!(startup.can_retry_search(finished));
+                assert!(!startup.complete_search());
+                pass_start = finished + STARTUP_SEARCH_INTERVAL;
+                assert!(!startup.search_due(pass_start - Duration::from_millis(1)));
+            } else {
+                assert_eq!(startup.empty_search_result(), Some("complete"));
+                assert!(startup.complete_search());
+                assert!(startup.can_retry_search(finished));
+                assert_eq!(finished - start, Duration::from_secs(78));
+            }
+        }
+    }
 
     #[test]
     fn early_click_is_admitted_when_the_automatic_pass_is_due_but_has_not_started() {
@@ -615,14 +840,14 @@ mod tests {
         let first_finished = startup.next + Duration::from_secs(6);
         startup.initialized = true;
         startup.record_search_started();
-        startup.phase = "discovered";
-        startup.schedule_next_search(first_finished);
+        startup.record_search_result(true, first_finished);
         let second_automatic = first_finished + Duration::from_secs(30);
 
         assert!(startup.can_retry_search(first_finished));
         assert!(startup.can_retry_search(second_automatic));
         assert!(!startup.search_due(second_automatic - Duration::from_millis(1)));
         startup.retry_search(&document, &profile, 1, first_finished);
+        assert_eq!(startup.empty_search_result(), Some("continuing"));
         assert!(!startup.can_retry_search(first_finished));
         assert!(startup.search_due(first_finished));
         startup.record_search_started();
@@ -676,8 +901,50 @@ mod tests {
         assert!(startup.complete_search());
         assert!(startup.can_retry_search(now));
 
-        startup.cancel();
+        startup.cancel(CancellationReason::Shutdown);
         assert!(!startup.can_retry_search(now));
+    }
+
+    #[test]
+    fn cancelled_startup_reports_new_intent_without_losing_the_first_reason() {
+        let (_fixture, profile, _, _) = crate::app::installed::tests::fresh_profile();
+        let mut runtime = Runtime::new(Document::load(&profile).unwrap(), None).unwrap();
+        let mut startup = Startup::new(true);
+        assert_eq!(
+            startup
+                .process_creation_filetime
+                .as_deref()
+                .and_then(|time| time.parse().ok()),
+            resident::current_creation_filetime()
+        );
+        assert!(startup.process_creation_filetime.is_some());
+        startup.cancel(CancellationReason::ConnectionScan);
+        startup.cancel(CancellationReason::Shutdown);
+        assert_eq!(
+            serde_json::to_value(startup.cancellation_reason).unwrap(),
+            "connection_scan"
+        );
+        assert!(startup.needs_report(runtime.intent_receipt()));
+
+        startup.reported_phase = "cancelled";
+        startup.reported_intent = Some(runtime.intent_receipt());
+        assert!(!startup.needs_report(runtime.intent_receipt()));
+        runtime.set_group(Target::Door, false).unwrap();
+        assert!(startup.needs_report(runtime.intent_receipt()));
+
+        startup.retry_search(runtime.document(), &profile, 1, Instant::now());
+        assert_eq!(startup.cancellation_reason, None);
+    }
+
+    #[test]
+    fn shutdown_after_completed_discovery_does_not_claim_to_have_interrupted_it() {
+        let mut startup = Startup::new(true);
+        startup.initialized = true;
+        startup.attempts = STARTUP_SEARCHES;
+        assert!(startup.complete_search());
+        startup.cancel(CancellationReason::Shutdown);
+        assert_eq!(startup.phase, "cancelled");
+        assert_eq!(startup.cancellation_reason, None);
     }
 
     #[test]

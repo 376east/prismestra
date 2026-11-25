@@ -1,4 +1,5 @@
 //! Native editor and persistent session. Installed startup restores saved hardware routes.
+use self::{locale::Language, shell_text::Text as ShellText};
 use super::{CONTENT_LEFT, MIN_HEIGHT, MIN_WIDTH, Page, View, paint::Painter, right_panel};
 use crate::{
     app::{
@@ -47,7 +48,9 @@ mod native_forms;
 mod portable;
 mod resident;
 pub(crate) use resident::{Instance, shutdown_installed};
+mod locale;
 mod runtime_client;
+mod shell_text;
 mod update_schedule;
 mod updates;
 mod web_shell;
@@ -71,11 +74,13 @@ const NAV_CONNECTIONS: i32 = 114;
 const MODAL_COMMANDS: &[i32] = &[
     OPEN,
     SAVE,
+    SAVE_PROFILE_COPY,
     EXPORT,
     COLOR_EDIT,
     E_FILE,
     sources::MODULE_SELECT,
     connections::CONFIGURE_PORTABLE_OPENRGB,
+    connections::APPLY_OUTPUTS,
 ];
 const E_TARGET: i32 = 701;
 const E_LIST: i32 = 702;
@@ -98,6 +103,7 @@ const E_ROUTE_DEVICE: i32 = 718;
 const E_ROUTE_SOURCE: i32 = 719;
 const OPEN: i32 = 110;
 const SAVE: i32 = 111;
+const SAVE_PROFILE_COPY: i32 = 113;
 const EXPORT: i32 = 112;
 const EFFECT: i32 = 201;
 const BRIGHT: i32 = 202;
@@ -514,10 +520,13 @@ impl Drop for Bitmap {
     }
 }
 struct App {
+    installed_profile_root: Option<PathBuf>,
+    language: Language,
     web_mode: bool,
     first_run: first_run::Startup,
     connections: connections::Editor,
     native_lighting: Option<crate::app::lighting_outputs::Local>,
+    stopped_lighting: Option<crate::app::lighting_outputs::Local>,
     sources: sources::Editor,
     runtime: Client,
     asset_root: PathBuf,
@@ -527,6 +536,8 @@ struct App {
     detail: String,
     was_pending: bool,
     context_revision: u64,
+    profile_revision: u64,
+    scene_lamp_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     lcd_image: Vec<u8>,
     lcd_image_size: (u32, u32),
     lcd_frame: (u64, u64),
@@ -556,6 +567,31 @@ struct PendingOpen {
 }
 
 impl App {
+    fn set_lighting_group(&mut self, target: Target, on: bool) -> Result<(), String> {
+        if on && let Some(local) = &self.stopped_lighting {
+            if self.runtime.pending_configuration() || self.connection_switching() {
+                return Err("Дождитесь применения подключений.".into());
+            }
+            self.runtime.with(|runtime, _| {
+                let document = runtime.document().clone();
+                let journal = journal_path(&self.state_dir, self.path.as_deref(), &document);
+                let mut candidate = Runtime::new(document, Some(journal))?;
+                candidate.enable_autonomous_rgb()?;
+                // Stage under the existing coordinator so only one runtime can tick the journal.
+                local.validate(candidate.document())?;
+                candidate.configure_managed_backend(&self.state_dir, local)?;
+                local.attach_missing(&mut candidate, &self.asset_root)?;
+                candidate.set_group(target, on)?;
+                *runtime = candidate;
+                Ok(())
+            })?;
+            self.native_lighting = self.stopped_lighting.take();
+            self.startup_output_labels();
+            return Ok(());
+        }
+        self.runtime.set_group(target, on)
+    }
+
     fn attach_outputs(&mut self) -> Result<(), String> {
         if let Some(local) = &self.native_lighting {
             self.runtime
@@ -656,23 +692,24 @@ impl App {
         self.widgets.insert(id, handle);
         Ok(())
     }
-    fn build(&mut self, parent: HWND) -> Result<(), String> {
+    fn build(&mut self, parent: HWND, language: Language) -> Result<(), String> {
+        let installed = self.installed_profile_root.is_some();
         self.control(
             parent,
             MODERN_RETURN,
             "BUTTON",
-            "Новый интерфейс",
+            ShellText::ModernEditor.get(language),
             BS_PUSHBUTTON as u32,
         )?;
         for (id, text) in [
-            (NAV_SCENE, "Сцена"),
-            (NAV_DEVICES, "Устройства"),
-            (NAV_CONNECTIONS, "Подключения"),
-            (NAV_SCHEDULE, "Расписание"),
-            (NAV_AMBIENT, "Подсветка экрана"),
+            (NAV_SCENE, ShellText::Scene.get(language)),
+            (NAV_DEVICES, ShellText::Devices.get(language)),
+            (NAV_CONNECTIONS, ShellText::Connections.get(language)),
+            (NAV_SCHEDULE, ShellText::Schedule.get(language)),
+            (NAV_AMBIENT, ShellText::ScreenLighting.get(language)),
             (NAV_LCD, "LCD"),
-            (NAV_TEMPS, "Температуры"),
-            (NAV_SOURCES, "Датчики"),
+            (NAV_TEMPS, ShellText::Temperatures.get(language)),
+            (NAV_SOURCES, ShellText::Sensors.get(language)),
         ] {
             self.control(
                 parent,
@@ -684,13 +721,38 @@ impl App {
                     | if id == NAV_SCENE { WS_GROUP } else { 0 },
             )?;
         }
-        self.control(parent, OPEN, "BUTTON", "Открыть…", BS_PUSHBUTTON as u32)?;
-        self.control(parent, SAVE, "BUTTON", "Сохранить…", BS_PUSHBUTTON as u32)?;
+        self.control(
+            parent,
+            OPEN,
+            "BUTTON",
+            ShellText::OpenProfile.get(language),
+            BS_PUSHBUTTON as u32,
+        )?;
+        self.control(
+            parent,
+            SAVE,
+            "BUTTON",
+            if installed {
+                language.text("Сохранить профиль", "Save profile")
+            } else {
+                ShellText::SaveProfile.get(language)
+            },
+            BS_PUSHBUTTON as u32,
+        )?;
+        if installed {
+            self.control(
+                parent,
+                SAVE_PROFILE_COPY,
+                "BUTTON",
+                language.text("Сохранить копию…", "Save a copy…"),
+                BS_PUSHBUTTON as u32,
+            )?;
+        }
         self.control(
             parent,
             EXPORT,
             "BUTTON",
-            "Экспорт ZIP…",
+            ShellText::ExportZip.get(language),
             BS_PUSHBUTTON as u32,
         )?;
         self.control(
@@ -774,10 +836,10 @@ impl App {
             parent,
             SCHED_ON,
             "BUTTON",
-            if self.native_lighting.is_some() {
-                "Включить расписание подсветки"
-            } else {
-                "Включить расписание предпросмотра"
+            match (language, self.native_lighting.is_some()) {
+                (Language::En, _) => ShellText::EnableSchedule.get(language),
+                (Language::Ru, true) => "Включить расписание подсветки",
+                (Language::Ru, false) => "Включить расписание предпросмотра",
             },
             BS_AUTOCHECKBOX as u32,
         )?;
@@ -785,7 +847,7 @@ impl App {
             parent,
             SCHED_PAUSE,
             "BUTTON",
-            "Приостановить расписание",
+            ShellText::PauseSchedule.get(language),
             BS_AUTOCHECKBOX as u32,
         )?;
         for (id, text) in [
@@ -800,10 +862,10 @@ impl App {
             parent,
             APPLY_SCHED,
             "BUTTON",
-            if self.native_lighting.is_some() {
-                "Применить к устройствам"
-            } else {
-                "Применить к предпросмотру"
+            match (language, self.native_lighting.is_some()) {
+                (Language::En, _) => ShellText::ApplySchedule.get(language),
+                (Language::Ru, true) => "Применить к устройствам",
+                (Language::Ru, false) => "Применить к предпросмотру",
             },
             BS_PUSHBUTTON as u32,
         )?;
@@ -813,10 +875,22 @@ impl App {
             "Скорость",
             "Частота",
             "Цвет палитры",
-            "ПК включается",
-            "Лента включается",
-            "Всё выключается",
-            "Часовой пояс",
+            if language == Language::En {
+                "Primary lighting on"
+            } else {
+                "ПК включается"
+            },
+            if language == Language::En {
+                "Secondary lighting on"
+            } else {
+                "Лента включается"
+            },
+            if language == Language::En {
+                "All lights off"
+            } else {
+                "Всё выключается"
+            },
+            ShellText::TimeZone.get(language),
         ]
         .into_iter()
         .enumerate()
@@ -996,6 +1070,9 @@ impl App {
         self.pos(MODERN_RETURN, 16, 72, 156, 32);
         self.pos(OPEN, 16, h - 132, 132, 32);
         self.pos(SAVE, 16, h - 92, 132, 32);
+        if self.widgets.contains_key(&SAVE_PROFILE_COPY) {
+            self.pos(SAVE_PROFILE_COPY, 16, h - 52, 132, 32);
+        }
         self.pos(EXPORT, 16, h - 172, 132, 32);
         // Native list rows need breathing room independently of the font.
         // Reapply on DPI changes as well as the initial layout.
@@ -1141,7 +1218,9 @@ impl App {
         self.begin_shutdown();
     }
     fn begin_shutdown(&mut self) {
-        self.first_run.cancel();
+        alice::cancel_lamp_on_shutdown(&mut self.scene_lamp_cancel);
+        self.first_run
+            .cancel(first_run::CancellationReason::Shutdown);
         self.sources.release_lighting();
         self.connections.scan.cancel();
         self.sources.scan.cancel();
@@ -1295,7 +1374,9 @@ impl App {
             Page::Ambient if self.editor.as_ref().is_some_and(|e| e.document.ambient.routes.is_empty()
                 && e.ambient_candidates().is_empty()) =>
                 "Добавьте ленту в «Устройствах» и выберите назначение «От экрана».",
-            Page::Ambient => "Источник здесь логический. Предпросмотр получает только явно включённый тестовый кадр.",
+            Page::Ambient => self.editor.as_ref()
+                .and_then(super::editor::Editor::ambient_route_notice)
+                .unwrap_or("Источник здесь логический. Предпросмотр получает только явно включённый тестовый кадр."),
             Page::Lcd if self.editor.as_ref().is_some_and(|e| e.document.lcd.is_empty()) =>
                 "Добавьте TT LCD кнопкой ниже, затем выберите анимацию.",
             Page::Lcd => "Анимация и панель температур. Передача выполняется в памяти, без доступа к помпе.",
@@ -1810,6 +1891,23 @@ impl App {
             ))
         }
     }
+    fn ready_to_save_installed_profile(&self) -> Result<(), String> {
+        if self.editor_dirty
+            || self.runtime.pending_configuration()
+            || self.pending_open.is_some()
+            || self.connection_switching()
+            || self.first_run.configuring()
+        {
+            return Err(self
+                .language
+                .text(
+                    "Примените или отмените правки параметров перед сохранением профиля.",
+                    "Apply or discard output settings before saving the profile.",
+                )
+                .into());
+        }
+        Ok(())
+    }
     fn export_profile(&self, path: &Path) -> Result<usize, String> {
         if self.pending_open.is_some() || self.runtime.pending_configuration() {
             return Err("Дождитесь применения или открытия профиля.".into());
@@ -2004,7 +2102,7 @@ impl App {
                 } else {
                     Target::Door
                 };
-                let result = self.runtime.set_group(target, self.checked(id));
+                let result = self.set_lighting_group(target, self.checked(id));
                 self.set_check(id, self.runtime.group_on(target));
                 result?;
                 self.status = if self.native_lighting.is_some() {
@@ -2084,7 +2182,9 @@ impl App {
             } = self.pending_open.take().unwrap();
             self.sources.release_lighting();
             self.runtime = Client::new(runtime, self.runtime.background())?;
+            self.stopped_lighting = None;
             self.context_revision = self.context_revision.wrapping_add(1);
+            self.profile_revision = self.profile_revision.wrapping_add(1);
             if portable {
                 // Keep the local binding file for explicit Apply, but never
                 // attach its outputs to a document opened from an archive.
@@ -2173,6 +2273,19 @@ impl App {
                 self.lcd_frame = (0, 0);
                 self.detail = format!("Предпросмотр недоступен: {error}");
             }
+        }
+        if self.page == Page::Ambient
+            && let Some(route) = self
+                .editor
+                .as_ref()
+                .and_then(|e| e.document.ambient.routes.get(e.index))
+            && let Some(detail) = self
+                .runtime
+                .read(|r| r.ambient_source_detail(&route.device))
+            && self.detail != detail
+        {
+            detail.clone_into(&mut self.detail);
+            changed = true;
         }
         if self.page == Page::Ambient
             && let Some(snapshot) = self.runtime.capture_status()
@@ -2289,6 +2402,7 @@ impl Default for FinalStopRender {
 }
 struct State {
     icon: brand_icon::Icon,
+    language: Language,
     modern_enabled: bool,
     webview_user_data: web_shell::UserDataFolder,
     webview: RefCell<Option<web_shell::WebShell>>,
@@ -2385,12 +2499,37 @@ fn file_dialog_named(
     )))
 }
 fn save_dialog(hwnd: HWND, state: &State) -> Result<bool, String> {
-    let Some(path) = dialog(hwnd, true)? else {
-        return Ok(false);
+    let root = state
+        .app
+        .try_borrow()
+        .map_err(|_| "UI занято")?
+        .as_ref()
+        .ok_or("UI не создан")?
+        .installed_profile_root
+        .clone();
+    let standalone_path = if root.is_none() {
+        let Some(path) = dialog(hwnd, true)? else {
+            return Ok(false);
+        };
+        Some(path)
+    } else {
+        None
     };
     let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
     let app = slot.as_mut().ok_or("UI не создан")?;
-    app.save(&path)?;
+    let path = if let Some(root) = &root {
+        app.ready_to_save_installed_profile()?;
+        let path = crate::app::installed::startup_profile_destination(root)?;
+        app.runtime.with(|runtime, _| {
+            let journal = journal_path(&app.state_dir, Some(&path), runtime.document());
+            runtime.save_profile_with_journal_at(&path, journal)
+        })?;
+        path
+    } else {
+        let path = standalone_path.expect("standalone save dialog returned a path");
+        app.save(&path)?;
+        path
+    };
     app.path = Some(path);
     app.dirty = false;
     app.status = "Профиль сохранён.".into();
@@ -2409,8 +2548,8 @@ fn confirm_discard(hwnd: HWND, state: &State) -> Result<bool, String> {
     let answer = unsafe {
         MessageBoxW(
             hwnd,
-            wide("Сохранить изменённый профиль?").as_ptr(),
-            wide("Есть несохранённые изменения").as_ptr(),
+            wide(ShellText::SaveChangedProfile.get(state.language)).as_ptr(),
+            wide(ShellText::UnsavedChanges.get(state.language)).as_ptr(),
             MB_YESNOCANCEL | MB_ICONQUESTION,
         )
     };
@@ -2489,6 +2628,9 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
     if id == connections::CONFIGURE_PORTABLE_OPENRGB {
         return portable::initial_openrgb_dialog(hwnd, state);
     }
+    if id == connections::APPLY_OUTPUTS {
+        return connections::confirm_connection_apply(hwnd, state);
+    }
     {
         let slot = state.app.try_borrow().map_err(|_| "UI занято")?;
         let a = slot.as_ref().ok_or("UI не создан")?;
@@ -2540,6 +2682,27 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
     }
     if id == SAVE {
         save_dialog(hwnd, state)?;
+        return Ok(());
+    }
+    if id == SAVE_PROFILE_COPY {
+        let root = state
+            .app
+            .try_borrow()
+            .map_err(|_| "UI занято")?
+            .as_ref()
+            .and_then(|app| app.installed_profile_root.clone())
+            .ok_or("Profile copy is only available in installed mode")?;
+        let Some(path) = dialog(hwnd, true)? else {
+            return Ok(());
+        };
+        let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
+        let app = slot.as_mut().ok_or("UI не создан")?;
+        app.ready_to_save_installed_profile()?;
+        crate::app::installed::save_profile_copy(&root, &path, app.runtime.requested_document())?;
+        app.status = app
+            .language
+            .text("Копия профиля сохранена.", "Profile copy saved.")
+            .into();
         return Ok(());
     }
     if id == EXPORT {
@@ -2964,6 +3127,10 @@ pub(crate) fn run_installed(
     run_with_instance(args, Some((instance, user_root)))
 }
 
+pub fn installed_startup_failure_summary(state_dir: Option<&Path>) -> &'static str {
+    ShellText::InstalledStartupFailed.get(state_dir.map(Language::load).unwrap_or(Language::En))
+}
+
 fn run_with_instance(
     args: Vec<OsString>,
     installed: Option<(Instance, PathBuf)>,
@@ -2973,20 +3140,43 @@ fn run_with_instance(
         .windows(2)
         .find(|pair| pair[0] == "--state-dir")
         .map(|pair| PathBuf::from(&pair[1]));
-    let result = run_inner(args, installed);
+    let installed_start = installed.is_some();
+    let language = Cell::new(error_dir.as_deref().map(Language::load).unwrap_or_default());
+    let result = run_inner_with_language(args, installed, &language);
+    finish_ui_startup(
+        result,
+        diagnostic,
+        installed_start,
+        error_dir.as_deref(),
+        |error| {
+            let message: String = error.chars().take(1000).collect();
+            unsafe {
+                MessageBoxW(
+                    null_mut(),
+                    wide(&message).as_ptr(),
+                    wide(ShellText::StandaloneStartupFailed.get(language.get())).as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        },
+    )
+}
+
+fn finish_ui_startup(
+    result: Result<(), String>,
+    diagnostic: bool,
+    installed_start: bool,
+    error_dir: Option<&Path>,
+    show_error: impl FnOnce(&str),
+) -> Result<(), String> {
     if !diagnostic && let Err(error) = &result {
         startup_ack::failed(error);
         if let Some(dir) = error_dir {
             let _ = std::fs::write(dir.join("startup-error.txt"), error);
         }
-        let message: String = error.chars().take(1000).collect();
-        unsafe {
-            MessageBoxW(
-                null_mut(),
-                wide(&message).as_ptr(),
-                wide("Не удалось запустить программу").as_ptr(),
-                MB_OK | MB_ICONERROR,
-            );
+        // The executable also handles errors before the installed UI is dispatched.
+        if !installed_start {
+            show_error(error);
         }
     }
     result
@@ -3014,6 +3204,7 @@ fn output_activity_label(activity: &crate::app::runtime::OutputActivity) -> &'st
     match activity {
         OutputActivity::Off => "Выключено",
         OutputActivity::TurningOff => "Выключается",
+        OutputActivity::OffSubmitted => "Команда выключения отправлена",
         OutputActivity::Connecting => "Подключается",
         OutputActivity::Retrying(_) => "Ожидает повтора",
         OutputActivity::Sent(_) => "Кадры отправлены",
@@ -3024,7 +3215,23 @@ fn output_activity_label(activity: &crate::app::runtime::OutputActivity) -> &'st
 fn native_sources_allowed(snapshot: bool, selftest: bool) -> bool {
     !snapshot && !selftest
 }
+#[cfg(test)]
 fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Result<(), String> {
+    run_inner_with_language(args, installed, &Cell::default())
+}
+
+fn run_inner_with_language(
+    args: Vec<OsString>,
+    installed: Option<(Instance, PathBuf)>,
+    language: &Cell<Language>,
+) -> Result<(), String> {
+    if installed.is_none()
+        && args
+            .first()
+            .is_some_and(|arg| arg == "--reauthorize-portable-openrgb")
+    {
+        return portable::reauthorize_openrgb(&args[1..]);
+    }
     if installed.is_none()
         && args
             .first()
@@ -3061,6 +3268,7 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
     } else {
         state_dir
     };
+    language.set(Language::load(&state_dir));
     std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
     if o.start_connected {
         o.native_lighting = Some(state_dir.join("lighting-local.json"));
@@ -3146,6 +3354,7 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
     let modern_enabled = modern_enabled || webview_recovery_stand::enabled();
     let state = Box::new(State {
         icon: brand_icon::Icon::new()?,
+        language: language.get(),
         modern_enabled,
         webview_user_data: match &installed {
             Some((_, user_root)) => web_shell::UserDataFolder::installed(user_root.clone()),
@@ -3230,6 +3439,8 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
     state.editor_window.set(raw);
     let window = Window(state.editor_window.clone());
     let mut app = App {
+        installed_profile_root: installed.as_ref().map(|(_, root)| root.clone()),
+        language: state.language,
         web_mode: false,
         first_run: first_run::Startup::new(
             resident_mode && crate::app::installed::session().is_some(),
@@ -3248,6 +3459,7 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
         )
         .activation(o.snapshot.is_some(), o.selftest),
         native_lighting,
+        stopped_lighting: None,
         sources: sources::Editor::load(state_dir.join("sensor-sources.json")),
         runtime: Client::new(runtime, o.snapshot.is_none() || o.selftest)?,
         asset_root,
@@ -3257,6 +3469,8 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
         detail: String::new(),
         was_pending: false,
         context_revision: 1,
+        profile_revision: 1,
+        scene_lamp_cancel: None,
         lcd_image: vec![],
         lcd_image_size: (0, 0),
         lcd_frame: (0, 0),
@@ -3283,7 +3497,7 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
         portable_openrgb_setup,
         groups: [true, true],
     };
-    let built = app.build(raw).and_then(|_| {
+    let built = app.build(raw, state.language).and_then(|_| {
         if app.page == Page::Connections {
             app.open_connections()?;
         }
@@ -3353,6 +3567,10 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         if o.selftest {
+            #[cfg(test)]
+            if resident::session_fixture_enabled() {
+                return resident::exercise(&state);
+            }
             #[cfg(test)]
             if webview_recovery_stand::enabled() {
                 if webview_recovery_stand::lcd_retry_enabled() {
@@ -3501,7 +3719,10 @@ fn run_inner(args: Vec<OsString>, installed: Option<(Instance, PathBuf)>) -> Res
             && let Some(app) = state.app.borrow_mut().as_mut()
         {
             app.web_mode = false;
-            app.status = format!("Новый интерфейс недоступен: {error}");
+            app.status = format!(
+                "{}: {error}",
+                ShellText::ModernEditorUnavailable.get(state.language)
+            );
             app.show_page();
         }
         if crate::app::installed::session() == Some(crate::app::installed::Session::Interactive) {
@@ -4267,6 +4488,45 @@ mod webview_recovery_stand;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_startup_preserves_diagnostics_and_leaves_the_dialog_to_the_executable() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismestra-startup-error-{}-{}",
+            std::process::id(),
+            crate::clock::monotonic_us()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let error_file = dir.join("startup-error.txt");
+        let mut native_dialogs = Vec::new();
+        let mut run = |result, diagnostic, installed| {
+            finish_ui_startup(result, diagnostic, installed, Some(&dir), |message| {
+                native_dialogs.push(message.to_owned());
+            })
+        };
+        assert_eq!(run(Ok(()), false, true), Ok(()));
+        assert!(!error_file.exists());
+        assert_eq!(
+            run(Err("Diagnostic".into()), true, false),
+            Err("Diagnostic".into())
+        );
+        assert!(!error_file.exists());
+        assert_eq!(
+            run(Err("Installed detail".into()), false, true),
+            Err("Installed detail".into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&error_file).unwrap(),
+            "Installed detail"
+        );
+        assert_eq!(
+            run(Err("Standalone detail".into()), false, false),
+            Err("Standalone detail".into())
+        );
+        assert_eq!(native_dialogs, ["Standalone detail"]);
+        std::fs::remove_file(error_file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn missing_bound_lcd_explains_how_to_check_its_connection() {
         use crate::{app::runtime::OutputActivity, devices::Driver, lcd::hid_policy};

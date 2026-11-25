@@ -209,17 +209,30 @@ fn restore(
     if !unchanged_definition(&current, before) {
         return Err("definition or access control changed".into());
     }
-    if !current.enabled {
+    let change = if current.enabled {
+        Ok(())
+    } else {
         if prove_source(&current).as_ref() != Some(&entry.hint) {
             return Err("pinned legacy source changed".into());
         }
-        store.change(&current, true).1?;
+        match store.change(&current, true) {
+            (false, Err(error)) => return Err(error),
+            (_, outcome) => outcome,
+        }
+    };
+    // The setter may report an error after changing the registered task.
+    let verification = store.read(&before.name).and_then(|after| {
+        if after.enabled && unchanged_definition(&after, before) {
+            Ok(())
+        } else {
+            Err("could not verify restored task".into())
+        }
+    });
+    if verification.is_ok() {
+        return Ok(());
     }
-    let after = store.read(&before.name)?;
-    if !after.enabled || !unchanged_definition(&after, before) {
-        return Err("could not verify restored task".into());
-    }
-    Ok(())
+    change?;
+    verification
 }
 
 #[cfg(test)]
@@ -317,9 +330,18 @@ mod tests {
         assert!(recognize(&valid, SID, &shell(), |_| None).is_none());
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RestoreFailure {
+        BeforeWrite,
+        AfterWrite,
+        AfterWriteWithChangedAcl,
+    }
+
     struct Fixture {
         tasks: RefCell<BTreeMap<String, Task>>,
+        fail_second_disable: bool,
         edit_during_failure: bool,
+        restore_failure: Option<RestoreFailure>,
         writes: RefCell<Vec<(String, bool)>>,
     }
 
@@ -339,8 +361,26 @@ mod tests {
                 .push((snapshot.name.clone(), enable));
             let mut tasks = self.tasks.borrow_mut();
             let current = tasks.get_mut(&snapshot.name).unwrap();
+            if enable && self.restore_failure == Some(RestoreFailure::BeforeWrite) {
+                return (
+                    true,
+                    Err("simulated restore failure before mutation".into()),
+                );
+            }
             current.enabled = enable;
-            if snapshot.name == "second" && !enable {
+            if enable {
+                match self.restore_failure {
+                    Some(RestoreFailure::AfterWriteWithChangedAcl) => {
+                        current.security = "different ACL".into();
+                        return (true, Err("simulated restore failure after mutation".into()));
+                    }
+                    Some(RestoreFailure::AfterWrite) => {
+                        return (true, Err("simulated restore failure after mutation".into()));
+                    }
+                    _ => {}
+                }
+            }
+            if self.fail_second_disable && snapshot.name == "second" && !enable {
                 if self.edit_during_failure {
                     tasks.get_mut("first").unwrap().security = "different ACL".into();
                 }
@@ -349,6 +389,52 @@ mod tests {
                 (true, Ok(()))
             }
         }
+    }
+
+    #[test]
+    fn disables_both_recognized_roles_and_leaves_the_neighbour_untouched() {
+        let console = task("first");
+        let mut backend = task("second");
+        let backend_launch = backend.launch.as_mut().unwrap();
+        backend_launch.elevated = true;
+        *backend_launch.arguments.last_mut().unwrap() = "-BackendOnly".into();
+        let mut neighbour = task("foreign");
+        neighbour.launch.as_mut().unwrap().principal_sid = "S-1-5-21-1-2-3-1002".into();
+        let tasks = [console, backend, neighbour.clone()];
+        let prove = |task: &Task| recognize(task, SID, &shell(), |_| Some(hint()));
+        let owned: Vec<_> = tasks
+            .iter()
+            .filter_map(|task| {
+                prove(task).map(|hint| OwnedTask {
+                    task: task.clone(),
+                    hint,
+                })
+            })
+            .collect();
+        let fixture = Fixture {
+            tasks: RefCell::new(
+                tasks
+                    .into_iter()
+                    .map(|task| (task.name.clone(), task))
+                    .collect(),
+            ),
+            fail_second_disable: false,
+            edit_during_failure: false,
+            restore_failure: None,
+            writes: RefCell::new(Vec::new()),
+        };
+        let disabled = disable(&fixture, &owned, prove, || true, Path::new("safe.json")).unwrap();
+        assert_eq!(disabled, ["first", "second"]);
+        for entry in &owned {
+            let current = fixture.read(&entry.task.name).unwrap();
+            assert!(!current.enabled);
+            assert!(unchanged_definition(&current, &entry.task));
+        }
+        assert_eq!(fixture.read("foreign").unwrap(), neighbour);
+        assert_eq!(
+            *fixture.writes.borrow(),
+            [("first".into(), false), ("second".into(), false)]
+        );
     }
 
     #[test]
@@ -365,7 +451,9 @@ mod tests {
                         .map(|name| (name.into(), task(name)))
                         .collect(),
                 ),
+                fail_second_disable: true,
                 edit_during_failure: changed,
+                restore_failure: None,
                 writes: RefCell::new(Vec::new()),
             };
             let error = disable(
@@ -379,7 +467,10 @@ mod tests {
             assert!(error.contains("safe.json"));
             assert_eq!(error.contains("Rollback needs attention"), changed);
             assert_eq!(fixture.read("first").unwrap().enabled, !changed);
-            assert!(fixture.read("second").unwrap().enabled);
+            assert_eq!(fixture.read("second").unwrap(), task("second"));
+            if !changed {
+                assert_eq!(fixture.read("first").unwrap(), task("first"));
+            }
             assert_eq!(fixture.read("foreign").unwrap(), task("foreign"));
             let writes = fixture.writes.borrow();
             assert_eq!(
@@ -391,6 +482,63 @@ mod tests {
                 ]
             );
             assert_eq!(writes.len(), if changed { 3 } else { 4 });
+        }
+    }
+
+    #[test]
+    fn rollback_verifies_the_enabled_state_even_when_the_restore_setter_fails() {
+        let owned = [OwnedTask {
+            task: task("second"),
+            hint: hint(),
+        }];
+        for failure in [
+            RestoreFailure::AfterWrite,
+            RestoreFailure::BeforeWrite,
+            RestoreFailure::AfterWriteWithChangedAcl,
+        ] {
+            let fixture = Fixture {
+                tasks: RefCell::new(
+                    ["second", "foreign"]
+                        .into_iter()
+                        .map(|name| (name.into(), task(name)))
+                        .collect(),
+                ),
+                fail_second_disable: true,
+                edit_during_failure: false,
+                restore_failure: Some(failure),
+                writes: RefCell::new(Vec::new()),
+            };
+            let report = disable(
+                &fixture,
+                &owned,
+                |_| Some(hint()),
+                || true,
+                Path::new("safe.json"),
+            )
+            .unwrap_err();
+            let restored = failure == RestoreFailure::AfterWrite;
+            let current = fixture.read("second").unwrap();
+            assert_eq!(current.enabled, failure != RestoreFailure::BeforeWrite);
+            assert_eq!(
+                unchanged_definition(&current, &owned[0].task),
+                failure != RestoreFailure::AfterWriteWithChangedAcl
+            );
+            assert_eq!(
+                report.contains("Previous enabled states verified"),
+                restored
+            );
+            assert_eq!(report.contains("Rollback needs attention"), !restored);
+            assert!(report.contains("simulated failure after mutation"));
+            assert_eq!(
+                report.contains("simulated restore failure before mutation"),
+                failure == RestoreFailure::BeforeWrite
+            );
+            assert!(report.contains("safe.json"));
+            assert_eq!(fixture.read("foreign").unwrap(), task("foreign"));
+            assert_eq!(
+                *fixture.writes.borrow(),
+                [("second".into(), false), ("second".into(), true)]
+            );
         }
     }
 
@@ -407,7 +555,9 @@ mod tests {
                     .map(|name| (name.into(), task(name)))
                     .collect(),
             ),
+            fail_second_disable: true,
             edit_during_failure: false,
+            restore_failure: None,
             writes: RefCell::new(Vec::new()),
         };
         let _ = disable(

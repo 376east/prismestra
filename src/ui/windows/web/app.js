@@ -10,11 +10,107 @@ let audioEffects = new Set();
 let contextEffects = new Set();
 let reactiveEffects = new Map();
 let directEffects = new Set();
+const titleFromId = id => id.replace(/[_-]/g,' ').replace(/^./,letter=>letter.toUpperCase())
+ .replace(/\b(cpu|lcd|rgb|led|ansi|cs2|wled)\b/gi,word=>word.toUpperCase());
 const effectLabel = id => effects[id] ?? id;
+const seededSceneNames = new Map([
+ ['current',['Моя сцена','Current scene']],
+ ['noise',['Мягкий свет','Soft light','noise_map']],
+ ['breathing',['Дыхание','Breathing','breathing']],
+ ['rainbow',['Радуга','Rainbow','rainbow_wave']],
+]);
+function sceneLabel(entry) {
+ if(!english)return entry.name;
+ if(entry.builtIn&&entry.id.startsWith('builtin:'))return titleFromId(entry.id.slice('builtin:'.length));
+ const seed=seededSceneNames.get(entry.id);
+ return seed&&entry.name===seed[0]&&(!seed[2]||entry.scene?.effect===seed[2])?seed[1]:entry.name;
+}
 const effectOption = (id, selected) => `<option value="${esc(id)}" ${id===selected?'selected':''}>${esc(effectLabel(id))}</option>`;
-const pages = {library:'Сцены',editor:'Редактор',devices:'Устройства',lcd:'LCD',ambient:'Экран',settings:'Настройки',temperatures:'Температуры',connections:'Подключения',sources:'Источники',schedule:'Расписание'};
+const fixtureLanguage=window.location?.protocol==='file:'?new URLSearchParams(window.location.search).get('lang'):null;
+const uiLanguage=(window.prismestraLanguage??fixtureLanguage)==='en'?'en':'ru';
+const english=uiLanguage==='en';
+const ui=(ru,en)=>english?en:ru;
+const pages = {library:ui('Сцены','Scenes'),editor:ui('Редактор','Editor'),devices:ui('Устройства','Devices'),
+ lcd:'LCD',ambient:ui('Экран','Screen lighting'),settings:ui('Настройки','Settings'),
+ temperatures:ui('Температуры','Temperatures'),connections:ui('Подключения','Connections'),
+ sources:ui('Источники','Sources'),schedule:ui('Расписание','Schedule')};
+const englishStartupStatus = new Map([
+ ['restoring','Restoring the saved scene and connections…'],
+ ['restored','Saved connections restored. Check output status in Devices.'],
+ ['searching','Looking for supported devices. Any devices found will be set up automatically.'],
+ ['searchingMore','Looking for more supported devices…'],
+ ['empty','No supported devices found yet.'],
+ ['unconfiguredArgb','Found ARGB controllers with no LEDs configured. Open ARGB channels on the Devices page.'],
+ ['noNewDevices','No new devices found. Check Connections for details.'],
+ ['applying','Devices found. Adding them to the shared scene…'],
+ ['applied','Devices added to the profile. Check their output status in Devices.'],
+ ['complete','Automatic discovery finished.'],
+ ['cancelled','Automatic setup stopped. Your edits are still in the editor.'],
+ ['failed','Automatic setup could not finish. Check Connections or try searching again when available.'],
+]);
+const englishRuntimeStatus=new Map([
+ ['Готово','Ready'],['Профиль сохранён.','Profile saved.'],['Profile copy saved.','Profile copy saved.'],
+ ['Сцена сохранена','Scene saved'],['Сцена сохранена.','Scene saved.'],
+ ['Параметр изменён. Нажмите «Применить».','A setting changed. Select Apply.'],
+ ['Проверка и применение параметров…','Checking and applying settings…'],
+ ['Изменения параметров отменены.','Changes discarded.'],
+ ['Изменения расписания отменены.','Schedule changes discarded.'],
+ ['Повторная проверка подключений…','Checking connections again…'],
+ ['Открытие профиля: ожидаю завершения текущих операций…','Waiting for active operations before opening the profile…'],
+ ['Файл добавлен в профиль. Нажмите «Применить».','File added to the profile. Select Apply.'],
+ ['Связь добавлена выключенной. Настройте её и нажмите «Применить».','Route added in the off state. Configure it, then select Apply.'],
+ ['LCD добавлен выключенным. Выберите фон или настройте панель температур.','LCD added in the off state. Choose a background or configure the temperature panel.'],
+ ['Связь удалена в черновике; устройство выключено, источник сохранён.','Route removed from the draft. The output is off and the source is kept.'],
+ ['Захват выбранного экрана запрошен; проверьте статус источника.','Capture requested for the selected screen. Check the source status.'],
+ ['Включён синтетический кадр. Рабочий стол не захватывается.','The test pattern is active. Desktop capture is off.'],
+ ['Параметры обновлены. Проверяйте статусы передачи устройств.','Settings updated. Check device output status.'],
+ ['Параметры обновлены на программном стенде.','Settings updated in the software test environment.'],
+]);
+const outputDetails=new Map([
+ ['Экранная подсветка выключена','Screen lighting is off'],
+ ['Источник кадров — края общей сцены','Frame source: Scene edges'],
+ ['Источник кадров — монитор','Frame source: Monitor'],
+ ['Базовая сцена · кадр монитора устарел','Base scene · Monitor frame expired'],
+ ['Базовая сцена · нет свежего кадра монитора','Base scene · Waiting for a fresh monitor frame'],
+ ['Базовая сцена · источник экрана недоступен','Base scene · Screen source unavailable'],
+ ['Добавьте ленту в «Устройствах» и выберите назначение «От экрана».','Add a lighting device in Devices and select Screen lighting as its output mode.'],
+ ['Источник здесь логический. Предпросмотр получает только явно включённый тестовый кадр.','This source is a profile reference. The preview shows a test frame when you explicitly request it.'],
+ ['Сохранён старый маршрут Home Assistant. Чтобы вернуть свет в сцены, откройте «Устройства», выберите «Общий холст» и снова включите свет.','This Home Assistant light uses an older screen-lighting route. To use it in scenes, open Devices, select Shared canvas, then turn the light back on.'],
+ ['Добавьте TT LCD кнопкой ниже, затем выберите анимацию.','Add a TT LCD below, then choose a background or animation.'],
+ ['Анимация и панель температур. Передача выполняется в памяти, без доступа к помпе.','Configure display media and the temperature panel. The preview runs in memory.'],
+]);
+const outputErrors=new Map([
+ ['Выберите устройство','Select an output.'],
+ ['Выберите устройство экранной подсветки','Select a screen lighting output.'],
+ ['Выберите связь с экраном','Select a screen lighting route.'],
+ ['Выберите источник экрана','Select a capture source.'],
+ ['Выберите существующий источник экрана','Select an existing capture source.'],
+ ['Неизвестный источник','This capture source is unknown.'],
+ ['Нет источника','This route has no capture source.'],
+ ['Устройство уже связано с экраном','This output already has a screen lighting route.'],
+ ['Уже есть 16 источников. Выберите существующий.','There are already 16 sources. Select an existing source.'],
+ ['Для Home Assistant доступны сцены через «Общий холст».','Use Shared canvas to include Home Assistant lights in scenes.'],
+ ['Выберите LCD','Select an LCD.'],
+ ['Для LCD выберите фон или включите панель температур.','Choose an LCD background or enable the temperature panel.'],
+ ['LCD отсутствует в схеме','This LCD is missing from the profile.'],
+ ['Выберите режим','Select a lighting mode.'],
+ ['Выберите файл кнопкой или известный параметр','Use Choose to select a file, or select a supported setting.'],
+ ['Введите X и Y через запятую.','Enter X and Y separated by a comma.'],
+ ['Неизвестный вид показаний','Select a temperature gauge style.'],
+ ['Выберите температурный источник.','Select a temperature source.'],
+ ['Температурный источник отсутствует в профиле.','This temperature source is missing from the profile.'],
+ ['Достигнут предел показателей LCD.','The LCD has reached its temperature source limit.'],
+ ['Выберите хотя бы один показатель для панели температур.','Select at least one reading for the temperature panel.'],
+ ['Показатель: имя=подпись','Use key=label for each reading.'],
+]);
+function outputDetail(text) {
+ if(!english||!outputPage(view))return text;
+ if(text.startsWith('Предпросмотр недоступен: '))return 'LCD preview unavailable. Check the device connection.';
+ return outputDetails.get(text)??text;
+}
 const settingsPages = ['temperatures','connections','sources','schedule'];
 const devicePresetField = 714;
+const saveConnectionBinding = 1811, applySavedConnections = 1818;
 const glyphs = {
  library:'<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>',
  editor:'<path d="M7 3v6m0 4v8M17 3v11m0 4v3M4 9h6v4H4zm10 5h6v4h-6z"/>',
@@ -32,12 +128,14 @@ const glyphs = {
 };
 glyphs.settings='<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="var(--ui-sidebar)"/><circle cx="15" cy="12" r="2" fill="var(--ui-sidebar)"/><circle cx="10" cy="18" r="2" fill="var(--ui-sidebar)"/>';
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${glyphs[name] ?? ''}</svg>`;
-let state = null, draft = null, draftOrigin = null, draftName = 'Текущая сцена', selectedId = null, draftSwitchId = null;
+let state = null, draft = null, draftOrigin = null, draftName = ui('Текущая сцена','Current scene'), selectedId = null, draftSwitchId = null;
+let draftDisplayName = draftName;
 let view = 'library', search = '', previewTimer = null, frame = null, commandPending = false, error = '', dialogMode = 'new', dialogReturn = null, savedSceneRequest = null, previewQueued = false, closing = false, nativeAwaitingAck = false, pendingView = null, advancedOpen = false, submittedStages = [], pointerGesture = false, keyGesture = false, composing = false, renderQueued = false, awaitingCommandAck = false, errorIsCommand = false;
 const formStages = new Map();
 const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '';
-let sceneActivation = null, sceneActivationRequest = 0;
+let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
+let acceptedOutputScene = null;
 let deviceInspection = null;
 let visibleCandidateIds = new Set();
 const outputRetries = new Map();
@@ -78,12 +176,12 @@ function syncOutputRetries(keepFocus) {
   const selected=selectedRetryOutput()===id;
   const leaseBusy=selected && state.deviceActivity?.reasons?.[id]==='endpointLeaseBusy' && retry?.status!=='pending';
   const instruction=leaseBusy
-   ? 'Подключение было занято другим выходом Prismestra. Дождитесь его отключения. Когда кнопка доступна, нажмите «Повторить подключение».'
+   ? ui('Подключение было занято другим выходом Prismestra. Дождитесь его отключения. Когда кнопка доступна, нажмите «Повторить подключение».','Another Prismestra output was using this connection. Wait for it to disconnect, then select Retry connection when available.')
    : '';
   if(help.textContent!==instruction)help.textContent=instruction;
   help.hidden=!instruction;
   const preserveFocus=button===document.activeElement||id===keepFocus;
-  const message=retry?.status==='pending'?'Подключаемся…':retry?.status==='submitted'&&!preserveFocus?'':retry?.message||'';
+  const message=retry?.status==='pending'?ui('Подключаемся…','Connecting…'):retry?.status==='submitted'&&!preserveFocus?'':retry?.message||'';
   if(status.textContent!==message)status.textContent=message;
   button.setAttribute('aria-disabled',String(busy()||!!pendingView||!ticket||retry?.status==='pending'));
   button.hidden=!selected||(!ticket&&retry?.status!=='pending'&&!preserveFocus);
@@ -93,9 +191,9 @@ function syncOutputRetries(keepFocus) {
 function receiveOutputRetry({id,request,scope,status,message}) {
  const retry=outputRetries.get(id);
  if(!retry||scope!==retryScope()||retry.request!==request||retry.status!=='pending')return;
- if(status==='failed')retry.message=message||'Подключение не удалось';
- else if(status==='submitted')retry.message='Кадры отправлены';
- else if(status==='cancelled')retry.message='Подключение отменено';
+ if(status==='failed')retry.message=ui(message||'Подключение не удалось','Connection failed');
+ else if(status==='submitted')retry.message=ui('Кадры отправлены','Frames sent');
+ else if(status==='cancelled')retry.message=ui('Подключение отменено','Connection cancelled');
  else return;
  retry.status=status;
  if(status==='submitted' && state.deviceActivity?.labels?.[id]==='Подключается'){
@@ -111,12 +209,13 @@ const changed = () => !!draft && !!state && !same(draft,state.scene);
 const sourceNeedsApply = () => !!state?.native && !!draft
  && ['camera','keys'].includes(reactiveEffects.get(draft.effect))
  && (draft.effect!==state.scene.effect || !state.captureAuthorized);
-const applyNeeded = () => changed() || sourceNeedsApply();
+const savedDraft = () => selectedId && state?.library.find(item=>item.id===selectedId && same(item.scene,draft));
+const applyNeeded = () => changed() || sourceNeedsApply() || Boolean(state?.native && savedDraft()?.aliceLamp);
 let placementOpen=false, placementDrag=null, placementSelection=null;
 let placementLimited=false;
 const placementHelp=()=>placementLimited
- ? 'Край холста. Все LED устройства должны оставаться внутри.'
- : 'Перетащите устройство или выберите его клавишей Tab и сдвиньте стрелками.';
+ ? ui('Край холста. Все LED устройства должны оставаться внутри.','Canvas edge. Keep every LED on the canvas.')
+ : ui('Перетащите устройство или выберите его клавишей Tab и сдвиньте стрелками.','Drag the device, or select it with Tab and move it with the arrow keys.');
 const placementDirty=()=>view==='editor' && placementOpen && state?.editor?.page==='devices' && state.editor.dirty;
 const unsavedDraft = () => !!draft && (!draftOrigin || !same(draft,draftOrigin.scene));
 const deviceFocusKey = id => `[data-device-id="${CSS.escape(id)}"]`;
@@ -184,19 +283,31 @@ function detachedOutputEdits() {
 }
 function discardPageFields() {const removed=new Set();for(const [key,record] of formStages)if(record.page===view){formStages.delete(key);removed.add(key);}submittedStages=submittedStages.filter(([key])=>!removed.has(key));render();}
 function completeStageAck() {for(const [key,value] of submittedStages)if(formStages.get(key)?.value===value)formStages.delete(key);submittedStages=[];}
-function selectTarget(command,input=null) {if(stagedDirty()){if(input)input.value=state.editor.index<state.editor.targets.length?String(state.editor.index):'';showError('Примените или отмените незавершённый ввод перед выбором другого объекта.');return false;}return send(command,true);}
+function selectTarget(command,input=null) {if(stagedDirty()){if(input)input.value=state.editor.index<state.editor.targets.length?String(state.editor.index):'';showError(ui('Примените или отмените незавершённый ввод перед выбором другого объекта.','Apply or discard unfinished input before selecting another item.'));return false;}return send(command,true);}
 function deferRender() {if(pointerGesture||keyGesture||composing){renderQueued=true;return true;}return false;}
 function releaseGesture() {requestAnimationFrame(()=>{if(renderQueued&&!pointerGesture&&!keyGesture&&!composing){renderQueued=false;render();}});}
 function nativeControlDisabled(node) {
  const form=nativeFormForView();
  const items=node.dataset.nativeAction!==undefined?form?.actions:form?.fields;
  const id=node.dataset.nativeAction??node.dataset.nativeField;
+ if(view==='connections'&&node.dataset.nativeAction===String(applySavedConnections)&&currentPageStaged())return true;
  const item=items?.find(item=>String(item.id)===id);
  const staged=item?.accepts_staged_text && form.page===view && form.fields.some(field=>
   field.enabled && field.kind==='text' && formStages.has(stageKey('native',field.id)));
  return closing || commandPending || !(item?.enabled || staged);
 }
-function showError(message,fromCommand=false) {errorIsCommand=fromCommand;error=String(message);const box=$('#native-error');box.hidden=false;box.innerHTML=`<button class="icon-button" data-action="dismiss-error" aria-label="Закрыть сообщение">×</button><p>${esc(error)}</p>${stagedDirty()?'<button class="button" data-action="discard-fields">Отменить незавершённый ввод</button>':''}<button class="button" data-action="retry-document" data-mutation>Повторить</button>`;}
+function showError(message,fromCommand=false,{detail='',retrySearch=false,allowRetry=true}={}) {
+ errorIsCommand=fromCommand;error=String(message);const box=$('#native-error');box.hidden=false;
+ const recovery=retrySearch
+  ?action(ui('Повторить поиск','Retry search'),'retry-startup-discovery',false,'id="startup-discovery-retry-error"')
+  :allowRetry?'<button class="button" data-action="retry-document" data-mutation>'+ui('Повторить','Retry')+'</button>':'';
+ const details=detail?`<details><summary>${ui('Технические подробности','Technical details')}</summary><p>${esc(detail)}</p></details>`:'';
+ box.innerHTML=`<button class="icon-button" data-action="dismiss-error" aria-label="${ui('Закрыть сообщение','Dismiss message')}">×</button><p>${esc(error)}</p>${stagedDirty()?`<button class="button" data-action="discard-fields">${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`:''}${recovery}${details}`;
+}
+function showRuntimeError(message,fromCommand=false) {
+ if(english)showError((outputPage(view)&&outputErrors.get(message))||'Prismestra could not complete the operation.',fromCommand,{detail:message});
+ else showError(message,fromCommand);
+}
 function send(command, mutation=false) {
  if(closing)return false;
  if(outputPage(view)&&['apply_fields','set_field','asset'].includes(command.op)&&
@@ -204,19 +315,20 @@ function send(command, mutation=false) {
  const nativeCommand=['native_field','native_action'].includes(command.op);
  if(nativeCommand){const node={dataset:{[command.op==='native_field'?'nativeField':'nativeAction']:String(command.id)}};if(nativeControlDisabled(node))return false;const items=command.op==='native_field'?nativeFormForView().fields:nativeFormForView().actions;command.id=items.find(item=>String(item.id)===String(command.id)).id;}
  else if(mutation && busy() && !recoveryOperation(command.op)) return false;
- if(['open','save','export'].includes(command.op)&&(stagedDirty()||placementDirty())){showError('Примените или отмените незавершённый ввод перед сохранением профиля.');return false;}
+ if((['open','save','save_profile_copy','export'].includes(command.op)&&(stagedDirty()||placementDirty()))
+  ||(state?.installedProfile&&['save','save_profile_copy'].includes(command.op)&&state.editor?.dirty)){showError(ui('Примените или отмените незавершённый ввод перед сохранением профиля.','Apply or discard unfinished input before saving the profile.'));return false;}
  const stagedCommand=['apply_fields','set_field','asset','native_field','native_action'].includes(command.op);
  const discardNative=nativeCommand&&['408','1812','1819','1107','1141'].includes(String(command.id));
  if(stagedCommand&&!discardNative){if(nativeCommand){command.fields=currentNativeStages();command.editor_fields=state.pending?[]:currentGenericStages().filter(item=>state.editor.fields.find(field=>field.key===item.key)?.enabled!==false);}else command.fields=currentGenericStages();}
  if(['apply_scene','open','save','export'].includes(command.op))flushPreview(true);
- if(!window.ipc || typeof window.ipc.postMessage !== 'function') {showError('Нет подключения к приложению Prismestra. Откройте интерфейс из нативного приложения.');return false;}
+ if(!window.ipc || typeof window.ipc.postMessage !== 'function') {showError(ui('Нет подключения к приложению Prismestra. Откройте интерфейс из нативного приложения.','Prismestra is disconnected. Open the editor from the application.'));return false;}
  try {window.ipc.postMessage(JSON.stringify(command));if(mutation||command.op==='page')awaitingCommandAck=true;if(stagedCommand){const keys=discardNative?[...formStages].filter(([,record])=>record.page===view).map(([key])=>key):nativeCommand?[...(command.fields||[]).map(item=>stageKey('native',item.id)),...(command.editor_fields||[]).map(item=>stageKey('generic',item.key))]:(command.fields||[]).map(item=>stageKey('generic',item.key));submittedStages=keys.filter(key=>formStages.has(key)).map(key=>[key,formStages.get(key).value]);if(nativeCommand&&!discardNative){for(const [key] of submittedStages)if(formStages.get(key)?.secret)formStages.delete(key);document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{if(!formStages.has(stageKey('native',input.dataset.nativeField)))input.value='';});}}if(mutation){commandPending=true;nativeAwaitingAck=nativeCommand||stagedCommand;syncControls();}return true;}catch(e){awaitingCommandAck=false;commandPending=false;showError(e.message);syncControls();return false;}
 }
 function syncControls(keepRetryFocus) {
  document.querySelectorAll('[data-mutation]').forEach(node=>{
   const disabled=controlDisabled(node);
   // Keep the row focusable across the command acknowledgement and list updates.
-  if(node.dataset.deviceId!==undefined||node.dataset.apply!==undefined)node.setAttribute('aria-disabled',String(disabled));
+  if(node.dataset.deviceId!==undefined||node.dataset.apply!==undefined||node.id==='ui-language')node.setAttribute('aria-disabled',String(disabled));
   else node.disabled=disabled;
  });
  document.querySelectorAll('[data-native-control]').forEach(node=>node.disabled=nativeControlDisabled(node));
@@ -225,44 +337,81 @@ function syncControls(keepRetryFocus) {
  $('#master-brightness').disabled=busy()||!draft;
  $('#footer-apply').disabled=busy()||placementDirty()||!applyNeeded();
  $('#play').disabled=busy();
- const light=!!(state?.groups?.pc||state?.groups?.door);$('#play').textContent=light?'Выключить свет':'Включить свет';
+ const light=!!(state?.groups?.pc||state?.groups?.door);$('#play').textContent=light?ui('Выключить свет','Turn lights off'):ui('Включить свет','Turn lights on');
  $('#player-name').textContent=state?effectLabel(state.scene.effect):'Prismestra';
- $('#player-status').textContent=state?.status||'Подключение к приложению…';
- const runtimeDetail=$('#native-runtime-detail');if(runtimeDetail)runtimeDetail.textContent=state?.detail||'';
- if(sceneActivation)syncSceneActivation(sceneActivation.id,sceneActivation);
+ const startupStatus=english?englishStartupStatus.get(state?.startupStatus):null;
+ const playerStatus=$('#player-status');
+ const runtimeStatus=state?.status==='Сцена изменена и ещё не сохранена.'?'':state?.status;
+ playerStatus.textContent=startupStatus||(runtimeStatus&&ui(runtimeStatus,
+  englishRuntimeStatus.get(runtimeStatus)??(outputPage(view)&&runtimeStatus.startsWith('Не удалось применить:')
+   ?'Could not apply the output settings.':state.pending?'Working…':'See profile status in Devices')))
+  ||(state?'':ui('Подключение к приложению…','Connecting to the app…'));
+ playerStatus.title=(english||startupStatus)&&!(outputPage(view)&&englishRuntimeStatus.has(runtimeStatus))?runtimeStatus||'':'';
+ const runtimeDetail=$('#native-runtime-detail');
+ if(runtimeDetail){
+  const detail=state?.detail||'';
+  runtimeDetail.textContent=outputDetail(detail);
+  if(english&&outputPage(view))runtimeDetail.title=detail.startsWith('Предпросмотр недоступен: ')?detail:'';
+ }
+ const diagnostics=$('#native-runtime-diagnostics');if(diagnostics)diagnostics.hidden=!state?.detail;
+ if(sceneActivation?.id)syncSceneActivation(sceneActivation.id,sceneActivation);
+ const editorLamp=$('#editor-lamp-status');
+ if(editorLamp){
+  const message=sceneActivation?.editor && sceneActivation.id===selectedId &&
+   same(sceneActivation.scene,draft) ? sceneActivation.lampMessage||'' : '';
+  if(editorLamp.textContent!==message)editorLamp.textContent=message;
+ }
  const audioSource=$('#scene-audio-source');
  if(audioSource)audioSource.textContent=state?.native
-  ? state.audioError&&audioEffects.has(state.scene.effect)?'Системный звук недоступен. Повторяю подключение.'
-   : 'Источник — звук, который воспроизводит Windows. Данные появляются после применения при включённом RGB.'
-  : 'Системный звук доступен в профиле с локальным RGB-подключением.';
+  ? state.audioError&&audioEffects.has(state.scene.effect)?ui('Системный звук недоступен. Повторяю подключение.','System audio is unavailable. Reconnecting.')
+   : ui('Источник — звук, который воспроизводит Windows. Данные появляются после применения при включённом RGB.','Uses audio playing in Windows after applying the scene with RGB enabled.')
+  : ui('Системный звук доступен в профиле с локальным RGB-подключением.','System audio is available with a local RGB connection.');
  const reactiveSource=$('#scene-reactive-source');
  if(reactiveSource&&state&&draft){
   const kind=reactiveEffects.get(draft.effect);
   const hints={
-   keys:'Источник — нажатия клавиш. Для подсветки используются позиции клавиш полноразмерной ANSI-клавиатуры.',
-   camera:'После применения используется первая камера в списке Windows.',
-   game:'После применения ожидаются события CS2, Dota 2 или локального адаптера игры.',
+   keys:ui('Источник — нажатия клавиш. Для подсветки используются позиции клавиш полноразмерной ANSI-клавиатуры.','Uses keystrokes to light up positions on a full-size ANSI keyboard.'),
+   camera:ui('После применения используется первая камера в списке Windows.','Uses the first camera listed in Windows after applying the scene.'),
+   game:ui('После применения ожидаются события CS2, Dota 2 или локального адаптера игры.','Waits for events from CS2, Dota 2, or a local game adapter after applying the scene.'),
    external:draft.effect==='media_ambience'
-    ?'Источник — текущий проигрыватель Windows с обложкой или данные локального адаптера.'
-    :'После применения ожидаются данные от подключённого локального источника.'
+    ?ui('Источник — текущий проигрыватель Windows с обложкой или данные локального адаптера.','Uses the active Windows media player with cover art, or a local adapter.')
+    :ui('После применения ожидаются данные от подключённого локального источника.','Waits for data from the connected local source after applying the scene.')
   };
-  reactiveSource.textContent=!state.native?'Подключите локальный профиль RGB.':
+  reactiveSource.textContent=!state.native?ui('Подключите локальный профиль RGB.','Connect a local RGB profile.'):
    state.reactiveError&&reactiveEffects.get(state.scene.effect)===kind?state.reactiveError:
    hints[kind]??'';
  }
  syncOutputStatuses();
  syncOutputRetries(keepRetryFocus);
- $('#save-status').textContent=busy()&&state?'Выполняется…':state?.dirty?'Профиль изменён':'Локальный профиль';
+ const discoveryHelp=$('#startup-discovery-help');
+ if(discoveryHelp)discoveryHelp.hidden=state?.startupDiscoveryUnknownController!==true;
+ const emptySearch=$('#startup-empty-search');
+ if(emptySearch){
+  const result=!state?.devices.length&&!state?.deviceCandidates?.length ? state?.startupEmptySearchResult : null;
+  const message=result==='continuing'?ui('Поддерживаемые устройства пока не найдены. Автопоиск продолжится в фоне.','No supported devices found yet. Automatic discovery will continue in the background.')
+   :result==='complete'?ui('Автопоиск завершён. Поддерживаемые устройства не найдены.','Automatic discovery finished. No supported devices found.')
+   :view==='devices'&&['searching','searchingMore'].includes(state?.startupStatus)
+    ?ui('Ищем поддерживаемые устройства…','Looking for supported devices…')
+    :view==='devices'&&state?.startupStatus==='noNewDevices'
+     ?ui('Новых устройств не найдено.','No new devices found.'):'';
+  emptySearch.hidden=!message;
+  if(emptySearch.textContent!==message)emptySearch.textContent=message;
+ }
+ $('#save-status').textContent=busy()&&state?ui('Выполняется…','Working…'):state?.dirty?ui('Профиль изменён','Profile modified'):ui('Локальный профиль','Local profile');
  if(draft){$('#master-brightness').value=draft.brightness;$('#master-value').textContent=draft.brightness+'%';}
- const status=$('.scene-status');if(status)status.textContent=changed()?'Изменения ещё не применены':sourceNeedsApply()?'Для источника нужно применить сцену':'Эта версия применена';
- const apply=$('[data-action="apply-scene"]');if(apply)apply.textContent=applyNeeded()?'Применить':'Применено';
- if(state){const art=$('#player-art'),ctx=art.getContext('2d');art.setAttribute('aria-label','Палитра применённой сцены');state.scene.colors.forEach((c,i)=>{ctx.fillStyle=hex(c);ctx.fillRect(i*art.width/state.scene.colors.length,0,Math.ceil(art.width/state.scene.colors.length),art.height);});}
- if(state?.error)showError(state.error,true);
+ if(editorSceneResult&&!same(editorSceneResult.scene,draft))editorSceneResult=null;
+ const status=$('.scene-status');
+ if(status){
+  const message=editorSceneResult?.message??(changed()?ui('Изменения ещё не применены','Changes not yet applied'):sourceNeedsApply()?ui('Для источника нужно применить сцену','Apply the scene to use this source'):'');
+  if(status.textContent!==message)status.textContent=message;
+ }
+ if(state){const art=$('#player-art'),ctx=art.getContext('2d');art.setAttribute('aria-label',ui('Палитра применённой сцены','Applied scene palette'));state.scene.colors.forEach((c,i)=>{ctx.fillStyle=hex(c);ctx.fillRect(i*art.width/state.scene.colors.length,0,Math.ceil(art.width/state.scene.colors.length),art.height);});}
+ if(state?.error)showRuntimeError(state.error,true);
 }
-function palette(scene) {return `<div class="palette-art" aria-label="Палитра сцены">${scene.colors.map(c=>`<span style="background:${hex(c)}"></span>`).join('')}</div>`;}
+function palette(scene) {return `<div class="palette-art" aria-label="${ui('Палитра сцены','Scene palette')}">${scene.colors.map(c=>`<span style="background:${hex(c)}"></span>`).join('')}</div>`;}
 function heading(title,description,actions='') {
  const sceneFileAction=window.sceneFile&&draft&&['library','editor'].includes(view)
-  ?action('Файл сцены','scene-file',false,'id="scene-file-launch"'):'';
+  ?action(ui('Файл сцены','Scene file'),'scene-file',false,'id="scene-file-launch"'):'';
  return `<div class="page-heading"><div><h1>${esc(title)}</h1><p>${esc(description)}</p></div><div class="heading-actions">${actions}${sceneFileAction}</div></div>`;
 }
 function action(label,code,primary=false,extra='') {return `<button class="button ${primary?'primary':''}" data-action="${code}" data-mutation ${disabled()} ${extra}>${label}</button>`;}
@@ -270,39 +419,45 @@ function searchText(text) {
  return text.normalize('NFC').toLowerCase().replaceAll('ё','е');
 }
 function renderLibrary() {
+ const lcdOnly=state.devices.length>0&&state.devices.every(device=>device.role==='lcd');
  const words=searchText(search).match(/[\p{L}\p{N}]+/gu)??[];
  const available=new Set(state.library.map(item=>item.scene.effect));
  const list=state.library.filter(item=>{
   const effect=item.scene.effect;
   if(libraryEffect&&effect!==libraryEffect)return false;
   if(!words.length)return true;
-  const searchable=searchText(`${item.name}\n${effectLabel(effect)}\n${effect}`);
+  const searchable=searchText(`${sceneLabel(item)}\n${item.name}\n${effectLabel(effect)}\n${effect}`);
   return words.every(word=>searchable.includes(word));
  });
  const effectIds=[...Object.keys(effects).filter(id=>available.has(id)),...Array.from(available).filter(id=>!Object.hasOwn(effects,id))];
  const options=effectIds.map(id=>effectOption(id,libraryEffect)).join('');
  const cards=list.slice(0,libraryLimit).map(item=>`<article class="scene-card ${same(item.scene,state.scene)?'selected':''}">
-   <div class="art-wrap"><button class="scene-preview" data-preview="${esc(item.id)}" aria-label="Предпросмотр: ${esc(item.name)}">
+   <div class="art-wrap"><button class="scene-preview" data-preview="${esc(item.id)}" aria-label="${ui('Предпросмотр','Preview')}: ${esc(sceneLabel(item))}">
     ${item.preview?`<canvas data-library-preview="${esc(item.id)}" aria-hidden="true"></canvas>`:palette(item.scene)}
-    <span class="scene-preview-label">Предпросмотр</span>
+    <span class="scene-preview-label">${ui('Предпросмотр','Preview')}</span>
    </button></div>
-   <div class="scene-body"><div class="scene-title"><h2>${esc(item.name)}</h2><small class="muted">${item.builtIn?'Шаблон · ':''}${esc(effectLabel(item.scene.effect))}${item.audioDemo?' · Тестовый сигнал':''}</small></div>
-    <div class="card-actions"><button class="button primary" data-apply="${esc(item.id)}" aria-label="Включить сцену: ${esc(item.name)}" aria-disabled="${!!busy()}" data-mutation>Включить сцену</button>
-     <button class="icon-button" data-edit="${esc(item.id)}" aria-label="Редактировать: ${esc(item.name)}" title="Редактировать" data-mutation ${disabled()}>${icon('edit')}</button>
-     ${item.builtIn?'':`<button class="icon-button" data-remove="${esc(item.id)}" aria-label="Удалить: ${esc(item.name)}" data-mutation ${disabled()}>${icon('trash')}</button>`}
+   <div class="scene-body"><div class="scene-title"><h2>${esc(sceneLabel(item))}</h2><small class="muted">${item.builtIn?ui('Шаблон · ','Preset · '):''}${esc(effectLabel(item.scene.effect))}${item.audioDemo?ui(' · Тестовый сигнал',' · Test signal'):''}</small></div>
+    <div class="card-actions"><button class="button primary" data-apply="${esc(item.id)}" aria-label="${ui('Применить сцену','Apply scene')}: ${esc(sceneLabel(item))}" aria-disabled="${!!busy()}" data-mutation>${ui('Применить сцену','Apply scene')}</button>
+     <button class="icon-button" data-edit="${esc(item.id)}" aria-label="${ui('Редактировать','Edit')}: ${esc(sceneLabel(item))}" title="${ui('Редактировать','Edit')}" data-mutation ${disabled()}>${icon('edit')}</button>
+     ${item.builtIn?'':`<button class="icon-button" data-remove="${esc(item.id)}" aria-label="${ui('Удалить','Delete')}: ${esc(sceneLabel(item))}" data-mutation ${disabled()}>${icon('trash')}</button>`}
     </div>
+    ${item.builtIn||(!state.native&&!item.aliceLampStale)?'':`<button class="button" data-alice-scene="${esc(item.id)}" data-mutation ${disabled()}>${item.aliceLampStale?ui('Привязка лампы устарела','Lamp binding needs review'):item.aliceLamp?ui('Лампа · ','Lamp · ')+esc(item.aliceLamp.label):ui('Добавить лампу','Add a lamp')}</button>`}
     <div id="scene-activation-${esc(item.id)}" class="scene-activation-status" role="status" aria-atomic="true"></div>
-    <button id="scene-devices-${esc(item.id)}" class="button scene-devices" data-view="devices" hidden>Проверить устройства</button>
+    <button id="scene-devices-${esc(item.id)}" class="button scene-devices" data-view="devices" hidden>${ui('Проверить устройства','Check devices')}</button>
    </div>
   </article>`).join('');
- return heading('Сцены','Сцены сохраняют параметры RGB. Устройства и LCD сохраняются в профиле.',startupDiscoveryAction()+action(icon('plus')+' Новая сцена','new',!state.startupDiscoveryRetry))+`
+ const description=lcdOnly
+  ? ui('В профиле только LCD. Фон и показания температуры настраиваются отдельно от RGB-сцен.','This profile has only LCD outputs. Set the background and temperatures separately from RGB scenes.')
+  : ui('Сцены сохраняют параметры RGB. Устройства и LCD сохраняются в профиле.','Scenes store RGB settings. Devices and LCDs belong to the profile.');
+ const outputAction=lcdOnly?pageButton('lcd',ui('Настроить LCD','Set up LCD'),true):startupDiscoveryAction();
+ return heading(pages.library,description,outputAction+action(icon('plus')+' '+ui('Новая сцена','New scene'),'new',!lcdOnly&&!state.startupDiscoveryRetry))+startupSearchSummary+`
   <div class="toolbar">
-   <select id="library-effect" aria-label="Тип эффекта"><option value="">Все эффекты</option>${options}</select>
-   <output class="muted" aria-live="polite">Показано ${Math.min(libraryLimit,list.length)} из ${list.length}</output>
-   <label class="search"><input id="search" placeholder="Название сцены или эффект" aria-label="Поиск по названию сцены или эффекту" value="${esc(search)}"></label>
+   <select id="library-effect" aria-label="${ui('Тип эффекта','Effect type')}"><option value="">${ui('Все эффекты','All effects')}</option>${options}</select>
+   <output class="muted" aria-live="polite">${ui('Показано','Showing')} ${Math.min(libraryLimit,list.length)} ${ui('из','of')} ${list.length}</output>
+   <label class="search"><input id="search" placeholder="${ui('Название сцены или эффект','Scene name or effect')}" aria-label="${ui('Поиск по названию сцены или эффекту','Search by scene name or effect')}" value="${esc(search)}"></label>
   </div>
-  <div class="library-grid">${cards||'<div class="empty"><h2>Сцен не найдено</h2><p>Измените запрос или выберите другой тип эффекта.</p></div>'}</div>
-  ${list.length>libraryLimit?'<button class="button" id="library-more">Показать ещё</button>':''}`;
+  <div class="library-grid">${cards||`<div class="empty"><h2>${ui('Сцен не найдено','No scenes found')}</h2><p>${ui('Измените запрос или выберите другой тип эффекта.','Change your search or select another effect type.')}</p></div>`}</div>
+  ${list.length>libraryLimit?`<button class="button" id="library-more">${ui('Показать ещё','Show more')}</button>`:''}`;
 }
 function range(key,label,min,max,step=1,suffix='') {
  const value=key.startsWith('noise.')?draft.noise[key.slice(6)]:draft[key];
@@ -316,22 +471,22 @@ function patternScale() {
  const source=reactiveEffects.get(draft.effect);
  if(source&&source!=='keys')return '';
  if(draft.effect==='noise_map'||draft.effect==='breathing')return '';
- return range('rainbow_width',draft.effect==='rainbow_wave'?'Ширина волны':'Масштаб рисунка',1,50);
+ return range('rainbow_width',draft.effect==='rainbow_wave'?ui('Ширина волны','Wave width'):'Масштаб рисунка',1,50);
 }
 function sceneSourceControls() {
  if(audioEffects.has(draft.effect))return '<p class="muted" id="scene-audio-source"></p>';
  const source=reactiveEffects.get(draft.effect);
  if(source){
   const exportButtons=state?.native?source==='game'
-   ?action('Сохранить настройку CS2','export-cs2')+action('Сохранить настройку Dota 2','export-dota2')+action('Сохранить адрес и ключ','export-event-source')
-   :source==='external'?action('Сохранить адрес и ключ','export-event-source'):'':'';
-  const cadence=['game_resources','game_round','weather_scene'].includes(draft.effect)?range('speed','Скорость',1,100):'';
+   ?action(ui('Сохранить настройку CS2','Export CS2 setup'),'export-cs2')+action(ui('Сохранить настройку Dota 2','Export Dota 2 setup'),'export-dota2')+action(ui('Сохранить адрес и ключ','Export address and key'),'export-event-source')
+   :source==='external'?action(ui('Сохранить адрес и ключ','Export address and key'),'export-event-source'):'':'';
+  const cadence=['game_resources','game_round','weather_scene'].includes(draft.effect)?range('speed',ui('Скорость','Speed'),1,100):'';
   return '<p class="muted" id="scene-reactive-source"></p>'+exportButtons+cadence;
  }
- if(draft.effect==='day_night')return '<p class="muted">Источник — местное время с часовым поясом из расписания.</p>';
- if(draft.effect==='thermal_tint'||draft.effect==='thermal_gauge')return '<p class="muted">Источник — самая высокая свежая температура из настроенных источников.</p>';
- const speed=range('speed','Скорость',draft.effect==='breathing'?10:1,draft.effect==='breathing'?200:100);
- return draft.effect==='cpu_pulse'?'<p class="muted">Источник — загрузка CPU в подключённом профиле.</p>'+speed:speed;
+ if(draft.effect==='day_night')return `<p class="muted">${ui('Источник — местное время с часовым поясом из расписания.','Uses local time in the schedule time zone.')}</p>`;
+ if(draft.effect==='thermal_tint'||draft.effect==='thermal_gauge')return `<p class="muted">${ui('Источник — самая высокая свежая температура из настроенных источников.','Uses the highest recent temperature from the configured sources.')}</p>`;
+ const speed=range('speed',ui('Скорость','Speed'),draft.effect==='breathing'?10:1,draft.effect==='breathing'?200:100);
+ return draft.effect==='cpu_pulse'?`<p class="muted">${ui('Источник — загрузка CPU в подключённом профиле.','Uses CPU load from the connected profile.')}</p>`+speed:speed;
 }
 let palettePosition=0;
 function paletteIndex() {return Math.min(palettePosition,draft.colors.length-1);}
@@ -344,13 +499,13 @@ function paletteOrderMarkup() {
  ).join('');
  return `<div class="native-palette-order">
    <div class="native-field">
-     <label for="palette-position">Позиция цвета</label>
+     <label for="palette-position">${ui('Позиция цвета','Color position')}</label>
      <select id="palette-position" data-mutation ${disabled()}>${options}</select>
    </div>
-   <div class="native-palette-order-actions" role="group" aria-label="Порядок цветов">
-     ${action('Вставить после','insert-palette-color',false,'title="Вставить копию выбранного цвета"')}
-     ${action('← Раньше','move-palette-earlier')}
-     ${action('Позже →','move-palette-later')}
+   <div class="native-palette-order-actions" role="group" aria-label="${ui('Порядок цветов','Color order')}">
+     ${action(ui('Вставить после','Insert after'),'insert-palette-color',false,`title="${ui('Вставить копию выбранного цвета','Insert a copy of the selected color')}"`)}
+     ${action(ui('← Раньше','← Earlier'),'move-palette-earlier')}
+     ${action(ui('Позже →','Later →'),'move-palette-later')}
    </div>
  </div>`;
 }
@@ -377,7 +532,7 @@ function reorderPalette(actionCode) {
 function renderScene() {
  const effectIds=Object.keys(effects);
  if(!Object.hasOwn(effects,draft.effect))effectIds.unshift(draft.effect);
- return heading(draftName,'Изменения остаются в черновике до нажатия «Применить».',action('Сохранить сцену','save-scene')+action('Создать копию','clone')+(selectedId?action('Переименовать','rename'):'')+action('Применить','apply-scene',true,'data-needs-change="scene"'))+`<p class="scene-status"></p><div class="editor-layout"><section class="preview-panel" aria-label="Предпросмотр"><div class="stage"><canvas id="stage" aria-label="Предпросмотр сцены из движка Prismestra"></canvas><div class="stage-bar"><span class="stage-chip">Предпросмотр</span></div><div class="stage-caption">Кадр движка · черновик</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">Предпросмотр не меняет подсветку. Выходы RGB и LCD включаются отдельно.</p><div class="native-field"><label for="scene-effect">Эффект</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>Выходы</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> Основной свет · RGB и LCD</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> Дополнительный свет</label><button class="button" data-view="devices">Устройства и свойства</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="Параметры сцены">${sceneParameters()}</aside></div>`;
+ return heading(draftDisplayName,ui('Применение обновляет активную сцену. Сохранение записывает версию в библиотеку.','Apply updates the active scene. Save keeps a version in your library.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):'')+action(ui('Применить сцену','Apply scene'),'apply-scene',true,'data-needs-change="scene"'))+`<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр сцены из движка Prismestra','Prismestra engine scene preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Кадр движка · черновик','Engine frame · draft')}</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">${ui('Предпросмотр не меняет подсветку. Выходы RGB и LCD включаются отдельно.','Preview leaves lighting unchanged. RGB and LCD outputs are enabled separately.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
 }
 function placementLabel(object,objects) {
  return objects.some(other=>other.id!==object.id&&other.label===object.label)
@@ -396,15 +551,15 @@ function renderPlacementObjects() {
 function renderPlacementControls() {
  const objects=state.canvasPlacement?.objects;
  if(!objects?.length)return '';
- if(!placementOpen)return action('Разместить RGB','open-placement',false,'id="open-placement"');
- const picker=objects.length>1&&state.draftMapRevision ? `<label class="native-field placement-picker" for="placement-picker">RGB-устройство
+ if(!placementOpen)return action(ui('Разместить RGB','Position RGB devices'),'open-placement',false,'id="open-placement"');
+ const picker=objects.length>1&&state.draftMapRevision ? `<label class="native-field placement-picker" for="placement-picker">${ui('RGB-устройство','RGB device')}
   <select id="placement-picker">${objects.map(object=>`<option value="${esc(object.id)}" ${object.id===placementSelection?'selected':''}>${esc(placementLabel(object,objects))}</option>`).join('')}</select>
- </label><button type="button" id="focus-placement" class="button" data-action="focus-placement">К метке</button>` : '';
- return `<div class="placement-actions" aria-label="Раскладка RGB">
+ </label><button type="button" id="focus-placement" class="button" data-action="focus-placement">${ui('К метке','Go to marker')}</button>` : '';
+ return `<div class="placement-actions" aria-label="${ui('Раскладка RGB','RGB layout')}">
   <p id="placement-help" role="status">${placementHelp()}</p>
   ${picker}
-  <span role="status">${placementDirty()?'Раскладка не применена':''}</span>
-  ${action('Применить раскладку','apply-placement',true,'data-needs-change="document"')}${action('Отменить изменения','revert-document')}
+  <span role="status">${placementDirty()?ui('Раскладка не применена','Layout not applied'):''}</span>
+  ${action(ui('Применить раскладку','Apply layout'),'apply-placement',true,'data-needs-change="document"')}${action(ui('Отменить изменения','Discard changes'),'revert-document')}
  </div>`;
 }
 function openPlacement() {
@@ -432,56 +587,196 @@ function placementDelta(drag,clientX,clientY) {
 }
 function sceneParameters() {
  const noise=draft.effect==='noise_map';
- return `${directEffects.has(draft.effect)?'':`<div class="control-block"><div class="control-label">Палитра <small>${draft.colors.length} / 8</small></div><div class="native-palette">${draft.colors.map((c,i)=>`<div class="native-palette-item"><label class="color-control"><input type="color" id="palette-color-${i}" data-color="${i}" value="${hex(c)}" aria-label="Цвет ${i+1}" data-mutation ${disabled()}></label><button class="icon-button" data-remove-color="${i}" data-mutation aria-label="Удалить цвет ${i+1}" ${draft.colors.length===1?'disabled':disabled()}>×</button></div>`).join('')}<button class="icon-button" data-action="add-color" aria-label="Добавить цвет" data-mutation ${draft.colors.length>=8?'disabled':disabled()}>${icon('plus')}</button></div>${paletteOrderMarkup()}</div>`}${sceneSourceControls()}${range('brightness','Яркость',0,100,1,'%')}<details id="advanced-scene" ${advancedOpen?'open':''}><summary>Дополнительно</summary>${range('fps','Частота кадров',1,144,1,' fps')}${range('temperature','Температура',-100,100)}${range('tint','Оттенок',-100,100)}${patternScale()}${noise?`<div class="native-field control-block"><label for="noise-palette">Палитра шума</label><select id="noise-palette" data-scene-select="noise_palette" data-mutation ${disabled()}>${Object.entries({custom:'Своя палитра',rainbow:'Радуга',inverse_rainbow:'Обратная радуга'}).map(([v,t])=>`<option value="${v}" ${draft.noise_palette===v?'selected':''}>${t}</option>`).join('')}</select></div>${range('noise.frequency','Частота шума',0.0001,0.5,0.0001)}${range('noise.amplitude','Амплитуда',0.0001,5,0.0001)}${range('noise.lacunarity','Лакунарность',0.0001,5,0.0001)}${range('noise.persistence','Затухание',0.0001,5,0.0001)}${range('noise.octaves','Октавы',1,20)}${range('noise.motion','Направление движения',0,3)}${range('noise.motion_speed','Скорость движения',0,99)}`:''}</details>`;
+ return `${directEffects.has(draft.effect)?'':`<div class="control-block"><div class="control-label">${ui('Палитра','Palette')} <small>${draft.colors.length} / 8</small></div><div class="native-palette">${draft.colors.map((c,i)=>`<div class="native-palette-item"><label class="color-control"><input type="color" id="palette-color-${i}" data-color="${i}" value="${hex(c)}" aria-label="${ui('Цвет','Color')} ${i+1}" data-mutation ${disabled()}></label><button class="icon-button" data-remove-color="${i}" data-mutation aria-label="${ui('Удалить цвет','Remove color')} ${i+1}" ${draft.colors.length===1?'disabled':disabled()}>×</button></div>`).join('')}<button class="icon-button" data-action="add-color" aria-label="${ui('Добавить цвет','Add color')}" data-mutation ${draft.colors.length>=8?'disabled':disabled()}>${icon('plus')}</button></div>${paletteOrderMarkup()}</div>`}${sceneSourceControls()}${range('brightness',ui('Яркость','Brightness'),0,100,1,'%')}<details id="advanced-scene" ${advancedOpen?'open':''}><summary>${ui('Дополнительно','Advanced')}</summary>${range('fps',ui('Частота кадров','Frame rate'),1,144,1,' fps')}${range('temperature',ui('Температура','Temperature'),-100,100)}${range('tint',ui('Оттенок','Tint'),-100,100)}${patternScale()}${noise?`<div class="native-field control-block"><label for="noise-palette">${ui('Палитра шума','Noise palette')}</label><select id="noise-palette" data-scene-select="noise_palette" data-mutation ${disabled()}>${Object.entries({custom:ui('Своя палитра','Custom palette'),rainbow:ui('Радуга','Rainbow'),inverse_rainbow:ui('Обратная радуга','Reverse rainbow')}).map(([v,t])=>`<option value="${v}" ${draft.noise_palette===v?'selected':''}>${t}</option>`).join('')}</select></div>${range('noise.frequency',ui('Частота шума','Noise frequency'),0.0001,0.5,0.0001)}${range('noise.amplitude',ui('Амплитуда','Amplitude'),0.0001,5,0.0001)}${range('noise.lacunarity',ui('Лакунарность','Lacunarity'),0.0001,5,0.0001)}${range('noise.persistence',ui('Затухание','Falloff'),0.0001,5,0.0001)}${range('noise.octaves',ui('Октавы','Octaves'),1,20)}${range('noise.motion',ui('Направление движения','Motion direction'),0,3)}${range('noise.motion_speed',ui('Скорость движения','Motion speed'),0,99)}`:''}</details>`;
+}
+const deviceFieldLabels=new Map([
+ ['name','Name'],['enabled','Enabled'],['rate','Refresh rate'],['group','Lighting group'],
+ ['preset','Device family'],['role','Output mode'],['layout_line','Arrange in a line'],
+ ['layout_grid','Arrange in a grid'],['point','Move an LED'],['leds_line','LED count and layout'],
+ ['replace_line','Replace device and layout'],['headers','LEDs per header'],['headers_line','Headers and layout'],
+]);
+const deviceFieldHints=new Map([
+ ['name','Name in the profile.'],['enabled','Allows output when the device is connected.'],
+ ['group','Devices in the same group can be turned on or off together.'],
+ ['preset','To change the LED count, use Replace device and layout. The new family starts disabled.'],
+ ['layout_line','x0,y0,x1,y1. Replaces the existing layout.'],
+ ['layout_grid','x,y,width,height,columns,serpentine (true/false).'],
+ ['point','index,x,y. LED indices start at zero.'],
+ ['leds_line','count;x0,y0,x1,y1. Use a count supported by the driver.'],
+ ['replace_line','preset_id;x0,y0,x1,y1. The new family starts disabled.'],
+ ['headers','1–256,1–256. To change the total, use Headers and layout.'],
+ ['headers_line','N,N;x0,y0,x1,y1. Replaces the existing layout.'],
+]);
+const deviceFieldChoices=new Map([
+ ['enabled:true','Yes'],['enabled:false','No'],['group:pc','Primary lighting'],
+ ['group:door','Secondary lighting'],['preset:current','Current'],
+ ['role:canvas','Shared canvas'],['role:ambient','Screen lighting'],
+]);
+function deviceFieldHint(field) {
+ if(!english||view!=='devices')return field.hint;
+ if(field.key==='rate'){
+  const type=state.draftDevices?.[state.editor.index]?.driver?.type;
+  return ({
+   home_assistant:'Home Assistant: one light, 1 Hz.',
+   wled_ddp:'WLED: 1–60 Hz, up to 1 MB RGB/s per output.',
+   open_rgb:'OpenRGB: 1–60 Hz. The limit depends on the controller.',
+  })[type]??'1–144 Hz.';
+ }
+ if(field.key==='role'){
+  const device=state.draftDevices?.[state.editor.index];
+  return device?.driver?.type==='home_assistant'&&device.role==='ambient'
+   ?'This Home Assistant light uses an older screen-lighting assignment.'
+   :'Changing the output mode turns off the strip and removes its previous layout or assignment. Canvas mode creates a line.';
+ }
+ return deviceFieldHints.get(field.key)??field.hint;
+}
+const outputFieldText = {
+ lcd: {
+  enabled:['Playback','Choose a background or enable the temperature panel.'],
+  media:['LCD background','Choose an image or animation up to 32 MiB. Clear this field for temperatures on a black background.'],
+  rotation:['Rotation, °','Rotates the display while keeping the temperature panel readable.'],
+  overlay:['Temperature panel','Readings appear while they are current.'],
+  gauge_style:['Gauge style','The scale, bar and flame change with the temperature.'],
+  card_position:['Card position','Enter X (0–292) and Y (0–404), separated by a comma. Leave blank for the default position.'],
+  font:['Panel font','Choose a TTF or OTF file up to 8 MiB. The built-in font is used by default.'],
+  interval:['Reading rotation interval, s','2–60 seconds.'],
+  sources:['Readings and labels','Add a temperature source in Temperatures first.'],
+  add_source:['Add a reading','Adds the selected source to the draft. Edit its display label in the list above.'],
+ },
+ ambient: {
+  enabled:['Enabled','Turns the route and its lighting output on or off in the profile.'],
+  source:['Source','Scene edges run clockwise from the top left and work without display capture.'],
+  mode:['Mode','Match screen colors or use one average color.'],
+  output_rate:['Output rate, Hz','1–144 Hz. The limit depends on the device.'],
+  capture_rate:['Capture rate, Hz','1–144 Hz. Shared by outputs using this source.'],
+  brightness:['Brightness, %','0–100%.'],
+  smoothness:['Smoothing, %','0–100%. Higher values slow down color changes.'],
+  reverse:['Reverse direction','Mirrors the horizontal LED mapping.'],
+  gamma:['Gamma','0.1–4.'],
+  saturation:['Saturation','0–3. Use 1 for the original saturation.'],
+  kelvin:['White point, K','2000–10000 K. Use 6500 K for neutral white.'],
+  gain_r:['Red channel','Multiplier from 0 to 2.'],
+  gain_g:['Green channel','Multiplier from 0 to 2.'],
+  gain_b:['Blue channel','Multiplier from 0 to 2.'],
+  temperature:['Warm / cool','−100 to 100.'],
+  tint:['Tint','−100 to 100.'],
+  blur:['Blur','0–10.'],
+  borders:['Detect black bars','Automatically excludes persistent black edges.'],
+  threshold:['Black threshold, %','0–100%.'],
+  stable:['Frames to confirm bars','1–200 frames.'],
+  unknown:['Frames to reset bars','1–2000 frames when the image is entirely black.'],
+  crop:['Crop','Enter x, y, width and height. Leave blank for the full screen. Shared by outputs using this source.'],
+  stale:['Return to the base scene after signal loss, ms','100–60000 ms. The base scene plays until a fresh frame arrives.'],
+ },
+};
+const outputChoiceText=new Map([
+ ['enabled:true','Yes'],['enabled:false','No'],['overlay:true','Yes'],['overlay:false','No'],
+ ['reverse:true','Yes'],['reverse:false','No'],['borders:true','Yes'],['borders:false','No'],
+ ['gauge_style:reading','Number and icon'],['gauge_style:arc','Arc gauge'],
+ ['gauge_style:bar','Bar gauge'],['gauge_style:flame','Flame height'],
+ ['source:@scene_edges','Scene edges'],['mode:screen_copy','Match screen colors'],['mode:average','Average color'],
+]);
+const sourceChoicePlaceholder=new Map([
+ ['Достигнут предел показателей','Reading limit reached'],
+ ['Все источники добавлены','All sources added'],
+ ['Выберите источник…','Choose a source…'],
+]);
+function outputField(page,field) {
+ const strings=english&&outputFieldText[page]?.[field.key];
+ if(!strings)return field;
+ const [label,defaultHint]=strings;
+ const example=page==='lcd'&&field.key==='sources'&&field.hint?.match(/«([^»]+)»\.$/)?.[1];
+ const hint=example?`Enter the source key, then its LCD label. Separate readings with semicolons. Example for this profile: “${example}”.`:defaultHint;
+ let value=field.value;
+ if(page==='lcd'&&field.file&&(field.key==='media'||field.key==='font')){
+  value=value==='Встроенный'?'Built-in':value?.replace(/^Выбран · (?=[0-9a-f]{8}$)/,'Selected · ');
+ }
+ const choices=field.choices?.map(choice=>({
+  ...choice,
+  label:(field.key==='add_source'&&choice.value===''?sourceChoicePlaceholder.get(choice.label):
+   outputChoiceText.get(field.key+':'+choice.value))??choice.label,
+ }));
+ return {...field,label,hint,value,choices};
 }
 function nativeProperties() {
+ const applyLabel=({
+  lcd:ui('Применить настройки LCD','Apply LCD settings'),
+  ambient:ui('Применить настройки подсветки экрана','Apply screen lighting settings'),
+  temperatures:ui('Применить настройки температур','Apply temperature settings'),
+ })[view]??ui('Применить настройки устройств','Apply device settings');
  const editor=state.editor;
- if(!editor || editor.page!==view)return state.nativeAux?.page===view?renderNativeForm(state.nativeAux):'<div class="native-wait">Настройки загружаются…</div>';
+ if(!editor || editor.page!==view)return state.nativeAux?.page===view?renderNativeForm(state.nativeAux):`<div class="native-wait">${ui('Настройки загружаются…','Loading settings…')}</div>`;
  const argb=view==='devices'&&state.argbDevice
-  ? '<button id="open-argb" class="button" data-action="open-argb" data-mutation>Каналы ARGB</button>' : '';
+  ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
-  ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>Открыть подключение устройства</button>` : '';
+  ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${ui('Открыть подключение устройства','Open device connection')}</button>` : '';
  const copy=view==='devices'&&repair
-  ? `<button class="button" data-action="copy-output-status" data-copy-output="${esc(editor.deviceId)}">Скопировать статус</button><span id="output-copy-result" class="muted" role="status"></span>` : '';
- return `<section class="native-properties"><div class="native-inline"><label for="native-target">Объект</label><select id="native-target" class="native-target" data-target data-mutation ${disabled()}>${view==='devices'&&editor.index>=editor.targets.length?'<option value="" disabled selected>Выберите устройство…</option>':''}${editor.targets.map((name,i)=>`<option value="${i}" ${i===editor.index?'selected':''}>${esc(name)}</option>`).join('')}</select>${repair}${argb}${copy}</div><div class="parameter-panel"><p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(state.detail||'')}</p><div class="native-form">${editor.fields.map((field,i)=>`<div class="native-field"><label for="field-${i}">${esc(field.label)}</label>${field.choices?.length?`<select id="field-${i}" data-field="${esc(field.key)}" data-mutation ${disabled()}>${field.choices.map(choice=>`<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}>${esc(choice.label)}</option>`).join('')}</select>`:`<div class="native-field-file"><input id="field-${i}" data-field="${esc(field.key)}" value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>Выбрать…</button>`:''}</div>`}${field.hint?`<small>${esc(field.hint)}</small>`:''}</div>`).join('')||'<p class="muted">Параметров объекта нет.</p>'}</div><div class="native-property-actions">${action('Применить','apply-document',true,'data-needs-change="document"')}${action('Отменить изменения','revert-document')}${action('Повторить','retry-document')}</div></div></section>${state.nativeAux?.page===view?renderNativeForm(state.nativeAux):''}`;
+  ? `<button class="button" data-action="copy-output-status" data-copy-output="${esc(editor.deviceId)}">${ui('Скопировать статус','Copy status')}</button><span id="output-copy-result" class="muted" role="status"></span>` : '';
+ return `<section class="native-properties"><div class="native-inline"><label for="native-target">${ui('Объект','Item')}</label><select id="native-target" class="native-target" data-target data-mutation ${disabled()}>${view==='devices'&&editor.index>=editor.targets.length?`<option value="" disabled selected>${ui('Выберите устройство…','Choose a device…')}</option>`:''}${editor.targets.map((name,i)=>`<option value="${i}" ${i===editor.index?'selected':''}>${esc(name)}</option>`).join('')}</select>${repair}${argb}${copy}</div><div class="parameter-panel">${english&&!outputPage(view)?`<details id="native-runtime-diagnostics" ${state.detail?'':'hidden'}><summary>Technical details</summary><p id="native-runtime-detail">${esc(state.detail||'')}</p></details>`:`<p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(outputDetail(state.detail||''))}</p>`}<div class="native-form">${editor.fields.map((field,i)=>`<div class="native-field"><label for="field-${i}">${esc(english&&view==='devices'?deviceFieldLabels.get(field.key)??field.label:field.label)}</label>${field.choices?.length?`<select id="field-${i}" data-field="${esc(field.key)}" data-mutation ${disabled()}>${field.choices.map(choice=>`<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}>${esc(english&&view==='devices'?deviceFieldChoices.get(field.key+':'+choice.value)??choice.label:choice.label)}</option>`).join('')}</select>`:`<div class="native-field-file"><input id="field-${i}" data-field="${esc(field.key)}" value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>${ui('Выбрать…','Choose…')}</button>`:''}</div>`}${field.hint?`<small>${esc(deviceFieldHint(field))}</small>`:''}</div>`).join('')||`<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`}</div><div class="native-property-actions">${action(applyLabel,'apply-document',true,'data-needs-change="document"')}${action(ui('Отменить изменения','Discard changes'),'revert-document')}${action(ui('Повторить','Retry'),'retry-document')}</div></div></section>${state.nativeAux?.page===view?renderNativeForm(state.nativeAux):''}`;
 }
 function deviceStatus(device) {
+ const raw=rawDeviceStatus(device);
+ const status=outputStatusLabel(raw);
+ const sceneAccepted=deviceSceneAccepted(device,raw);
+ return sceneAccepted?`${status} · ${sceneAccepted}`:status;
+}
+function deviceSceneAccepted(device,raw) {
+ // The scene receipt belongs to the application. OutputActivity is reported
+ // separately and does not tie the worker's frame count to a scene revision.
+ if(!state?.native||!device?.enabled||device.role!=='canvas'||
+    ['Выключено','Выключается','Команда выключения отправлена'].includes(raw))return '';
+ if(!acceptedOutputScene||!same(acceptedOutputScene.scene,state.scene))return '';
+ return ui('Сцена принята приложением','Scene accepted by the app');
+}
+function reconcileAcceptedOutputScene() {
+ if(acceptedOutputScene&&(!state.native||acceptedOutputScene.profile!==state.profileRevision||
+    !same(acceptedOutputScene.scene,state.scene)))acceptedOutputScene=null;
+}
+function rawDeviceStatus(device) {
  if(!device)return '';
  const labels=state.deviceActivity?.labels;
  if(state.deviceActivity?.reasons?.[device.id]==='endpointLeaseBusy')return 'Подключение занято другим выходом Prismestra';
  if(labels?.[device.id]==='Подключается' && outputRetries.get(device.id)?.awaitingActivity)return 'Кадры отправлены';
  if(labels&&Object.hasOwn(labels,device.id))return labels[device.id];
- return !device.enabled?'Выключено':state.native?'Недоступно':'Предпросмотр';
+ return !device.enabled?'Выключено':state.native?'Нет данных о состоянии':'Предпросмотр';
 }
+const roleLabels = new Map([['canvas','RGB'],['lcd','LCD'],['ambient','Screen lighting']]);
 const transportLabels = new Map([
- ['skydimo_serial','Последовательный порт'],['door_ble','Bluetooth LE'],
+ ['skydimo_serial',ui('Последовательный порт','Serial port')],['door_ble','Bluetooth LE'],
  ['surplife_e1_pixels','Bluetooth LE'],['wled_ddp','WLED (DDP)'],['open_rgb','OpenRGB'],
  ['home_assistant','Home Assistant'],['tt_lcd','USB HID'],['fusion2','USB HID'],
- ['ene_dram','SMBus'],['valkyrie','USB HID'],['unsupported','Не поддерживается'],
+ ['ene_dram','SMBus'],['valkyrie','USB HID'],['unsupported',ui('Не поддерживается','Unsupported')],
 ]);
-const copyableOutputStatuses = new Set([
- 'Выключено','Выключается','Подключается','Ожидает повтора','Кадры отправлены','Недоступно',
- 'Предпросмотр','Подключение занято другим выходом Prismestra','Проверьте доступ Home Assistant',
+const outputStatuses=new Map([
+ ['Выключено','Off'],['Выключается','Turning off'],['Подключается','Connecting'],
+ ['Команда выключения отправлена','Off command sent'],
+ ['Ожидает повтора','Waiting to retry'],['Кадры отправлены','Frames sent'],['Недоступно','Unavailable'],
+ ['Предпросмотр','Preview'],['Подключение занято другим выходом Prismestra','Connection in use by another Prismestra output'],
+ ['Проверьте доступ Home Assistant','Check Home Assistant access'],
+ ['Нет данных о состоянии','Status unavailable'],
 ]);
+const outputStatusLabel=label=>ui(label,outputStatuses.get(label)??(label?'Status unavailable':''));
 async function copyOutputStatus(id) {
  if(view!=='devices'||closing||pendingView||commandPending||state?.editor?.page!=='devices'||state.editor.deviceId!==id)return;
  const device=state.devices.find(item=>item.id===id);
  const feedback=$('#output-copy-result');
  if(!device||!feedback)return;
- const transport=transportLabels.get(device.driver?.type)??'Неизвестен';
- const status=deviceStatus(device);
- const safeStatus=copyableOutputStatuses.has(status)?status:'Нет данных о состоянии';
+ const transport=transportLabels.get(device.driver?.type)??ui('Неизвестен','Unknown');
+ const rawStatus=rawDeviceStatus(device);
+ const safeStatus=outputStatuses.has(rawStatus)?outputStatusLabel(rawStatus):ui('Нет данных о состоянии','Status unavailable');
  const frames=state.deviceActivity?.framesSent?.[id];
- const lines=[`Транспорт: ${transport}`,`Состояние: ${safeStatus}`];
- if(safeStatus==='Кадры отправлены'&&typeof frames==='string'&&/^[1-9][0-9]{0,19}$/.test(frames)){
-  lines.push(`Отправлено кадров: ${frames}`);
+ const lines=[ui(`Транспорт: ${transport}`,`Transport: ${transport}`),ui(`Состояние: ${safeStatus}`,`Status: ${safeStatus}`)];
+ if(rawStatus==='Кадры отправлены'&&typeof frames==='string'&&/^[1-9][0-9]{0,19}$/.test(frames)){
+  lines.push(ui(`Отправлено кадров: ${frames}`,`Frames sent: ${frames}`));
  }
+ const sceneAccepted=deviceSceneAccepted(device,rawStatus);
+ if(sceneAccepted)lines.push(sceneAccepted);
  feedback.textContent='';
  try{
   await navigator.clipboard.writeText(lines.join('\n'));
-  feedback.textContent='Статус скопирован';
+  feedback.textContent=ui('Статус скопирован','Status copied');
  }catch{
-  feedback.textContent='Не удалось скопировать статус';
+  feedback.textContent=ui('Не удалось скопировать статус','Could not copy status');
  }
 }
 function syncDeviceAnnouncement() {
@@ -512,12 +807,12 @@ function announceDeviceDiscovery(candidates) {
   if(region.textContent)region.textContent='';
  } else if(newCandidates.length){
   region.textContent=newCandidates.length===1
-   ? `Найдено устройство: ${newCandidates[0].label}.`
-   : `Найдено устройств: ${newCandidates.length}.`;
+   ? ui(`Найдено устройство: ${newCandidates[0].label}.`,`Device found: ${newCandidates[0].label}.`)
+   : ui(`Найдено устройств: ${newCandidates.length}.`,`Devices found: ${newCandidates.length}.`);
  }
 }
-function pageButton(page, label=pages[page]) {
- return `<button class="button" data-view="${page}">${label}</button>`;
+function pageButton(page, label=pages[page], primary=false) {
+ return `<button class="button${primary?' primary':''}" data-view="${page}">${label}</button>`;
 }
 
 function outputPageAvailable(page) {
@@ -525,8 +820,9 @@ function outputPageAvailable(page) {
 }
 
 function startupDiscoveryAction() {
- return state.startupDiscoveryRetry ? action('Найти устройства','retry-startup-discovery',true) : '';
+ return state.startupDiscoveryRetry ? action(ui('Найти устройства','Find devices'),'retry-startup-discovery',true) : '';
 }
+const startupSearchSummary='<p id="startup-empty-search" class="device-summary" role="status" aria-atomic="true" hidden></p>';
 
 function renderDevices(candidates) {
  const firstSetup=state.pending===true && !state.devices.length && candidates.length>0 && !pageHasEdits();
@@ -537,50 +833,75 @@ function renderDevices(candidates) {
   const label=labelCounts.get(d.label)>1?`${d.label} (${d.id})`:d.label;
   return `<article class="device">
   <div class="device-symbol">${icon('devices')}</div>
-  <div class="device-info"><h2>${esc(label)}</h2><p>${esc(d.driver?.type)} · ${esc(d.role)}</p></div>
-  <div class="device-meta"><span>${esc(d.leds)} LED · ${esc(d.rate_hz)} Гц</span><small id="${statusId}" data-output-status="${esc(d.id)}">${esc(deviceStatus(d))}</small></div>
-  <button class="icon-button" data-device-id="${esc(d.id)}" data-mutation aria-disabled="${busy()}" aria-label="Свойства: ${esc(label)}" aria-describedby="${statusId}">${icon('edit')}</button>
-  <div class="device-retry" hidden><span id="${statusId}-retry-help" data-retry-help hidden></span><button class="button" id="${statusId}-retry" data-output-retry="${esc(d.id)}" aria-describedby="${statusId}-retry-help ${statusId}-retry-status" aria-disabled="true" hidden>Повторить подключение</button><span id="${statusId}-retry-status" data-retry-status role="status"></span></div>
+  <div class="device-info"><h2>${esc(label)}</h2><p>${esc(ui(d.driver?.type,transportLabels.get(d.driver?.type)??d.driver?.type))} · ${esc(ui(d.role,roleLabels.get(d.role)??d.role))}</p></div>
+  <div class="device-meta"><span>${esc(d.leds)} LED · ${esc(d.rate_hz)} ${ui('Гц','Hz')}</span><small id="${statusId}" data-output-status="${esc(d.id)}">${esc(deviceStatus(d))}</small></div>
+  <button class="icon-button" data-device-id="${esc(d.id)}" data-mutation aria-disabled="${busy()}" aria-label="${ui('Свойства','Properties')}: ${esc(label)}" aria-describedby="${statusId}">${icon('edit')}</button>
+  <div class="device-retry" hidden><span id="${statusId}-retry-help" data-retry-help hidden></span><button class="button" id="${statusId}-retry" data-output-retry="${esc(d.id)}" aria-describedby="${statusId}-retry-help ${statusId}-retry-status" aria-disabled="true" hidden>${ui('Повторить подключение','Retry connection')}</button><span id="${statusId}-retry-status" data-retry-status role="status"></span></div>
  </article>`;
  });
  const found=candidates.map(candidate=>`<article class="device" data-candidate-id="${esc(candidate.id)}">
   <div class="device-symbol">${icon('devices')}</div>
-  <div class="device-info"><h2>${esc(candidate.label)}</h2><p>${esc(candidate.role)}</p></div>
-  <div class="device-meta"><small>${firstSetup?'Настраивается автоматически':'Найдено'}</small></div>
+  <div class="device-info"><h2>${esc(candidate.label)}</h2><p>${esc(ui(candidate.role,roleLabels.get(candidate.role)??candidate.role))}</p></div>
+  <div class="device-meta"><small>${firstSetup?ui('Настраивается автоматически','Setting up automatically'):ui('Найдено','Found')}</small></div>
  </article>`);
- const entries=[...devices,...found].join('')||`<div class="empty"><h2>В профиле нет устройств</h2><p>${state.startupDiscoveryRetry?'Подключите устройство и запустите поиск.':'Добавьте устройство в свойствах профиля.'}</p></div>`;
+ const argbLabel=ui('Каналы ARGB','ARGB channels');
+ const unconfigured=(state.unconfiguredArgb??[]).map((controller,index)=>`<article class="device">
+  <div class="device-symbol">${icon('devices')}</div>
+  <div class="device-info"><h2>${esc(controller.label)}</h2><p>OpenRGB · ${ui('нет настроенных LED','no LEDs configured')}</p></div>
+  <button id="preview-argb-${index}" class="button" data-action="preview-argb" data-argb-index="${index}" aria-label="${argbLabel}: ${esc(controller.label)}">${argbLabel}</button>
+ </article>`);
+ const entries=[...devices,...found,...unconfigured].join('')||`<div class="empty"><h2>${ui('В профиле нет устройств','No devices in this profile')}</h2><p>${state.startupDiscoveryRetry?ui('Подключите устройство и запустите поиск.','Connect a device and start a search.'):ui('Добавьте устройство в свойствах профиля.','You can add a device in the profile properties.')}</p></div>`;
  const add = !firstSetup && state.nativeAux?.page==='devices' && state.nativeAux.fields.some(field=>field.id===devicePresetField && field.enabled)
-  ? action('Добавить устройство','focus-device-setup',true)
+  ? action(ui('Добавить устройство','Add device'),'focus-device-setup',true)
   : '';
  const shortcuts = startupDiscoveryAction() + add + pageButton('connections')
-  + (outputPageAvailable('lcd') ? pageButton('lcd','Настроить LCD') : '')
-  + (outputPageAvailable('ambient') ? pageButton('ambient','Настроить экран') : '');
+  + (outputPageAvailable('lcd') ? pageButton('lcd',ui('Настроить LCD','Set up LCD')) : '')
+  + (outputPageAvailable('ambient') ? pageButton('ambient',ui('Настроить экран','Set up screen lighting')) : '');
  const description=firstSetup
-  ? (candidates.length===1?'Prismestra добавляет найденное устройство в профиль.':'Prismestra добавляет найденные устройства в профиль.')
-  : 'Изменения действуют после «Применить». Профиль сохраняется отдельно.';
- return heading('Устройства',description,shortcuts)
+  ? (candidates.length===1?ui('Prismestra добавляет найденное устройство в профиль.','Prismestra is adding the device to this profile.'):ui('Prismestra добавляет найденные устройства в профиль.','Prismestra is adding the devices to this profile.'))
+  : ui('Изменения действуют после «Применить». Профиль сохраняется отдельно.','Choose Apply to use your changes. The profile is saved separately.');
+ return heading(pages.devices,description,shortcuts)
+  + startupSearchSummary
+  + `<p id="startup-discovery-help" class="device-summary" hidden>${ui('OpenRGB не определил тип одного из устройств. Проверьте, есть ли подходящий тип в «Добавить устройство». После применения можно настроить привязку в «Подключениях».','OpenRGB could not identify a device type. Look for a matching type under Add device. After applying it, configure the binding in Connections.')}</p>`
   + `<div class="device-list">${entries}</div>`
   + (firstSetup?'':`<div id="device-properties" style="margin-top:24px">${nativeProperties()}</div>`);
 }
 function renderNativeForm(form=nativeFormForView()) {
- if(!form||form.page!==view)return '<div class="native-wait" role="status">Загрузка настроек…</div>';
+ if(!form||form.page!==view)return `<div class="native-wait" role="status">${ui('Загрузка настроек…','Loading settings…')}</div>`;
  const notice=form.notice?`<p class="parameter-note" role="status">${esc(form.notice)}</p>`:'';
+ const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
+  ? `<p class="parameter-note" id="connection-save-help">${ui('Сначала сохраните привязку, затем нажмите «Применить», чтобы переключить подключения.','Save the binding first, then select Apply to switch connections.')}</p>`
+  : '';
  return `<section class="native-properties"><div class="parameter-panel">${notice}<div class="native-form">${form.fields.map((field,index)=>{
   const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''}`;
   if(field.kind==='checkbox')return `<label class="native-group" for="${id}"><input type="checkbox" ${common} ${field.value==='true'?'checked':''}>${esc(field.label)}</label>`;
-  const control=field.kind==='select'?`<select ${common}>${!field.choices.some(choice=>String(choice.value)===String(field.value))?'<option value="" disabled selected>Выберите…</option>':''}${field.choices.map(choice=>`<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(choice.label)}</option>`).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
+  const control=field.kind==='select'?`<select ${common}>${!field.choices.some(choice=>String(choice.value)===String(field.value))?`<option value="" disabled selected>${ui('Выберите…','Choose…')}</option>`:''}${field.choices.map(choice=>`<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(choice.label)}</option>`).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
   return `<div class="native-field"><label for="${id}">${esc(field.label)}</label>${control}</div>`;
- }).join('')}</div><div class="native-property-actions">${form.actions.map(item=>`<button class="button" data-native-action="${esc(item.id)}" data-native-control ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(item.label)}</button>`).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>Отменить незавершённый ввод</button></div>${form.notes.map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('')}</div></section>`;
+ }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.map(item=>{
+  const label=form.page==='connections'&&item.id===saveConnectionBinding?ui('Сохранить привязку','Save binding'):item.label;
+  const help=bindingHelp&&[saveConnectionBinding,applySavedConnections].includes(item.id)?' aria-describedby="connection-save-help"':'';
+  return `<button class="button" data-native-action="${esc(item.id)}" data-native-control${help} ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(label)}</button>`;
+ }).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${form.notes.map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('')}</div></section>`;
 }
 function renderSettings() {
+ const preference=state.preferredUiLanguage;
+ const language=preference==='en'||preference==='ru' ? `<section class="parameter-panel">
+   <h2>${ui('Язык приложения','Application language')}</h2>
+   <div class="native-field"><label for="ui-language">${ui('Язык','Language')}</label>
+   <select id="ui-language" data-mutation aria-disabled="${!!busy()}" aria-describedby="ui-language-status">
+    <option value="en" lang="en" ${preference==='en'?'selected':''}>English</option>
+    <option value="ru" lang="ru" ${preference==='ru'?'selected':''}>Русский</option>
+   </select></div>
+   <p id="ui-language-status" class="parameter-note" role="status">${preference!==uiLanguage?ui('Язык сохранён. Полностью выйдите из Prismestra и запустите её снова.','Language saved. Exit Prismestra completely and reopen it.'):ui('Текущий язык редактора.','Current editor language.')}</p>
+  </section>` : '';
  const schedule = state.schedule?.enabled
-  ? (state.schedule.paused ? 'Расписание на паузе' : 'Расписание активно')
-  : 'Расписание выключено';
- return heading('Настройки','Настройки локального профиля.')
-  + `<div class="settings-sections">
-    <section class="parameter-panel"><h2>Диагностика</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources','Источники температур')}</div></section>
-    <section class="parameter-panel"><h2>Алиса</h2><button class="button" data-action="alice-open">Подключить лампу кабинета</button></section>
-    <section class="parameter-panel"><h2>Расписание</h2><p class="parameter-note">${schedule}</p><div class="settings-links">${pageButton('schedule','Управлять расписанием')}</div></section>
+  ? (state.schedule.paused ? ui('Расписание на паузе','Schedule paused') : ui('Расписание активно','Schedule active'))
+  : ui('Расписание выключено','Schedule off');
+ return heading(pages.settings,ui('Настройки локального профиля.','Settings for the local profile.'))
+  + `<div class="settings-sections">${language}
+    <section class="parameter-panel"><h2>${ui('Диагностика','Diagnostics')}</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources',ui('Источники температур','Temperature sources'))}</div></section>
+    <section class="parameter-panel"><h2>${ui('Алиса','Alice')}</h2><div class="settings-links"><button class="button" data-action="alice-open">${ui('Управление лампами','Lamp controls')}</button></div></section>
+    <section class="parameter-panel"><h2>${ui('Расписание','Schedule')}</h2><p class="parameter-note">${schedule}</p><div class="settings-links">${pageButton('schedule',ui('Управлять расписанием','Manage schedule'))}</div></section>
   </div>`;
 }
 
@@ -588,16 +909,16 @@ function renderProfilePage() {
  if (view==='settings') return renderSettings();
  if (outputPage(view)) {
   if(detachedOutputEdits()){
-   return heading(pages[view],'Выход больше не выбран. Незавершённый ввод сохранён для этого выхода.')
-    + `<div class="native-property-actions">${action('Отменить незавершённый ввод','discard-page-fields')}</div>`;
+   return heading(pages[view],ui('Выход больше не выбран. Незавершённый ввод сохранён для этого выхода.','This output is no longer selected. Unfinished input is kept for this output.'))
+    + `<div class="native-property-actions">${action(ui('Отменить незавершённый ввод','Discard unfinished input'),'discard-page-fields')}</div>`;
   }
   const available = outputPageAvailable(view);
-  const actions = (available ? pageButton('connections','Проверить подключение') : '')
-   + (available && view==='lcd' ? pageButton('temperatures') : '') + pageButton('devices','К устройствам');
-  return heading(pages[view],available?'Настройки локального профиля.':'В применённом профиле нет такого выхода.',actions)
+  const actions = (available ? pageButton('connections',ui('Проверить подключение','Check connection')) : '')
+   + (available && view==='lcd' ? pageButton('temperatures') : '') + pageButton('devices',ui('К устройствам','Back to Devices'));
+  return heading(pages[view],available?ui('Настройки локального профиля.','Settings for the local profile.'):ui('В применённом профиле нет такого выхода.','The applied profile has no output of this type.'),actions)
    + nativeProperties();
  }
- return heading(pages[view],'Настройки локального профиля.',pageButton('settings','К настройкам'))
+ return heading(pages[view],ui('Настройки локального профиля.','Settings for the local profile.'),pageButton('settings',ui('К настройкам','Back to Settings')))
   + (advancedPage()?renderNativeForm():nativeProperties());
 }
 
@@ -608,6 +929,7 @@ function pageHasEdits() {
 
 function render() {
  if(deferRender())return;renderQueued=false;
+ syncProjectActions();
  if(!busy()&&!pendingView&&!pageHasEdits()&&!outputPageAvailable(view)){
   changeView('devices');
   return;
@@ -622,8 +944,8 @@ function render() {
  const appliedIds = new Set(view==='devices' ? state?.devices.map(device=>device.id) : []);
  const candidates = view==='devices' ? (state?.deviceCandidates??[]).filter(candidate=>!appliedIds.has(candidate.id)) : [];
  $('nav').innerHTML=Object.entries(pages).filter(([key])=>!settingsPages.includes(key)&&outputPageAvailable(key)).map(([key,title])=>`<button data-view="${key}" class="${selectedPage===key?'active':''}" aria-label="${title}" title="${title}" ${selectedPage===key?'aria-current="page"':''}>${icon(key)}<span>${title}</span></button>`).join('');
- if(!state)$('#main').innerHTML='<div class="native-wait"><h1>Подключение к Prismestra…</h1><p>Ожидание локального профиля.</p></div>';
- else {$('#main').innerHTML=view==='library'?renderLibrary():view==='editor'?renderScene():view==='devices'?renderDevices(candidates):renderProfilePage();$('.project-context').innerHTML=`<span>Локальный профиль</span><small title="${esc(state.profilePath||'')}">${esc(state.profilePath?.split(/[\\/]/).pop()||'Не сохранён')}</small>`;}
+ if(!state)$('#main').innerHTML=`<div class="native-wait"><h1>${ui('Подключение к Prismestra…','Connecting to Prismestra…')}</h1><p>${ui('Ожидание локального профиля.','Waiting for the local profile.')}</p></div>`;
+ else {$('#main').innerHTML=view==='library'?renderLibrary():view==='editor'?renderScene():view==='devices'?renderDevices(candidates):renderProfilePage();$('.project-context').innerHTML=`<span>${ui('Локальный профиль','Local profile')}</span><small title="${esc(state.profilePath||'')}">${esc(state.profilePath?.split(/[\\/]/).pop()||ui('Не сохранён','Not saved'))}</small>`;}
  document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{const staged=formStages.get(stageKey('native',input.dataset.nativeField));if(staged)input.value=staged.value;});
  if(view==='devices')window.outputMap?.mount(state,send,currentGenericStages);
  stopCardMotion();syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
@@ -708,7 +1030,7 @@ function receiveCardFrame(message) {
 }
 function changeView(next, source) {
  if(!Object.hasOwn(pages,next)||!outputPageAvailable(next)||next===view||closing||pendingView)return;
- if(pageHasEdits()){showError('Примените или отмените изменения перед переходом в другой раздел.');return;}
+ if(pageHasEdits()){showError(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));return;}
  const previous=view;
  const opener = previous==='settings' && settingsPages.includes(next) && source?.closest('.settings-links')
   ? '#main .settings-links '+focusKey(source)
@@ -723,10 +1045,11 @@ function changeView(next, source) {
  } else settingsOpener=null;
  if(next==='editor')requestPreview();
 }
-function setDraftOrigin(origin) {
+function setDraftOrigin(origin,displayName) {
  draftOrigin=origin?{id:origin.id,name:origin.name,scene:clone(origin.scene)}:null;
  selectedId=origin?.id??null;
- draftName=origin?origin.name??'Текущая сцена':'Восстановленный черновик';
+ draftName=origin?origin.name??ui('Текущая сцена','Current scene'):ui('Восстановленный черновик','Recovered draft');
+ draftDisplayName=displayName??(origin?.id?sceneLabel(origin):draftName);
 }
 function followActiveScene() {
  if(!closing&&draftOrigin?.name===null&&!unsavedDraft()&&!same(draft,state.scene)){
@@ -741,9 +1064,10 @@ function checkDraftOrigin() {
  if(entry?.name===draftOrigin.name&&same(entry.scene,draft))setDraftOrigin(entry);
  else if(entry?.name!==draftOrigin.name||!same(entry.scene,draftOrigin.scene))setDraftOrigin({...draftOrigin,id:null});
 }
-function loadEntry(entry) {
+function loadEntry(entry, message=null) {
+ editorSceneResult=message?{scene:entry.scene,message}:null;
  draft=clone(entry.scene);
- setDraftOrigin({id:entry.builtIn?null:entry.id,name:entry.name,scene:entry.scene});
+ setDraftOrigin({id:entry.builtIn?null:entry.id,name:entry.name,scene:entry.scene},sceneLabel(entry));
  if(view==='editor')render();else changeView('editor');
  requestPreview();
  flushPreview();
@@ -752,40 +1076,153 @@ function openEntry(entry) {
  if(entry.id===selectedId){changeView('editor');return;}
  if(!unsavedDraft()){loadEntry(entry);return;}
  draftSwitchId=entry.id;
- $('#draft-switch-description').textContent='Сохранить изменения в сцене «'+draftName+'» перед открытием «'+entry.name+'»?';
+ $('#draft-switch-description').textContent=ui(`Сохранить изменения в сцене «${draftName}» перед открытием «${entry.name}»?`,`Save changes to “${draftDisplayName}” before opening “${sceneLabel(entry)}”?`);
  $('#draft-switch').showModal();
  $('#draft-stay').focus();
 }
 function previewLibraryEntry(entry) {
- $('#library-preview-title').textContent=entry.audioDemo?entry.name+' · Тестовый сигнал':entry.name;
+ $('#library-preview-title').textContent=entry.audioDemo?sceneLabel(entry)+ui(' · Тестовый сигнал',' · Test signal'):sceneLabel(entry);
  $('#library-preview-art').innerHTML=entry.preview?'<canvas aria-hidden="true"></canvas>':palette(entry.scene);
  if(entry.preview)paintPixels($('#library-preview-art canvas'),entry.preview);
  $('#library-preview-dialog').showModal();
 }
-function activateLibraryEntry(entry) {
+function activateScene(scene,entry=null,editor=false) {
  if(busy())return;
  const request=++sceneActivationRequest;
- if(!send({op:'apply_scene',scene:clone(entry.scene),request}))return;
- if(sceneActivation)syncSceneActivation(sceneActivation.id,null);
- sceneActivation={request,id:entry.id,name:entry.name,pending:true,message:`Включаем «${entry.name}»…`};
+ const submitted=clone(scene);
+ const command={op:'apply_scene',scene:submitted,request};
+ if(entry&&!entry.builtIn)command.id=entry.id;
+ if(!send(command))return;
+ if(sceneActivation?.id)syncSceneActivation(sceneActivation.id,null);
+ sceneActivation={request,scene:submitted,editor,pending:true,profileRevision:state.profileRevision};
+ if(entry)Object.assign(sceneActivation,{
+  id:entry.id,name:entry.name,displayName:sceneLabel(entry),binding:entry.aliceLamp,
+  message:ui(`Применяем «${entry.name}»…`,`Applying “${sceneLabel(entry)}”…`)
+ });
+ if(editor)editorSceneResult=null;
  syncControls();
+}
+function sceneActivationMessage(result) {
+ return result?.lampMessage ? result.message+' '+result.lampMessage : result?.message||'';
+}
+function clearSceneLamp(id) {
+ if(!sceneActivation?.binding || sceneActivation.id!==id)return false;
+ sceneActivation.binding=null;
+ sceneActivation.lampMessage='';
+ return true;
+}
+function reconcileSceneLamp() {
+ if(!sceneActivation?.binding)return;
+ const {id,name,scene,binding,profileRevision,applied}=sceneActivation;
+ const entry=state.library.find(item=>item.id===id);
+ if(profileRevision!==state.profileRevision || !state.native || !entry || entry.name!==name || !same(entry.scene,scene) || !same(entry.aliceLamp,binding) ||
+    (applied && !same(state.scene,scene)))clearSceneLamp(id);
 }
 function syncSceneActivation(id,result) {
  const key=CSS.escape(id);
  const status=$('#scene-activation-'+key);
- const message=result?.message||'';
+ const message=sceneActivationMessage(result);
  if(status&&status.textContent!==message)status.textContent=message;
  const devices=$('#scene-devices-'+key);
  if(devices)devices.hidden=!(result?.applied&&state?.native);
 }
-function receiveSceneActivation({request,status,message}) {
+function receiveSceneActivation({request,status,output,message,lamp}) {
  if(!sceneActivation?.pending||request!==sceneActivation.request)return;
- if(status==='applied')sceneActivation.message=`Сцена «${sceneActivation.name}» применена.${message?' '+message:''}`;
- else if(status==='failed')sceneActivation.message=`Не удалось включить «${sceneActivation.name}».${message?' '+message:''}`;
+ if(status==='applied'&&['active_rgb','no_active_rgb'].includes(output)&&sceneActivation.profileRevision===state.profileRevision){
+  acceptedOutputScene={profile:state.profileRevision,scene:sceneActivation.scene};
+ }
+ if(sceneActivation.editor){
+  let result;
+  if(status==='failed')result=ui(`Не удалось применить сцену.${message?' '+message:''}`,'Could not apply the scene.');
+  else if(status==='applied'){
+   if(output==='preview_only')result=ui('Применено в предпросмотре.','Applied to preview.');
+   else if(output==='no_active_rgb')result=ui('Сцена применена. Нет активных RGB-выходов.','Scene applied. No active RGB outputs.');
+   else result=ui('Сцена применена.','Scene applied.');
+  }else return;
+  editorSceneResult={scene:sceneActivation.scene,message:result};
+  if(!sceneActivation.id){
+   sceneActivation=null;
+   syncControls();
+   return;
+  }
+ }
+ if(status==='applied'){
+  const detail=output==='preview_only'?ui(' Режим предпросмотра.',' Preview mode.'):output==='no_active_rgb'?ui(' Нет активных RGB-выходов для этой сцены.',' No active RGB outputs for this scene.'):'';
+  sceneActivation.message=ui(`Сцена «${sceneActivation.name}» применена.${detail}`,`Scene “${sceneActivation.displayName}” applied.${detail}`);
+ }
+ else if(status==='failed'){
+  sceneActivation.message=ui(`Не удалось применить «${sceneActivation.name}».${message?' '+message:''}`,
+   `Could not apply “${sceneActivation.displayName}”. Check Devices for output status.`);
+ }
  else return;
  sceneActivation.pending=false;
  sceneActivation.applied=status==='applied';
+ if(sceneActivation.applied&&sceneActivation.binding)sceneActivation.lampMessage=aliceStatusText(lamp);
  syncControls();
+}
+const englishAliceStatus=new Map([
+ ['Применяем яркость лампы сцены…','Applying the scene lamp brightness…'],
+ ['Яндекс подтвердил команду лампе.','Yandex confirmed the lamp command.'],
+ ['Для лампы сцены войдите через Яндекс ID.','Sign in with Yandex ID to use the scene lamp.'],
+ ['Дождитесь завершения операции Алисы и примените сцену заново.','Wait for the current Alice operation before applying the scene again.'],
+ ['Команда лампе отменена.','The lamp command was cancelled.'],
+ ['Яндекс не подтвердил команду. Автоматического повтора не будет.','Yandex did not confirm the command. No automatic retry.'],
+ ['Результат команды не подтверждён. Автоматического повтора не будет. Текущая доступность неизвестна.','The lamp command was not confirmed. No automatic retry. Current availability is unknown.'],
+ ['Результат команды не подтверждён. Автоматического повтора не будет. Последнее наблюдение перед командой: лампа была включена. Текущая доступность неизвестна.','The lamp command was not confirmed. No automatic retry. Last observed before the command: the light was on. Current availability is unknown.'],
+ ['Результат команды не подтверждён. Автоматического повтора не будет. Последнее наблюдение перед командой: лампа была выключена. Текущая доступность неизвестна.','The lamp command was not confirmed. No automatic retry. Last observed before the command: the light was off. Current availability is unknown.'],
+ ['Проверьте системное время для входа в Алису.','Check the system clock before signing in to Alice.'],
+ ['Доступ к Алисе истёк или отозван. Войдите через Яндекс ID заново.','Alice access expired or was revoked. Sign in with Yandex ID again.'],
+ ['Яндекс отклонил доступ. Войдите заново и проверьте права на лампу.','Yandex denied access. Sign in again and check access to the lamp.'],
+ ['Ждём подтверждения в браузере. Войдите через Яндекс ID и вернитесь в Prismestra.','Waiting for your browser. Sign in with Yandex ID, then return to Prismestra.'],
+ ['Ответ получен. Получаем доступ от Яндекса…','Browser response received. Getting access from Yandex…'],
+ ['Загружаем доступные лампы…','Loading available lights…'],
+ ['Не удалось получить доступ от Яндекса. Повторите вход.','Could not get access from Yandex. Sign in again.'],
+ ['Не удалось загрузить список ламп. Повторите попытку.','Could not load available lights. Try again.'],
+ ['Яндекс не предоставил права на список и управление лампами. Повторите вход.','Yandex did not grant permission to list and control lights. Sign in again.'],
+ ['Вход отменён или доступ не разрешён. Начните вход заново.','Sign-in was cancelled or access was denied. Start sign-in again.'],
+ ['Время ожидания входа истекло. Начните вход заново.','The sign-in attempt timed out. Start sign-in again.'],
+ ['Не удалось открыть вход в браузере. Повторите вход.','Could not open sign-in in your browser. Try again.'],
+ ['Не удалось принять ответ Яндекса.','Could not receive the browser response. Sign in again.'],
+ ['Ответ Яндекса не содержит допустимого кода.','The browser returned an invalid sign-in response. Sign in again.'],
+ ['Порт входа Алисы 45183 занят.','The local sign-in port is busy. Close the other sign-in attempt and try again.'],
+ ['Не удалось запустить приём входа.','Could not start the local sign-in listener. Try again.'],
+ ['Не удалось подготовить безопасный вход.','Could not prepare secure sign-in. Try again.'],
+ ['Операция Алисы прервалась.','The Alice operation stopped. Try again.'],
+ ['Дождитесь завершения операции Алисы.','Wait for the current Alice operation to finish.'],
+ ['Не удалось прочитать сохранённый вход Алисы.','Could not read the saved Alice sign-in on this PC.'],
+ ['Доступ получен, но не удалось сохранить вход для следующего запуска.','Access is ready, but Prismestra could not remember your sign-in.'],
+ ['Проверяем лампу и отправляем разовую команду.','Checking the selected light and sending one command…'],
+ ['Сначала включите выбранную лампу.','Turn on the selected light before changing brightness.'],
+ ['Выбранная лампа изменилась или недоступна.','The selected light changed or is unavailable. Reopen lamp controls and choose it again.'],
+ ['Назначение лампы изменилось. Закройте и снова откройте настройки Алисы.','The selected light changed. Reopen lamp controls and choose it again.'],
+ ['Лампа уже включена.','The light is already on.'],
+ ['Лампа уже выключена.','The light is already off.'],
+ ['Связь с Яндексом прервалась.','The connection to Yandex was interrupted.'],
+ ['Не удалось разобрать ответ Яндекса.','Prismestra received an unreadable response from Yandex.'],
+ ['Не удалось связаться с Prismestra.','Could not reach Prismestra.'],
+ ['Выберите лампу.','Choose a light.'],
+ ['Нет доступных ламп с регулировкой яркости.','No dimmable lights are available.'],
+ ['Вы вышли из Алисы в Prismestra.','Signed out of Alice in Prismestra.'],
+ ['Завершаем выход из Алисы…','Signing out of Alice…'],
+ ['Яндекс подтвердил изменение яркости.','Yandex confirmed the brightness change.'],
+ ['Яндекс подтвердил включение лампы.','Yandex confirmed that the light is on.'],
+ ['Яндекс подтвердил выключение лампы.','Yandex confirmed that the light is off.'],
+]);
+function aliceStatusText(message) {
+ if(!english||!message)return message;
+ return englishAliceStatus.get(message)??(message.endsWith('Автоматического повтора не будет.')
+  ?'The lamp command was not confirmed. No automatic retry.'
+  :/[А-Яа-яЁё]/u.test(message)?'Alice could not complete the request.':message);
+}
+function receiveSceneLamp({request,message}) {
+ if(sceneActivation?.request!==request||!sceneActivation.applied||!sceneActivation.binding)return;
+ sceneActivation.lampMessage=aliceStatusText(message);
+ syncControls();
+}
+function applyEditorScene() {
+ if(!draft||placementDirty())return;
+ const entry=savedDraft();
+ activateScene(draft,state?.native&&entry?.aliceLamp?entry:null,true);
 }
 function closeDraftSwitch() {
  const id=draftSwitchId;
@@ -800,46 +1237,74 @@ function stayInDraft() {
 function saveDraft(name,id=null,nextId=null,editCreatedFrom=null) {
  const scene=clone(draft);
  if(!send({op:'save_scene',id,name,scene},true))return false;
+ editorSceneResult=null;
  savedSceneRequest={id,name,scene,nextId,editCreatedFrom,ids:state.library.map(item=>item.id)};
  return true;
 }
 function nameDialog(mode) {
  if(!draft||busy())return;
- dialogMode=mode;dialogReturn=focusKey();$('#dialog-title').textContent={new:'Новая сцена',clone:'Создать копию',rename:'Переименовать сцену',save:'Сохранить сцену','save-switch':'Сохранить сцену'}[mode];
- $('#scene-name').value=mode==='new'?'':mode==='clone'?(draftName+' · копия').slice(0,48):draftName;$('#scene-name').setCustomValidity('');$('#name-dialog').showModal();$('#scene-name').focus();$('#scene-name').select();
+ dialogMode=mode;dialogReturn=focusKey();$('#dialog-title').textContent={new:ui('Новая сцена','New scene'),clone:ui('Создать копию','Make a copy'),rename:ui('Переименовать сцену','Rename scene'),save:ui('Сохранить в библиотеку','Save to library'),'save-switch':ui('Сохранить в библиотеку','Save to library')}[mode];
+ $('#scene-name').value=mode==='new'?'':mode==='clone'?(draftName+ui(' · копия',' · copy')).slice(0,48):draftName;$('#scene-name').setCustomValidity('');$('#name-dialog').showModal();$('#scene-name').focus();$('#scene-name').select();
 }
 window.prismestraReceive = message => {
  try {
   if(typeof message==='string')message=JSON.parse(message);
-  if(message.kind==='alice'){receiveAlice(message);return;}
+  if(message.kind==='alice'){
+   if(alicePickerStarted&&message.sequence===aliceSequence){
+    if(aliceAction==='sign_out'&&!message.error&&clearSceneLamp(sceneActivation?.id))syncControls();
+    receiveAlice(message);
+   }
+   return;
+  }
+  if(message.kind==='alice_binding'){receiveAliceBinding(message);return;}
+  if(message.kind==='scene_lamp'){receiveSceneLamp(message);return;}
   if(message.kind==='output_preview'){window.outputMap?.receive(message);return;}
-  if(message.kind==='argb_channels'){window.argbChannel?.receive(message);return;}
+  if(message.kind==='argb_channels'||message.kind==='argb_channel_saved'){window.argbChannel?.receive(message);return;}
   if(message.kind==='output_retry'){receiveOutputRetry(message);return;}
   if(message.kind==='scene_activation'){receiveSceneActivation(message);return;}
   if(message.kind==='card_preview'){receiveCardFrame(message);return;}
   if(message.kind==='flush'){
    if(!Number.isSafeInteger(message.id)||message.id<0)throw Error('Некорректный запрос закрытия');
-   if(window.sceneFile?.blockClose()){
+   if(window.sceneFile?.blockClose()||window.argbChannel?.blockClose?.()){
     window.ipc.postMessage(JSON.stringify({op:'close_ready',id:message.id,scene:null,blocked:true}));return;
    }
    stageText(document.activeElement);closing=true;clearTimeout(previewTimer);previewTimer=null;previewQueued=false;syncControls();
    window.ipc.postMessage(JSON.stringify({op:'close_ready',id:message.id,scene:draft,origin:draftOrigin,form_dirty:stagedDirty()}));return;
   }
   if(message.kind==='close_cancelled'){closing=false;syncControls();return;}
-  if(message.kind==='draft_error'){showError(message.message,true);syncControls();return;}
-  if(message.kind==='error'){if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading();}showError(message.message,true);syncControls();return;}
+  if(message.kind==='draft_error'){showRuntimeError(message.message,true);syncControls();return;}
+  if(message.kind==='error'){
+   if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
+   if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading();}
+   if(message.code==='startupDiscoveryRetry'){
+    showError(ui('Не удалось повторить поиск устройств. Попробуйте снова, когда поиск станет доступен.',
+     'Could not start device search. Try again when search is available.'),true,{detail:message.message,retrySearch:true});
+   } else if(message.code==='uiLanguage'){
+    const language=$('#ui-language');
+    if(language)language.value=state.preferredUiLanguage;
+    showError(ui('Не удалось сохранить язык приложения.','Could not save the application language.'),true,{detail:message.message,allowRetry:false});
+   }else showRuntimeError(message.message,true);
+   syncControls();return;
+  }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
   if(message.kind==='snapshot') {
    const acknowledged=awaitingCommandAck;awaitingCommandAck=false;completeStageAck();
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
    state=message.state;
+   if(english&&state.editor&&outputPage(state.editor.page)){
+    const editor=state.editor;
+    state={...state,editor:{...editor,fields:editor.fields.map(field=>outputField(editor.page,field))}};
+   }
+   reconcileSceneLamp();
+   reconcileAcceptedOutputScene();
+   sceneActivationRequest=Math.max(sceneActivationRequest,state.lastSceneApplyRequest??0);
    if(Array.isArray(state.effects)){
     effects=Object.create(null);
     audioEffects=new Set(state.effects.filter(effect=>effect.audio).map(effect=>effect.id));
     contextEffects=new Set(state.effects.filter(effect=>effect.context).map(effect=>effect.id));
     reactiveEffects=new Map(state.effects.filter(effect=>effect.reactive).map(effect=>[effect.id,effect.reactive]));
     directEffects=new Set(state.effects.filter(effect=>effect.directColor).map(effect=>effect.id));
-    for(const {id,name} of state.effects)effects[id]=name;
+    for(const {id,name} of state.effects)effects[id]=english?titleFromId(id):name;
    }
    reconcileRetryActivity(message.state.deviceActivity);
    window.outputMap?.update(state);
@@ -858,8 +1323,9 @@ window.prismestraReceive = message => {
     const saved=state.library.find(item=>(id?item.id===id:!ids.includes(item.id))&&item.name===name&&same(item.scene,scene));
     if(saved){
      savedSceneRequest=null;
+     const savedMessage=ui('Сохранено в библиотеку.','Saved to your library.');
      if(editCreatedFrom===view){
-      loadEntry(saved);
+      loadEntry(saved,savedMessage);
       $('#scene-effect')?.focus();
       return;
      }
@@ -867,6 +1333,7 @@ window.prismestraReceive = message => {
      requestPreview();
      const next=state.library.find(item=>item.id===nextId);
      if(next){loadEntry(next);return;}
+     editorSceneResult={scene:saved.scene,message:savedMessage};
     }
    }
    checkDraftOrigin();
@@ -879,11 +1346,14 @@ window.prismestraReceive = message => {
     && Object.hasOwn(message.state,'pending')&&state.pending!==message.state.pending;
    const foundChanged=view==='devices'&&(
     (Object.hasOwn(message.state,'deviceCandidates')&&!same(state.deviceCandidates,message.state.deviceCandidates)) ||
+     (Object.hasOwn(message.state,'unconfiguredArgb')&&!same(state.unconfiguredArgb,message.state.unconfiguredArgb)) ||
     (Object.hasOwn(message.state,'argbDevice')&&state.argbDevice!==message.state.argbDevice)
    );
    const nativeFormChanged=(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
    if(message.state.deviceActivity&&retryScope()!==message.state.deviceActivity.retryScope)outputRetries.clear();
    Object.assign(state,message.state);
+   reconcileSceneLamp();
+   reconcileAcceptedOutputScene();
    reconcileRetryActivity(message.state.deviceActivity);
    if(state.pending||Object.hasOwn(message.state,'mapConnection'))window.outputMap?.update(state);
    followActiveScene();
@@ -897,9 +1367,13 @@ window.prismestraReceive = message => {
   syncControls();
  }
 };
-let aliceTimer, aliceTicket;
+let aliceTimer, aliceState, aliceSequence=0, aliceAction, aliceScene, aliceBindingPending=false, alicePickerStarted=false;
+let aliceLamps=[];
 function aliceRequest(action, options={}) {
- send({op:'alice',request:{action,...options}});
+ clearTimeout(aliceTimer);
+ aliceAction=action;
+ if(!send({op:'alice',sequence:++aliceSequence,request:{action,...options}}) && action!=='cancel')
+  receiveAlice({error:'Не удалось связаться с Prismestra.'});
 }
 function aliceWait() {
  clearTimeout(aliceTimer);
@@ -907,30 +1381,81 @@ function aliceWait() {
 }
 function aliceSelection() {
  const level=$('#alice-brightness');
- $('#alice-apply').disabled=!aliceTicket || $('#alice-lamp').value==='' || !level.value || !level.checkValidity();
+ const picker=$('#alice-lamp');
+ picker.disabled=level.disabled=Boolean(aliceState?.busy);
+ const chosen=Boolean(aliceState?.ticket) && !aliceState.busy && picker.value!=='';
+ $('#alice-turn-on').disabled=!chosen;
+ $('#alice-turn-off').disabled=!chosen;
+ $('#alice-apply').disabled=!chosen || !level.value || !level.checkValidity();
+ $('#alice-bind').disabled=aliceBindingPending || $('#alice-apply').disabled;
+ $('#alice-unbind').disabled=aliceBindingPending;
+}
+function openAlice(scene) {
+ aliceScene=scene;
+ aliceBindingPending=false;
+ alicePickerStarted=false;
+ $('#alice-title').textContent=scene ? ui(`Лампа сцены «${scene.name}»`,`Lamp for “${scene.name}”`) : ui('Управление лампами','Lamp controls');
+ const binding=scene?.aliceLamp;
+ const stale=scene?.aliceLampStale;
+ $('#alice-bound-lamp').textContent=stale ? ui('Сцена изменилась. Лампа не будет участвовать, пока вы заново не сохраните привязку.','The scene changed. Save the lamp binding again to use it with this scene.')
+  : binding ? ui(`Выбрана лампа «${binding.label}».`,`Selected lamp: “${binding.label}”.`) : '';
+ $('#alice-bound-lamp').hidden=!binding&&!stale;
+ $('#alice-unbind').hidden=!binding&&!stale;
+ $('#alice-reconfigure').hidden=!stale||!state.native;
+ $('#alice-direct-actions').hidden=Boolean(scene);
+ $('#alice-scene-actions').hidden=!scene;
+ $('#alice-lamp').value='';
+ $('#alice-brightness').value=String(binding?.brightness??40);
+ $('#alice-allow-power').checked=binding?.allowPowerOn??false;
+ $('#alice-dialog').showModal();
+ if(stale)receiveAlice({state:{busy:false,lamps:[],needsLogin:false,message:''}});
+ else startAlicePicker();
+}
+function startAlicePicker() {
+ if(alicePickerStarted)return;
+ alicePickerStarted=true;
+ $('#alice-reconfigure').hidden=true;
+ receiveAlice({state:{busy:true,lamps:[],needsLogin:true,message:ui('Проверяем вход…','Checking sign-in…')}});
+ aliceRequest('open');
+}
+function configureAliceBinding(selection) {
+ if(!aliceScene||aliceBindingPending)return;
+ if(!send({op:'configure_scene_lamp',id:aliceScene.id,selection}))return;
+ aliceBindingPending=true;
+ aliceSelection();
+}
+function receiveAliceBinding({id,error}) {
+ if(!error&&clearSceneLamp(id))syncControls();
+ if(!aliceScene||aliceScene.id!==id)return;
+ aliceBindingPending=false;
+ if(error){$('#alice-status').textContent=aliceStatusText(error);$('#alice-status').title=english?error:'';aliceSelection();return;}
+ $('#alice-dialog').close();
 }
 function receiveAlice(message) {
  const dialog=$('#alice-dialog');
  if(!dialog?.open)return;
  clearTimeout(aliceTimer);
- const signIn=dialog.querySelector('[data-action="alice-sign-in"]');
+ const retry=dialog.querySelector('[data-action="alice-retry"]');
+ const signOut=dialog.querySelector('[data-action="alice-sign-out"]');
+ const state=message.error
+  ? {...(aliceState||{lamps:[],needsLogin:true}),busy:false,message:message.error}
+  : message.state;
+ aliceState=state;
  const status=$('#alice-status');
- if(message.error){
-  status.textContent=message.error;
-  signIn.disabled=false;
-  aliceSelection();
-  return;
- }
- const state=message.state;
- status.textContent=state.message;
- signIn.disabled=state.busy;
- if(aliceTicket!==state.ticket){
-  aliceTicket=state.ticket;
+ const text=aliceStatusText(state.message);
+ if(status.textContent!==text)status.textContent=text;
+ status.title=english&&(status.textContent!==state.message)?state.message:'';
+ $('#alice-login').hidden=state.busy || !state.needsLogin;
+ retry.hidden=state.busy || !state.saved || state.needsLogin || Boolean(state.ticket);
+ signOut.hidden=!state.saved && !state.ticket;
+ signOut.disabled=state.busy;
+ if(aliceLamps.length!==state.lamps.length || aliceLamps.some((label,index)=>label!==state.lamps[index])){
+  aliceLamps=state.lamps;
   const picker=$('#alice-lamp');
   picker.replaceChildren();
   const placeholder=document.createElement('option');
   placeholder.value='';
-  placeholder.textContent='Выберите лампу';
+  placeholder.textContent=ui('Выберите лампу','Choose a light');
   picker.append(placeholder);
   state.lamps.forEach((label,index)=>{
    const option=document.createElement('option');
@@ -938,16 +1463,21 @@ function receiveAlice(message) {
    option.textContent=label;
    picker.append(option);
   });
-  $('#alice-choice').hidden=!state.lamps.length;
  }
+ $('#alice-choice').hidden=!state.lamps.length;
  aliceSelection();
- if(state.busy)aliceWait();
+ if(state.busy&&message.sequence!==undefined)aliceWait();
 }
 $('#alice-dialog')?.addEventListener('close',()=>{
  clearTimeout(aliceTimer);
- aliceTicket=undefined;
+ aliceState=undefined;
+ aliceScene=undefined;
+ aliceBindingPending=false;
+ $('#alice-lamp').value='';
  $('#alice-choice').hidden=true;
- aliceRequest('cancel');
+ $('#alice-remember').checked=false;
+ if(alicePickerStarted)aliceRequest('cancel');
+ alicePickerStarted=false;
 });
 $('#alice-lamp')?.addEventListener('change',aliceSelection);
 $('#alice-brightness')?.addEventListener('input',aliceSelection);
@@ -973,8 +1503,9 @@ document.addEventListener('click',event=>{
  if(b.dataset.view)return changeView(b.dataset.view,b);
  if(b.dataset.preview!==undefined){const entry=state?.library.find(e=>e.id===b.dataset.preview);if(entry)previewLibraryEntry(entry);return;}
  if(b.dataset.edit){const entry=state.library.find(e=>e.id===b.dataset.edit);if(entry)openEntry(entry);return;}
- if(b.dataset.apply){const entry=state.library.find(e=>e.id===b.dataset.apply);if(entry)activateLibraryEntry(entry);return;}
- if(b.dataset.remove){const entry=state.library.find(e=>e.id===b.dataset.remove);if(entry&&!entry.builtIn){dialogReturn=focusKey();$('#remove-description').textContent=`Удалить сцену «${entry.name}» из профиля? Запущенный эффект продолжит работать.`;$('#remove-dialog').dataset.id=entry.id;$('#remove-dialog').showModal();$('#cancel-remove').focus();}return;}
+ if(b.dataset.apply){const entry=state.library.find(e=>e.id===b.dataset.apply);if(entry)activateScene(entry.scene,entry);return;}
+ if(b.dataset.aliceScene){const entry=state.library.find(e=>e.id===b.dataset.aliceScene);if(entry&&!entry.builtIn)openAlice(entry);return;}
+ if(b.dataset.remove){const entry=state.library.find(e=>e.id===b.dataset.remove);if(entry&&!entry.builtIn){dialogReturn=focusKey();$('#remove-description').textContent=ui(`Удалить сцену «${entry.name}» из профиля? Запущенный эффект продолжит работать.`,`Delete “${entry.name}” from the profile? The active effect will keep running.`);$('#remove-dialog').dataset.id=entry.id;$('#remove-dialog').showModal();$('#cancel-remove').focus();}return;}
  if(b.dataset.removeColor!==undefined){
   if(draft.colors.length>1){
    const index=+b.dataset.removeColor;
@@ -997,26 +1528,50 @@ document.addEventListener('click',event=>{
  }
  switch(b.dataset.action){
  case 'copy-output-status':void copyOutputStatus(b.dataset.copyOutput);break;
- case 'alice-open':$('#alice-dialog').showModal();aliceRequest('status');break;
+ case 'alice-open':openAlice();break;
  case 'alice-close':$('#alice-dialog').close();break;
+ case 'alice-reconfigure':if(aliceScene?.aliceLampStale&&state.native)startAlicePicker();break;
  case 'alice-sign-in':
-  b.disabled=true;
-  $('#alice-choice').hidden=true;
-  aliceTicket=undefined;
-  aliceRequest('sign_in');
+ case 'alice-retry':
+ case 'alice-sign-out':
+  if(aliceState?.busy)break;
+  const pendingText={
+   'alice-sign-in':ui('Открываем вход в браузере…','Opening sign-in in your browser…'),
+   'alice-retry':ui('Загружаем доступные лампы…','Loading available lights…'),
+   'alice-sign-out':ui('Завершаем выход из Алисы…','Signing out of Alice…')
+  };
+  receiveAlice({state:{...aliceState,busy:true,lamps:[],message:pendingText[b.dataset.action]}});
+  if(b.dataset.action==='alice-sign-in')aliceRequest('sign_in',{remember:$('#alice-remember').checked,language:english?'en':'ru'});
+  else aliceRequest(b.dataset.action==='alice-retry'?'open':'sign_out');
   break;
+ case 'alice-turn-on':
+ case 'alice-turn-off':
+ case 'alice-bind':
  case 'alice-apply':{
-  const ticket=aliceTicket;
-  if(!ticket||$('#alice-lamp').value==='')break;
-  aliceTicket=undefined;
-  aliceSelection();
-  aliceRequest('apply',{ticket,lamp:Number($('#alice-lamp').value),brightness:Number($('#alice-brightness').value)});
+  const ticket=aliceState?.ticket;
+  if(!ticket||aliceState.busy||$('#alice-lamp').value==='')break;
+  const lamp=Number($('#alice-lamp').value);
+  if(b.dataset.action==='alice-bind'){
+   configureAliceBinding({ticket,lamp,brightness:Number($('#alice-brightness').value),allow_power_on:$('#alice-allow-power').checked});
+   break;
+  }
+  receiveAlice({state:{...aliceState,busy:true}});
+  if(b.dataset.action!=='alice-apply')aliceRequest('power',{ticket,lamp,on:b.dataset.action==='alice-turn-on'});
+  else aliceRequest('apply',{ticket,lamp,brightness:Number($('#alice-brightness').value)});
   break;
+ }
+ case 'alice-unbind':configureAliceBinding(null);break;
+ case 'preview-argb': {
+  const index=Number(b.dataset.argbIndex);
+  const controller=state?.unconfiguredArgb?.[index];
+  if(controller&&view==='devices')window.argbChannel?.openPreview(controller,()=>restoreFocus(`#preview-argb-${index}`));
+  return;
  }
  case 'open-argb': {
   const device=state?.devices.find(item=>item.id===state.argbDevice);
   if(device&&view==='devices')window.argbChannel?.open(device.id,device.label,{
    list: request=>send({op:'argb_channels',...request}),
+   save: request=>send({op:'argb_channel_save',...request}),
    restoreFocus: ()=>restoreFocus('#open-argb'),
   });
   break;
@@ -1025,7 +1580,7 @@ document.addEventListener('click',event=>{
  case 'retry-startup-discovery':if(!controlDisabled(b))send({op:'retry_startup_discovery'},true);break;
  case 'new':case 'clone':case 'rename':return nameDialog(b.dataset.action);
  case 'save-scene':return nameDialog('save');
- case 'apply-scene':send({op:'apply_scene',scene:clone(draft)},true);break;
+ case 'apply-scene':applyEditorScene();break;
  case 'open-placement':openPlacement();break;
  case 'focus-placement':document.getElementById('placement-'+$('#placement-picker')?.value)?.focus();break;
  case 'apply-placement':showPlacementLimit(false);send({op:'apply_document'},true);break;
@@ -1034,12 +1589,13 @@ document.addEventListener('click',event=>{
  case 'apply-document':send({op:'apply_fields'},true);break;
  case 'revert-document':showPlacementLimit(false);formStages.clear();submittedStages=[];if(state.editor?.dirty||state.pending||commandPending)send({op:'revert_document'},true);else render();break;
  case 'discard-page-fields':discardPageFields();break;
- case 'discard-fields':discardPageFields();showError('Незавершённый ввод отменён.');break;
+ case 'discard-fields':discardPageFields();showError(ui('Незавершённый ввод отменён.','Unfinished input discarded.'));break;
  case 'retry-document':send({op:'retry_document'},true);break;
  case 'classic':send({op:'classic',page:view},true);break;
  case 'dismiss-error':error='';errorIsCommand=false;$('#native-error').hidden=true;if(state)state.error=null;break;
  case 'scene-file':return window.sceneFile?.open(draft,send,paintPixels);
  case 'open':case 'save':case 'export':send({op:b.dataset.action},true);break;
+ case 'save-profile-copy':send({op:'save_profile_copy'},true);break;
  case 'export-cs2':case 'export-dota2':case 'export-event-source':
   if(state?.native)send({op:'export_event_source',format:({'export-cs2':'cs2','export-dota2':'dota2','export-event-source':'connection'})[b.dataset.action]},true);
   break;
@@ -1060,6 +1616,15 @@ document.addEventListener('input',event=>{
 });
 document.addEventListener('change',event=>{
  const input=event.target;
+ if(input.id==='ui-language'){
+  if(view!=='settings'||!state)return;
+  if(busy()||!['en','ru'].includes(input.value)){
+   input.value=state.preferredUiLanguage;
+   return;
+  }
+  if(input.value!==state.preferredUiLanguage && !send({op:'set_ui_language',language:input.value},true))input.value=state.preferredUiLanguage;
+  return;
+ }
  if(input.id==='placement-picker'){placementSelection=input.value;return;}
  if(input.id==='library-effect'){libraryEffect=input.value;libraryLimit=libraryPageSize;render();return;}
  if(input.dataset.nativeField!==undefined){if(['text','secret'].includes(input.dataset.nativeKind)){stageText(input);return;}if(nativeControlDisabled(input))return;send({op:'native_field',id:input.dataset.nativeField,value:input.dataset.nativeKind==='checkbox'?String(input.checked):input.value},true);return;}
@@ -1091,7 +1656,7 @@ document.addEventListener('change',event=>{
  if(input.dataset.sceneSelect){draft[input.dataset.sceneSelect]=input.value;if(input.dataset.sceneSelect==='noise_palette')render();editDraft();}
 });
 $('#play').onclick=()=>{if(!state)return;const on=!(state.groups.pc||state.groups.door);send({op:'groups',pc:on,door:on},true);};
-$('#footer-apply').onclick=()=>{if(draft&&!placementDirty())send({op:'apply_scene',scene:clone(draft)},true);};
+$('#footer-apply').onclick=applyEditorScene;
 $('#open-active').onclick=()=>changeView('editor');
 $('.brand').onclick=event=>{event.preventDefault();changeView('library');};
 $('#sun-icon').innerHTML=icon('sun');
@@ -1110,7 +1675,7 @@ $('#draft-save').onclick=()=>{
 };
 $('#name-form').onsubmit=event=>{
  event.preventDefault();if(busy())return;
- const name=$('#scene-name').value.trim();if(!name||name.length>48||/[\u0000-\u001f\u007f]/.test(name)){$('#scene-name').setCustomValidity('Введите название до 48 символов без управляющих знаков');$('#scene-name').reportValidity();return;}
+ const name=$('#scene-name').value.trim();if(!name||name.length>48||/[\u0000-\u001f\u007f]/.test(name)){$('#scene-name').setCustomValidity(ui('Введите название до 48 символов без управляющих знаков','Use up to 48 characters without control characters.'));$('#scene-name').reportValidity();return;}
  const id=['save','rename'].includes(dialogMode)?selectedId:null;
  const editCreatedFrom=['new','clone'].includes(dialogMode)?view:null;
  if(saveDraft(name,id,dialogMode==='save-switch'?draftSwitchId:null,editCreatedFrom)){draftSwitchId=null;$('#name-dialog').close();restoreFocus(dialogReturn);}
@@ -1118,14 +1683,26 @@ $('#name-form').onsubmit=event=>{
 $('#scene-name').oninput=()=>$('#scene-name').setCustomValidity('');
 $('#cancel-name').onclick=()=>{$('#name-dialog').close();draftSwitchId=null;restoreFocus(dialogReturn);};
 $('#name-dialog').addEventListener('cancel',()=>{draftSwitchId=null;restoreFocus(dialogReturn);});
-const removal=document.createElement('dialog');removal.id='remove-dialog';removal.setAttribute('aria-labelledby','remove-title');removal.innerHTML='<form id="remove-form"><h2 id="remove-title">Удалить сцену</h2><p id="remove-description"></p><div class="dialog-actions"><button type="button" class="button" id="cancel-remove">Отмена</button><button type="submit" class="button primary" data-mutation>Удалить</button></div></form>';document.body.append(removal);
+const removal=document.createElement('dialog');removal.id='remove-dialog';removal.setAttribute('aria-labelledby','remove-title');removal.innerHTML=`<form id="remove-form"><h2 id="remove-title">${ui('Удалить сцену','Delete scene')}</h2><p id="remove-description"></p><div class="dialog-actions"><button type="button" class="button" id="cancel-remove">${ui('Отмена','Cancel')}</button><button type="submit" class="button primary" data-mutation>${ui('Удалить','Delete')}</button></div></form>`;document.body.append(removal);
 $('#cancel-remove').onclick=()=>{removal.close();restoreFocus(dialogReturn);};removal.addEventListener('cancel',()=>restoreFocus(dialogReturn));$('#remove-form').onsubmit=event=>{event.preventDefault();if(send({op:'delete_scene',id:removal.dataset.id},true)){removal.close();restoreFocus(dialogReturn);}};
 const projectActions=document.createElement('div');
 projectActions.className='native-project-actions';
-const exportDescription='Профиль и используемые медиа. «Мои сцены» хранятся отдельно.';
-projectActions.innerHTML=action('Открыть','open')+action('Сохранить','save')+
- action('Экспорт профиля','export',false,`title="${esc(exportDescription)}" aria-describedby="profile-export-scope"`)+
- `<span id="profile-export-scope" class="sr-only">${esc(exportDescription)}</span>`;
+const exportDescription=ui('Профиль и используемые медиа. «Мои сцены» хранятся отдельно.','The profile and its media. Saved scenes are stored separately.');
+function syncProjectActions() {
+ const installed=String(state?.installedProfile===true);
+ if(projectActions.dataset.installed===installed)return;
+ projectActions.dataset.installed=installed;
+ const isInstalled=installed==='true';
+ const saveDescription=ui('Этот профиль откроется при следующем запуске Prismestra.','Prismestra opens this profile the next time it starts.');
+ const copyDescription=ui('Записывает файл JSON. Активный профиль и локальные привязки остаются на месте.',
+  'Writes a JSON file and keeps the active profile and local bindings in place.');
+ projectActions.innerHTML=action(ui('Открыть','Open'),'open')
+  +action(isInstalled?ui('Сохранить активный профиль','Save active profile'):ui('Сохранить','Save'),'save',false,
+   isInstalled?`title="${esc(saveDescription)}"`:'')
+  +(isInstalled?action(ui('Сохранить копию…','Save a copy…'),'save-profile-copy',false,`title="${esc(copyDescription)}"`):'')
+  +action(ui('Экспорт профиля','Export profile'),'export',false,`title="${esc(exportDescription)}" aria-describedby="profile-export-scope"`)
+  +`<span id="profile-export-scope" class="sr-only">${esc(exportDescription)}</span>`;
+}
 $('#save-status').before(projectActions);
 document.addEventListener('pointerdown',event=>{
  pointerGesture=true;
@@ -1200,4 +1777,15 @@ window.addEventListener('blur',()=>{stopCardMotion();finishPlacementDrag();point
 document.addEventListener('toggle',event=>{if(event.target.id==='advanced-scene')advancedOpen=event.target.open;},true);
 window.addEventListener('pagehide',()=>flushPreview(true));
 window.addEventListener('beforeunload',()=>flushPreview(true));
+if(english){
+ document.documentElement.lang='en';
+ document.querySelectorAll('[data-en]').forEach(node=>{node.textContent=node.dataset.en;});
+ document.querySelectorAll('[data-en-aria-label]').forEach(node=>node.setAttribute('aria-label',node.dataset.enAriaLabel));
+ document.querySelectorAll('[data-en-title]').forEach(node=>{node.title=node.dataset.enTitle;});
+ $('nav').setAttribute('aria-label','Main navigation');
+ $('.brand').setAttribute('aria-label','Prismestra, scene library');
+ $('#appearance-toggle').setAttribute('aria-label','Appearance');
+ $('#appearance-toggle').title='Appearance';
+ $('#appearance-toggle span').textContent='Appearance';
+}
 render();send({op:'snapshot'});

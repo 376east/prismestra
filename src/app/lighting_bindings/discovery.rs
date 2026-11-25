@@ -22,6 +22,7 @@ pub struct Inventory {
     pub target: Target,
     pub candidates: Vec<Candidate>,
     pub issues: Vec<String>,
+    pub(crate) unconfigured_argb: Vec<crate::transport::openrgb::UnconfiguredArgb>,
 }
 impl Inventory {
     pub fn empty(target: Target) -> Self {
@@ -29,6 +30,7 @@ impl Inventory {
             target,
             candidates: vec![],
             issues: vec![],
+            unconfigured_argb: vec![],
         }
     }
     #[cfg(windows)]
@@ -296,6 +298,13 @@ pub fn openrgb_factory(endpoint: std::net::SocketAddr) -> Factory {
                 inventory.issues.push(format!("{name}: виртуальный контроллер исключён, чтобы не дублировать физические выходы."));
                 continue;
             }
+            if let Some(preview) = &entry.unconfigured_argb {
+                inventory.unconfigured_argb.push(preview.clone());
+                inventory
+                    .issues
+                    .push(format!("{name}: в ручных каналах ARGB ещё нет LED."));
+                continue;
+            }
             if controller.leds == 0 || !controller.supports_direct {
                 inventory
                     .issues
@@ -314,8 +323,7 @@ pub fn openrgb_factory(endpoint: std::net::SocketAddr) -> Factory {
                 },
             });
         }
-        inventory.issues.truncate(127);
-        inventory.issues.push("Выбирайте физический контроллер; общий виртуальный холст вместе с его физическими выходами создаёт конфликт владения.".into());
+        inventory.issues.truncate(128);
         inventory.validate(&target)?;
         Ok(inventory)
     })
@@ -506,12 +514,9 @@ pub fn surplife_factory(address: u64) -> Factory {
     })
 }
 fn native(target: Target, cancel: Cancellation) -> Result<Inventory, String> {
-    use crate::{
-        lcd::{hid_adapter::Backend as _, hid_policy::Kind},
-        transport::{
-            feature_hid::{Backend as _, Family},
-            serial::Backend as _,
-        },
+    use crate::transport::{
+        feature_hid::{Backend as _, Family},
+        serial::Backend as _,
     };
     let mut out = Inventory::empty(target.clone());
     if cancel.cancelled() {
@@ -535,8 +540,9 @@ fn native(target: Target, cancel: Cancellation) -> Result<Inventory, String> {
             d.validate()?;
             match &d.driver {
                 Driver::TtLcd=>{
-                    for descriptor in crate::lcd::hid_windows::NativeBackend.candidates(Kind::Display)? {
-                        if let Err(e)=crate::lcd::hid_policy::validate(Kind::Display,&descriptor){out.issues.push(e);continue;}
+                    let (descriptors, issues)=crate::lcd::hid_windows::discover_displays()?;
+                    out.issues.extend(issues);
+                    for descriptor in descriptors {
                         out.candidates.push(Candidate{wled: None,controller: None,label:format!("TT display MI01 · {}",descriptor.path.chars().take(100).collect::<String>()),draft:Draft{endpoint:descriptor.path,..Default::default()}});
                     }
                 }
