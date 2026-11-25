@@ -3,7 +3,7 @@
   "repository": "https://github.com/hello-nexus/openrgb-headless",
   "revision": "6bf7d9f5348be41dcf6a45dc7ad57f00b0b69b43",
   "patch": "prismestra-pc.patch",
-  "patch_sha256": "5c6effa8fc7834a0fab9bcfcce0a7d46837d15edfabc1712eefd948e9d464b4b",
+  "patch_sha256": "c526d4e56b936f43e075dff3b68b6f47aa14bcc4d0b5f868907754ddd297ca3f",
   "configuration": [
     "release",
     "prismestra_pc_backend"

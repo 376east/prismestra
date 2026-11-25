@@ -20,7 +20,10 @@ use std::{
     net::SocketAddr,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -35,6 +38,7 @@ pub(crate) struct Plan {
     pub(crate) document: Document,
     pub(crate) local: Local,
     pub(crate) issues: Vec<String>,
+    pub(crate) unknown_openrgb_controller: bool,
     pub(crate) changed: bool,
     baseline: Option<Baseline>,
 }
@@ -52,6 +56,7 @@ struct Scan {
     inventory: Discovery,
     updated: bool,
     progressive: bool,
+    empty_sdk: Arc<AtomicBool>,
 }
 
 impl Scan {
@@ -83,6 +88,9 @@ impl Scan {
             match probe.join() {
                 Ok(Ok(inventory)) => {
                     self.inventory.controllers.extend(inventory.controllers);
+                    self.inventory
+                        .unconfigured_argb
+                        .extend(inventory.unconfigured_argb);
                     self.inventory.lcd_paths.extend(inventory.lcd_paths);
                     self.inventory.ble_pixels.extend(inventory.ble_pixels);
                     self.inventory.issues.extend(inventory.issues);
@@ -95,7 +103,11 @@ impl Scan {
             }
             self.updated = true;
         }
-        if self.cancel.cancelled() || (!self.progressive && !self.probes.is_empty()) {
+        // Empty intermediate inventories cannot add an output. Accumulate their
+        // issues, but leave the planner free for the first candidate or completion.
+        if self.cancel.cancelled()
+            || (!self.probes.is_empty() && (!self.progressive || !self.inventory.has_candidates()))
+        {
             return None;
         }
         std::mem::take(&mut self.updated).then(|| self.inventory.clone())
@@ -135,6 +147,14 @@ impl Worker {
             self.scan = None;
         }
         result
+    }
+
+    pub(crate) fn take_empty_sdk_observation(&self) -> bool {
+        self.scan.as_ref().is_some_and(|scan| {
+            scan.progressive
+                && !scan.cancel.cancelled()
+                && scan.empty_sdk.swap(false, Ordering::AcqRel)
+        })
     }
 
     pub(crate) fn prepare(
@@ -217,9 +237,16 @@ fn cancelled() -> String {
 #[derive(Clone, Default)]
 pub(crate) struct Discovery {
     controllers: Vec<ControllerInfo>,
+    pub(crate) unconfigured_argb: Vec<crate::transport::openrgb::UnconfiguredArgb>,
     lcd_paths: Vec<String>,
     ble_pixels: Vec<(u64, usize)>,
     issues: Vec<String>,
+}
+
+impl Discovery {
+    fn has_candidates(&self) -> bool {
+        !(self.controllers.is_empty() && self.lcd_paths.is_empty() && self.ble_pixels.is_empty())
+    }
 }
 
 fn discover(
@@ -251,6 +278,7 @@ fn discover(
         inventory: Discovery::default(),
         updated: false,
         progressive,
+        empty_sdk: Arc::default(),
     };
     let ble_cancel = deadline.clone();
     scan.spawn("Surplife E1", move || {
@@ -285,8 +313,11 @@ fn discover(
             ..Default::default()
         })
     });
+    let empty_sdk = scan.empty_sdk.clone();
     scan.spawn("OpenRGB", move || {
-        discover_rgb(endpoint, guard, deadline, started)
+        discover_rgb(endpoint, guard, deadline, started, || {
+            empty_sdk.store(true, Ordering::Release);
+        })
     });
     scan
 }
@@ -296,6 +327,7 @@ fn discover_rgb(
     guard: Result<Option<Guard>, String>,
     deadline: Cancellation,
     started: Instant,
+    observe_empty: impl FnOnce(),
 ) -> Result<Discovery, String> {
     let guard = guard?.ok_or("Управляемый backend недоступен для первичного поиска.")?;
     if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
@@ -312,7 +344,7 @@ fn discover_rgb(
         }
     }
     let until = (Instant::now() + INVENTORY_WAIT).min(started + DISCOVERY_LIMIT);
-    let inventory = discover_openrgb_inventory(endpoint, guard, deadline, until)?;
+    let inventory = discover_openrgb_inventory(endpoint, guard, deadline, until, observe_empty)?;
     Ok(Discovery {
         controllers: inventory
             .candidates
@@ -320,6 +352,7 @@ fn discover_rgb(
             .filter_map(|c| c.controller)
             .collect(),
         issues: inventory.issues,
+        unconfigured_argb: inventory.unconfigured_argb,
         ..Default::default()
     })
 }
@@ -329,12 +362,14 @@ fn discover_openrgb_inventory(
     guard: Guard,
     deadline: Cancellation,
     until: Instant,
+    observe_empty: impl FnOnce(),
 ) -> Result<Inventory, String> {
     let target = Target::Device(device_setup::preset("openrgb-controller")?.device("rgb-search")?);
     let factory = openrgb_factory(endpoint);
     let scan_cancel = deadline.with_guard(guard.clone());
     let poll_delay = Duration::from_millis(250);
     let mut retried = false;
+    let mut observe_empty = Some(observe_empty);
     loop {
         let inventory = match factory(target.clone(), scan_cancel.clone()) {
             Err(first)
@@ -361,6 +396,14 @@ fn discover_openrgb_inventory(
         }
         if scan_cancel.cancelled() {
             return Err("Поиск OpenRGB прерван.".into());
+        }
+        // Rejected or unconfigured controllers also leave candidates empty.
+        // Only a successful SDK inventory with no controllers emits this signal.
+        if inventory.issues.is_empty()
+            && inventory.unconfigured_argb.is_empty()
+            && let Some(observe_empty) = observe_empty.take()
+        {
+            observe_empty();
         }
         thread::sleep(poll_delay);
     }
@@ -484,6 +527,7 @@ fn assemble(
         lcd_paths,
         ble_pixels,
         mut issues,
+        ..
     } = inventory;
     let initial_devices = document.lighting.setup.devices.len();
     let mut ids: BTreeSet<_> = document
@@ -512,6 +556,7 @@ fn assemble(
     let setup = &mut document.lighting.setup;
     let mut reconciled = false;
     let mut mapped = Vec::new();
+    let mut unknown_openrgb_controller = false;
     let mut remaining_points = MAX_POINTS.saturating_sub(setup.canvas.points.len());
     for (identity, rows) in by_identity {
         if local_routes.contains(&format!("openrgb:{identity}")) {
@@ -526,8 +571,9 @@ fn assemble(
         }
         let controller = rows.into_iter().next().unwrap();
         if controller.kind.eq_ignore_ascii_case("unknown") {
+            unknown_openrgb_controller = true;
             issues.push(format!(
-                "{}: OpenRGB не определил тип устройства. Для ручной настройки откройте «Подключения».",
+                "{}: OpenRGB не определил тип устройства. Проверьте доступные типы через «Добавить устройство».",
                 controller_label(&controller),
             ));
             continue;
@@ -729,6 +775,7 @@ fn assemble(
         document,
         local,
         issues,
+        unknown_openrgb_controller,
         changed,
         baseline: None,
     })
@@ -1175,6 +1222,55 @@ mod tests {
     };
 
     #[test]
+    fn sdk_signals_empty_while_scan_can_still_find_a_late_controller() {
+        let peer = openrgb_peer::Peer::new(false);
+        peer.hide_inventory(true);
+        let mut scan = Scan {
+            cancel: Cancellation::default(),
+            probes: Vec::new(),
+            inventory: Discovery::default(),
+            updated: false,
+            progressive: true,
+            empty_sdk: Arc::default(),
+        };
+        let empty_sdk = scan.empty_sdk.clone();
+        let endpoint = peer.endpoint;
+        let cancel = scan.cancel.clone();
+        scan.spawn("OpenRGB", move || {
+            discover_rgb(
+                endpoint,
+                Ok(Some(Arc::new(|| Ok(())))),
+                cancel,
+                Instant::now(),
+                || {
+                    empty_sdk.store(true, Ordering::Release);
+                },
+            )
+        });
+        let mut worker = Worker {
+            scan: Some(scan),
+            task: None,
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while !worker.take_empty_sdk_observation() {
+            assert!(worker.poll_inventory().is_none());
+            assert!(Instant::now() < until, "no early empty SDK observation");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!worker.is_idle(), "the probe is still running");
+        assert!(
+            !worker.take_empty_sdk_observation(),
+            "the signal is one-shot"
+        );
+        assert!(worker.poll_inventory().is_none(), "no empty map is built");
+
+        peer.hide_inventory(false);
+        let inventory = finish_scan(&mut worker);
+        assert_eq!(inventory.controllers.len(), 1);
+        assert!(worker.is_idle());
+    }
+
+    #[test]
     fn sdk_inventory_retries_one_interrupted_read() {
         let peer = openrgb_peer::Peer::disconnect_inventory(1);
         let inventory = discover_openrgb_inventory(
@@ -1182,6 +1278,7 @@ mod tests {
             Arc::new(|| Ok(())),
             Cancellation::default(),
             Instant::now() + INVENTORY_WAIT,
+            || panic!("a failed read or a nonempty inventory is not an empty observation"),
         )
         .unwrap();
         assert_eq!(inventory.candidates.len(), 1);
@@ -1198,6 +1295,7 @@ mod tests {
             Arc::new(|| Ok(())),
             Cancellation::default(),
             Instant::now() + INVENTORY_WAIT,
+            || panic!("a failed read or a nonempty inventory is not an empty observation"),
         ) else {
             panic!("the SDK receiver breaks every read");
         };
@@ -1223,6 +1321,7 @@ mod tests {
             guard,
             Cancellation::default(),
             Instant::now() + INVENTORY_WAIT,
+            || panic!("a failed read or a nonempty inventory is not an empty observation"),
         ) else {
             panic!("the ownership guard closes the route");
         };
@@ -1312,6 +1411,7 @@ mod tests {
             inventory: Discovery::default(),
             updated: false,
             progressive,
+            empty_sdk: Arc::default(),
         };
         scan.spawn("OpenRGB", move || openrgb);
         scan.spawn("TT LCD", move || lcd);
@@ -1320,6 +1420,10 @@ mod tests {
             scan: Some(scan),
             task: None,
         };
+        finish_scan(&mut worker)
+    }
+
+    fn finish_scan(worker: &mut Worker) -> Discovery {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut inventory = None;
         while !worker.is_idle() {
@@ -1330,6 +1434,124 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         inventory.expect("fixture scan produced no inventory")
+    }
+
+    #[test]
+    fn progressive_scan_prepares_only_devices_or_the_final_inventory() {
+        fn run(
+            profile: &Path,
+            state: &Path,
+            with_outputs: bool,
+        ) -> (usize, Vec<Duration>, Duration) {
+            let mut document = Document::load(profile).unwrap();
+            let mut local = Local::read(&state.join(LOCAL_NAME), &document).unwrap();
+            let (send_lcd, wait_lcd) = std::sync::mpsc::channel();
+            let (send_rgb, wait_rgb) = std::sync::mpsc::channel();
+            let mut scan = Scan {
+                cancel: Cancellation::default(),
+                probes: Vec::new(),
+                inventory: Discovery::default(),
+                updated: false,
+                progressive: true,
+                empty_sdk: Arc::default(),
+            };
+            scan.spawn("Surplife E1", || Err("fixture: radio unavailable".into()));
+            scan.spawn("TT LCD", move || {
+                wait_lcd.recv().map_err(|error| error.to_string())
+            });
+            scan.spawn("OpenRGB", move || {
+                wait_rgb.recv().map_err(|error| error.to_string())
+            });
+            let mut worker = Worker {
+                scan: Some(scan),
+                task: None,
+            };
+            let started = Instant::now();
+            let until = started + Duration::from_secs(8);
+            let mut plans = 0;
+            let mut applied = Vec::new();
+            let mut last_issues = Vec::new();
+            let mut collect = |finished_probe| {
+                while !worker
+                    .scan
+                    .as_ref()
+                    .unwrap()
+                    .probes
+                    .iter()
+                    .any(|(name, probe)| *name == finished_probe && probe.is_finished())
+                {
+                    assert!(Instant::now() < until, "probe did not finish");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let Some(inventory) = worker.poll_inventory() else {
+                    return;
+                };
+                plans += 1;
+                let baseline = baseline(state, profile, &document, &local).unwrap();
+                worker
+                    .prepare(
+                        document.clone(),
+                        local.clone(),
+                        state.join("assets"),
+                        endpoint(),
+                        inventory,
+                        baseline,
+                    )
+                    .unwrap();
+                let plan = loop {
+                    if let Some(plan) = worker.poll() {
+                        break plan.unwrap();
+                    }
+                    assert!(Instant::now() < until, "map did not finish");
+                    thread::sleep(Duration::from_millis(1));
+                };
+                if plan.changed {
+                    persist(state, profile, &plan).unwrap();
+                    applied.push(started.elapsed());
+                    document = plan.document;
+                    local = plan.local;
+                }
+                last_issues = plan.issues;
+            };
+            collect("Surplife E1");
+            let mut lcd = Discovery::default();
+            if with_outputs {
+                lcd.lcd_paths
+                    .push(r"\\?\hid#vid_264a&pid_233c&mi_01#stand#{synthetic-interface}".into());
+            }
+            send_lcd.send(lcd).unwrap();
+            collect("TT LCD");
+            let mut rgb = Discovery::default();
+            if with_outputs {
+                rgb.controllers.push(controller("Late keyboard"));
+            }
+            send_rgb.send(rgb).unwrap();
+            collect("OpenRGB");
+            assert!(worker.is_idle());
+            assert_eq!(last_issues, ["Surplife E1: fixture: radio unavailable"]);
+            assert_eq!(
+                Document::load(profile)
+                    .unwrap()
+                    .lighting
+                    .setup
+                    .devices
+                    .len(),
+                if with_outputs { 2 } else { 0 }
+            );
+            (plans, applied, started.elapsed())
+        }
+
+        let (_fixture, profile, state, _) = super::super::installed::tests::fresh_profile();
+        let empty: Vec<_> = (0..3).map(|_| run(&profile, &state, false)).collect();
+        let late = run(&profile, &state, true);
+        println!("Three empty scans (plans, applications, elapsed): {empty:?}");
+        println!("First LCD and late OpenRGB (plans, apply times, elapsed): {late:?}");
+        assert!(
+            empty
+                .iter()
+                .all(|(plans, applied, _)| *plans == 1 && applied.is_empty())
+        );
+        assert_eq!((late.0, late.1.len()), (2, 2));
     }
 
     #[test]
@@ -1358,6 +1580,7 @@ mod tests {
             inventory: initial,
             updated: false,
             progressive: true,
+            empty_sdk: Arc::default(),
         };
         scan.spawn("OpenRGB", || {
             Ok(Discovery {
@@ -1601,6 +1824,7 @@ mod tests {
             inventory: Discovery::default(),
             updated: false,
             progressive: true,
+            empty_sdk: Arc::default(),
         };
         scan.spawn("OpenRGB", move || {
             waiting.recv().map_err(|error| error.to_string())?;
@@ -2270,6 +2494,7 @@ mod tests {
             || unreachable!(),
         )
         .unwrap();
+        assert!(!original.unknown_openrgb_controller);
         let (mut document, local) = (original.document, original.local);
         document.lighting.setup.devices[0].enabled = false;
         let saved_device = document.lighting.setup.devices[0].clone();
@@ -2306,6 +2531,7 @@ mod tests {
         assert!(plan.local.devices.contains_key(&independent_id));
         assert_eq!(plan.local.devices[&saved_device.id], saved_binding);
         assert!(setup.canvas.points.starts_with(&saved_points));
+        assert!(plan.unknown_openrgb_controller);
         assert!(
             plan.issues
                 .iter()
@@ -2313,7 +2539,7 @@ mod tests {
         );
         assert!(plan.issues.iter().any(|issue| {
             issue.contains("Fixture: OpenRGB не определил тип устройства")
-                && issue.contains("«Подключения»")
+                && issue.contains("«Добавить устройство»")
         }));
     }
 

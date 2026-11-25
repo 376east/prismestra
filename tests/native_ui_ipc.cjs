@@ -235,6 +235,81 @@ assert.deepEqual(commands.at(-1),{op:'native_action',id:1811,fields:[{id:101,val
 assert.equal(bindingSaveDisabled(),true,'the save remains locked until the native acknowledgement');
 console.log('PASS: first click saves staged connection text only when the host can accept it');
 
+{
+ const actions=[
+  {id:1811,label:'Сохранить',enabled:false,accepts_staged_text:true},
+  {id:1812,label:'Отменить правки',enabled:true},
+  {id:1818,label:'Применить',enabled:true},
+ ];
+ const wledForm={page:'connections',fields:[
+  {id:1806,label:'WLED DDP',kind:'text',enabled:true,value:'',choices:[]},
+  {id:1808,label:'WLED identity',kind:'text',enabled:true,value:'',choices:[]},
+  {id:1810,label:'WLED HTTP',kind:'text',enabled:true,value:'',choices:[]},
+ ],actions,notes:[]};
+ const snapshot = (nativeForm=wledForm) => {
+  context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm}};
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ const click = dataset => events.click({target:{closest:()=>({dataset,hasAttribute:()=>false})}});
+ const type = value => {
+  const field=find('#native-field-0');
+  field.value=value;
+  events.input({target:field});
+ };
+ vm.runInContext('formStages.clear();view="connections";pendingView=null',context);
+ snapshot();
+ const before=commands.length;
+ type('127.0.0.1:4048');
+ click({nativeAction:'1818'});
+ assert.equal(commands.length,before,'Apply must not stage unsaved DDP text in the native draft');
+ click({action:'discard-page-fields'});
+ assert.equal(find('#native-field-0').value,'');
+ assert.equal(commands.length,before,'discarding WebView-only input stays local');
+ type('127.0.0.1:4048');
+ click({nativeAction:'1811'});
+ assert.deepEqual(commands.at(-1),{op:'native_action',id:1811,fields:[{id:1806,value:'127.0.0.1:4048'}],editor_fields:[]});
+ click({nativeAction:'1818'});
+ assert.equal(commands.length,before+1,'Apply waits for the Save acknowledgement');
+ snapshot({...wledForm,fields:[{...wledForm.fields[0],value:'127.0.0.1:4048'},...wledForm.fields.slice(1)]});
+ click({nativeAction:'1818'});
+ assert.deepEqual(commands.at(-1),{op:'native_action',id:1818,fields:[],editor_fields:[]});
+ snapshot({...wledForm,actions:actions.map(action=>({...action,enabled:action.id!==1818}))});
+ type('127.0.0.1:4049');
+ click({nativeAction:'1812'});
+ assert.deepEqual(commands.at(-1),{op:'native_action',id:1812});
+ snapshot();
+ assert.equal(find('#native-field-0').value,'');
+ console.log('PASS: manual WLED saves before Apply, never stages on Apply, and can discard local or native edits');
+}
+
+// Apply uses the native confirmation route. A cancelled dialog leaves the
+// applied snapshot intact, and Apply can be requested again after the reply.
+{
+ const strip={id:'surplife-strip',label:'Desk strip',driver:{type:'surplife_e1_pixels'},role:'canvas',leds:120,rate_hz:10,enabled:true};
+ const neighbor={id:'neighbor',label:'Neighbor',driver:{type:'open_rgb'},role:'canvas',leds:12,rate_hz:25,enabled:true};
+ const apply={id:1818,label:'Apply',enabled:true};
+ const connections={...structuredClone(initial),devices:[strip,neighbor],nativeForm:{page:'connections',fields:[],actions:[apply],notes:[]}};
+ context.payload={kind:'snapshot',state:connections};
+ vm.runInContext('formStages.clear();view="connections";window.prismestraReceive(payload)',context);
+ const button={dataset:{nativeAction:'1818'},disabled:false,hasAttribute:()=>false};
+ const click=()=>events.click({target:{closest:()=>button}});
+ const before=commands.length;
+ click();
+ click();
+ const command={op:'native_action',id:1818,fields:[],editor_fields:[]};
+ assert.deepEqual(commands.slice(before),[command]);
+ context.payload={kind:'snapshot',state:connections};
+ vm.runInContext('window.prismestraReceive(payload)',context);
+ assert.equal(vm.runInContext('state.devices[0].leds',context),120);
+ click();
+ assert.deepEqual(commands.slice(before),[command,command]);
+ context.payload={kind:'snapshot',state:{...connections,devices:[{...strip,leds:153},neighbor]}};
+ vm.runInContext('window.prismestraReceive(payload)',context);
+ assert.equal(vm.runInContext('state.devices[0].leds',context),153);
+ assert.equal(vm.runInContext('state.devices[1].leds',context),12);
+ console.log('PASS: Connections Apply requests one native action at a time and can retry after a cancelled layout review');
+}
+
 // First-time portable setup uses the existing native action bridge.
 const portableAction={id:1822,label:'Настроить локальный OpenRGB…',enabled:true};
 context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm:{page:'connections',fields:[],actions:[portableAction],notes:[]}}};
@@ -248,17 +323,17 @@ vm.runInContext('window.prismestraReceive(payload)',context);
 assert.doesNotMatch(find('#main').innerHTML,/data-native-action="1822"/);
 console.log('PASS: portable OpenRGB setup appears and dispatches through the native action bridge');
 
-const helperNotice='Настройки локального OpenRGB заблокированы существующей авторизацией. Ссылка на задачу находится в data/state/backend-task.json в папке Prismestra. Для замены OpenRGB обратитесь к администратору, который авторизовал задачу.';
+const helperNotice='Настройки OpenRGB закреплены за задачей. Для смены EXE попросите администратора проверить новый файл и обновить пин в задаче. Затем подтвердите файл через --reauthorize-portable-openrgb. Инструкция в managed-openrgb.md.';
 const linkedForm={page:'connections',fields:[],actions:[],notes:[],notice:helperNotice};
 context.payload={kind:'status',state:{nativeForm:linkedForm}};
 const beforeHelperHint=commands.length;
 vm.runInContext('window.prismestraReceive(payload)',context);
-assert.match(find('#main').innerHTML,/<p class="parameter-note" role="status">[^<]*заблокированы[^<]*data\/state\/backend-task\.json[^<]*обратитесь к администратору[^<]*<\/p><div class="native-form">/);
+assert.match(find('#main').innerHTML,/<p class="parameter-note" role="status">[^<]*администратора[^<]*--reauthorize-portable-openrgb[^<]*<\/p><div class="native-form">/);
 assert.doesNotMatch(find('#main').innerHTML,/data-native-action="1822"/);
 assert.equal(commands.length,beforeHelperHint,'helper notice is read-only');
 context.payload={kind:'status',state:{nativeForm:{...linkedForm,notice:undefined}}};
 vm.runInContext('window.prismestraReceive(payload)',context);
-assert.doesNotMatch(find('#main').innerHTML,/backend-task\.json/);
+assert.doesNotMatch(find('#main').innerHTML,/--reauthorize-portable-openrgb/);
 console.log('PASS: linked portable OpenRGB explains the block and its safe next step above the form');
 
 // The selected LCD can have a different index from its binding.
@@ -446,7 +521,7 @@ console.log('PASS: device cards select by logical identity and the draft dropdow
  assert.equal(commands.length,start+1,'a failure alone does not re-enable the last ticket');
  receive({kind:'status',state:{deviceActivity:{retryScope:'before',retryTickets:{},reasons:{}}}});
  assert(help.hidden);
- assert.equal(vm.runInContext('deviceStatus(state.devices[0])',context),'Недоступно');
+ assert.equal(vm.runInContext('deviceStatus(state.devices[0])',context),'Нет данных о состоянии');
  receive({kind:'status',state:{deviceActivity:{retryScope:'before',retryTickets:{wled:'first'}}}});
  click();
  assert.equal(commands.length,start+1,'a ticket for another output cannot re-enable the selected one');
@@ -590,6 +665,57 @@ console.log('PASS: candidate identity, applied precedence, metadata replacement,
  console.log('PASS: one rescan from an empty profile; late candidate becomes an applied device');
 }
 {
+ const empty={...foundState,pending:false,devices:[],draftDevices:[],deviceCandidates:[],startupDiscoveryRetry:false};
+ const summary=find('#startup-empty-search');
+ vm.runInContext('view="library";pendingView=null',context);
+ receiveDeviceState('snapshot',empty);
+ assert.equal(summary.hidden,true);
+ receiveDeviceState('status',{startupEmptySearchResult:'continuing',startupDiscoveryRetry:true});
+ assert.equal(summary.hidden,false);
+ assert.match(summary.textContent,/пока не найдены.*продолжится в фоне/);
+ receiveDeviceState('status',{startupDiscoveryRetry:false});
+ assert.equal(summary.hidden,false,'a later scan keeps the first result visible');
+ vm.runInContext('view="devices";pendingView=null',context);
+ receiveDeviceState('snapshot',{...empty,startupStatus:'searching',startupEmptySearchResult:null});
+ assert.equal(summary.textContent,'Ищем поддерживаемые устройства…');
+ receiveDeviceState('snapshot',{...empty,startupEmptySearchResult:'continuing'});
+ assert.equal(summary.hidden,false);
+ receiveDeviceState('status',{deviceCandidates:[foundLcd],pending:true});
+ assert.equal(summary.hidden,true,'the late proposal replaces the empty result during auto-apply');
+ receiveDeviceState('snapshot',{...empty,startupEmptySearchResult:'complete',startupDiscoveryRetry:true});
+ assert.equal(summary.hidden,false);
+ assert.match(summary.textContent,/Автопоиск завершён.*не найдены/);
+ console.log('PASS: a provisional empty result persists between scans and yields to a late candidate or completion');
+}
+{
+ const applied={...foundRgb,leds:1};
+ const partial={...initial,devices:[applied],draftDevices:[applied],startupDiscoveryRetry:false,
+  nativeAux:{page:'devices',fields:[{id:714,label:'Тип',kind:'select',enabled:true,value:'openrgb',choices:[]}],actions:[],notes:[]},
+  editor:{page:'devices',index:0,deviceId:applied.id,targets:[applied.label],fields:[],dirty:false}};
+ const hint=/OpenRGB не определил тип.*«Добавить устройство».*«Подключениях»/;
+ const guidance=find('#startup-discovery-help');
+ vm.runInContext('view="devices";pendingView=null',context);
+ receiveDeviceState('snapshot',partial);
+ assert.equal(guidance.hidden,true);
+ receiveDeviceState('status',{startupDiscoveryUnknownController:true});
+ assert.equal(guidance.hidden,false);
+ assert.match(mainMarkup,hint);
+ assert.match(mainMarkup,/data-device-id=/,'Already applied outputs stay available');
+ assert.doesNotMatch(mainMarkup,/data-action="retry-startup-discovery"/);
+ const add=new Node();
+ add.dataset={action:'focus-device-setup'};
+ const before=commands.length;
+ events.click({target:{closest:()=>add}});
+ assert.equal(document.activeElement,find('[data-native-field="714"]'));
+ assert.equal(commands.length,before,'Manual setup starts locally without targeting the working output');
+ vm.runInContext('view="devices";pendingView=null',context);
+ receiveDeviceState('snapshot',{...partial,startupDiscoveryUnknownController:true});
+ assert.equal(guidance.hidden,false);
+ receiveDeviceState('status',{startupDiscoveryUnknownController:false});
+ assert.equal(guidance.hidden,true,'A new scan or profile can clear stale guidance');
+ console.log('PASS: partial startup discovery explains an unknown OpenRGB type and leads to manual setup');
+}
+{
  const pending={...foundState,pending:true,deviceCandidates:[foundRgb],nativeAux:{
   page:'devices',fields:[{id:714,label:'Семейство',kind:'select',enabled:true,value:'openrgb',choices:[]}],actions:[],notes:[],
  }};
@@ -644,7 +770,7 @@ mapNode('native-target').after = (...buttons) => {
  for (const button of buttons) mapNodes.set(button.id, button);
 };
 const mapWindow = {};
-vm.runInNewContext(outputMapSource, {window: mapWindow, document: mapDocument});
+vm.runInNewContext(outputMapSource, {window: mapWindow, document: mapDocument, ui: ru=>ru, english:false});
 const map = mapWindow.outputMap;
 const strip = {id: 'strip', role: 'canvas', leds: 1};
 const other = {...strip, id: 'other'};
@@ -848,6 +974,22 @@ assert.deepEqual(commands.at(-1), {op:'page',page:'schedule'});
 assert.ok(find('nav').innerHTML.includes('data-view="settings" class="active"'));
 console.log('PASS: hidden output links, discovery access, configured offline routes, removal fallback, settings and schedule');
 
+{
+ vm.runInContext('formStages.clear();view="library";pendingView=null',context);
+ const lcdOnly=navFixture([navLcd]);
+ receiveDeviceState('snapshot',lcdOnly);
+ assert.match(mainMarkup,/В профиле только LCD.*отдельно от RGB-сцен/);
+ assert.match(mainMarkup,/<button class="button primary" data-view="lcd">Настроить LCD<\/button>/);
+ openView('lcd');
+ assert.deepEqual(commands.at(-1),{op:'page',page:'lcd'});
+ receiveDeviceState('snapshot',navFixture([navLcd],{editor:{page:'lcd',index:0,targets:['LCD'],fields:[],dirty:false}}));
+ assert.equal(viewNow(),'lcd');
+ openView('library');
+ receiveDeviceState('snapshot',navFixture([navLcd,navAmbient]));
+ assert.doesNotMatch(mainMarkup,/В профиле только LCD|data-view="lcd">Настроить LCD/);
+ console.log('PASS: an LCD-only profile offers its settings from the startup library');
+}
+
 vm.runInContext('formStages.clear();view="devices";pendingView=null', context);
 receiveDeviceState('snapshot', navFixture([], {status:'Ищу поддерживаемые устройства…'}));
 assert.ok(find('#player-status').textContent.includes('Ищу поддерживаемые устройства'));
@@ -971,7 +1113,17 @@ console.log('PASS: 80 effect choices in provider order, shared escaped labels an
  find('#footer-apply').onclick();
  assert.equal(commands.at(-1).op,'apply_scene');
  assert.equal(commands.at(-1).scene.effect,'camera_color');
+ const request=commands.at(-1).request;
+ assert.ok(Number.isInteger(request));
  receiveDeviceState('snapshot',{...initial,scene:camera,draftScene:null,effects,native:true,captureAuthorized:true});
+ const status=find('.scene-status');
+ assert.equal(status.textContent,'','a snapshot alone does not confirm the requested Apply');
+ const reply=request=>vm.runInContext(
+  'window.prismestraReceive('+JSON.stringify({kind:'scene_activation',request,status:'applied',output:'no_active_rgb'})+')',context);
+ reply(request+1);
+ assert.equal(status.textContent,'','stale scene replies do not confirm Apply');
+ reply(request);
+ assert.equal(status.textContent,'Сцена применена. Нет активных RGB-выходов.');
  assert.equal(find('#footer-apply').disabled,true,'an applied unchanged scene needs no second click');
 }
 console.log('PASS: restored capture is inert and can be explicitly applied without editing the effect');
@@ -981,7 +1133,7 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
  const libraryState={...initial,library:[entry]};
  vm.runInContext('view="library";draft=null;search="";libraryEffect=""',context);
  receiveDeviceState('snapshot',libraryState);
- assert.match(mainMarkup,/<button[^>]+data-apply="night"[^>]*>Включить сцену<\/button>/);
+ assert.match(mainMarkup,/<button[^>]+data-apply="night"[^>]*>Применить сцену<\/button>/);
  assert.match(mainMarkup,/data-preview="night"/);
  assert.match(mainMarkup,/data-edit="night"/);
  const click=(key)=>events.click({target:{closest:()=>({
@@ -996,19 +1148,19 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
  assert.equal(viewNow(),'library');
  click('apply');click('apply');
  const apply=commands.at(-1);
- assert.deepEqual(apply,{op:'apply_scene',scene:entry.scene,request:apply.request});
+ assert.deepEqual(apply,{op:'apply_scene',id:'night',scene:entry.scene,request:apply.request});
  assert.deepEqual(commands.slice(before).filter(command=>command.op==='apply_scene'),[apply]);
- assert.match(status.textContent,/Включаем/);
+ assert.match(status.textContent,/Применяем/);
  assert.equal(devices.hidden,true);
  receiveDeviceState('snapshot',{...libraryState,scene:entry.scene});
  receiveDeviceState('status',{scene:entry.scene,pending:false});
- assert.match(status.textContent,/Включаем/,'snapshots and unrelated status cannot confirm even the same scene');
- const reply=(request,result,message)=>vm.runInContext(
-  'window.prismestraReceive('+JSON.stringify({kind:'scene_activation',request,status:result,message})+')',context);
- reply(apply.request+1,'applied');
- assert.match(status.textContent,/Включаем/);
- reply(apply.request,'failed','Устройство недоступно.');
- assert.match(status.textContent,/Не удалось включить.*Устройство недоступно/);
+ assert.match(status.textContent,/Применяем/,'snapshots and unrelated status cannot confirm even the same scene');
+ const reply=(request,result,details)=>vm.runInContext(
+  'window.prismestraReceive('+JSON.stringify({kind:'scene_activation',request,status:result,...details})+')',context);
+ reply(apply.request+1,'applied',{output:'active_rgb'});
+ assert.match(status.textContent,/Применяем/);
+ reply(apply.request,'failed',{message:'Устройство недоступно.'});
+ assert.match(status.textContent,/Не удалось применить.*Устройство недоступно/);
  assert.equal(devices.hidden,true);
  click('apply');
  const second=commands.at(-1);
@@ -1016,21 +1168,292 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
  vm.runInContext('window.prismestraReceive({kind:"error",message:"Ошибка другой команды"})',context);
  assert.equal(find('#native-error').hidden,false);
  assert.match(find('#native-error').innerHTML,/Ошибка другой команды/);
- assert.match(status.textContent,/Включаем/,'an unrelated error cannot settle the activation');
+ assert.match(status.textContent,/Применяем/,'an unrelated error cannot settle the activation');
  click('apply');
  assert.equal(commands.at(-1),second,'an unrelated error cannot unlock another activation');
- reply(apply.request,'applied');
- assert.match(status.textContent,/Включаем/);
- reply(second.request,'applied');
- assert.equal(status.textContent,'Сцена «Ночная» применена.');
+ reply(apply.request,'applied',{output:'active_rgb'});
+ assert.match(status.textContent,/Применяем/);
+ reply(second.request,'applied',{output:'no_active_rgb'});
+ assert.equal(status.textContent,'Сцена «Ночная» применена. Нет активных RGB-выходов для этой сцены.');
  assert.equal(find('#native-error').hidden,false,'the scene result does not dismiss the unrelated error');
  assert.equal(devices.hidden,false);
+ click('apply');
+ reply(commands.at(-1).request,'applied',{output:'active_rgb'});
+ assert.equal(status.textContent,'Сцена «Ночная» применена.');
  receiveDeviceState('status',{native:false});
  assert.equal(devices.hidden,true,'hardware status is not offered in preview');
+ click('apply');
+ reply(commands.at(-1).request,'applied',{output:'preview_only'});
+ assert.equal(status.textContent,'Сцена «Ночная» применена. Режим предпросмотра.');
  assert.equal(viewNow(),'library');
  assert.equal(vm.runInContext('draft.brightness',context),65,'activation does not replace the editor draft');
 }
 console.log('PASS: scene activation survives an unrelated error, ignores stale replies, and settles only on matching rejection or success');
+
+{
+ const aliceDialog=find('#alice-dialog');
+ aliceDialog.querySelector=find;
+ const picker=find('#alice-lamp');
+ const options=[];
+ picker.replaceChildren=()=>{options.length=0;picker.value='';};
+ picker.append=option=>options.push([option.value,option.textContent]);
+ find('#alice-brightness').checkValidity=()=>true;
+ const click=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>false})}});
+ const reply=(sequence,state)=>{context.aliceReply={kind:'alice',sequence,state};vm.runInContext('window.prismestraReceive(aliceReply)',context);};
+ const before=commands.length;
+ click('alice-open');
+ const open=commands.at(-1);
+ assert.equal(open.request.action,'open');
+ const ready={saved:true,needsLogin:false,lamps:['Дом · Рабочая · Настольная · ab','Дом · Мастерская · Настольная · cd'],ticket:'fixture-ticket',message:'Выберите лампу',busy:false};
+ reply(open.sequence,ready);
+ assert.equal(find('#alice-login').hidden,true,'cold open with a valid saved grant skips sign-in');
+ assert.equal(find('#alice-choice').hidden,false);
+ assert.deepEqual(commands.slice(before).map(command=>command.request.action),['open']);
+ assert.deepEqual(options.slice(1),[['0',ready.lamps[0]],['1',ready.lamps[1]]]);
+ click('alice-apply');
+ assert.equal(commands.at(-1),open,'catalog entries are inert until a lamp is explicitly selected');
+ picker.value='1';
+ find('#alice-brightness').value='40';
+ click('alice-apply');
+ const apply=commands.at(-1);
+ assert.deepEqual(apply.request,{action:'apply',ticket:'fixture-ticket',lamp:1,brightness:40});
+ reply(apply.sequence,{...ready,ticket:'next-ticket'});
+ assert.equal(picker.value,'1','the selected room and lamp stay selected after a command');
+ click('alice-sign-out');
+ const signOut=commands.at(-1);
+ assert.equal(signOut.request.action,'sign_out');
+ reply(signOut.sequence,{busy:true,saved:false,needsLogin:true,lamps:[],ticket:null,message:'Завершаем выход из Алисы…'});
+ reply(open.sequence,ready);
+ assert.equal(find('#alice-status').textContent,'Завершаем выход из Алисы…');
+ assert.equal(find('#alice-login').hidden,true,'sign-in stays hidden while the old request drains');
+ vm.runInContext('aliceRequest("status")',context);
+ const finished=commands.at(-1);
+ assert.equal(finished.request.action,'status');
+ reply(finished.sequence,{busy:false,saved:false,needsLogin:true,lamps:[],ticket:null,message:'Вы вышли из Алисы в Prismestra.'});
+ assert.equal(find('#alice-choice').hidden,true);
+ reply(open.sequence,ready);
+ assert.equal(find('#alice-choice').hidden,true,'a late catalog reply cannot restore signed-out controls');
+ assert.equal(find('#alice-login').hidden,false);
+ assert.equal(find('[data-action="alice-sign-out"]').hidden,true);
+ assert.notEqual(open.sequence,signOut.sequence);
+ click('alice-sign-in');
+ const signIn=commands.at(-1);
+ assert.equal(signIn.request.action,'sign_in');
+ assert.equal(signIn.request.language,'ru');
+ const waiting={busy:true,saved:false,needsLogin:true,lamps:[],ticket:null};
+ const stages=['Ждём подтверждения в браузере. Войдите через Яндекс ID и вернитесь в Prismestra.','Ответ получен. Получаем доступ от Яндекса…','Загружаем доступные лампы…'];
+ for(const message of stages){
+  reply(commands.at(-1).sequence,{...waiting,message});
+  assert.equal(find('#alice-status').textContent,message);
+  assert.equal(find('#alice-login').hidden,true);
+  assert.equal(find('#alice-apply').disabled,true);
+  vm.runInContext('aliceRequest("status")',context);
+ }
+ reply(commands.at(-1).sequence,{...waiting,busy:false,message:'Вход отменён или доступ не разрешён. Начните вход заново.'});
+ assert.equal(find('#alice-login').hidden,false);
+ assert.match(find('#alice-status').textContent,/доступ не разрешён/);
+ vm.runInContext('aliceRequest("open")',context);
+ reply(commands.at(-1).sequence,{...waiting,saved:true,busy:false,needsLogin:false,message:'Не удалось загрузить список ламп. Повторите попытку.'});
+ assert.equal(find('[data-action="alice-retry"]').hidden,false);
+ click('alice-retry');
+ assert.equal(commands.at(-1).request.action,'open');
+ assert.equal(find('#alice-status').textContent,'Загружаем доступные лампы…');
+ aliceDialog.close();
+}
+console.log('PASS: Alice uses saved access, distinguishes identical lamp names by room, and ignores a late reply after sign-out');
+
+{
+ const light={id:'lamp-scene',name:'Кабинет',scene};
+ const plain={id:'plain-scene',name:'Обычная',scene:{...scene,brightness:70}};
+ const withLibrary={...initial,library:[light,plain],profileRevision:'1'};
+ const bridge=message=>{context.aliceReply=message;vm.runInContext('window.prismestraReceive(aliceReply)',context);};
+ const aliceReply=(state,sequence=commands.at(-1).sequence)=>bridge({kind:'alice',sequence,state});
+ const click=dataset=>events.click({target:{closest:()=>({dataset,hasAttribute:()=>false})}});
+ const dialog=find('#alice-dialog');
+ dialog.querySelector=find;
+ find('#alice-lamp').replaceChildren=()=>{};
+ find('#alice-brightness').checkValidity=()=>true;
+ vm.runInContext('view="library";search="";libraryEffect="";draft=null;selectedId=null',context);
+ const startup=commands.length;
+ receiveDeviceState('snapshot',withLibrary);
+ assert.ok(!commands.slice(startup).some(command=>['apply_scene','alice','configure_scene_lamp'].includes(command.op)));
+ assert.match(mainMarkup,/data-alice-scene="lamp-scene"[^>]*>Добавить лампу/);
+ click({aliceScene:light.id});
+ const pickerRequest=commands.at(-1);
+ assert.deepEqual(pickerRequest,{op:'alice',sequence:pickerRequest.sequence,request:{action:'open'}});
+ const ready={busy:false,saved:true,needsLogin:false,lamps:['Соседняя','Настольная'],ticket:'fixture-ticket',message:'Выберите лампу'};
+ aliceReply(ready);
+ find('#alice-lamp').value='1';
+ find('#alice-brightness').value='41';
+ find('#alice-allow-power').checked=true;
+ vm.runInContext('aliceSelection()',context);
+ click({action:'alice-bind'});
+ click({action:'alice-bind'});
+ const configure=commands.at(-1);
+ assert.deepEqual(configure,{op:'configure_scene_lamp',id:'lamp-scene',selection:{ticket:'fixture-ticket',lamp:1,brightness:41,allow_power_on:true}});
+ assert.deepEqual(commands.slice(startup).filter(command=>command.op==='configure_scene_lamp'),[configure]);
+ bridge({kind:'alice_binding',id:light.id});
+ assert.equal(dialog.open,false);
+ const bound={...light,aliceLamp:{label:'Настольная',brightness:41,allowPowerOn:true}};
+ receiveDeviceState('snapshot',{...withLibrary,library:[bound,plain],lastSceneApplyRequest:50});
+ assert.match(mainMarkup,/data-alice-scene="lamp-scene"[^>]*>Лампа · Настольная/);
+ assert.match(mainMarkup,/data-alice-scene="plain-scene"[^>]*>Добавить лампу/);
+ const beforePreview=commands.length;
+ click({preview:light.id});
+ assert.equal(commands.length,beforePreview);
+ click({apply:plain.id});
+ const plainApply=commands.at(-1);
+ assert.equal(plainApply.id,plain.id);
+ assert.equal(plainApply.request,51,'a reloaded view resumes after the native request sequence');
+ bridge({kind:'scene_activation',request:plainApply.request,status:'applied'});
+ assert.doesNotMatch(find('#scene-activation-plain-scene').textContent,/ламп/i);
+ click({apply:light.id});click({apply:light.id});
+ const applied=commands.at(-1);
+ assert.equal(applied.id,light.id);
+ assert.equal(commands.slice(beforePreview).filter(command=>command.op==='apply_scene'&&command.id===light.id).length,1);
+ bridge({kind:'scene_activation',request:applied.request,status:'applied',output:'no_active_rgb',lamp:'Применяем яркость лампы сцены…'});
+ bridge({kind:'scene_lamp',request:plainApply.request,message:'Устаревший результат'});
+ assert.match(find('#scene-activation-lamp-scene').textContent,/Применяем яркость/);
+ bridge({kind:'scene_lamp',request:applied.request,message:'Яндекс подтвердил команду лампе.'});
+ assert.match(find('#scene-activation-lamp-scene').textContent,/Яндекс подтвердил/);
+ assert.match(find('#scene-activation-lamp-scene').textContent,/Нет активных RGB-выходов/);
+ vm.runInContext('loadEntry(state.library.find(entry=>entry.id==="lamp-scene"))',context);
+ find('#footer-apply').onclick();
+ assert.equal(commands.at(-1).id,light.id,'ordinary editor Apply uses the same saved scene identity');
+ const editorApply=commands.at(-1);
+ const confirmLamp=request=>bridge({kind:'scene_lamp',request,message:'Яндекс подтвердил команду лампе.'});
+ const acceptScene=request=>bridge({kind:'scene_activation',request,status:'applied',lamp:'Применяем яркость лампы сцены…'});
+ const lampStatus=find('#scene-activation-lamp-scene');
+ const editorStatus=find('#editor-lamp-status');
+ acceptScene(editorApply.request);
+ const localStatus=find('.scene-status');
+ assert.equal(localStatus.textContent,'Сцена применена.');
+ assert.equal(editorStatus.textContent,'Применяем яркость лампы сцены…');
+ confirmLamp(editorApply.request);
+ assert.equal(localStatus.textContent,'Сцена применена.','the lamp receipt leaves the local acknowledgement unchanged');
+ assert.equal(editorStatus.textContent,'Яндекс подтвердил команду лампе.');
+ const edited={...light,scene:{...scene,brightness:58},aliceLampStale:true};
+ receiveDeviceState('snapshot',{...withLibrary,library:[edited,plain]});
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/,'editing a saved scene invalidates the old lamp confirmation');
+ assert.doesNotMatch(editorStatus.textContent,/Яндекс подтвердил/);
+ confirmLamp(editorApply.request);
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/,'late confirmation cannot revive an earlier revision');
+
+ vm.runInContext('view="library"',context);
+ receiveDeviceState('snapshot',{...withLibrary,library:[bound,plain]});
+ click({apply:light.id});
+ const beforeRemoval=commands.at(-1);
+ acceptScene(beforeRemoval.request);
+ confirmLamp(beforeRemoval.request);
+ assert.match(lampStatus.textContent,/Яндекс подтвердил/);
+ bridge({kind:'alice_binding',id:plain.id});
+ bridge({kind:'alice_binding',id:light.id,error:'Не удалось сохранить'});
+ assert.match(lampStatus.textContent,/Яндекс подтвердил/,'an unrelated or failed binding save leaves the receipt intact');
+ bridge({kind:'alice_binding',id:light.id}); // Native success can arrive after the dialog closed.
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/,'successful binding change clears the result before the next snapshot');
+ confirmLamp(beforeRemoval.request);
+ receiveDeviceState('snapshot',withLibrary);
+ assert.match(mainMarkup,/data-alice-scene="lamp-scene"[^>]*>Добавить лампу/);
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/,'unbinding and late confirmation leave the lamp status clear');
+
+ receiveDeviceState('snapshot',{...withLibrary,library:[bound,plain]});
+ confirmLamp(beforeRemoval.request);
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/,'restoring an identical binding does not revive a receipt');
+ click({apply:light.id});
+ const beforeReplacement=commands.at(-1);
+ acceptScene(beforeReplacement.request);
+ receiveDeviceState('snapshot',{...withLibrary,library:[{...bound,aliceLamp:{...bound.aliceLamp,brightness:22}},plain]});
+ confirmLamp(beforeReplacement.request);
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/,'late result does not belong to the replacement binding');
+
+ receiveDeviceState('snapshot',{...withLibrary,library:[bound,plain]});
+ click({apply:light.id});
+ const beforeSwitch=commands.at(-1);
+ acceptScene(beforeSwitch.request);
+ confirmLamp(beforeSwitch.request);
+ receiveDeviceState('status',{scene:plain.scene});
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/,'an external scene switch clears the confirmation');
+ confirmLamp(beforeSwitch.request);
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/);
+
+ receiveDeviceState('snapshot',{...withLibrary,library:[bound,plain]});
+ click({apply:light.id});
+ const beforeProfile=commands.at(-1);
+ acceptScene(beforeProfile.request);
+ confirmLamp(beforeProfile.request);
+ assert.match(lampStatus.textContent,/Яндекс подтвердил/);
+ receiveDeviceState('snapshot',{...withLibrary,library:[bound,plain],profileRevision:'2'});
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/,'opening a profile with identical RGB clears the old confirmation');
+ confirmLamp(beforeProfile.request);
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил/,'late reply from the previous profile is ignored');
+ click({apply:light.id});
+ const afterProfile=commands.at(-1);
+ acceptScene(afterProfile.request);
+ confirmLamp(afterProfile.request);
+ assert.match(lampStatus.textContent,/Яндекс подтвердил/,'the new profile accepts its own receipt');
+
+ const staleState={...withLibrary,library:[edited,plain],profileRevision:'2'};
+ receiveDeviceState('snapshot',staleState);
+ assert.match(mainMarkup,/data-alice-scene="lamp-scene"[^>]*>Привязка лампы устарела/);
+ const beforeStale=commands.length;
+ click({aliceScene:light.id});
+ assert.equal(find('#alice-unbind').hidden,false);
+ assert.equal(find('#alice-reconfigure').hidden,false);
+ assert.equal(find('#alice-allow-power').checked,false);
+ assert.equal(commands.length,beforeStale,'opening a stale binding does not contact Alice');
+ aliceReply(ready,pickerRequest.sequence);
+ assert.equal(find('#alice-choice').hidden,true,'an old picker reply cannot reopen selection before explicit reconnect');
+ click({action:'alice-unbind'});
+ assert.deepEqual(commands.slice(beforeStale),[{op:'configure_scene_lamp',id:light.id,selection:null}]);
+ bridge({kind:'alice_binding',id:light.id});
+ receiveDeviceState('snapshot',{...staleState,library:[{...edited,aliceLampStale:false},plain]});
+ click({apply:light.id});
+ const localApply=commands.at(-1);
+ assert.deepEqual(localApply,{op:'apply_scene',id:light.id,scene:edited.scene,request:localApply.request});
+ bridge({kind:'scene_activation',request:localApply.request,status:'applied'});
+ assert.match(lampStatus.textContent,/Сцена «Кабинет» применена/);
+ assert.doesNotMatch(lampStatus.textContent,/ламп/i);
+
+ receiveDeviceState('snapshot',staleState);
+ click({aliceScene:light.id});
+ click({action:'alice-reconfigure'});
+ const reconfigure=commands.at(-1);
+ assert.deepEqual(reconfigure,{op:'alice',sequence:reconfigure.sequence,request:{action:'open'}});
+ aliceReply({...ready,lamps:['Настольная'],ticket:'new-fixture-ticket'});
+ assert.equal(find('#alice-bind').disabled,true,'a fresh lamp choice is required');
+ find('#alice-lamp').value='0';
+ find('#alice-brightness').value='35';
+ click({action:'alice-bind'});
+ assert.deepEqual(commands.at(-1),{op:'configure_scene_lamp',id:light.id,selection:{ticket:'new-fixture-ticket',lamp:0,brightness:35,allow_power_on:false}});
+ bridge({kind:'alice_binding',id:light.id});
+
+ receiveDeviceState('snapshot',{...withLibrary,library:[bound,plain],profileRevision:'2'});
+ click({apply:light.id});
+ const sentBeforeExit=commands.at(-1);
+ acceptScene(sentBeforeExit.request);
+ click({action:'alice-open'});
+ const catalog=commands.at(-1);
+ aliceReply(ready);
+ click({action:'alice-sign-out'});
+ const logout=commands.at(-1);
+ assert.equal(logout.request.action,'sign_out');
+ const beforeExitReply=commands.length;
+ aliceReply({busy:false,saved:false,needsLogin:true,lamps:[],ticket:null,message:'Вы вышли из Алисы.'});
+ aliceReply(ready,catalog.sequence);
+ confirmLamp(sentBeforeExit.request);
+ assert.equal(commands.length,beforeExitReply,'neither sign-out nor late replies send an apply request');
+ assert.equal(find('#alice-choice').hidden,true);
+ assert.doesNotMatch(lampStatus.textContent,/Яндекс подтвердил|Применяем яркость/);
+ dialog.close();
+ const beforeProfileOpen=commands.length;
+ receiveDeviceState('snapshot',{...withLibrary,library:[bound,plain],profileRevision:'3'});
+ assert.equal(commands.length,beforeProfileOpen,'opening a profile does not send an Alice or apply request');
+ click({apply:light.id});
+ const signedOutApply=commands.at(-1);
+ bridge({kind:'scene_activation',request:signedOutApply.request,status:'applied',lamp:'Для лампы сцены войдите через Яндекс ID.'});
+ assert.match(lampStatus.textContent,/применена.*войдите через Яндекс ID/);
+}
+console.log('PASS: scene lamp binding IPC, restart snapshot, ordinary Apply, duplicate guard, preview and asynchronous lamp result');
 
 {
  const controller={id:'argb-controller',label:'Контроллер ARGB',role:'canvas',driver:{type:'openrgb'},leds:1,rate_hz:25,enabled:true};
@@ -1041,11 +1464,11 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
  assert.doesNotMatch(mainMarkup,/id="open-argb"/);
  receiveDeviceState('status',{argbDevice:controller.id});
  assert.match(mainMarkup,/id="open-argb"[^>]*>Каналы ARGB/);
- let reply;
+ let reply, save;
  context.window.argbChannel={
   open(device,label,api){
    assert.equal(label,controller.label);
-   assert.equal(api.save,undefined,'read-only editor registers no write callback');
+   save=api.save;
    return api.list({device,request:31});
   },
   receive(message){reply=message;},
@@ -1054,13 +1477,50 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
   dataset:{action:'open-argb'},hasAttribute:name=>name==='data-mutation',
  })}});
  assert.deepEqual(commands.at(-1),{op:'argb_channels',device:controller.id,request:31});
+ save({device:controller.id,request:32,revision:'confirmed-inventory',zone:0,leds:27});
+ assert.deepEqual(commands.at(-1),{op:'argb_channel_save',device:controller.id,request:32,revision:'confirmed-inventory',zone:0,leds:27});
  const inventory={kind:'argb_channels',device:controller.id,request:31,status:'ready',writable:false,channels:[]};
  vm.runInContext('window.prismestraReceive('+JSON.stringify(inventory)+')',context);
  assert.deepEqual(JSON.parse(JSON.stringify(reply)),inventory);
+ const rejected={kind:'argb_channel_saved',device:controller.id,request:32,revision:'confirmed-inventory',status:'failed'};
+ vm.runInContext('window.prismestraReceive('+JSON.stringify(rejected)+')',context);
+ assert.deepEqual(JSON.parse(JSON.stringify(reply)),rejected);
  receiveDeviceState('status',{argbDevice:null});
  assert.doesNotMatch(mainMarkup,/id="open-argb"/);
 }
-console.log('PASS: selected managed ARGB device exposes a read-only IPC route and removes it when unavailable');
+console.log('PASS: managed ARGB editor routes typed inventory/save IPC and correlated save errors');
+
+{
+ const controller={label:'<Controller 0/0>',channels:[{id:'0',label:'Header A',mode:'manual',leds:0,min:1,max:64},{id:'1',label:'Header B',mode:'manual',leds:0,min:1,max:120}]};
+ vm.runInContext('view="devices";pendingView=null',context);
+ receiveDeviceState('snapshot',{...initial,devices:[],draftDevices:[],argbDevice:null});
+ for(const id of ['channel','template','dots']){
+  const field=find(`#argb-${id}`);
+  field.replaceChildren=(...children)=>{field.children=children;};
+ }
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'..','src','ui','windows','web','argb-channel.js'),'utf8'),context);
+ receiveDeviceState('status',{unconfiguredArgb:[controller]});
+ assert.match(mainMarkup,/&lt;Controller 0\/0&gt;/);
+ assert.match(mainMarkup,/id="preview-argb-0"/);
+ assert.doesNotMatch(mainMarkup,/data-output-status|id="open-argb"/);
+ const before=commands.length;
+ events.click({target:{closest:()=>({dataset:{action:'preview-argb',argbIndex:'0'},hasAttribute:()=>false})}});
+ assert.equal(find('#argb-dialog').open,true);
+ assert.equal(find('#argb-label').textContent,controller.label);
+ const channel=find('#argb-channel');
+ assert.deepEqual(channel.children.slice(1).map(item=>item.textContent),['Header A','Header B']);
+ channel.value='1';
+ channel.onchange();
+ assert.equal(find('#argb-count').max,120);
+ assert.equal(find('#argb-count').value,'');
+ assert.equal(find('#argb-save').hidden,true);
+ find('#argb-form').onsubmit({preventDefault(){}});
+ assert.equal(commands.length,before,'the unbound preview sends no IPC');
+ find('#argb-close').onclick();
+ receiveDeviceState('status',{unconfiguredArgb:[]});
+ assert.doesNotMatch(mainMarkup,/id="preview-argb-0"/);
+}
+console.log('PASS: an unconfigured ARGB controller opens a local preview without a binding or IPC');
 
 {
  restoreDraft(draftState);
@@ -1083,6 +1543,7 @@ console.log('PASS: selected managed ARGB device exposes a read-only IPC route an
  evaluate('window.prismestraReceive(payload)');
  assert.equal(evaluate('view'),'editor');
  assert.equal(evaluate('selectedId'),created.id);
+ assert.equal(find('.scene-status').textContent,'Сохранено в библиотеку.');
  assert.equal(document.activeElement,find('#scene-effect'));
  assert.equal(commands.at(-1).origin.id,created.id);
  assert.equal(commands.slice(firstSave).some(command=>command.op==='apply_scene'),false);
@@ -1230,10 +1691,41 @@ async function checkOutputStatusCopy() {
  receiveDeviceState('status',{deviceActivity:{labels:{[selected.id]:privateError}}});
  await click(selected.id);
  assert.equal(writes.at(-1),'Транспорт: OpenRGB\nСостояние: Нет данных о состоянии');
+ assert.equal(commands.length,beforeCopy,'copy issues no host commands');
+ const connecting={deviceActivity:{labels:{[selected.id]:'Подключается',[neighbor.id]:'Кадры отправлены'}}};
+ receiveDeviceState('status',{profileRevision:'profile-A',startupStatus:'applied',...connecting});
+ receiveDeviceState('status',{scene:{...scene,brightness:29}});
+ assert.equal(vm.runInContext('deviceStatus(state.devices[0])',context),'Подключается',
+  'the latest scene does not inherit the automatic startup result');
+ receiveDeviceState('status',{profileRevision:'profile-B'});
+ assert.equal(vm.runInContext('deviceStatus(state.devices[0])',context),'Подключается',
+  'a new profile does not inherit the automatic startup result');
+ await click(selected.id);
+ assert.equal(writes.at(-1),'Транспорт: OpenRGB\nСостояние: Подключается');
+ vm.runInContext('activateScene({...state.scene,brightness:37},null,true)',context);
+ const {request,scene:submittedScene}=commands.at(-1);
+ assert.equal(commands.at(-1).op,'apply_scene');
+ const afterApply=commands.length;
+ const applied=request=>vm.runInContext(
+  'window.prismestraReceive('+JSON.stringify({kind:'scene_activation',request,status:'applied',output:'active_rgb'})+')',context);
+ applied(request+1);
+ await click(selected.id);
+ assert.equal(writes.at(-1),'Транспорт: OpenRGB\nСостояние: Подключается');
+ applied(request);
+ await click(selected.id);
+ assert.equal(writes.at(-1),'Транспорт: OpenRGB\nСостояние: Подключается','the receipt does not describe the previous scene');
+ receiveDeviceState('status',{scene:submittedScene,...connecting});
+ await click(selected.id);
+ assert.equal(writes.at(-1),'Транспорт: OpenRGB\nСостояние: Подключается\nСцена принята приложением');
+ assert.equal(vm.runInContext('deviceStatus(state.devices[0])',context),'Подключается · Сцена принята приложением');
+ receiveDeviceState('status',{profileRevision:'profile-C',...connecting});
+ await click(selected.id);
+ assert.equal(writes.at(-1),'Транспорт: OpenRGB\nСостояние: Подключается');
+ assert.equal(commands.length,afterApply,'copy and status updates issue no host commands');
  denied=true;
  await click(selected.id);
  assert.equal(feedback.textContent,'Не удалось скопировать статус');
- assert.equal(commands.length,beforeCopy,'copy issues no host commands');
+ assert.equal(commands.length,afterApply,'clipboard denial issues no host commands');
  receiveDeviceState('snapshot',{...initial,draftDevices:[selected],
   editor:{page:'devices',deviceId:selected.id,index:0,targets:[selected.label],fields:[],dirty:true}});
  assert.doesNotMatch(mainMarkup,/data-copy-output/,'draft-only output has no runtime status to copy');
@@ -1267,4 +1759,232 @@ async function checkOutputStatusCopy() {
 }
 console.log('PASS: scene placement uses the device draft and guards navigation and profile save until apply or revert');
 }
-checkOutputStatusCopy().catch(error=>{console.error(error);process.exitCode=1;});
+function checkSearchRetryRecovery(testContext, label) {
+ const receive=payload=>{
+  testContext.payload=payload;
+  vm.runInContext('window.prismestraReceive(payload)',testContext);
+ };
+ const click=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>true})}});
+ vm.runInContext('formStages.clear();view="library";pendingView=null',testContext);
+ receive({kind:'snapshot',state:{...structuredClone(initial),startupDiscoveryRetry:false}});
+ receive({kind:'error',code:'startupDiscoveryRetry',message:'Search is busy'});
+ const banner=find('#native-error');
+ assert.ok(banner.innerHTML.includes(`id="startup-discovery-retry-error">${label}</button>`));
+ assert.doesNotMatch(banner.innerHTML,/data-action="retry-document"/);
+ const before=commands.length;
+ click('retry-startup-discovery');
+ assert.equal(commands.length,before,'unavailable discovery does not dispatch');
+ receive({kind:'status',state:{startupDiscoveryRetry:true}});
+ click('retry-startup-discovery');
+ click('retry-startup-discovery');
+ assert.deepEqual(commands.slice(before),[{op:'retry_startup_discovery'}]);
+ receive({kind:'error',message:'Connection configuration requested recovery'});
+ assert.match(banner.innerHTML,/data-action="retry-document"/);
+ assert.doesNotMatch(banner.innerHTML,/id="startup-discovery-retry-error"/);
+ click('retry-document');
+ assert.deepEqual(commands.at(-1),{op:'retry_document'});
+}
+function checkEnglishApplicationLanguage() {
+ checkSearchRetryRecovery(context,'Повторить поиск');
+ document.documentElement={lang:'ru'};
+ document.activeElement=null;
+ const preview=vm.createContext({
+  document,window:{addEventListener:(name,fn)=>events[name]=fn,
+   ipc:{postMessage:value=>commands.push(JSON.parse(value))},location:{protocol:'http:',search:'?lang=ru'},prismestraLanguage:'en'},
+  requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:value=>value},URLSearchParams,
+  structuredClone,setTimeout:()=>1,clearTimeout(){},console
+ });
+ vm.runInContext(source,preview);
+ const receive=(kind,state)=> {
+  preview.payload={kind,state};
+  vm.runInContext('window.prismestraReceive(payload)',preview);
+ };
+ assert.equal(document.documentElement.lang,'en');
+ assert.match(mainMarkup,/Connecting to Prismestra/);
+ receive('snapshot',{...initial,startupStatus:'searching',status:'Ищу устройства'});
+ assert.match(find('nav').innerHTML,/data-view="devices"[^>]*aria-label="Devices"/);
+ assert.match(mainMarkup,/<h1>Scenes<\/h1>/);
+ assert.match(find('#player-status').textContent,/Looking for supported devices/);
+ events.click({target:{closest:()=>({dataset:{view:'devices'}})}});
+ assert.deepEqual(commands.at(-1),{op:'page',page:'devices'});
+ receive('snapshot',{...initial,editor:{page:'devices',index:0,targets:[],fields:[]},
+  startupStatus:'empty',startupDiscoveryRetry:true,startupEmptySearchResult:'continuing'});
+ assert.match(mainMarkup,/<h1>Devices<\/h1>/);
+ assert.match(mainMarkup,/data-action="retry-startup-discovery"[^>]*>Find devices/);
+ assert.match(find('#startup-empty-search').textContent,/continue in the background/);
+ receive('status',{startupStatus:'unconfiguredArgb',startupEmptySearchResult:null,
+  status:'Найдены контроллеры ARGB',unconfiguredArgb:[{label:'Empty ARGB',channels:[]}]});
+ assert.match(find('#player-status').textContent,/Found ARGB controllers with no LEDs configured/);
+ assert.match(mainMarkup,/aria-label="ARGB channels: Empty ARGB">ARGB channels/);
+ assert.equal(find('#startup-empty-search').hidden,true);
+ const retry={dataset:{action:'retry-startup-discovery'},hasAttribute:()=>true};
+ events.click({target:{closest:()=>retry}});
+ assert.deepEqual(commands.at(-1),{op:'retry_startup_discovery'});
+ preview.payload={kind:'error',code:'startupDiscoveryRetry',message:'Сбой <details>'};
+ vm.runInContext('window.prismestraReceive(payload)',preview);
+ assert.match(find('#native-error').innerHTML,/Could not start device search.*Technical details.*Сбой &lt;details&gt;/);
+ assert.doesNotMatch(find('#native-error').innerHTML,/data-action="retry-document"/);
+ receive('status',{startupStatus:'failed',status:'Сбой SDK'});
+ assert.match(find('#player-status').textContent,/Automatic setup could not finish/);
+ assert.equal(find('#player-status').title,'Сбой SDK');
+ receive('status',{startupStatus:null,status:'Сцена сохранена'});
+ assert.equal(find('#player-status').textContent,'Scene saved');
+ const device={id:'output1',label:'Личный RGB',role:'rgb',enabled:true,driver:{type:'open_rgb'},leds:8,rate_hz:30};
+ receive('snapshot',{...initial,devices:[device],deviceActivity:{labels:{output1:'Кадры отправлены'}},
+  editor:{page:'devices',index:0,targets:['Личный RGB'],fields:[]}});
+ assert.match(mainMarkup,/Личный RGB.*Frames sent/s,'user labels are preserved and output activity is localized');
+ events.click({target:{closest:()=>({dataset:{view:'settings'}})}});
+ assert.deepEqual(commands.at(-1),{op:'page',page:'settings'});
+ receive('snapshot',{...initial,preferredUiLanguage:'en'});
+ assert.match(mainMarkup,/Application language.*value="en" lang="en" selected/s);
+ const englishAliceStages=vm.runInContext(`[
+  aliceStatusText('Ждём подтверждения в браузере. Войдите через Яндекс ID и вернитесь в Prismestra.'),
+  aliceStatusText('Ответ получен. Получаем доступ от Яндекса…'),
+  aliceStatusText('Загружаем доступные лампы…'),
+  aliceStatusText('Не удалось получить доступ от Яндекса. Повторите вход.'),
+  aliceStatusText('Не удалось загрузить список ламп. Повторите попытку.'),
+  aliceStatusText('Вход отменён или доступ не разрешён. Начните вход заново.'),
+  aliceStatusText('Результат команды не подтверждён. Автоматического повтора не будет. Последнее наблюдение перед командой: лампа была включена. Текущая доступность неизвестна.'),
+  aliceStatusText('Результат команды не подтверждён. Автоматического повтора не будет. Последнее наблюдение перед командой: лампа была выключена. Текущая доступность неизвестна.'),
+ ]`,preview);
+ assert.deepEqual(Array.from(englishAliceStages),[
+  'Waiting for your browser. Sign in with Yandex ID, then return to Prismestra.',
+  'Browser response received. Getting access from Yandex…',
+  'Loading available lights…',
+  'Could not get access from Yandex. Sign in again.',
+  'Could not load available lights. Try again.',
+  'Sign-in was cancelled or access was denied. Start sign-in again.',
+  'The lamp command was not confirmed. No automatic retry. Last observed before the command: the light was on. Current availability is unknown.',
+  'The lamp command was not confirmed. No automatic retry. Last observed before the command: the light was off. Current availability is unknown.',
+ ]);
+ const select=find('#ui-language');
+ select.id='ui-language';
+ select.value='ru';
+ const beforeLanguage=commands.length;
+ events.change({target:select});
+ events.change({target:select});
+ assert.deepEqual(commands.slice(beforeLanguage),[{op:'set_ui_language',language:'ru'}]);
+ preview.payload={kind:'error',code:'uiLanguage',message:'Write failed'};
+ vm.runInContext('window.prismestraReceive(payload)',preview);
+ assert.equal(select.value,'en');
+ assert.match(find('#native-error').innerHTML,/Could not save the application language/);
+ assert.doesNotMatch(find('#native-error').innerHTML,/retry-document/);
+ select.value='ru';
+ events.change({target:select});
+ receive('snapshot',{...initial,preferredUiLanguage:'ru'});
+ assert.match(mainMarkup,/value="ru" lang="ru" selected/);
+ assert.match(mainMarkup,/Exit Prismestra completely/);
+ assert.equal(document.documentElement.lang,'en','the running shell keeps its language until reopen');
+ const sample={id:'builtin:blue-hour',builtIn:true,name:'Синий час',scene:initial.scene};
+ vm.runInContext('view="library"',preview);
+ receive('snapshot',{...initial,library:[sample,{...sample,id:'my-scene',builtIn:false,name:'Моя сцена'}]});
+ assert.match(mainMarkup,/Blue hour.*Apply scene.*Моя сцена/s);
+ events.click({target:{closest:()=>({dataset:{apply:sample.id},getAttribute:()=>null})}});
+ const activate=commands.at(-1);
+ assert.equal(activate.op,'apply_scene');
+ preview.payload={kind:'scene_activation',request:activate.request,status:'applied',output:'no_active_rgb'};
+ vm.runInContext('window.prismestraReceive(payload)',preview);
+ assert.match(find('#scene-activation-'+sample.id).textContent,/applied.*No active RGB outputs/);
+ checkSearchRetryRecovery(preview,'Retry search');
+ checkOutputPageLanguage(preview,true);
+ checkOutputPageLanguage(context,false);
+ assert.equal(vm.runInContext("outputStatusLabel('Команда выключения отправлена')",preview),'Off command sent');
+ assert.equal(vm.runInContext("outputStatusLabel('Команда выключения отправлена')",context),'Команда выключения отправлена');
+ const installed={...initial,installedProfile:true};
+ vm.runInContext('view="devices"',preview);
+ receive('snapshot',{...installed,editor:{page:'devices',index:0,targets:[],fields:[],dirty:true}});
+ const project=vm.runInContext('projectActions.innerHTML',preview);
+ assert.match(project,/data-action="save"[^>]*>Save active profile/);
+ assert.match(project,/data-action="save-profile-copy"[^>]*>Save a copy…/);
+ assert.match(mainMarkup,/data-action="apply-document"[^>]*>Apply device settings/);
+ const clicked=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>true})}});
+ const beforeProfile=commands.length;
+ clicked('save');
+ clicked('save-profile-copy');
+ assert.equal(commands.length,beforeProfile,'unapplied output edits block both profile writes');
+ clicked('apply-document');
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ receive('snapshot',{...installed,editor:{page:'devices',index:0,targets:[],fields:[],dirty:false}});
+ clicked('save');
+ assert.equal(commands.at(-1).op,'save');
+ receive('snapshot',installed);
+ const beforeCopy=commands.length;
+ clicked('save-profile-copy');
+ assert.deepEqual(commands.slice(beforeCopy),[{op:'save_profile_copy'}],'copy must not flush the draft into installed data');
+ receive('snapshot',installed);
+ find('#footer-apply').onclick();
+ assert.equal(commands.at(-1).op,'apply_scene');
+ receive('snapshot',initial);
+ assert.doesNotMatch(vm.runInContext('projectActions.innerHTML',preview),/save-profile-copy/);
+ console.log('PASS: installed profile and copy are separate writes, with section Apply distinct from scene Apply');
+ console.log('PASS: English native bootstrap, scenes, device status and application language persistence IPC');
+ console.log('PASS: rejected discovery retries only discovery in Russian and English; other errors retain document recovery');
+}
+function checkOutputPageLanguage(target,isEnglish) {
+ const receive=(kind,payload)=>{
+  target.payload=kind==='error'?{kind,message:payload}:{kind,state:payload};
+  vm.runInContext('window.prismestraReceive(payload)',target);
+ };
+ const selectPage=page=>vm.runInContext(`formStages.clear();pendingView=null;search="";libraryEffect="";view="${page}"`,target);
+ const lcd={id:'lcd-lab',label:'Помпа <Lab>',role:'lcd',driver:{type:'tt_lcd'},leds:0,enabled:true};
+ const screen={id:'screen-lab',label:'Лента',role:'ambient',driver:{type:'wled_ddp'},leds:8,enabled:true};
+ const base={...initial,devices:[lcd,screen],library:[]};
+ const sourcesHint='Слева ключ из раздела «Температуры», справа подпись на LCD. Разделяйте показатели точкой с запятой. В этом профиле можно ввести «ram=RAM; gpu=GPU».';
+ const selectedFont={key:'font',label:'Шрифт панели',value:'Выбран · 12345678',hint:'Шрифт по умолчанию',file:true,choices:[]};
+ selectPage('lcd');
+ receive('snapshot',{...base,detail:'Анимация и панель температур. Передача выполняется в памяти, без доступа к помпе.',
+  editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:false,fields:[
+   selectedFont,{key:'sources',label:'Показатели и подписи',value:'ram=Память <Lab>',hint:sourcesHint,choices:[]},
+   {key:'add_source',label:'Добавить показатель',value:'',hint:'Выбор добавит показатель в черновик.',choices:[
+    {label:'Выберите источник…',value:''},{label:'gpu',value:'gpu'}]},
+  ]}});
+ assert.match(mainMarkup,isEnglish?/Panel font.*Selected · 12345678.*Readings and labels.*ram=RAM; gpu=GPU.*Choose a source…/s:
+  /Шрифт панели.*Выбран · 12345678.*Показатели и подписи.*ram=RAM; gpu=GPU.*Выберите источник…/s);
+ assert.match(mainMarkup,/Помпа &lt;Lab&gt;.*ram=Память &lt;Lab&gt;/s);
+ const field=find('#field-0');
+ events.input({target:field});
+ assert.equal(vm.runInContext('currentGenericStages().length',target),0,'display-only font text is not staged');
+ const source=new Node();
+ source.tagName='SELECT';
+ source.dataset.field='add_source';
+ source.value='gpu';
+ events.change({target:source});
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'add_source',value:'gpu',fields:[]});
+ receive('error','Выберите хотя бы один показатель для панели температур.');
+ assert.match(find('#native-error').innerHTML,isEnglish?/Select at least one reading/:/Выберите хотя бы один показатель/);
+ const diagnostic='Предпросмотр недоступен: ошибка HID';
+ receive('status',{detail:diagnostic});
+ assert.equal(find('#native-runtime-detail').textContent,isEnglish?'LCD preview unavailable. Check the device connection.':diagnostic);
+ if(isEnglish)assert.equal(find('#native-runtime-detail').title,diagnostic);
+
+ selectPage('ambient');
+ receive('snapshot',{...base,editor:{page:'ambient',index:0,deviceId:screen.id,targets:[screen.label],dirty:false,
+  fields:[{key:'source',label:'Источник',value:'@scene_edges',choices:[
+   {label:'desk-right',value:'desk-right'},{label:'Края общей сцены',value:'@scene_edges'}]}]}});
+ assert.match(mainMarkup,isEnglish?/Source.*value="desk-right"[^>]*>desk-right.*value="@scene_edges" selected>Scene edges/s:
+  /Источник.*value="desk-right"[^>]*>desk-right.*value="@scene_edges" selected>Края общей сцены/s);
+ receive('status',{status:'Захват выбранного экрана запрошен; проверьте статус источника.'});
+ assert.match(find('#player-status').textContent,isEnglish?/Capture requested/:/Захват выбранного экрана/);
+ receive('status',{detail:'Базовая сцена · кадр монитора устарел'});
+ assert.equal(find('#native-runtime-detail').textContent,isEnglish?'Base scene · Monitor frame expired':'Базовая сцена · кадр монитора устарел');
+ receive('status',{detail:'Источник кадров — монитор'});
+ assert.equal(find('#native-runtime-detail').textContent,isEnglish?'Frame source: Monitor':'Источник кадров — монитор');
+
+ const seeded=[['current','Моя сцена','noise_map'],['noise','Мягкий свет','noise_map'],
+  ['rainbow','Радуга','rainbow_wave'],['breathing','Дыхание','breathing']];
+ const library=seeded.map(([id,name,effect])=>({id,name,scene:{...scene,effect}}));
+ library.push({id:'scene-1',name:'Мягкий свет',scene},{id:'scene-2',name:'Моя сцена',scene});
+ selectPage('library');
+ receive('snapshot',{...base,library});
+ const translate=name=>isEnglish?name[0]:name[1];
+ for(const names of [['Current scene','Моя сцена'],['Soft light','Мягкий свет'],['Rainbow','Радуга'],['Breathing','Дыхание']]){
+  assert.ok(mainMarkup.includes('<h2>'+translate(names)+'</h2>'));
+ }
+ assert.match(mainMarkup,/data-preview="scene-1"[^>]+Мягкий свет/);
+ assert.match(mainMarkup,/data-preview="scene-2"[^>]+Моя сцена/);
+ vm.runInContext('loadEntry(state.library[1]);view="editor";render()',target);
+ assert.ok(mainMarkup.includes('<h1>'+translate(['Soft light','Мягкий свет'])+'</h1>'));
+ assert.equal(vm.runInContext('draftOrigin.name',target),'Мягкий свет');
+ console.log(`PASS: ${isEnglish?'English':'Russian'} LCD and screen lighting presentation, unchanged IPC values and seeded scene labels`);
+}
+checkOutputStatusCopy().then(checkEnglishApplicationLanguage).catch(error=>{console.error(error);process.exitCode=1;});

@@ -64,6 +64,37 @@ impl Desired {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum IntentOrigin {
+    Default,
+    Journal,
+    Manual,
+    TrayStop,
+    Schedule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct IntentOrigins {
+    pc: IntentOrigin,
+    door: IntentOrigin,
+}
+
+impl IntentOrigins {
+    fn set(&mut self, target: Target, origin: IntentOrigin) {
+        match target {
+            Target::Pc => self.pc = origin,
+            Target::Door => self.door = origin,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct IntentReceipt {
+    desired: Desired,
+    origins: IntentOrigins,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -87,10 +118,7 @@ impl Store {
             .collect();
         Ok(Self { path, fingerprint })
     }
-    fn load(&self) -> Result<Option<(Schedule, Desired)>, String> {
-        let Some(path) = &self.path else {
-            return Ok(None);
-        };
+    fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -115,6 +143,15 @@ impl Store {
         if bytes.len() > LIMIT {
             return Err("Runtime journal exceeds 1 MiB".into());
         }
+        Ok(Some(bytes))
+    }
+    fn load(&self) -> Result<Option<(Schedule, Desired)>, String> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let Some(bytes) = Self::read_bytes(path)? else {
+            return Ok(None);
+        };
         let j: Journal =
             serde_json::from_slice(&bytes).map_err(|e| format!("Runtime journal decode: {e}"))?;
         if j.version != 1 || j.scope != SCOPE || j.fingerprint != self.fingerprint {
@@ -133,7 +170,7 @@ impl Store {
         }
         Ok(Some((schedule, j.desired)))
     }
-    fn persist(&self, desired: Desired, ledger: &[u8]) -> Result<(), String> {
+    fn encoded(&self, desired: Desired, ledger: &[u8]) -> Result<Vec<u8>, String> {
         let j = Journal {
             version: 1,
             scope: SCOPE.into(),
@@ -145,6 +182,10 @@ impl Store {
         if bytes.len() > LIMIT {
             return Err("Runtime journal exceeds 1 MiB".into());
         }
+        Ok(bytes)
+    }
+    fn persist(&self, desired: Desired, ledger: &[u8]) -> Result<(), String> {
+        let bytes = self.encoded(desired, ledger)?;
         if let Some(path) = &self.path {
             storage::atomic_write(path, &bytes, LIMIT)
                 .map_err(|e| format!("Runtime journal atomic replace: {e}"))?;
@@ -239,6 +280,7 @@ pub struct Runtime {
     store: Store,
     schedule: Schedule,
     desired: Desired,
+    intent_origins: IntentOrigins,
     lcd: BTreeMap<String, lcd_worker::Worker>,
     capture: Option<capture_worker::Worker>,
     #[cfg(windows)]
@@ -304,7 +346,13 @@ impl Runtime {
     pub fn new(document: Document, journal: Option<PathBuf>) -> Result<Self, String> {
         document.validate()?;
         let store = Store::new(journal, &document)?;
-        let (mut schedule, desired) = store.load()?.unwrap_or((
+        let loaded = store.load()?;
+        let origin = if loaded.is_some() {
+            IntentOrigin::Journal
+        } else {
+            IntentOrigin::Default
+        };
+        let (mut schedule, desired) = loaded.unwrap_or((
             Schedule::new(document.lighting.schedule.clone())?,
             Desired {
                 pc: true,
@@ -320,7 +368,12 @@ impl Runtime {
             document.lighting.setup.clone(),
             document.lighting.scene.clone(),
         )?;
-        host.set_scene_canvas(document.ambient.render_canvas(&document.lighting.setup));
+        host.set_scene_canvas(
+            document.ambient.render_canvas(&document.lighting.setup),
+            document
+                .ambient
+                .monitor_fallback_routes(&document.lighting.setup),
+        );
         let point_targets = Self::point_targets(&document);
         let colors = vec![Rgb::default(); document.lighting.setup.canvas.points.len()];
         let mut value = Self {
@@ -331,6 +384,10 @@ impl Runtime {
             store,
             schedule,
             desired,
+            intent_origins: IntentOrigins {
+                pc: origin,
+                door: origin,
+            },
             lcd: BTreeMap::new(),
             capture: None,
             #[cfg(windows)]
@@ -441,6 +498,12 @@ impl Runtime {
     pub fn desired(&self) -> Desired {
         self.desired
     }
+    pub(crate) fn intent_receipt(&self) -> IntentReceipt {
+        IntentReceipt {
+            desired: self.desired,
+            origins: self.intent_origins,
+        }
+    }
     pub fn error(&self) -> Option<&str> {
         self.configuration_error()
             .or(self.error.as_deref())
@@ -451,6 +514,40 @@ impl Runtime {
     }
     pub fn lcd_status(&self, id: &str) -> Option<lcd_worker::Snapshot> {
         self.lcd.get(id).map(lcd_worker::Worker::snapshot)
+    }
+    #[cfg(windows)]
+    pub(crate) fn ambient_source_detail(&self, id: &str) -> Option<&'static str> {
+        use crate::runtime::frame_feed::Unavailable;
+        let route = self
+            .document
+            .ambient
+            .routes
+            .iter()
+            .find(|r| r.device == id)?;
+        let device = self
+            .document
+            .lighting
+            .setup
+            .devices
+            .iter()
+            .find(|d| d.id == id)?;
+        if device.driver == crate::devices::Driver::HomeAssistant {
+            return None;
+        }
+        Some(
+            if !device.enabled || !route.enabled || !self.desired.on(self.target(id)) {
+                "Экранная подсветка выключена"
+            } else if route.scene_edges {
+                "Источник кадров — края общей сцены"
+            } else {
+                match self.host.monitor_frame(id, crate::clock::monotonic_ms()) {
+                    Ok(()) => "Источник кадров — монитор",
+                    Err(Unavailable::Expired) => "Базовая сцена · кадр монитора устарел",
+                    Err(Unavailable::NoFrame) => "Базовая сцена · нет свежего кадра монитора",
+                    Err(Unavailable::Disconnected) => "Базовая сцена · источник экрана недоступен",
+                }
+            },
+        )
     }
     pub fn capture_status(&self) -> Option<capture_worker::Snapshot> {
         self.capture.as_ref().map(capture_worker::Worker::snapshot)
@@ -883,6 +980,47 @@ impl Runtime {
         self.bump_view();
         Ok(())
     }
+    /// Save an applied installed profile under the same runtime lock as its journal.
+    #[cfg(any(windows, test))]
+    pub(crate) fn save_profile_with_journal_at(
+        &mut self,
+        profile: &Path,
+        journal: PathBuf,
+    ) -> Result<(), String> {
+        if self.pending.is_some() {
+            return Err("Wait for the configuration to finish before saving the profile.".into());
+        }
+        Self::journal_path(&journal)?;
+        if self.store.path.as_ref() == Some(&journal) {
+            return self.document.save(profile);
+        }
+
+        let store = Store::new(Some(journal.clone()), &self.document)?;
+        let previous = Store::read_bytes(&journal)?;
+        let prepared = store.encoded(self.desired, &self.schedule.encoded()?)?;
+        storage::atomic_write(&journal, &prepared, LIMIT)
+            .map_err(|error| format!("Prepare profile journal: {error}"))?;
+        if let Err(profile_error) = self.document.save(profile) {
+            let rollback = Store::read_bytes(&journal).and_then(|current| {
+                if current.as_deref() != Some(prepared.as_slice()) {
+                    return Err("Prepared journal changed during save".into());
+                }
+                match previous {
+                    Some(bytes) => storage::atomic_write(&journal, &bytes, LIMIT),
+                    None => std::fs::remove_file(&journal),
+                }
+                .map_err(|error| error.to_string())
+            });
+            return Err(match rollback {
+                Ok(()) => profile_error,
+                Err(error) => format!("{profile_error}. Restore previous startup journal: {error}"),
+            });
+        }
+        self.store = store;
+        self.bump_view();
+        Ok(())
+    }
+
     /// Export intent for a saved editor draft without queuing/applying it or relocating this runtime.
     pub fn export_journal_for(&self, document: &Document, path: PathBuf) -> Result<(), String> {
         document.validate()?;
@@ -956,7 +1094,7 @@ impl Runtime {
             self.sensors.clear();
 
             self.capture_active = None;
-            self.clear_capture_intent()?;
+            self.host.clear_external_feed();
             self.bump()?;
             self.bump_view();
         } else {
@@ -969,7 +1107,12 @@ impl Runtime {
                         document.lighting.setup.clone(),
                         document.lighting.scene.clone(),
                     )?;
-                    host.set_scene_canvas(document.ambient.render_canvas(&document.lighting.setup));
+                    host.set_scene_canvas(
+                        document.ambient.render_canvas(&document.lighting.setup),
+                        document
+                            .ambient
+                            .monitor_fallback_routes(&document.lighting.setup),
+                    );
                     for d in &document.lighting.setup.devices {
                         if d.role != Role::Lcd {
                             let target = if document.lighting.groups.door.contains(&d.id) {
@@ -1215,6 +1358,19 @@ impl Runtime {
         Ok(())
     }
     pub fn set_group(&mut self, target: Target, on: bool) -> Result<(), String> {
+        self.set_group_from(target, on, IntentOrigin::Manual)
+    }
+    pub(crate) fn mute_for_tray_stop(&mut self) -> Result<(), String> {
+        self.set_group_from(Target::Pc, false, IntentOrigin::TrayStop)?;
+        self.set_group_from(Target::Door, false, IntentOrigin::TrayStop)
+    }
+
+    fn set_group_from(
+        &mut self,
+        target: Target,
+        on: bool,
+        origin: IntentOrigin,
+    ) -> Result<(), String> {
         if self.stopped {
             return Err("Runtime has stopped".into());
         }
@@ -1225,6 +1381,7 @@ impl Runtime {
         desired.set(target, on);
         self.store.persist(desired, &self.schedule.encoded()?)?;
         self.desired = desired;
+        self.intent_origins.set(target, origin);
         self.apply_mutes()?;
         self.mask_view();
         self.bump_view();
@@ -1548,27 +1705,11 @@ impl Runtime {
         )?);
         self.capture_factory = Some(factory);
         self.capture_active = None;
-        self.clear_capture_intent()?;
+        self.host.clear_external_feed();
         self.host
             .bind_external_feed(self.capture.as_ref().unwrap().frame_reader())?;
         self.bump_view();
         self.bump()
-    }
-    fn clear_capture_intent(&mut self) -> Result<(), String> {
-        self.host.clear_external_feed();
-        for route in self
-            .document
-            .ambient
-            .routes
-            .iter()
-            .filter(|route| !route.scene_edges)
-        {
-            self.host.set_external(
-                &route.device,
-                vec![crate::lighting::color::Rgb::default(); route.zone.leds],
-            )?;
-        }
-        Ok(())
     }
     fn stop_channels(&mut self) {
         #[cfg(windows)]
@@ -1771,7 +1912,7 @@ impl Runtime {
                 move |c| f(c),
             )?);
             self.capture_active = None;
-            self.clear_capture_intent()?;
+            self.host.clear_external_feed();
             self.host
                 .bind_external_feed(self.capture.as_ref().unwrap().frame_reader())?;
         }
@@ -1969,6 +2110,9 @@ impl Runtime {
                 ACCEPTED,
                 &mut |ledger| self.store.persist(desired, ledger),
             )?;
+            if self.desired != desired {
+                self.intent_origins.set(d.target, IntentOrigin::Schedule);
+            }
             self.desired = desired;
             self.apply_mutes()?;
             self.mask_view();

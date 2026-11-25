@@ -14,6 +14,7 @@ import openrgb_cache
 from build_openrgb_component import POWERSHELL, REPO, build_component, checkout, read, recipe, run
 from component_archive import sha256
 from package_installer import WEBVIEW_PROBE
+from package_release import retain_binary_zip
 from pinned_setup_download import fetch
 
 
@@ -23,6 +24,18 @@ INNO_INPUT = (
     "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c",
     10604576,
 )
+
+
+def install_inno(root, bootstrap):
+    inno = root / "inno"
+    run(POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
+        "$params = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=' + [char]34 + "
+        "$env:PRISMESTRA_INNO_DIRECTORY + [char]34; "
+        "$p = Start-Process -FilePath $env:PRISMESTRA_INNO_BOOTSTRAP "
+        "-Wait -PassThru -WindowStyle Hidden -ArgumentList $params; exit $p.ExitCode",
+        env=dict(os.environ, PRISMESTRA_INNO_BOOTSTRAP=str(bootstrap),
+                 PRISMESTRA_INNO_DIRECTORY=str(inno)))
+    return inno / "ISCC.exe"
 
 
 def load_or_build_component(root, vsdevcmd, cache, key, *, write_cache=False):
@@ -75,6 +88,7 @@ def package_candidate(root, commit, version, component, prerequisites, iscc, paw
            "--component", component, "--pawnio-source-tree", pawnio, "--output", sources)
     (candidate / "SHA256SUMS.txt").write_text(
         "".join(f"{sha256(path)}  {path.name}\n" for path in sorted(candidate.iterdir())), encoding="utf-8")
+    retain_binary_zip(release, root / "portable", manifest)
     print(f"Compiled Setup SHA-256: {receipt['installer_sha256']}", flush=True)
 
     # These two builds exercise repair and version transitions in a disposable
@@ -145,18 +159,11 @@ def main():
     for prerequisite, pin in read(INSTALLER / "prerequisites.lock.json")["packages"].items():
         url = os.environ.get("PRISMESTRA_" + prerequisite.upper() + "_URL") or pin["source"]
         fetch(prerequisites, pin["file"], url, pin["sha256"], pin["size"])
-    inno = root / "inno"
-    run(POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
-        "$params = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=' + [char]34 + "
-        "$env:PRISMESTRA_INNO_DIRECTORY + [char]34; "
-        "$p = Start-Process -FilePath $env:PRISMESTRA_INNO_BOOTSTRAP "
-        "-Wait -PassThru -WindowStyle Hidden -ArgumentList $params; exit $p.ExitCode",
-        env=dict(os.environ, PRISMESTRA_INNO_BOOTSTRAP=str(inno_bootstrap),
-                 PRISMESTRA_INNO_DIRECTORY=str(inno)))
+    iscc = install_inno(root, inno_bootstrap)
     component = load_or_build_component(root, vsdevcmd, cache, key, write_cache=args.write_openrgb_cache)
     pawnio = checkout(read(INSTALLER / "pawnio-source.lock.json"), root / "pawnio-source")
     run("git", "-C", pawnio, "submodule", "update", "--init", "--recursive", "--depth=1")
-    package_candidate(root, args.commit, args.version, component, prerequisites, inno / "ISCC.exe", pawnio)
+    package_candidate(root, args.commit, args.version, component, prerequisites, iscc, pawnio)
 
 
 if __name__ == "__main__":

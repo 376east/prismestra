@@ -4,7 +4,18 @@
 use super::installed_policy::{HelperAuthority, InstalledPolicy};
 use super::managed_backend::{Config, Manager};
 mod clock;
+mod control_tick;
+#[cfg(windows)]
+mod ipc;
+#[cfg(test)]
+mod ipc_cutover;
+#[cfg(any(test, windows))]
+mod ipc_offer;
+#[cfg(test)]
+mod ipc_ready;
+mod retry;
 use clock::{ActiveClock, Clock};
+use control_tick::{Sample, Stage, Tick, Trace};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::VecDeque,
@@ -13,8 +24,9 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -46,6 +58,16 @@ impl TaskConfig {
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+pub(super) fn portable_task_name(state_dir: &Path) -> Result<String, String> {
+    let task: TaskConfig = read_json(&state_dir.join("backend-task.json"))?;
+    task.validate()?;
+    if task.version != 1 {
+        return Err("Эта ссылка на задачу принадлежит установленной версии Prismestra.".into());
+    }
+    Ok(task.task_name)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +108,8 @@ struct Status {
     ready_generation: u64,
     ready: bool,
     backend_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    inventory_confirmed: bool,
     detail: String,
 }
 #[derive(Clone, Debug, Default)]
@@ -95,6 +119,29 @@ pub struct Snapshot {
     pub ready: bool,
     pub backend_pid: Option<u32>,
     timestamp_ms: u64,
+}
+
+struct ReadyGeneration<K> {
+    current: u64,
+    previous: Option<(K, u64)>,
+}
+
+impl<K: Eq> ReadyGeneration<K> {
+    fn new() -> Self {
+        Self {
+            current: 0,
+            previous: None,
+        }
+    }
+
+    fn observe(&mut self, key: K, stamp: u64, now: u64) {
+        if self.previous.as_ref().is_none_or(|(last_key, last_stamp)| {
+            *last_key != key || now.saturating_sub(*last_stamp) > FRESH_MS
+        }) {
+            self.current = self.current.saturating_add(1);
+        }
+        self.previous = Some((key, stamp));
+    }
 }
 
 pub struct Backend {
@@ -114,10 +161,57 @@ struct Proxy {
     snapshot: Arc<Mutex<Snapshot>>,
     stop: Arc<AtomicBool>,
     restarting: Arc<AtomicBool>,
+    live_ipc: bool,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Backend {
+    #[cfg(all(test, windows))]
+    pub(super) fn fixture_with_status_reader(
+        endpoint: SocketAddr,
+        state_dir: &Path,
+        mut before_read: impl FnMut() -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        let owner_path = state_dir.join("owner-request.json");
+        let mut initial_owner = None;
+        let polls = start_status_worker(move |_, installed| {
+            assert!(installed);
+            let owner = read_json::<Request>(&owner_path)?;
+            let original = initial_owner.get_or_insert_with(|| owner.clone());
+            assert!(same_owner_request(&owner, original));
+            before_read()?;
+            Ok(Some(Status {
+                version: clock::PROTOCOL,
+                clock_domain: clock::DOMAIN.into(),
+                nonce: original.nonce.clone(),
+                parent: original.parent.clone(),
+                helper: original.parent.clone(),
+                timestamp_ms: now_ms()?,
+                ready_generation: 1,
+                ready: true,
+                backend_pid: Some(original.parent.pid),
+                inventory_confirmed: false,
+                detail: "Fixture SDK ready".into(),
+            }))
+        })
+        .unwrap();
+        let proxy = Proxy::start_with(
+            state_dir,
+            &state_dir.join("outbox"),
+            "fixture".into(),
+            None,
+            polls,
+            |_, _| panic!("the fixture must never launch a task"),
+            false,
+        )
+        .unwrap();
+        Self {
+            endpoint,
+            inner: Inner::Task(proxy),
+            ownership: Arc::new(()),
+        }
+    }
+
     #[cfg(test)]
     pub fn software_ready(endpoint: SocketAddr, generation: u64) -> Self {
         Self {
@@ -146,7 +240,7 @@ impl Backend {
                 let task: TaskConfig = read_json(&task_path)?;
                 task.validate()?;
                 if task.version == 1 {
-                    Inner::Task(Proxy::start(state_dir, state_dir, task.task_name)?)
+                    Inner::Task(Proxy::start(state_dir, state_dir, task.task_name, None)?)
                 } else {
                     #[cfg(windows)]
                     if let Some(policy) = resolve_installed_task(state_dir, &config, &task) {
@@ -157,6 +251,7 @@ impl Backend {
                                 state_dir,
                                 &policy.outbox,
                                 policy.task_name,
+                                Some(endpoint),
                             )?),
                         }));
                     }
@@ -212,14 +307,16 @@ impl Backend {
             Inner::Direct(manager) => manager.stop_restarting(),
             Inner::Task(proxy) => {
                 proxy.restarting.store(false, Ordering::SeqCst);
-                let _ = write_json(
-                    &proxy.state_dir.join("owner-pause.json"),
-                    &Cancel {
-                        version: clock::PROTOCOL,
-                        clock_domain: clock::DOMAIN.into(),
-                        nonce: proxy.nonce.clone(),
-                    },
-                );
+                if !proxy.live_ipc {
+                    let _ = write_json(
+                        &proxy.state_dir.join("owner-pause.json"),
+                        &Cancel {
+                            version: clock::PROTOCOL,
+                            clock_domain: clock::DOMAIN.into(),
+                            nonce: proxy.nonce.clone(),
+                        },
+                    );
+                }
             }
             #[cfg(test)]
             Inner::Software(_) => {}
@@ -228,7 +325,38 @@ impl Backend {
 }
 
 impl Proxy {
-    fn start(state_dir: &Path, status_dir: &Path, task_name: String) -> Result<Self, String> {
+    fn start(
+        state_dir: &Path,
+        status_dir: &Path,
+        task_name: String,
+        recovery_endpoint: Option<SocketAddr>,
+    ) -> Result<Self, String> {
+        static STATUS_POLLS: OnceLock<Result<SyncSender<StatusPoll>, String>> = OnceLock::new();
+        let polls = STATUS_POLLS
+            .get_or_init(|| start_status_worker(read_status))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let installed = status_dir != state_dir;
+        Self::start_with(
+            state_dir,
+            status_dir,
+            task_name,
+            recovery_endpoint,
+            polls.clone(),
+            move |name, permission| launch_task(name, permission, installed),
+            installed,
+        )
+    }
+
+    fn start_with(
+        state_dir: &Path,
+        status_dir: &Path,
+        task_name: String,
+        recovery_endpoint: Option<SocketAddr>,
+        polls: SyncSender<StatusPoll>,
+        launcher: impl Fn(&str, LaunchPermission<'_>) -> Result<(), String> + Clone + Send + 'static,
+        live_ipc: bool,
+    ) -> Result<Self, String> {
         let client_lock = client_lock(state_dir)?;
         let parent = identity(std::process::id())?;
         let nonce = format!(
@@ -264,8 +392,12 @@ impl Proxy {
             .name("backend-helper-client".into())
             .spawn(move || {
                 proxy_loop(
-                    &directory,
-                    &status_dir,
+                    ProxyPaths {
+                        directory: &directory,
+                        status_dir: &status_dir,
+                        recovery_endpoint,
+                        live_ipc,
+                    },
                     &task_name,
                     &request,
                     &output,
@@ -274,7 +406,8 @@ impl Proxy {
                         stop: cancel,
                         restarting: restart,
                     },
-                    launch_task,
+                    launcher,
+                    &polls,
                 );
             })
             .map_err(|e| e.to_string())?;
@@ -284,6 +417,7 @@ impl Proxy {
             snapshot,
             stop,
             restarting,
+            live_ipc,
             worker: Some(worker),
         })
     }
@@ -295,14 +429,16 @@ impl Drop for Proxy {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .ready = false;
-        let _ = write_json(
-            &self.state_dir.join("owner-cancel.json"),
-            &Cancel {
-                version: clock::PROTOCOL,
-                clock_domain: clock::DOMAIN.into(),
-                nonce: self.nonce.clone(),
-            },
-        );
+        if !self.live_ipc {
+            let _ = write_json(
+                &self.state_dir.join("owner-cancel.json"),
+                &Cancel {
+                    version: clock::PROTOCOL,
+                    clock_domain: clock::DOMAIN.into(),
+                    nonce: self.nonce.clone(),
+                },
+            );
+        }
         let until = Instant::now() + Duration::from_millis(1_800);
         if let Some(worker) = self.worker.take() {
             while !worker.is_finished() && Instant::now() < until {
@@ -321,37 +457,209 @@ struct ProxyControl {
     restarting: Arc<AtomicBool>,
 }
 
+struct ProxyPaths<'a> {
+    directory: &'a Path,
+    status_dir: &'a Path,
+    recovery_endpoint: Option<SocketAddr>,
+    live_ipc: bool,
+}
+
+enum Polled {
+    File(Option<Status>),
+    #[cfg(windows)]
+    Offer(Option<ipc_offer::Offer>),
+}
+
+struct StatusPoll {
+    path: PathBuf,
+    installed: bool,
+    reply: SyncSender<Result<Polled, String>>,
+}
+
+type LaunchResult = (Result<(), String>, Option<Instant>);
+type LaunchWorker = JoinHandle<Option<LaunchResult>>;
+
+struct LaunchPermission<'a> {
+    stop: &'a AtomicBool,
+    restarting: &'a AtomicBool,
+    submitted_at: Option<&'a std::cell::Cell<Option<Instant>>>,
+}
+
+impl LaunchPermission<'_> {
+    #[cfg(windows)]
+    fn mark_submitted(&self) {
+        if let Some(submitted) = self.submitted_at {
+            submitted.set(Some(Instant::now()));
+        }
+    }
+
+    fn allowed(&self) -> bool {
+        self.restarting.load(Ordering::SeqCst) && !self.stop.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(windows, test))]
+    fn submit<T>(&self, spawn: impl FnOnce() -> T) -> Option<T> {
+        // This is the dispatch boundary. After it, CreateProcess and the
+        // scheduler may deliver the request even if Pause or Exit arrives.
+        // helper_owner_at independently rechecks owner, cancel and pause
+        // before the installed action can start the backend manager.
+        self.allowed().then(spawn)
+    }
+}
+
+fn start_status_worker(
+    mut read: impl FnMut(&Path, bool) -> Result<Option<Status>, String> + Send + 'static,
+) -> Result<SyncSender<StatusPoll>, String> {
+    // Rendezvous with one process-wide reader. A blocked read can outlive
+    // its owner, but there is no queue and it holds neither the client lock
+    // nor the new owner's private reply channel.
+    let (polls, requests) = mpsc::sync_channel::<StatusPoll>(0);
+    thread::Builder::new()
+        .name("backend-helper-status".into())
+        .spawn(move || {
+            while let Ok(poll) = requests.recv() {
+                #[cfg(windows)]
+                let result = if poll.path.file_name().and_then(|name| name.to_str())
+                    == Some(ipc::OFFER_FILE)
+                {
+                    ipc::read_offer(&poll.path).map(Polled::Offer)
+                } else {
+                    read(&poll.path, poll.installed).map(Polled::File)
+                };
+                #[cfg(not(windows))]
+                let result = read(&poll.path, poll.installed).map(Polled::File);
+                let _ = poll.reply.send(result);
+            }
+        })
+        .map_err(|error| format!("Could not start backend status reader: {error}"))?;
+    Ok(polls)
+}
+
 fn proxy_loop(
-    directory: &Path,
-    status_dir: &Path,
+    ProxyPaths {
+        directory,
+        status_dir,
+        recovery_endpoint,
+        live_ipc,
+    }: ProxyPaths<'_>,
     task_name: &str,
     request: &Request,
     output: &Mutex<Snapshot>,
     control: &ProxyControl,
-    launcher: impl Fn(&str, &AtomicBool) -> Result<(), String> + Clone + Send + 'static,
+    launcher: impl Fn(&str, LaunchPermission<'_>) -> Result<(), String> + Clone + Send + 'static,
+    polls: &SyncSender<StatusPoll>,
 ) {
     let stop = &control.stop;
     let restarting = &control.restarting;
+    let status_path = status_dir.join("helper-status.json");
+    #[cfg(windows)]
+    let status_path = if live_ipc {
+        status_dir.join(ipc::OFFER_FILE)
+    } else {
+        status_path
+    };
+    #[cfg(windows)]
+    let mut ipc_state = live_ipc.then(ipc::Resident::new);
+    #[cfg(not(windows))]
+    let _ = live_ipc;
+    let installed = status_dir != directory;
+    let (status_result, status_results) = mpsc::sync_channel(1);
+    let mut pending = false;
     let mut attempts = VecDeque::new();
+    let mut recovery = retry::RecoveryCredit::default();
     let mut next_attempt = Instant::now();
-    let mut generation = 0u64;
-    let mut previous = None;
+    let mut generation = ReadyGeneration::new();
     let mut failure_detail = String::new();
     let mut heartbeat = Instant::now();
-    let mut launch: Option<thread::JoinHandle<Result<(), String>>> = None;
+    let mut launch: Option<LaunchWorker> = None;
+    let mut reserved_launch = None;
     let mut report_launch_result = false;
+    let trace_clock = || now_ms().ok();
+    let report = |sample| report_control_tick("owner", request.parent.pid, sample);
+    let mut trace = Trace::new(&trace_clock, &report);
     while !stop.load(Ordering::SeqCst) {
+        let mut tick = trace.begin(installed && !cfg!(test));
+        #[cfg(windows)]
+        if let Some(ipc) = &mut ipc_state
+            && ipc.session.is_some()
+        {
+            match ipc.tick(request, restarting.load(Ordering::SeqCst)) {
+                Ok(Some(mut status)) => {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut published = output.lock().unwrap_or_else(|p| p.into_inner());
+                    let Ok(now) = now_ms() else {
+                        break;
+                    };
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    status.ready &= clock::fresh(status.timestamp_ms, now, FRESH_MS);
+                    if status.ready {
+                        generation.observe(
+                            (
+                                status.helper.created,
+                                status.helper.pid,
+                                status.ready_generation,
+                                status.backend_pid,
+                            ),
+                            status.timestamp_ms,
+                            now,
+                        );
+                    } else {
+                        generation.previous = None;
+                    }
+                    *published = Snapshot {
+                        ready_generation: generation.current,
+                        ready: status.ready,
+                        backend_pid: status.backend_pid,
+                        timestamp_ms: status.timestamp_ms,
+                        detail: status.detail.clone(),
+                    };
+                    drop(published);
+                    if recovery_endpoint.is_some() {
+                        recovery.observe(&status);
+                    }
+                    ipc.record_published(&status, now);
+                    continue;
+                }
+                Ok(None) => {
+                    let Ok(now) = now_ms() else {
+                        break;
+                    };
+                    let mut snapshot = output.lock().unwrap_or_else(|p| p.into_inner());
+                    if snapshot.ready && !clock::fresh(snapshot.timestamp_ms, now, FRESH_MS) {
+                        snapshot.ready = false;
+                        snapshot.backend_pid = None;
+                        generation.previous = None;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    ipc.lost();
+                    generation.previous = None;
+                    failure_detail = error.to_string();
+                }
+            }
+        }
         if heartbeat.elapsed() >= Duration::from_millis(600) {
-            match refresh_heartbeat(directory, request, restarting.load(Ordering::SeqCst)) {
+            match refresh_heartbeat_observed(
+                directory,
+                request,
+                restarting.load(Ordering::SeqCst),
+                &ActiveClock,
+                &mut tick,
+            ) {
                 Heartbeat::Lost => break,
                 Heartbeat::Retry(error) => {
                     *output.lock().unwrap_or_else(|p| p.into_inner()) = Snapshot {
-                        ready_generation: generation,
+                        ready_generation: generation.current,
                         ready: false,
                         detail: error,
                         ..Snapshot::default()
                     };
-                    thread::sleep(POLL);
+                    tick.sleep(POLL, thread::sleep);
                     continue; // Never launch a task while owner control I/O is unavailable.
                 }
                 Heartbeat::Published => {}
@@ -359,18 +667,103 @@ fn proxy_loop(
             heartbeat = Instant::now();
         }
         if launch.as_ref().is_some_and(|worker| worker.is_finished()) {
-            let result = launch
-                .take()
-                .unwrap()
-                .join()
-                .unwrap_or_else(|_| Err("Backend helper launch worker panicked".into()));
-            if report_launch_result {
-                failure_detail = result.err().unwrap_or_default();
+            let result = launch.take().unwrap().join().unwrap_or_else(|_| {
+                Some((Err("Backend helper launch worker panicked".into()), None))
+            });
+            let reserve = reserved_launch.take();
+            if let Some((result, submitted)) = result {
+                if live_ipc {
+                    if let Some(at) = submitted {
+                        *attempts.back_mut().expect("pending scheduler launch") = at;
+                    } else {
+                        attempts.pop_back();
+                    }
+                }
+                if let Some(reserve) = reserve
+                    && (!live_ipc || submitted.is_some())
+                {
+                    recovery.spend(reserve);
+                    // A slow drain check must not age the scheduler request
+                    // out of the window before it has actually been sent.
+                    if !live_ipc && let Some(at) = attempts.back_mut() {
+                        *at = Instant::now();
+                    }
+                }
+                if report_launch_result {
+                    failure_detail = result.err().unwrap_or_default();
+                }
+            } else {
+                // Drain was not proven. The worker did not call Task Scheduler.
+                attempts.pop_back();
+                next_attempt = Instant::now() + Duration::from_secs(3);
+                if report_launch_result && restarting.load(Ordering::SeqCst) {
+                    failure_detail =
+                        "Waiting for the previous helper and SDK listener to exit".into();
+                }
             }
         }
-        let status_path = status_dir.join("helper-status.json");
-        let installed = status_dir != directory;
-        let status = read_status(&status_path, installed);
+        if !pending {
+            match polls.try_send(StatusPoll {
+                path: status_path.clone(),
+                installed,
+                reply: status_result.clone(),
+            }) {
+                Ok(()) => pending = true,
+                Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+        }
+        let status = match status_results.try_recv() {
+            Ok(status) => {
+                pending = false;
+                status
+            }
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {
+                let Ok(now) = now_ms() else { break };
+                let mut snapshot = output.lock().unwrap_or_else(|p| p.into_inner());
+                if snapshot.ready && !clock::fresh(snapshot.timestamp_ms, now, FRESH_MS) {
+                    snapshot.ready = false;
+                    snapshot.backend_pid = None;
+                    snapshot.detail = "Waiting for fresh backend helper status".into();
+                }
+                drop(snapshot);
+                tick.sleep(POLL, thread::sleep);
+                continue;
+            }
+        };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let (status, outbox_error) = match tick.measure(Stage::ReadOwner, || {
+            read_json_typed::<Request>(&directory.join("owner-request.json"))
+        }) {
+            Ok(current) if same_owner_request(&current, request) => match status {
+                Ok(Polled::File(status)) if !live_ipc => (status, None),
+                Ok(Polled::File(_)) => {
+                    (None, Some("File status cannot admit installed IPC".into()))
+                }
+                #[cfg(windows)]
+                Ok(Polled::Offer(offer)) => {
+                    if restarting.load(Ordering::SeqCst)
+                        && let Some(ipc) = &mut ipc_state
+                        && let Some(offer) = offer
+                        && offer.epoch > ipc.highest_epoch
+                        && ipc.retired.is_none_or(|drain| {
+                            recovery_endpoint.is_some_and(|endpoint| drain.complete(endpoint))
+                        })
+                        && ipc.open(offer, &current, output).is_ok()
+                    {
+                        failure_detail.clear();
+                        continue;
+                    }
+                    (None, None)
+                }
+                Err(error) => (None, Some(error)),
+            },
+            Ok(_) | Err(ControlRead::Invalid(_)) => break,
+            Err(ControlRead::Io(error)) => (None, Some(error.to_string())),
+        };
         // Read the clock after the file: a concurrent status publication must
         // not appear to carry a future tick relative to a pre-read observation.
         let now = match now_ms() {
@@ -384,45 +777,63 @@ fn proxy_loop(
                 && (installed || identity(s.helper.pid).ok().as_ref() == Some(&s.helper))
         });
         let mut snapshot = Snapshot {
-            ready_generation: generation,
+            ready_generation: generation.current,
             ready: false,
             detail: "Waiting for authorized backend helper".into(),
             ..Snapshot::default()
         };
         if let Some(status) = status {
+            if recovery_endpoint.is_some() {
+                recovery.observe(&status);
+            }
             failure_detail.clear();
             report_launch_result = false;
-            let key = (
-                status.helper.created,
-                status.helper.pid,
-                status.ready_generation,
-            );
-            if status.ready && previous != Some(key) {
-                generation = generation.saturating_add(1);
-                previous = Some(key);
+            if status.ready {
+                let key = (
+                    status.helper.created,
+                    status.helper.pid,
+                    status.ready_generation,
+                    None,
+                );
+                generation.observe(key, status.timestamp_ms, now);
             }
             snapshot = Snapshot {
-                ready_generation: generation,
+                ready_generation: generation.current,
                 ready: status.ready,
                 detail: status.detail,
                 backend_pid: status.backend_pid,
                 timestamp_ms: status.timestamp_ms,
             };
+        } else if let Some(error) = &outbox_error {
+            snapshot.detail = format!("Installed backend outbox unavailable: {error}");
         } else if launch.is_none()
             && restarting.load(Ordering::SeqCst)
             && Instant::now() >= next_attempt
         {
             let now = Instant::now();
-            while attempts
-                .front()
-                .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(600))
-            {
-                attempts.pop_front();
-            }
-            if attempts.len() < 6 {
+            let reserve = recovery_endpoint.zip(recovery.available());
+            if let Some(slot) = retry::launch_slot(&mut attempts, now, reserve) {
+                let reserve = match slot {
+                    retry::LaunchSlot::Ordinary => None,
+                    retry::LaunchSlot::Reserve(endpoint, generation) => {
+                        Some((endpoint, generation))
+                    }
+                };
                 attempts.push_back(now);
                 let task_name = task_name.to_owned();
-                let lock = control.client_lock.clone();
+                let lock = if reserve.is_none() {
+                    Some(control.client_lock.clone())
+                } else {
+                    None
+                };
+                let reserve_lock = Arc::downgrade(&control.client_lock);
+                let bootstrap_owner = (reserve.is_some() || live_ipc)
+                    .then(|| (directory.join("owner-request.json"), request.clone()));
+                #[cfg(windows)]
+                let ipc_drain = ipc_state
+                    .as_ref()
+                    .and_then(|ipc| ipc.retired)
+                    .zip(recovery_endpoint);
                 let cancelled = stop.clone();
                 let may_restart = restarting.clone();
                 let launcher = launcher.clone();
@@ -430,19 +841,54 @@ fn proxy_loop(
                 match thread::Builder::new()
                     .name("backend-helper-launch".into())
                     .spawn(move || {
-                        // Retain the client lease until any in-flight call finishes.
-                        // A new proxy must not race a delayed request from this one.
-                        let _lock = lock;
-                        if cancelled.load(Ordering::SeqCst) || !may_restart.load(Ordering::SeqCst) {
-                            return Ok(());
+                        #[cfg(windows)]
+                        if let Some((drain, endpoint)) = ipc_drain
+                            && !drain.complete(endpoint)
+                        {
+                            return None;
                         }
-                        launcher(&task_name, &cancelled)
+                        if let Some((endpoint, generation)) = reserve
+                            && !generation.has_drained(endpoint)
+                        {
+                            return None;
+                        }
+                        if let Some((path, expected)) = bootstrap_owner
+                            && !read_json_typed::<Request>(&path).is_ok_and(|current| {
+                                current.restarting
+                                    && same_owner_request(&current, &expected)
+                                    && now_ms().is_ok_and(|now| live_request(&current, now))
+                            })
+                        {
+                            return None;
+                        }
+                        // The drain probe does not retain the client lock. An
+                        // actual scheduler call retains it through completion.
+                        let _lock = lock.or_else(|| reserve_lock.upgrade())?;
+                        let submitted = std::cell::Cell::new(None);
+                        let permission = LaunchPermission {
+                            stop: &cancelled,
+                            restarting: &may_restart,
+                            submitted_at: live_ipc.then_some(&submitted),
+                        };
+                        if !permission.allowed() {
+                            return (reserve.is_none() && !live_ipc).then_some((Ok(()), None));
+                        }
+                        let result = launcher(&task_name, permission);
+                        Some((result, submitted.get()))
                     }) {
                     Ok(worker) => {
                         launch = Some(worker);
+                        reserved_launch = reserve.map(|(_, generation)| generation);
                         report_launch_result = true;
                     }
-                    Err(error) => failure_detail = error.to_string(),
+                    Err(error) => {
+                        if live_ipc {
+                            attempts.pop_back();
+                        } else if let Some((_, generation)) = reserve {
+                            recovery.spend(generation);
+                        }
+                        failure_detail = error.to_string();
+                    }
                 }
                 next_attempt = now + Duration::from_secs((1u64 << attempts.len().min(5)).max(3));
             } else {
@@ -451,26 +897,50 @@ fn proxy_loop(
                 next_attempt = now + Duration::from_secs(30);
             }
         }
-        if !snapshot.ready && !failure_detail.is_empty() {
+        if !snapshot.ready && outbox_error.is_none() && !failure_detail.is_empty() {
             snapshot.detail = failure_detail.clone();
         }
         *output.lock().unwrap_or_else(|p| p.into_inner()) = snapshot;
-        thread::sleep(POLL);
+        tick.sleep(POLL, thread::sleep);
     }
     stop.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    if let Some(ipc) = &mut ipc_state {
+        ipc.exit();
+    }
     let mut snapshot = output.lock().unwrap_or_else(|p| p.into_inner());
     snapshot.ready = false;
     snapshot.detail = "Backend helper client ownership ended".into();
 }
 
-fn read_status(path: &Path, installed: bool) -> Option<Status> {
-    if installed {
-        #[cfg(windows)]
-        super::installed_policy::verify_status(path).ok()?;
-        #[cfg(not(windows))]
-        return None;
+fn read_status(path: &Path, installed: bool) -> Result<Option<Status>, String> {
+    if !installed {
+        return Ok(read_json(path).ok());
     }
-    read_json(path).ok()
+    #[cfg(windows)]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(_) => super::installed_policy::verify_status(path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // An empty outbox is normal before the first launch. A missing
+                // directory would make the installed helper reject its policy.
+                let outbox = path.parent().ok_or("Missing outbox parent path")?;
+                let metadata = fs::symlink_metadata(outbox).map_err(|error| error.to_string())?;
+                if !metadata.is_dir() {
+                    return Err("Expected an outbox directory".into());
+                }
+                return Ok(None);
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        match read_json_typed(path) {
+            Ok(status) => Ok(Some(status)),
+            Err(ControlRead::Invalid(_)) => Ok(None),
+            Err(ControlRead::Io(error)) => Err(error.to_string()),
+        }
+    }
+    #[cfg(not(windows))]
+    Ok(None)
 }
 
 #[cfg(windows)]
@@ -542,21 +1012,68 @@ enum Heartbeat {
     Retry(String),
     Lost,
 }
+#[cfg(test)]
 fn refresh_heartbeat(directory: &Path, request: &Request, restarting: bool) -> Heartbeat {
     refresh_heartbeat_with_clock(directory, request, restarting, &ActiveClock)
 }
+
+#[cfg(test)]
 fn refresh_heartbeat_with_clock(
     directory: &Path,
     request: &Request,
     restarting: bool,
     clock: &impl Clock,
 ) -> Heartbeat {
+    let mut trace = Trace::new(&|| None, &|_| {});
+    refresh_heartbeat_observed(
+        directory,
+        request,
+        restarting,
+        clock,
+        &mut trace.begin(false),
+    )
+}
+
+fn report_control_tick(role: &str, parent_pid: u32, sample: Sample) {
+    #[cfg(windows)]
+    {
+        let [
+            identity,
+            owner_read,
+            cancel_read,
+            pause_read,
+            owner_write,
+            status_write,
+            journal,
+        ] = sample.stages;
+        super::backend_diagnostics::queue_windows_event(
+            4,
+            format!(
+                "event=slow_control_tick role={role} pid={} ppid={parent_pid} tick={} wake={} work={} id={identity} or={owner_read} cr={cancel_read} pr={pause_read} ow={owner_write} sw={status_write} j={journal}",
+                std::process::id(),
+                sample.ended_ms,
+                sample.wake_ms.min(u32::MAX as u64),
+                sample.elapsed_ms.min(u32::MAX as u64),
+            ),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (role, parent_pid, sample);
+}
+
+fn refresh_heartbeat_observed(
+    directory: &Path,
+    request: &Request,
+    restarting: bool,
+    clock: &impl Clock,
+    tick: &mut Tick<'_, '_>,
+) -> Heartbeat {
     let now = match clock.now_ms() {
         Ok(now) => now,
         Err(_) => return Heartbeat::Lost,
     };
     let path = directory.join("owner-request.json");
-    let previous = match read_json_typed::<Request>(&path) {
+    let previous = match tick.measure(Stage::ReadOwner, || read_json_typed::<Request>(&path)) {
         Ok(current)
             if current.version == clock::PROTOCOL
                 && current.clock_domain == clock::DOMAIN
@@ -576,7 +1093,7 @@ fn refresh_heartbeat_with_clock(
         .filter(|gap| (1..clock::LEASE_MS).contains(gap))
         .map(|_| previous);
     current.restarting = restarting;
-    match write_live_record(&path, &current) {
+    match tick.measure(Stage::WriteOwner, || write_live_record(&path, &current)) {
         Ok(()) => Heartbeat::Published,
         Err(error) => Heartbeat::Retry(error),
     }
@@ -667,15 +1184,58 @@ fn run_helper_inner(state_dir: &Path, pin: Option<(&Path, &str)>) -> Result<(), 
     if let Some((executable, sha)) = pin {
         config.require_identity(executable, sha)?;
     }
-    own_backend(&channels, &request, &helper, Manager::start(config)?)
+    own_backend(&channels, &request, &helper, |_| Manager::start(config))
 }
 
 /// Task Scheduler action. All paths and the endpoint are resolved by trusted policy.
 #[cfg(windows)]
 pub fn run_installed_helper() -> Result<(), String> {
+    use windows_sys::Win32::System::{
+        EventLog::{EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE},
+        Threading::GetCurrentProcess,
+    };
+
+    let helper_pid = std::process::id();
+    let helper_created = process_creation(unsafe { GetCurrentProcess() }).unwrap_or_default();
+    super::backend_diagnostics::queue_windows_event(
+        3,
+        format!(
+            "event=helper_action_started helper_pid={helper_pid} helper_created={helper_created} utc_ms={}",
+            super::backend_diagnostics::utc_ms()
+        ),
+    );
+    let mut stage = "policy_or_authority";
+    let mut parent = None;
+    let result = run_installed_helper_observed(&mut stage, &mut parent);
+    if stage != "accepted" {
+        let (parent_pid, parent_created) = parent.unwrap_or_default();
+        let (decision, kind) = match (&result, stage) {
+            (Ok(()), _) => ("declined", EVENTLOG_INFORMATION_TYPE),
+            (Err(_), "manager_start") => ("accepted_manager_failed", EVENTLOG_ERROR_TYPE),
+            (Err(_), _) => ("denied", EVENTLOG_ERROR_TYPE),
+        };
+        super::backend_diagnostics::finish_windows_event(
+            3,
+            kind,
+            format!(
+                "event=helper_admission decision={decision} stage={stage} helper_pid={helper_pid} helper_created={helper_created} parent_pid={parent_pid} parent_created={parent_created}"
+            ),
+        );
+    }
+    result
+}
+
+#[cfg(windows)]
+fn run_installed_helper_observed(
+    stage: &mut &'static str,
+    parent: &mut Option<(u32, u64)>,
+) -> Result<(), String> {
     let (policy, candidates) = InstalledPolicy::helper()?;
     let mut rejected = None;
     for authority in candidates {
+        let verified = authority.verified_parent();
+        *parent = Some((verified.pid, verified.created));
+        *stage = "owner_state";
         let state = match authority.state() {
             Ok(state) => state,
             Err(error) => {
@@ -687,23 +1247,27 @@ pub fn run_installed_helper() -> Result<(), String> {
             input: &state,
             output: &policy.outbox,
             authority: Some(&authority),
+            state_diagnostics: super::backend_diagnostics::state_diagnostic_queue(),
         };
-        match helper_owner(&channels) {
+        match helper_owner_at(&channels, stage) {
             Ok(None) => return Ok(()),
             Ok(Some((request, _))) => {
+                *stage = "creator_owner";
                 authority.set_creator_owner()?;
-                let Some((current, helper)) = helper_owner(&channels)? else {
+                let Some((current, helper)) = helper_owner_at(&channels, stage)? else {
                     return Ok(());
                 };
+                *stage = "owner_changed";
                 if current.parent != request.parent || current.nonce != request.nonce {
                     return Err("Backend helper owner identity changed before launch".into());
                 }
-                return own_backend(
-                    &channels,
-                    &current,
-                    &helper,
-                    Manager::start_installed(&policy)?,
-                );
+                *stage = "ipc_bootstrap";
+                return own_backend(&channels, &current, &helper, |before_launch| {
+                    *stage = "manager_start";
+                    let manager = Manager::start_installed(&policy, before_launch)?;
+                    *stage = "accepted";
+                    Ok(manager)
+                });
             }
             Err(error) => rejected = Some(error),
         }
@@ -716,6 +1280,8 @@ struct HelperChannels<'a> {
     output: &'a Path,
     #[cfg(windows)]
     authority: Option<&'a HelperAuthority>,
+    #[cfg(windows)]
+    state_diagnostics: Option<&'a super::backend_diagnostics::StateDiagnosticQueue>,
 }
 
 impl<'a> HelperChannels<'a> {
@@ -725,6 +1291,8 @@ impl<'a> HelperChannels<'a> {
             output: state,
             #[cfg(windows)]
             authority: None,
+            #[cfg(windows)]
+            state_diagnostics: None,
         }
     }
 
@@ -774,22 +1342,41 @@ fn installed_admission_control(
 }
 
 fn helper_owner(channels: &HelperChannels<'_>) -> Result<Option<(Request, Identity)>, String> {
+    helper_owner_at(channels, &mut "")
+}
+
+fn helper_owner_at(
+    channels: &HelperChannels<'_>,
+    stage: &mut &'static str,
+) -> Result<Option<(Request, Identity)>, String> {
+    *stage = "owner_request";
     let request: Request = channels.read("owner-request.json").map_err(control_error)?;
+    *stage = "helper_identity";
     let helper = identity(std::process::id())?;
-    if request.nonce.is_empty()
-        || request.nonce.len() > 128
-        || !live_request(&request, now_ms()?)
-        || request.parent.executable != helper.executable
+    let invalid_owner = || "Backend helper owner identity is invalid".to_owned();
+    *stage = "invalid_request";
+    if request.nonce.is_empty() || request.nonce.len() > 128 {
+        return Err(invalid_owner());
+    }
+    *stage = "owner_lease";
+    if !live_request(&request, now_ms()?) {
+        return Err(invalid_owner());
+    }
+    *stage = "owner_identity";
+    if request.parent.executable != helper.executable
         || channels.parent_identity(request.parent.pid)? != request.parent
     {
-        return Err("Backend helper owner identity is invalid".into());
+        return Err(invalid_owner());
     }
-    if !request.restarting
-        || channels.admission_control("owner-pause.json", &request)?
-        || channels.admission_control("owner-cancel.json", &request)?
-    {
+    *stage = "owner_pause";
+    if !request.restarting || channels.admission_control("owner-pause.json", &request)? {
         return Ok(None);
     }
+    *stage = "owner_cancel";
+    if channels.admission_control("owner-cancel.json", &request)? {
+        return Ok(None);
+    }
+    *stage = "owner_recheck";
     #[cfg(windows)]
     if let Some(authority) = channels.authority
         && (authority.parent_identity(request.parent.pid)? != request.parent
@@ -804,29 +1391,83 @@ fn own_backend(
     channels: &HelperChannels<'_>,
     request: &Request,
     helper: &Identity,
-    manager: Manager,
+    start: impl FnOnce(&dyn Fn() -> Result<(), String>) -> Result<Manager, String>,
 ) -> Result<(), String> {
+    let manager = std::cell::RefCell::new(None::<Manager>);
     #[cfg(windows)]
-    let allow_heartbeat_catch_up = channels.authority.is_some();
+    let installed = channels.authority.is_some();
     #[cfg(not(windows))]
-    let allow_heartbeat_catch_up = false;
-    helper_note(
-        channels.output,
-        request,
-        "helper_started",
-        None,
-        "Validated owner; managed backend worker started",
-    );
-    let result = supervise_channels(
-        channels,
-        request,
-        helper,
-        || manager.snapshot(),
-        || manager.stop_restarting(),
-        &ActiveClock,
-        allow_heartbeat_catch_up,
-    );
-    manager.stop_restarting();
+    let installed = false;
+    let start = |before_launch: &dyn Fn() -> Result<(), String>| {
+        *manager.borrow_mut() = Some(start(before_launch)?);
+        if !installed {
+            helper_note(
+                channels.output,
+                request,
+                "helper_started",
+                None,
+                "Validated owner; managed backend worker started",
+            );
+        } else {
+            #[cfg(windows)]
+            super::backend_diagnostics::queue_windows_event(
+                3,
+                format!(
+                    "event=helper_ipc_started parent_pid={} parent_created={} helper_pid={} helper_created={}",
+                    request.parent.pid, request.parent.created, helper.pid, helper.created
+                ),
+            );
+        }
+        Ok(())
+    };
+    let snapshot = || {
+        manager
+            .borrow()
+            .as_ref()
+            .map(Manager::snapshot)
+            .unwrap_or_default()
+    };
+    let backend_control = |control| {
+        if let Some(manager) = manager.borrow().as_ref() {
+            match control {
+                BackendControl::Pause => manager.stop_restarting(),
+                BackendControl::Stop => manager.request_stop(),
+            }
+        }
+    };
+    #[cfg(windows)]
+    let result = if installed {
+        ipc::supervise(channels, request, helper, start, snapshot, backend_control)
+    } else {
+        start(&|| Ok(()))?;
+        supervise_channels(
+            channels,
+            request,
+            helper,
+            snapshot,
+            backend_control,
+            &ActiveClock,
+            false,
+        )
+    };
+    #[cfg(not(windows))]
+    let result = {
+        start(&|| Ok(()))?;
+        supervise_channels(
+            channels,
+            request,
+            helper,
+            snapshot,
+            backend_control,
+            &ActiveClock,
+            false,
+        )
+    };
+    let Some(manager) = manager.into_inner() else {
+        return result;
+    };
+    // Also cover errors that have no explicit terminal journal event.
+    manager.request_stop();
     helper_note(
         channels.output,
         request,
@@ -873,10 +1514,56 @@ fn supervise_helper_with_clock(
         request,
         helper,
         snapshot,
-        stop_restarting,
+        |control| {
+            if matches!(control, BackendControl::Pause) {
+                stop_restarting();
+            }
+        },
         clock,
         false,
     )
+}
+
+enum BackendControl {
+    Pause,
+    Stop,
+}
+
+#[cfg(windows)]
+type BackendState = (Option<u32>, bool, u64, String);
+
+#[cfg(windows)]
+#[derive(Default)]
+struct InstalledStateHistory {
+    last: Option<BackendState>,
+    first_pending: Option<(BackendState, u64)>,
+}
+
+#[cfg(windows)]
+impl InstalledStateHistory {
+    fn observe(&mut self, channels: &HelperChannels<'_>, parent: u32, state: BackendState) {
+        let Some(queue) = channels.state_diagnostics else {
+            return;
+        };
+        if self.last.is_none() {
+            let (first, observed_utc_ms) = self
+                .first_pending
+                .get_or_insert_with(|| (state.clone(), super::backend_diagnostics::utc_ms()));
+            if queue.initial_backend_state(
+                channels.output,
+                parent,
+                first.0,
+                &first.3,
+                *observed_utc_ms,
+            ) {
+                self.last = self.first_pending.take().map(|(first, _)| first);
+            }
+        }
+        if self.last.as_ref().is_some_and(|last| last != &state) {
+            queue.backend_state(channels.output, parent, state.0, &state.3);
+            self.last = Some(state);
+        }
+    }
 }
 
 fn supervise_channels(
@@ -884,9 +1571,9 @@ fn supervise_channels(
     request: &Request,
     helper: &Identity,
     snapshot: impl Fn() -> super::managed_backend::Snapshot,
-    stop_restarting: impl Fn(),
+    backend_control: impl Fn(BackendControl),
     clock: &impl Clock,
-    allow_heartbeat_catch_up: bool,
+    allow_post_deadline_catch_up: bool,
 ) -> Result<(), String> {
     let output = channels.output;
     let now = clock.now_ms()?;
@@ -897,59 +1584,76 @@ fn supervise_channels(
     }
     let mut lease_deadline = clock::deadline(request.timestamp_ms, now)?;
     let mut last_valid_poll_ms = now;
-    let mut catch_up_tick = None;
+    let mut catch_up = None;
     let mut status_write_failed = false;
     let mut owner_read_failed = false;
     let mut last_backend_state = None;
+    #[cfg(windows)]
+    let mut installed_state_history = InstalledStateHistory::default();
+    let trace_clock = || now_ms().ok();
+    let report = |sample| report_control_tick("helper", request.parent.pid, sample);
+    let mut trace = Trace::new(&trace_clock, &report);
+    let note = |tick: &mut Tick<'_, '_>, event, backend_pid, detail: &str| {
+        tick.measure(Stage::Journal, || {
+            helper_note(output, request, event, backend_pid, detail)
+        });
+    };
+    let stop = |tick: &mut Tick<'_, '_>, detail: &str| {
+        backend_control(BackendControl::Stop);
+        note(tick, "helper_stop", None, detail);
+    };
     loop {
-        match channels.parent_identity(request.parent.pid) {
+        // Keep the installed slow-tick Event Log source out of Portable.
+        let mut tick = trace.begin(allow_post_deadline_catch_up && !cfg!(test));
+        match tick.measure(Stage::Identity, || {
+            channels.parent_identity(request.parent.pid)
+        }) {
             Ok(parent) if parent == request.parent => {}
             Ok(_) => {
-                helper_note(
-                    output,
-                    request,
-                    "helper_stop",
-                    None,
+                stop(
+                    &mut tick,
                     "Managed helper stopping: parent identity changed",
                 );
                 break;
             }
             Err(error) => {
-                helper_note(
-                    output,
-                    request,
-                    "helper_stop",
-                    None,
+                stop(
+                    &mut tick,
                     &format!("Managed helper stopping: parent identity query failed: {error}"),
                 );
                 break;
             }
         }
-        if channels.control("owner-cancel.json", request) {
-            helper_note(
-                output,
-                request,
-                "helper_stop",
-                None,
+        if tick.measure(Stage::ReadCancel, || {
+            channels.control("owner-cancel.json", request)
+        }) {
+            stop(
+                &mut tick,
                 "Managed helper stopping: matching owner cancellation",
             );
             break;
         }
-        let pause = channels.read::<Cancel>("owner-pause.json");
+        let pause = tick.measure(Stage::ReadPause, || {
+            channels.read::<Cancel>("owner-pause.json")
+        });
         if pause
             .as_ref()
             .is_ok_and(|pause| matches_control(pause, request))
         {
-            stop_restarting();
+            backend_control(BackendControl::Pause);
         }
-        let current = channels.read::<Request>("owner-request.json");
-        let cancellation = current
-            .is_ok()
-            .then(|| channels.read::<Cancel>("owner-cancel.json"));
+        let current = tick.measure(Stage::ReadOwner, || {
+            channels.read::<Request>("owner-request.json")
+        });
+        let cancellation = current.is_ok().then(|| {
+            tick.measure(Stage::ReadCancel, || {
+                channels.read::<Cancel>("owner-cancel.json")
+            })
+        });
         let now = clock.now_ms()?;
         let mut renewed_during_catch_up = false;
         if now >= lease_deadline
-            && allow_heartbeat_catch_up
+            && (cfg!(windows) || allow_post_deadline_catch_up)
             && let Ok(current) = &current
             && same_owner_request(current, request)
             && current.restarting
@@ -958,42 +1662,53 @@ fn supervise_channels(
                 .as_ref()
                 .is_some_and(|cancel| control_clear(cancel, request))
         {
-            // Both the writer and the supervisor can be delayed. Require an authenticated
-            // publication made after the last poll and before its original deadline.
-            if catch_up_tick.is_none()
+            // After a missed lease interval, give the same live owner one fixed
+            // window to confirm it is still publishing. A single record is not
+            // enough to restore readiness when the earlier lease cannot be bridged.
+            if catch_up.is_none()
                 && now.saturating_sub(last_valid_poll_ms) >= clock::LEASE_MS
                 && current.timestamp_ms > last_valid_poll_ms
-                && current.timestamp_ms < lease_deadline
-                && !live_request(current, now)
             {
-                catch_up_tick = Some(current.timestamp_ms);
+                let tick = current.timestamp_ms;
+                let until = if tick < lease_deadline && !live_request(current, now) {
+                    tick.checked_add(DELAYED_HEARTBEAT_MAX_AGE_MS)
+                } else if allow_post_deadline_catch_up
+                    && tick >= lease_deadline
+                    && !covers_lease_deadline(current, lease_deadline, now)
+                {
+                    clock::deadline(tick, now).ok()
+                } else {
+                    None
+                };
+                catch_up = until.map(|until| (tick, until));
             }
-            if let Some(tick) = catch_up_tick
-                && let Some(until) = tick.checked_add(DELAYED_HEARTBEAT_MAX_AGE_MS)
+            if let Some((record_tick, until)) = catch_up
                 && now < until
             {
-                if !channels
-                    .parent_identity(request.parent.pid)
+                if !tick
+                    .measure(Stage::Identity, || {
+                        channels.parent_identity(request.parent.pid)
+                    })
                     .is_ok_and(|parent| parent == request.parent)
                 {
-                    helper_note(
-                        output,
-                        request,
-                        "helper_stop",
-                        None,
+                    stop(
+                        &mut tick,
                         "Managed helper stopping: parent identity lost during heartbeat catch-up",
                     );
                     break;
                 }
                 let checked_at = clock.now_ms()?;
                 if checked_at < until {
-                    if current.timestamp_ms == tick {
-                        // This is a fixed deadline since publication. Re-reading the
-                        // stale record publishes no readiness and never extends it.
-                        clock.sleep(POLL.min(Duration::from_millis(until - checked_at)));
+                    if current.timestamp_ms == record_tick {
+                        // Re-reading the same record never extends this window or
+                        // publishes readiness.
+                        tick.sleep(
+                            POLL.min(Duration::from_millis(until - checked_at)),
+                            |delay| clock.sleep(delay),
+                        );
                         continue;
                     }
-                    renewed_during_catch_up = current.timestamp_ms > tick
+                    renewed_during_catch_up = current.timestamp_ms > record_tick
                         && clock::deadline(current.timestamp_ms, checked_at)
                             .is_ok_and(|next| checked_at < next);
                 }
@@ -1003,7 +1718,7 @@ fn supervise_channels(
         // The current heartbeat may have already replaced that publication.
         if now >= lease_deadline
             && !renewed_during_catch_up
-            && (catch_up_tick.is_some()
+            && (catch_up.is_some()
                 || !current
                     .as_ref()
                     .is_ok_and(|current| covers_lease_deadline(current, lease_deadline, now))
@@ -1024,11 +1739,8 @@ fn supervise_channels(
                 Some(Ok(_)) => "read".into(),
                 Some(Err(error)) => error.diagnostic_code(),
             };
-            helper_note(
-                output,
-                request,
-                "helper_stop",
-                None,
+            stop(
+                &mut tick,
                 &format!(
                     "Managed helper stopping: parent heartbeat lease expired late_ms={} poll_ms={} owner={owner} cancel={cancel}",
                     now.saturating_sub(lease_deadline),
@@ -1040,60 +1752,50 @@ fn supervise_channels(
         match current {
             Err(ControlRead::Io(error)) => {
                 if !owner_read_failed {
-                    helper_note(
-                        output,
-                        request,
-                        "owner_read_deferred",
-                        None,
-                        &error.to_string(),
-                    );
+                    note(&mut tick, "owner_read_deferred", None, &error.to_string());
                 }
                 owner_read_failed = true;
-                clock.sleep(POLL);
+                tick.sleep(POLL, |delay| clock.sleep(delay));
                 continue;
             }
             Err(ControlRead::Invalid(error)) => return Err(error),
             Ok(current) => {
+                let terminal = if !same_owner_request(&current, request)
+                    || !live_request(&current, now)
+                {
+                    Some(format!(
+                        "Managed helper stopping: owner request invalid/changed or expired (age_ms={})",
+                        now.saturating_sub(current.timestamp_ms),
+                    ))
+                } else if cancellation
+                    .is_some_and(|read| read.is_ok_and(|cancel| matches_control(&cancel, request)))
+                {
+                    Some("Managed helper stopping: matching owner cancellation".into())
+                } else {
+                    None
+                };
+                if terminal.is_some() {
+                    // Preserve journal order even when the recovered read proves ownership loss.
+                    backend_control(BackendControl::Stop);
+                }
                 if owner_read_failed {
-                    helper_note(
-                        output,
-                        request,
+                    note(
+                        &mut tick,
                         "owner_read_recovered",
                         None,
                         "Owner request readable again",
                     );
                     owner_read_failed = false;
                 }
-                if !same_owner_request(&current, request) || !live_request(&current, now) {
-                    helper_note(
-                        output,
-                        request,
-                        "helper_stop",
-                        None,
-                        &format!(
-                            "Managed helper stopping: owner request invalid/changed or expired (age_ms={})",
-                            now.saturating_sub(current.timestamp_ms)
-                        ),
-                    );
-                    break;
-                }
-                if cancellation
-                    .is_some_and(|read| read.is_ok_and(|cancel| matches_control(&cancel, request)))
-                {
-                    helper_note(
-                        output,
-                        request,
-                        "helper_stop",
-                        None,
-                        "Managed helper stopping: matching owner cancellation",
-                    );
+                if let Some(detail) = terminal {
+                    note(&mut tick, "helper_stop", None, &detail);
                     break;
                 }
                 lease_deadline = clock::deadline(current.timestamp_ms, now)?;
                 last_valid_poll_ms = now;
-                catch_up_tick = None;
+                catch_up = None;
                 if !current.restarting {
-                    stop_restarting();
+                    backend_control(BackendControl::Pause);
                 }
                 let snapshot = snapshot();
                 let backend_state = (
@@ -1102,15 +1804,22 @@ fn supervise_channels(
                     snapshot.ready_generation,
                     snapshot.detail.clone(),
                 );
-                if last_backend_state.as_ref() != Some(&backend_state) {
-                    super::backend_diagnostics::record(
-                        output,
-                        "backend_state",
-                        Some(request.parent.pid),
-                        snapshot.backend_pid,
-                        &snapshot.detail,
-                    );
-                    last_backend_state = Some(backend_state);
+                if output == channels.input {
+                    if last_backend_state.as_ref() != Some(&backend_state) {
+                        tick.measure(Stage::Journal, || {
+                            super::backend_diagnostics::record(
+                                output,
+                                "backend_state",
+                                Some(request.parent.pid),
+                                snapshot.backend_pid,
+                                &snapshot.detail,
+                            );
+                        });
+                        last_backend_state = Some(backend_state);
+                    }
+                } else {
+                    #[cfg(windows)]
+                    installed_state_history.observe(channels, request.parent.pid, backend_state);
                 }
                 let status = Status {
                     version: clock::PROTOCOL,
@@ -1122,22 +1831,25 @@ fn supervise_channels(
                     ready_generation: snapshot.ready_generation,
                     ready: snapshot.ready,
                     backend_pid: snapshot.backend_pid,
+                    inventory_confirmed: output != channels.input
+                        && snapshot.has_recent_inventory(),
                     detail: snapshot.detail.chars().take(1000).collect(),
                 };
                 let status_path = output.join("helper-status.json");
                 // The installed outbox is opened by the ordinary client.
                 // Keep legacy private control directories on their existing path.
-                let result = if output != channels.input {
-                    write_live_record(&status_path, &status)
-                } else {
-                    write_json(&status_path, &status)
-                };
+                let result = tick.measure(Stage::WriteStatus, || {
+                    if output != channels.input {
+                        write_live_record(&status_path, &status)
+                    } else {
+                        write_json(&status_path, &status)
+                    }
+                });
                 match result {
                     Ok(()) => {
                         if status_write_failed {
-                            helper_note(
-                                output,
-                                request,
+                            note(
+                                &mut tick,
                                 "status_write_recovered",
                                 snapshot.backend_pid,
                                 "Backend helper status publication recovered",
@@ -1147,9 +1859,8 @@ fn supervise_channels(
                     }
                     Err(error) => {
                         if !status_write_failed {
-                            helper_note(
-                                output,
-                                request,
+                            note(
+                                &mut tick,
                                 "status_write_deferred",
                                 snapshot.backend_pid,
                                 &format!("Backend helper status publication deferred: {error}"),
@@ -1160,7 +1871,7 @@ fn supervise_channels(
                 }
             }
         }
-        clock.sleep(POLL);
+        tick.sleep(POLL, |delay| clock.sleep(delay));
     }
     Ok(())
 }
@@ -1235,6 +1946,10 @@ fn read_json_typed<T: DeserializeOwned>(path: &Path) -> Result<T, ControlRead> {
             "Backend control path is not a file".into(),
         ));
     }
+    parse_control_record(file)
+}
+
+fn parse_control_record<T: DeserializeOwned>(file: File) -> Result<T, ControlRead> {
     let mut bytes = Vec::new();
     file.take(LIMIT as u64 + 1)
         .read_to_end(&mut bytes)
@@ -1324,11 +2039,38 @@ fn client_lock(_: &Path) -> Result<File, String> {
 }
 
 #[cfg(windows)]
-fn launch_task(name: &str, stop: &AtomicBool) -> Result<(), String> {
+fn launch_task(
+    name: &str,
+    permission: LaunchPermission<'_>,
+    installed: bool,
+) -> Result<(), String> {
     use std::{
         os::windows::process::CommandExt,
         process::{Command, Stdio},
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    static LAUNCH_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+    let trace = installed.then(|| {
+        (
+            LAUNCH_ATTEMPT.fetch_add(1, Ordering::Relaxed),
+            std::process::id(),
+            process_creation(unsafe { GetCurrentProcess() }).unwrap_or_default(),
+        )
+    });
+    let report = |event: &str, result: &str, number: Option<i32>| {
+        if let Some((attempt, pid, created)) = trace {
+            let code = number.map_or_else(|| "none".into(), |code| code.to_string());
+            super::backend_diagnostics::queue_windows_event(
+                2,
+                format!(
+                    "event={event} attempt={attempt} parent_pid={pid} parent_created={created} utc_ms={} result={result} code={code}",
+                    super::backend_diagnostics::utc_ms()
+                ),
+            );
+        }
+    };
+    report("launch_request", "pending", None);
     // Resolve the system binary rather than a PATH/current-directory executable.
     let mut buffer = [0u16; 32768];
     let len = unsafe {
@@ -1338,26 +2080,38 @@ fn launch_task(name: &str, stop: &AtomicBool) -> Result<(), String> {
         )
     } as usize;
     if len == 0 || len >= buffer.len() {
+        report("launch_result", "system_directory_failed", None);
         return Err("Cannot resolve Windows system directory".into());
     }
     use std::os::windows::ffi::OsStringExt;
     let executable =
         PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])).join("schtasks.exe");
-    if stop.load(Ordering::SeqCst) {
-        return Err("Authorized backend task launch cancelled".into());
-    }
-    let mut child = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .args(["/Run", "/TN", name])
         .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::null());
+    let Some(child) = permission.submit(|| command.spawn()) else {
+        let result = if permission.stop.load(Ordering::SeqCst) {
+            "cancelled_before_spawn"
+        } else {
+            "paused_before_spawn"
+        };
+        report("launch_result", result, None);
+        return Err("Authorized backend task launch cancelled or paused".into());
+    };
+    let mut child = child.map_err(|e| {
+        report("launch_result", "spawn_failed", e.raw_os_error());
+        e.to_string()
+    })?;
+    permission.mark_submitted();
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         match child.try_wait() {
             Ok(Some(code)) => {
+                report("launch_result", "exited", code.code());
                 return if code.success() {
                     Ok(())
                 } else {
@@ -1365,13 +2119,24 @@ fn launch_task(name: &str, stop: &AtomicBool) -> Result<(), String> {
                 };
             }
             Err(e) => {
+                report("launch_result", "wait_failed", e.raw_os_error());
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e.to_string());
             }
             Ok(None) => {}
         }
-        if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+        let cancelled = permission.stop.load(Ordering::SeqCst);
+        if cancelled || Instant::now() >= deadline {
+            report(
+                "launch_result",
+                if cancelled {
+                    "cancelled_after_spawn"
+                } else {
+                    "timed_out"
+                },
+                None,
+            );
             let _ = child.kill();
             let _ = child.wait();
             return Err("Authorized backend task launch timed out or cancelled".into());
@@ -1380,7 +2145,7 @@ fn launch_task(name: &str, stop: &AtomicBool) -> Result<(), String> {
     }
 }
 #[cfg(not(windows))]
-fn launch_task(_: &str, _: &AtomicBool) -> Result<(), String> {
+fn launch_task(_: &str, _: LaunchPermission<'_>, _: bool) -> Result<(), String> {
     Err("Backend task requires Windows".into())
 }
 
@@ -1415,10 +2180,8 @@ pub(super) fn identity_from_handle(
 ) -> Result<Identity, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::{
-        Foundation::{FILETIME, WAIT_TIMEOUT},
-        System::Threading::{
-            GetProcessId, GetProcessTimes, QueryFullProcessImageNameW, WaitForSingleObject,
-        },
+        Foundation::WAIT_TIMEOUT,
+        System::Threading::{GetProcessId, QueryFullProcessImageNameW, WaitForSingleObject},
     };
     if pid == 0
         || unsafe { GetProcessId(handle) } != pid
@@ -1426,15 +2189,7 @@ pub(super) fn identity_from_handle(
     {
         return Err("Backend owner/helper PID differs or process has exited".into());
     }
-    let mut times = [FILETIME::default(); 4];
-    let [created, exited, kernel, user] = &mut times;
-    if unsafe { GetProcessTimes(handle, created, exited, kernel, user) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    if created == 0 {
-        return Err("Backend owner/helper has no creation time".into());
-    }
+    let created = process_creation(handle)?;
     let mut buffer = vec![0u16; 32768];
     let mut length = buffer.len() as u32;
     if unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
@@ -1455,6 +2210,22 @@ pub(super) fn identity_from_handle(
 #[cfg(not(windows))]
 fn identity(_: u32) -> Result<Identity, String> {
     Err("Backend helper process identity requires Windows".into())
+}
+
+#[cfg(windows)]
+fn process_creation(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<u64, String> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    if unsafe { GetProcessTimes(handle, created, exited, kernel, user) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let creation = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    if creation == 0 {
+        return Err("Backend owner/helper has no creation time".into());
+    }
+    Ok(creation)
 }
 
 #[cfg(test)]
@@ -1761,7 +2532,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn installed_owner_heartbeat_recovers_after_joint_writer_and_poll_delay() {
+    fn file_owner_heartbeat_recovers_after_joint_writer_and_poll_delay() {
         struct WakeClock<'a> {
             active: Cell<u64>,
             on_sleep: &'a dyn Fn(u64) -> u64,
@@ -1787,13 +2558,23 @@ mod tests {
             ReplaceNonce,
             NoUnseenTick,
             PublishedAfterDeadline,
+            TooOld,
         }
         use OnLatePoll::*;
         const POLL_MS: u64 = 200;
-        for (late_ms, poll_ms, owner_age_ms, action) in [
+        let legacy = [
             (3_623, 7_965, 7_256, Renew),
             (4_733, 9_339, 9_114, Renew),
             (8_641, 10_420, 9_819, Renew),
+            (9_574, 10_992, 497, Renew),
+            (42_488, 46_526, 1_880, Renew),
+            (9_574, 10_992, 497, FrozenWriter),
+            (9_574, 10_992, 497, CancelOwner),
+            (9_574, 10_992, 497, UnreadableCancel),
+            (9_574, 10_992, 497, Pause),
+            (9_574, 10_992, 497, ReplaceIdentity),
+            (9_574, 10_992, 497, ReplaceNonce),
+            (14_396, 15_254, 14_652, TooOld),
             (8_641, 10_420, 9_819, FrozenWriter),
             (8_641, 10_420, 9_819, CancelOwner),
             (8_641, 10_420, 9_819, UnreadableCancel),
@@ -1802,8 +2583,26 @@ mod tests {
             (8_641, 10_420, 9_819, ReplaceNonce),
             (8_641, 10_420, 9_819, NoUnseenTick),
             (8_641, 10_420, 9_819, PublishedAfterDeadline),
-        ] {
-            let (directory, mut request, helper) = sharing_fixture("installed-late-heartbeat");
+        ];
+        // The three offsets in the Portable .24 helper_stop journal.
+        let portable = [
+            Renew,
+            FrozenWriter,
+            CancelOwner,
+            UnreadableCancel,
+            Pause,
+            ReplaceIdentity,
+            ReplaceNonce,
+            NoUnseenTick,
+            PublishedAfterDeadline,
+        ];
+        let cases = legacy.into_iter().map(|case| (true, case)).chain(
+            portable
+                .into_iter()
+                .map(|action| (false, (3_840, 8_366, 6_416, action))),
+        );
+        for (allow_post_deadline_catch_up, (late_ms, poll_ms, owner_age_ms, action)) in cases {
+            let (directory, mut request, helper) = sharing_fixture("file-late-heartbeat");
             let last_poll = 10_000;
             let old_deadline = last_poll + poll_ms - late_ms;
             request.timestamp_ms = old_deadline - clock::LEASE_MS;
@@ -1833,6 +2632,8 @@ mod tests {
                 ));
             };
             let publications = Cell::new(0);
+            let paused = Cell::new(false);
+            let stopped = Cell::new(false);
             let clock = WakeClock {
                 active: Cell::new(last_poll),
                 on_sleep: &|next| {
@@ -1845,6 +2646,14 @@ mod tests {
                         return late_poll;
                     }
                     if next == late_poll + POLL_MS {
+                        let status: Status =
+                            read_json(&directory.join("helper-status.json")).unwrap();
+                        assert!(status.ready && valid_status(&status, &request, last_poll));
+                        assert!(!valid_status(&status, &request, late_poll));
+                        assert_eq!(
+                            status.timestamp_ms, last_poll,
+                            "catch-up refreshed stale Ready"
+                        );
                         match action {
                             Renew => publish(next),
                             CancelOwner => write_control(&cancel_path, &request.nonce),
@@ -1879,18 +2688,35 @@ mod tests {
                         assert_eq!(action, Renew, "unexpected readiness from a stale record");
                         write_control(&cancel_path, &request.nonce);
                     }
-                    super::super::managed_backend::Snapshot::default()
+                    super::super::managed_backend::Snapshot {
+                        ready: true,
+                        ready_generation: 1,
+                        backend_pid: Some(helper.pid),
+                        ..Default::default()
+                    }
                 },
-                || {},
+                |control| match control {
+                    BackendControl::Pause => paused.set(true),
+                    BackendControl::Stop => stopped.set(true),
+                },
                 &clock,
-                true,
+                allow_post_deadline_catch_up,
             )
             .unwrap();
             fs::remove_dir_all(&directory).unwrap();
+            assert!(stopped.get(), "{action:?}");
+            assert_eq!(paused.get(), action == Pause, "{action:?}");
             let (expected_publications, ended) = match action {
                 Renew => (2, late_poll + 2 * POLL_MS),
-                FrozenWriter => (1, unseen_tick + DELAYED_HEARTBEAT_MAX_AGE_MS),
-                NoUnseenTick | PublishedAfterDeadline => (1, late_poll),
+                FrozenWriter => {
+                    let window_ms = if unseen_tick >= old_deadline {
+                        clock::LEASE_MS
+                    } else {
+                        DELAYED_HEARTBEAT_MAX_AGE_MS
+                    };
+                    (1, unseen_tick + window_ms)
+                }
+                NoUnseenTick | PublishedAfterDeadline | TooOld => (1, late_poll),
                 _ => (1, late_poll + POLL_MS),
             };
             assert_eq!(
@@ -1934,6 +2760,142 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn installed_control_ticks_and_lifecycle_continue_while_state_writer_is_blocked() {
+        use super::super::backend_diagnostics::{
+            EventLogQueue, QUEUE_CAPACITY, StateDiagnosticQueue,
+        };
+
+        let (input, mut request, helper) = sharing_fixture("blocked-state-writer");
+        let outbox = input.join("outbox");
+        fs::create_dir(&outbox).unwrap();
+        request.timestamp_ms = 10_000;
+        write_json(&input.join("owner-request.json"), &request).unwrap();
+        let (entered, blocked) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut writes_to_block = 2;
+        let queue = StateDiagnosticQueue::with_state_gate(move || {
+            if writes_to_block > 0 {
+                writes_to_block -= 1;
+                entered.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(15));
+            }
+        });
+        queue.backend_state(&outbox, 0, None, "in flight");
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..QUEUE_CAPACITY {
+            queue.backend_state(&outbox, 0, None, "pending");
+        }
+        let (delivered, event_log) = mpsc::channel();
+        let events = EventLogQueue::start(move |id, _, detail| {
+            delivered.send((id, detail.to_owned())).unwrap();
+        })
+        .unwrap();
+        events.information(3, "event=helper_action_started".into());
+        assert_eq!(
+            event_log.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (3, "event=helper_action_started".into())
+        );
+        let channels = HelperChannels {
+            input: &input,
+            output: &outbox,
+            authority: None,
+            state_diagnostics: Some(&queue),
+        };
+        let ticks = Cell::new(0);
+        let before_release = Cell::new(0);
+        let total = QUEUE_CAPACITY + 3;
+        let mut clock = FakeClock::new(request.timestamp_ms);
+        clock.fail_at_ms = Some(request.timestamp_ms + (total as u64 + 1) * 200);
+        helper_note(&outbox, &request, "helper_started", None, "fixture");
+        supervise_channels(
+            &channels,
+            &request,
+            &helper,
+            || {
+                let tick = ticks.get() + 1;
+                ticks.set(tick);
+                if tick == 2 {
+                    // Free exactly one slot after the helper observes its
+                    // first state against an already-full queue.
+                    before_release.set(super::super::backend_diagnostics::utc_ms());
+                    release.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                if tick == total {
+                    write_json(
+                        &input.join("owner-cancel.json"),
+                        &Cancel {
+                            version: clock::PROTOCOL,
+                            clock_domain: clock::DOMAIN.into(),
+                            nonce: request.nonce.clone(),
+                        },
+                    )
+                    .unwrap();
+                }
+                super::super::managed_backend::Snapshot {
+                    ready: true,
+                    ready_generation: tick as u64,
+                    backend_pid: Some(tick as u32),
+                    ..Default::default()
+                }
+            },
+            |_| {},
+            &clock,
+            false,
+        )
+        .unwrap();
+        helper_note(&outbox, &request, "helper_draining", None, "fixture");
+
+        let status: Status = read_json(&outbox.join("helper-status.json")).unwrap();
+        assert_eq!(ticks.get(), total);
+        assert_eq!(status.ready_generation, total as u64);
+        assert!(status.timestamp_ms > request.timestamp_ms);
+        assert_eq!(queue.dropped(), (total - 1) as u64);
+        let lifecycle: serde_json::Value = read_json(&outbox.join("backend-events.json")).unwrap();
+        let receipts: Vec<_> = lifecycle["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            receipts,
+            ["helper_started", "helper_stop", "helper_draining"]
+        );
+        let state_file = outbox.join("backend-state-events.json");
+        let history: serde_json::Value = read_json(&state_file).unwrap();
+        assert_eq!(history["events"].as_array().unwrap().len(), 1);
+        events.information(4, "event=slow_control_tick role=helper".into());
+        assert_eq!(
+            event_log.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (4, "event=slow_control_tick role=helper".into())
+        );
+        let history: serde_json::Value = read_json(&state_file).unwrap();
+        assert_eq!(history["events"].as_array().unwrap().len(), 1);
+
+        release.send(()).unwrap();
+        drop(queue);
+        assert_eq!(
+            blocked.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let history: serde_json::Value = read_json(&state_file).unwrap();
+        let events = history["events"].as_array().unwrap();
+        assert_eq!(events.len(), QUEUE_CAPACITY + 2);
+        let initial = events.last().unwrap();
+        assert_eq!(initial["event"], "backend_state");
+        assert_eq!(initial["backend_pid"].as_u64(), Some(1));
+        assert_eq!(
+            initial["parent_pid"].as_u64(),
+            Some(u64::from(request.parent.pid))
+        );
+        assert_eq!(initial["helper_pid"].as_u64(), Some(u64::from(helper.pid)));
+        assert!(initial["utc_ms"].as_u64().unwrap() <= before_release.get());
+        fs::remove_dir_all(&input).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn split_channels_only_consume_owner_in_input_and_publish_in_outbox() {
         let (input, mut request, helper) = sharing_fixture("split-control");
         let outbox = input.join("outbox");
@@ -1950,6 +2912,7 @@ mod tests {
             input: &input,
             output: &outbox,
             authority: None,
+            state_diagnostics: None,
         };
         let mut clock = FakeClock::new(request.timestamp_ms);
         clock.fail_at_ms = Some(request.timestamp_ms + 200);
@@ -1959,7 +2922,7 @@ mod tests {
                 &request,
                 &helper,
                 super::super::managed_backend::Snapshot::default,
-                || {},
+                |_| {},
                 &clock,
                 false,
             )
@@ -1975,7 +2938,7 @@ mod tests {
         drop(reader);
         assert_eq!(previous, b"{}");
         fs::remove_file(&status_path).unwrap();
-        fs::remove_file(outbox.join("backend-events.json")).unwrap();
+        assert!(!outbox.join("backend-events.json").exists());
         fs::remove_file(owner_path).unwrap();
         fs::remove_dir(outbox).unwrap();
         fs::remove_dir(input).unwrap();
@@ -2004,6 +2967,87 @@ mod tests {
         write_json(&directory.join("owner-request.json"), &request).unwrap();
         (directory, request, helper)
     }
+    #[cfg(windows)]
+    #[test]
+    fn terminal_stop_is_requested_while_the_lifecycle_journal_is_blocked() {
+        use std::{sync::mpsc, thread};
+
+        struct ExpiringClock(Cell<u64>);
+        impl Clock for ExpiringClock {
+            fn now_ms(&self) -> Result<u64, String> {
+                let now = self.0.get();
+                self.0.set(now + clock::LEASE_MS);
+                Ok(now)
+            }
+
+            fn sleep(&self, _: Duration) {
+                panic!("Expired supervisor must not poll again");
+            }
+        }
+
+        for (trigger, detail) in [
+            ("cancel", "matching owner cancellation"),
+            ("expiry", "parent heartbeat lease expired"),
+            ("identity", "parent identity changed"),
+        ] {
+            let (directory, mut request, helper) = sharing_fixture(trigger);
+            if trigger == "cancel" {
+                write_json(
+                    &directory.join("owner-cancel.json"),
+                    &Cancel {
+                        version: clock::PROTOCOL,
+                        clock_domain: clock::DOMAIN.into(),
+                        nonce: request.nonce.clone(),
+                    },
+                )
+                .unwrap();
+            } else if trigger == "identity" {
+                request.parent.created += 1;
+            }
+
+            let result = thread::scope(|scope| {
+                let writer = super::super::backend_diagnostics::hold_lifecycle_writer_for_test();
+                let (stopping, stop_requested) = mpsc::channel();
+                let worker = scope.spawn(|| {
+                    supervise_channels(
+                        &HelperChannels::private(&directory),
+                        &request,
+                        &helper,
+                        || panic!("Terminal tick must not publish readiness"),
+                        move |control| match control {
+                            BackendControl::Pause => panic!("Unexpected pause"),
+                            BackendControl::Stop => stopping.send(()).unwrap(),
+                        },
+                        &ExpiringClock(Cell::new(request.timestamp_ms)),
+                        false,
+                    )
+                });
+                let requested = stop_requested.recv_timeout(Duration::from_secs(2));
+                let journal_pending = !directory.join("backend-events.json").exists();
+                let still_running = !worker.is_finished();
+                drop(writer);
+                let result = worker.join().unwrap();
+                (requested, journal_pending, still_running, result)
+            });
+            assert!(result.0.is_ok(), "{trigger}: stop waited for the journal");
+            assert!(result.1 && result.2, "{trigger}: journal did not block");
+            result.3.unwrap();
+            let history: serde_json::Value =
+                read_json(&directory.join("backend-events.json")).unwrap();
+            let events = history["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["event"], "helper_stop");
+            assert!(events[0]["detail"].as_str().unwrap().contains(detail));
+
+            fs::remove_file(directory.join("backend-events.json")).unwrap();
+            fs::remove_file(directory.join("owner-request.json")).unwrap();
+            if trigger == "cancel" {
+                fs::remove_file(directory.join("owner-cancel.json")).unwrap();
+            }
+            fs::remove_dir(directory).unwrap();
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn status_and_owner_read_sharing_failures_preserve_supervisor_and_recover() {
@@ -2273,6 +3317,7 @@ mod tests {
             ready_generation: 1,
             ready: true,
             backend_pid: Some(44),
+            inventory_confirmed: false,
             detail: "ready".into(),
         };
         (request, status)
@@ -2378,10 +3423,119 @@ mod tests {
         let _ = fs::remove_file(directory.join("backend-events.json"));
         fs::remove_dir(directory).unwrap();
     }
+    #[test]
+    fn task_dispatch_rechecks_pause_and_exit_after_preparation() {
+        for exit in [false, true] {
+            let stop = AtomicBool::new(false);
+            let restarting = AtomicBool::new(true);
+            let permission = LaunchPermission {
+                stop: &stop,
+                restarting: &restarting,
+                submitted_at: None,
+            };
+            assert!(permission.allowed());
+            // The worker had passed its first check. Pause or Exit now
+            // arrives while it is preparing the command.
+            if exit {
+                stop.store(true, Ordering::SeqCst);
+            } else {
+                restarting.store(false, Ordering::SeqCst);
+            }
+            assert_eq!(
+                permission.submit(|| panic!("must not spawn schtasks")),
+                None::<()>
+            );
+        }
+        let stop = AtomicBool::new(false);
+        let restarting = AtomicBool::new(true);
+        let permission = LaunchPermission {
+            stop: &stop,
+            restarting: &restarting,
+            submitted_at: None,
+        };
+        assert_eq!(permission.submit(|| 1), Some(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_proxy_waits_for_outbox_before_requesting_a_launch() {
+        let (directory, request, _) = sharing_fixture("missing-outbox");
+        let outbox = directory.join("outbox");
+        let control = ProxyControl {
+            client_lock: Arc::new(client_lock(&directory).unwrap()),
+            stop: Arc::new(AtomicBool::new(false)),
+            restarting: Arc::new(AtomicBool::new(true)),
+        };
+        let snapshot = Mutex::new(Snapshot::default());
+        let (launch, launched) = std::sync::mpsc::channel();
+        let (renewed, waiting, early_launch, created, resumed) = thread::scope(|scope| {
+            scope.spawn(|| {
+                proxy_loop(
+                    ProxyPaths {
+                        directory: &directory,
+                        status_dir: &outbox,
+                        recovery_endpoint: None,
+                        live_ipc: false,
+                    },
+                    "fixture",
+                    &request,
+                    &snapshot,
+                    &control,
+                    move |_, _| {
+                        let _ = launch.send(());
+                        Ok(())
+                    },
+                    &start_status_worker(read_status).unwrap(),
+                );
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let renewed = loop {
+                if read_json::<Request>(&directory.join("owner-request.json"))
+                    .is_ok_and(|owner| owner.timestamp_ms > request.timestamp_ms)
+                {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            let waiting = !snapshot.lock().unwrap().ready;
+            let early_launch = launched.try_recv().is_ok();
+            let created = fs::create_dir(&outbox);
+            let resumed = launched.recv_timeout(Duration::from_secs(4)).is_ok();
+            control.stop.store(true, Ordering::SeqCst);
+            (renewed, waiting, early_launch, created, resumed)
+        });
+        drop(control);
+        created.unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        assert!(
+            renewed,
+            "owner heartbeat must continue while the outbox is missing"
+        );
+        assert!(waiting, "a missing outbox cannot prove readiness");
+        assert!(
+            !early_launch,
+            "a missing outbox cannot admit a helper launch"
+        );
+        assert!(
+            resumed,
+            "an empty restored outbox admits a fresh launch attempt"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn proxy_renews_heartbeat_while_one_task_launch_is_blocked() {
         use std::sync::mpsc;
+
+        struct StopProxyOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopProxyOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
 
         let (directory, request, _) = sharing_fixture("blocked-task-launch");
         let control = ProxyControl {
@@ -2392,7 +3546,7 @@ mod tests {
         let snapshot = Mutex::new(Snapshot::default());
         let attempts = Arc::new(AtomicU64::new(0));
         let (launch_started, started) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
         let blocked = Arc::new(Mutex::new(blocked));
         let poll_until = |predicate: &dyn Fn() -> bool| {
             let until = Instant::now() + Duration::from_secs(3);
@@ -2405,11 +3559,16 @@ mod tests {
             false
         };
         let renewed = thread::scope(|scope| {
+            let _stop_proxy = StopProxyOnDrop(&control.stop);
             scope.spawn(|| {
                 let attempts = attempts.clone();
                 proxy_loop(
-                    &directory,
-                    &directory,
+                    ProxyPaths {
+                        directory: &directory,
+                        status_dir: &directory,
+                        recovery_endpoint: None,
+                        live_ipc: false,
+                    },
                     "fixture",
                     &request,
                     &snapshot,
@@ -2417,12 +3576,12 @@ mod tests {
                     move |_, _| {
                         attempts.fetch_add(1, Ordering::SeqCst);
                         let _ = launch_started.send(());
-                        let _ = blocked
-                            .lock()
-                            .unwrap()
-                            .recv_timeout(Duration::from_secs(10));
+                        // The observer owns the sender through the lock check.
+                        // Dropping it releases this launcher, including on unwind.
+                        let _ = blocked.lock().unwrap().recv();
                         Ok(())
                     },
+                    &start_status_worker(read_status).unwrap(),
                 );
             });
             let running = started.recv_timeout(Duration::from_secs(2)).is_ok();
@@ -2434,17 +3593,14 @@ mod tests {
             if renewed {
                 // Reach the first retry deadline while the first call is still held.
                 thread::sleep(Duration::from_millis(3_200));
-            } else {
-                let _ = release.send(());
             }
-            control.stop.store(true, Ordering::SeqCst);
             renewed
         });
         drop(control);
         if renewed {
             assert!(client_lock(&directory).is_err());
-            release.send(()).unwrap();
         }
+        drop(release);
         assert!(poll_until(&|| client_lock(&directory).is_ok()));
         fs::remove_file(directory.join("owner-request.json")).unwrap();
         fs::remove_file(directory.join("backend-client.lock")).unwrap();
@@ -2454,6 +3610,372 @@ mod tests {
             renewed,
             "a blocked scheduler launch prevented heartbeat publication"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn proxy_renews_heartbeat_while_installed_status_read_is_blocked() {
+        use std::{cell::Cell, sync::mpsc};
+
+        let (directory, request, _) = sharing_fixture("blocked-installed-status");
+        let outbox = directory.join("outbox");
+        fs::create_dir(&outbox).unwrap();
+        let owner_path = directory.join("owner-request.json");
+        let control = ProxyControl {
+            client_lock: Arc::new(client_lock(&directory).unwrap()),
+            stop: Arc::new(AtomicBool::new(false)),
+            restarting: Arc::new(AtomicBool::new(true)),
+        };
+        let snapshot = Mutex::new(Snapshot::default());
+        let (entered, reading) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (samples, advanced_while_blocked, resumed, held_ms) = thread::scope(|scope| {
+            let control_ref = &control;
+            let directory_ref = &directory;
+            let outbox_ref = &outbox;
+            let expected_path = outbox.join("helper-status.json");
+            let request_ref = &request;
+            let snapshot_ref = &snapshot;
+            scope.spawn(move || {
+                let first_read = Cell::new(true);
+                let polls = start_status_worker(move |path, installed| {
+                    assert!(installed);
+                    assert_eq!(path, expected_path);
+                    if first_read.replace(false) {
+                        entered.send(()).unwrap();
+                        blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    Err("fixture outbox unavailable".into())
+                })
+                .unwrap();
+                proxy_loop(
+                    ProxyPaths {
+                        directory: directory_ref,
+                        status_dir: outbox_ref,
+                        recovery_endpoint: None,
+                        live_ipc: false,
+                    },
+                    "fixture",
+                    request_ref,
+                    snapshot_ref,
+                    control_ref,
+                    |_, _| panic!("unavailable outbox must not launch a task"),
+                    &polls,
+                );
+            });
+            reading.recv_timeout(Duration::from_secs(2)).unwrap();
+            let start = Instant::now();
+            let mut samples = 0;
+            let mut advanced = false;
+            let same_owner_timestamp = || {
+                read_json::<Request>(&owner_path).ok().map(|record| {
+                    assert!(same_owner_request(&record, &request));
+                    record.timestamp_ms
+                })
+            };
+            while start.elapsed() < Duration::from_millis(clock::LEASE_MS + 200) {
+                if let Some(timestamp) = same_owner_timestamp() {
+                    samples += 1;
+                    if timestamp > request.timestamp_ms
+                        && start.elapsed().as_millis() <= u128::from(clock::LEASE_MS)
+                    {
+                        advanced = true;
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let held_ms = start.elapsed().as_millis();
+            let before_release = same_owner_timestamp();
+            release.send(()).unwrap();
+            let recovery_deadline = Instant::now() + Duration::from_secs(3);
+            let resumed = loop {
+                if same_owner_timestamp()
+                    .zip(before_release)
+                    .is_some_and(|(tick, prior)| tick > prior)
+                {
+                    break true;
+                }
+                if Instant::now() >= recovery_deadline {
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            control.stop.store(true, Ordering::SeqCst);
+            (samples, advanced, resumed, held_ms)
+        });
+        drop(control);
+        fs::remove_file(owner_path).unwrap();
+        fs::remove_file(directory.join("backend-client.lock")).unwrap();
+        fs::remove_dir(outbox).unwrap();
+        fs::remove_dir(directory).unwrap();
+        eprintln!(
+            "status read held {held_ms} ms, owner samples={samples}, renewed within lease={advanced_while_blocked}, resumed after release={resumed}"
+        );
+        assert!(
+            samples >= 2 && resumed,
+            "independent observer and recovery control"
+        );
+        assert!(
+            advanced_while_blocked,
+            "a blocked installed status read prevented heartbeat publication"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_status_read_cannot_launch_after_pause_cancel_or_owner_change() {
+        use std::{
+            cell::Cell,
+            os::windows::fs::{FileExt, OpenOptionsExt},
+            sync::mpsc,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        for change in ["pause", "cancel", "owner change"] {
+            let (directory, request, _) = sharing_fixture("pending-status-control");
+            let outbox = directory.join("outbox");
+            let owner_path = directory.join("owner-request.json");
+            let control = ProxyControl {
+                client_lock: Arc::new(client_lock(&directory).unwrap()),
+                stop: Arc::new(AtomicBool::new(false)),
+                restarting: Arc::new(AtomicBool::new(true)),
+            };
+            let snapshot = Mutex::new(Snapshot::default());
+            let (entered, reading) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            let (launch, attempts) = mpsc::channel();
+            let (ended, exits) = mpsc::channel();
+            thread::scope(|scope| {
+                let directory = &directory;
+                let request = &request;
+                let control = &control;
+                let _stop_on_failure = StopOnDrop(&control.stop);
+                scope.spawn(move || {
+                    let first_read = Cell::new(true);
+                    let polls = start_status_worker(move |_, _| {
+                        if first_read.replace(false) {
+                            entered.send(()).unwrap();
+                            blocked.recv_timeout(Duration::from_secs(8)).unwrap();
+                            Ok(None)
+                        } else {
+                            entered.send(()).unwrap();
+                            Err("fixture outbox unavailable".into())
+                        }
+                    })
+                    .unwrap();
+                    proxy_loop(
+                        ProxyPaths {
+                            directory,
+                            status_dir: &outbox,
+                            recovery_endpoint: None,
+                            live_ipc: false,
+                        },
+                        "fixture",
+                        request,
+                        &snapshot,
+                        control,
+                        move |_, _| {
+                            let _ = launch.send(());
+                            Ok(())
+                        },
+                        &polls,
+                    );
+                    ended.send(()).unwrap();
+                });
+                reading.recv_timeout(Duration::from_secs(2)).unwrap();
+                if change != "owner change" {
+                    assert_eq!(
+                        reading.recv_timeout(POLL * 2),
+                        Err(mpsc::RecvTimeoutError::Timeout),
+                        "new status reads must wait for the pending one"
+                    );
+                }
+                let _protected_replacement = match change {
+                    "pause" => {
+                        control.restarting.store(false, Ordering::SeqCst);
+                        None
+                    }
+                    "cancel" => {
+                        control.stop.store(true, Ordering::SeqCst);
+                        exits.recv_timeout(Duration::from_secs(2)).unwrap();
+                        assert_eq!(Arc::strong_count(&control.client_lock), 1);
+                        None
+                    }
+                    "owner change" => {
+                        assert!(client_lock(directory).is_err());
+                        // Force an out-of-band owner change despite the client lock.
+                        // Keep readers allowed, but prevent a heartbeat that already
+                        // read the old nonce from replacing the fixture's record.
+                        let mut owner = fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .share_mode(FILE_SHARE_READ)
+                            .open(&owner_path)
+                            .unwrap();
+                        let mut bytes = Vec::new();
+                        owner.read_to_end(&mut bytes).unwrap();
+                        let field = format!(r#""nonce":"{}""#, request.nonce);
+                        let nonce_offset = bytes
+                            .windows(field.len())
+                            .position(|window| window == field.as_bytes())
+                            .unwrap()
+                            + b"\"nonce\":\"".len();
+                        // A single byte change leaves the JSON valid for concurrent readers.
+                        assert_eq!(owner.seek_write(b"X", nonce_offset as u64).unwrap(), 1);
+                        assert!(write_live_record(&owner_path, request).is_err());
+                        let replaced: Request = read_json(&owner_path).unwrap();
+                        assert_eq!(replaced.parent, request.parent);
+                        assert_ne!(replaced.nonce, request.nonce);
+                        Some(owner)
+                    }
+                    _ => unreachable!(),
+                };
+                release.send(()).unwrap();
+                if change == "pause" {
+                    // Await consumption of the delayed absent status. A pause
+                    // must suppress launch even after the read has finished.
+                    reading.recv_timeout(Duration::from_secs(2)).unwrap();
+                    control.stop.store(true, Ordering::SeqCst);
+                }
+                if change != "cancel" {
+                    let exited = exits.recv_timeout(Duration::from_secs(2));
+                    control.stop.store(true, Ordering::SeqCst);
+                    assert_eq!(exited, Ok(()), "{change} failed to stop the owner");
+                }
+                assert!(attempts.try_recv().is_err(), "{change} allowed a launch");
+            });
+            drop(control);
+            let until = Instant::now() + Duration::from_secs(2);
+            while client_lock(&directory).is_err() {
+                assert!(Instant::now() < until, "status reader retained the lease");
+                thread::sleep(Duration::from_millis(10));
+            }
+            fs::remove_file(owner_path).unwrap();
+            fs::remove_file(directory.join("backend-client.lock")).unwrap();
+            fs::remove_dir(directory).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stopping_and_reenabling_rgb_reuses_reader_and_accepts_only_new_owner() {
+        let (directory, _, _) = sharing_fixture("reenable-pending-status");
+        let outbox = directory.join("outbox");
+        let owner_path = directory.join("owner-request.json");
+        let (entered, reads) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (launched, starts) = mpsc::channel();
+        let active = Arc::new(Mutex::new(None::<Request>));
+        let fixture_status = |owner: &Request| Status {
+            version: clock::PROTOCOL,
+            clock_domain: clock::DOMAIN.into(),
+            nonce: owner.nonce.clone(),
+            parent: owner.parent.clone(),
+            helper: owner.parent.clone(),
+            timestamp_ms: now_ms().unwrap(),
+            ready_generation: 1,
+            ready: true,
+            backend_pid: Some(owner.parent.pid),
+            inventory_confirmed: false,
+            detail: owner.nonce.clone(),
+        };
+        let reader_owner = owner_path.clone();
+        let reader_active = active.clone();
+        let mut first_read = true;
+        let polls = start_status_worker(move |_, installed| {
+            assert!(installed);
+            entered.send(thread::current().id()).unwrap();
+            if std::mem::take(&mut first_read) {
+                let old = read_json::<Request>(&reader_owner).unwrap();
+                blocked.recv_timeout(Duration::from_secs(8)).unwrap();
+                return Ok(Some(fixture_status(&old)));
+            }
+            Ok(reader_active.lock().unwrap().as_ref().map(fixture_status))
+        })
+        .unwrap();
+        let launch_owner = owner_path.clone();
+        let launch = move |_: &str, _: LaunchPermission<'_>| {
+            let owner = read_json::<Request>(&launch_owner)?;
+            launched.send(owner.nonce.clone()).unwrap();
+            *active.lock().unwrap() = Some(owner);
+            Ok(())
+        };
+        let enable = || {
+            Proxy::start_with(
+                &directory,
+                &outbox,
+                "fixture".into(),
+                None,
+                polls.clone(),
+                launch.clone(),
+                false,
+            )
+            .unwrap()
+        };
+        let old = enable();
+        let reader = reads.recv_timeout(Duration::from_secs(2)).unwrap();
+        let old_nonce = old.nonce.clone();
+        drop(old);
+        assert_eq!(
+            read_json::<Cancel>(&directory.join("owner-cancel.json"))
+                .unwrap()
+                .nonce,
+            old_nonce
+        );
+        let intermediate = enable();
+        let intermediate_nonce = intermediate.nonce.clone();
+        assert_ne!(intermediate_nonce, old_nonce);
+        drop(intermediate);
+
+        let current = enable();
+        assert_ne!(current.nonce, intermediate_nonce);
+        let initial = read_json::<Request>(&owner_path).unwrap();
+        assert_eq!(initial.nonce, current.nonce);
+        assert_eq!(
+            reads.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let renewed = read_json::<Request>(&owner_path).unwrap();
+        assert_eq!(renewed.nonce, current.nonce);
+        assert!(renewed.timestamp_ms > initial.timestamp_ms);
+        assert!(!current.snapshot.lock().unwrap().ready);
+        assert!(starts.try_recv().is_err());
+
+        release.send(()).unwrap();
+        assert_eq!(reads.recv_timeout(Duration::from_secs(2)).unwrap(), reader);
+        assert_eq!(
+            starts.recv_timeout(Duration::from_secs(2)).unwrap(),
+            current.nonce
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = current.snapshot.lock().unwrap().clone();
+            if status.ready {
+                assert_eq!(status.detail, current.nonce);
+                assert_eq!(status.ready_generation, 1);
+                break;
+            }
+            assert!(Instant::now() < until, "new owner did not become ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(starts.try_recv().is_err());
+        drop(current);
+        assert!(client_lock(&directory).is_ok());
+        for name in [
+            "owner-cancel.json",
+            "owner-request.json",
+            "backend-client.lock",
+        ] {
+            fs::remove_file(directory.join(name)).unwrap();
+        }
+        fs::remove_dir(directory).unwrap();
     }
 
     #[cfg(windows)]
@@ -2530,6 +4052,7 @@ mod tests {
             snapshot: snapshot.clone(),
             stop,
             restarting: Arc::new(AtomicBool::new(true)),
+            live_ipc: false,
             worker: None,
         };
         drop(proxy);
@@ -2613,19 +4136,22 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn helper_admission_requires_live_instance_and_unpaused_request() {
-        let (directory, request, _) = sharing_fixture("helper-admission");
+        let (directory, mut request, _) = sharing_fixture("helper-admission");
         let path = directory.join("owner-request.json");
         let channels = HelperChannels::private(&directory);
         assert!(helper_owner(&channels).unwrap().is_some());
 
         let mut stale = request.clone();
+        let mut stage = "";
         stale.parent.created -= 1;
         write_json(&path, &stale).unwrap();
-        assert!(helper_owner(&channels).is_err());
+        assert!(helper_owner_at(&channels, &mut stage).is_err());
+        assert_eq!(stage, "owner_identity");
         stale = request.clone();
         stale.parent.pid = u32::MAX;
         write_json(&path, &stale).unwrap();
-        assert!(helper_owner(&channels).is_err());
+        assert!(helper_owner_at(&channels, &mut stage).is_err());
+        assert_eq!(stage, "owner_identity");
         stale = request.clone();
         stale.parent.executable = directory.join("other.exe");
         write_json(&path, &stale).unwrap();
@@ -2633,7 +4159,8 @@ mod tests {
         stale = request.clone();
         stale.timestamp_ms += 60_000;
         write_json(&path, &stale).unwrap();
-        assert!(helper_owner(&channels).is_err());
+        assert!(helper_owner_at(&channels, &mut stage).is_err());
+        assert_eq!(stage, "owner_lease");
         write_json(&path, &request).unwrap();
 
         let control = Cancel {
@@ -2662,10 +4189,16 @@ mod tests {
             )
             .is_err()
         );
-        for name in ["owner-pause.json", "owner-cancel.json"] {
+        for (name, expected_stage) in [
+            ("owner-pause.json", "owner_pause"),
+            ("owner-cancel.json", "owner_cancel"),
+        ] {
             let control_path = directory.join(name);
             write_json(&control_path, &control).unwrap();
-            assert!(helper_owner(&channels).unwrap().is_none());
+            request.timestamp_ms = now_ms().unwrap();
+            write_json(&path, &request).unwrap();
+            assert!(helper_owner_at(&channels, &mut stage).unwrap().is_none());
+            assert_eq!(stage, expected_stage);
             fs::remove_file(control_path).unwrap();
         }
         fs::remove_file(path).unwrap();

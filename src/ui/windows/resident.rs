@@ -88,13 +88,21 @@ impl Process {
     }
 
     fn creation_filetime(&self) -> Result<u64, String> {
-        let mut times = [FILETIME::default(); 4];
-        let [created, exited, kernel, user] = &mut times;
-        if unsafe { GetProcessTimes(self.0, created, exited, kernel, user) } == 0 {
-            return Err(last("Read resident process creation time"));
-        }
-        Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+        process_creation_filetime(self.0)
     }
+}
+
+fn process_creation_filetime(handle: HANDLE) -> Result<u64, String> {
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    if unsafe { GetProcessTimes(handle, created, exited, kernel, user) } == 0 {
+        return Err(last("Read resident process creation time"));
+    }
+    Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+}
+
+pub(super) fn current_creation_filetime() -> Option<u64> {
+    process_creation_filetime(unsafe { GetCurrentProcess() }).ok()
 }
 
 fn shell_pid(hwnd: HWND) -> Option<u32> {
@@ -735,7 +743,7 @@ pub(super) fn close_editor(state: &State, interactive: bool) -> Result<(), Strin
         return Ok(());
     }
     if state.tray_enabled.get() && !state.tray_registration.get().registered {
-        return Err("Значок Prismestra пока недоступен. Приложение продолжает работу; редактор останется открытым, пока значок не появится.".into());
+        return Err(ShellText::TrayUnavailable.get(state.language).into());
     }
     {
         let slot = state.app.try_borrow().map_err(|_| "Редактор занят")?;
@@ -744,9 +752,9 @@ pub(super) fn close_editor(state: &State, interactive: bool) -> Result<(), Strin
         a.guard_sources_exit()?;
         super::native_forms::guard_close(a)?;
         if a.editor_dirty {
-            return Err(
-                "Примените или сбросьте правки параметров перед закрытием редактора.".into(),
-            );
+            return Err(ShellText::ResolveEditsBeforeClose
+                .get(state.language)
+                .into());
         }
     }
     if !super::modern::prepare_close(state, false, interactive)? {
@@ -888,7 +896,7 @@ pub(super) fn open_editor(state: &State) -> Result<(), String> {
             return Err(last("Reopen editor"));
         }
         state.editor_window.set(hwnd);
-        let built = app.build(hwnd).and_then(|_| {
+        let built = app.build(hwnd, state.language).and_then(|_| {
             if app.page == Page::Connections {
                 if app.connections.scan.is_idle() {
                     app.open_connections()?;
@@ -925,7 +933,10 @@ pub(super) fn open_editor(state: &State) -> Result<(), String> {
         && let Some(app) = state.app.borrow_mut().as_mut()
     {
         app.web_mode = false;
-        app.status = format!("Новый интерфейс недоступен: {error}");
+        app.status = format!(
+            "{}: {error}",
+            ShellText::ModernEditorUnavailable.get(state.language)
+        );
         app.show_page();
     }
     if state.snapshot {
@@ -968,15 +979,15 @@ pub(super) fn request(state: &State, action: Action, confirm: bool) -> Result<()
                     || super::native_forms::guard_close(app).is_err())
         };
         if unapplied && !confirm {
-            return Err("Примените или сбросьте правки перед выходом.".into());
+            return Err(ShellText::ResolveEditsBeforeExit.get(state.language).into());
         }
         if confirm
             && unapplied
             && unsafe {
                 MessageBoxW(
                     state.editor_window.get(),
-                    wide("Неприменённые правки будут потеряны. Выйти?").as_ptr(),
-                    wide("Выход из Prismestra").as_ptr(),
+                    wide(ShellText::ConfirmExitDiscard.get(state.language)).as_ptr(),
+                    wide(ShellText::ExitTitle.get(state.language)).as_ptr(),
                     MB_OKCANCEL | MB_ICONQUESTION,
                 )
             } != IDOK
@@ -994,7 +1005,7 @@ pub(super) fn request(state: &State, action: Action, confirm: bool) -> Result<()
         app.guard_sources_exit()?;
         super::native_forms::guard_close(app)?;
         if app.editor_dirty {
-            return Err("Примените или сбросьте правки перед выходом.".into());
+            return Err(ShellText::ResolveEditsBeforeExit.get(state.language).into());
         }
     }
     app.begin_shutdown();
@@ -1009,12 +1020,13 @@ fn finish_stop(app: &mut App) -> Result<(), String> {
     let journal = journal_path(&app.state_dir, app.path.as_deref(), &document);
     let mut runtime = Runtime::new(document, Some(journal))?;
     runtime.enable_autonomous_rgb()?;
-    runtime.set_group(Target::Pc, false)?;
-    runtime.set_group(Target::Door, false)?;
+    runtime.mute_for_tray_stop()?;
     app.runtime = Client::new(runtime, true)?;
     app.pending_open = None;
     app.was_pending = false;
-    app.native_lighting = None;
+    if let Some(local) = app.native_lighting.take() {
+        app.stopped_lighting = Some(local);
+    }
     app.connections.stopped();
     app.shutdown = Default::default();
     app.groups = [false, false];
@@ -1022,7 +1034,12 @@ fn finish_stop(app: &mut App) -> Result<(), String> {
     app.ambient_image = vec![];
     app.lcd_frame = (0, 0);
     app.ambient_frame = (0, 0);
-    app.status="Работа остановлена. Устройства освобождены; для запуска выберите подключения и нажмите «Применить».".into();
+    app.status = if app.stopped_lighting.is_some() {
+        "Работа остановлена. Устройства освобождены. Включите свет, чтобы возобновить работу."
+            .into()
+    } else {
+        "Работа остановлена. Устройства освобождены; для запуска выберите подключения и нажмите «Применить».".into()
+    };
     app.set_check(PC_ON, false);
     app.set_check(DOOR_ON, false);
     // Undo the shutdown-wide disable, then reapply each control's normal policy.
@@ -1150,19 +1167,17 @@ fn apply_tray_scene(state: &State, scenes: &[Entry], id: u32) -> Result<(), Stri
     let mut slot = state.app.try_borrow_mut().map_err(|_| "Сессия занята")?;
     let app = slot.as_mut().ok_or("Нет сессии")?;
     if !tray_scene_available(state, app) {
-        return Err(
-            "Переключение из трея недоступно. Закройте редактор без несохранённого черновика."
-                .into(),
-        );
+        return Err(ShellText::TraySceneUnavailable.get(state.language).into());
     }
     let entry = saved_tray_scenes(&app.state_dir)?
         .into_iter()
         .find(|entry| entry == chosen)
-        .ok_or("Сцена или черновик изменились. Откройте меню заново.")?;
+        .ok_or(ShellText::TraySceneChanged.get(state.language))?;
     app.update_scene(entry.scene, true)
 }
 
 fn create_tray_menu(
+    language: Language,
     updates: Option<(bool, Option<crate::app::release_check::Version>)>,
     scenes: &[Entry],
 ) -> Option<HMENU> {
@@ -1170,12 +1185,20 @@ fn create_tray_menu(
     if menu.is_null() {
         return None;
     }
-    let update_label = updates
-        .and_then(|(_, version)| version)
-        .map(|version| format!("Доступно обновление {}…", version.tag()));
+    let update_label = updates.and_then(|(_, version)| version).map(|version| {
+        format!(
+            "{} {}…",
+            ShellText::UpdateAvailable.get(language),
+            version.tag()
+        )
+    });
     let mut items = vec![
-        (OPEN, MF_STRING, "Открыть Prismestra"),
-        (CHECK_UPDATES, MF_STRING, "Проверить обновления…"),
+        (OPEN, MF_STRING, ShellText::OpenPrismestra.get(language)),
+        (
+            CHECK_UPDATES,
+            MF_STRING,
+            ShellText::CheckForUpdates.get(language),
+        ),
     ];
     if let Some(label) = &update_label {
         items.push((VIEW_UPDATE, MF_STRING, label));
@@ -1185,12 +1208,12 @@ fn create_tray_menu(
         items.push((
             TOGGLE_UPDATES,
             MF_STRING | flag,
-            "Автоматически проверять обновления",
+            ShellText::CheckForUpdatesAutomatically.get(language),
         ));
     }
     items.extend([
-        (STOP, MF_STRING, "Остановить работу"),
-        (EXIT, MF_STRING, "Выйти"),
+        (STOP, MF_STRING, ShellText::StopOutputs.get(language)),
+        (EXIT, MF_STRING, ShellText::ExitMenu.get(language)),
     ]);
     for (id, flags, text) in items {
         if unsafe { AppendMenuW(menu, flags, id as usize, wide(text).as_ptr()) } == 0 {
@@ -1216,7 +1239,7 @@ fn create_tray_menu(
                         1,
                         MF_BYPOSITION | MF_POPUP | MF_STRING,
                         submenu as usize,
-                        wide("Включить сохранённую сцену").as_ptr(),
+                        wide(ShellText::ApplySavedScene.get(language)).as_ptr(),
                     )
                 } == 0
             {
@@ -1270,7 +1293,7 @@ fn menu(state: &State, hwnd: HWND, anchor_to_icon: bool) {
                 .and_then(|app| saved_tray_scenes(&app.state_dir).ok())
         })
         .unwrap_or_default();
-    let Some(menu) = create_tray_menu(updates, &scenes) else {
+    let Some(menu) = create_tray_menu(state.language, updates, &scenes) else {
         return;
     };
     // In version 4, wParam is undefined for WM_CONTEXTMENU. Query the icon
@@ -1694,7 +1717,7 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
         }
         let slot = state.app.borrow();
         let app = slot.as_ref().unwrap();
-        if !app.status.contains("Значок Prismestra пока недоступен")
+        if app.status != ShellText::TrayUnavailable.get(state.language)
             || app.runtime.output_revision() != revision
             || registry.lock().unwrap().status()[0].worker.generation != sensor_generation
         {
@@ -1955,6 +1978,26 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
     }
     let stopped_editor = state.editor_window.get();
     let stop_epoch_before = state.final_stop_render.get().epoch;
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    receiver.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let endpoint = receiver.local_addr().map_err(|e| e.to_string())?;
+    {
+        let mut slot = state.app.borrow_mut();
+        let app = slot.as_mut().unwrap();
+        app.native_lighting = Some(crate::app::lighting_outputs::Local {
+            version: 1,
+            devices: [(
+                "resident-rgb".into(),
+                crate::devices::Binding::WledDdp {
+                    endpoint,
+                    controller: None,
+                },
+            )]
+            .into(),
+            monitors: Default::default(),
+            door_brightness: 100,
+        });
+    }
     request(state, Action::Stop, false)?;
     {
         let slot = state.app.borrow();
@@ -2053,10 +2096,63 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
     if crate::runtime::output::Lease::acquire(vec!["resident-ui-fixture:rgb".into()]).is_err() {
         return Err("Tray Stop did not release the drained RGB endpoint lease".into());
     }
+    {
+        let mut slot = state.app.borrow_mut();
+        let app = slot.as_mut().unwrap();
+        app.set_lighting_group(Target::Pc, false)?;
+        if !app.runtime.output_plan().rgb.is_empty() || app.native_lighting.is_some() {
+            return Err("Turning a group off after Stop reattached the output".into());
+        }
+        // The old Groups handler wrote intent, but left the drained output plan empty.
+        app.runtime.set_group(Target::Pc, true)?;
+        app.runtime.set_group(Target::Door, true)?;
+        if !app.runtime.group_on(Target::Pc)
+            || !app.runtime.group_on(Target::Door)
+            || !app.runtime.output_plan().rgb.is_empty()
+            || !matches!(receiver.recv(&mut [0; 64]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            return Err("Prior Groups handler did not reproduce intent without output".into());
+        }
+        app.runtime
+            .with(|runtime, _| runtime.mute_for_tray_stop())?;
+        let local = app
+            .stopped_lighting
+            .as_mut()
+            .ok_or("Stop lost the binding")?;
+        local.door_brightness = 0;
+        if app.set_lighting_group(Target::Pc, true).is_ok()
+            || app.stopped_lighting.is_none()
+            || !app.runtime.output_plan().rgb.is_empty()
+            || app.runtime.group_on(Target::Pc)
+        {
+            return Err("Failed resume left a live output or lost the retry binding".into());
+        }
+        app.stopped_lighting.as_mut().unwrap().door_brightness = 100;
+        let owner_ticks = app.runtime.owner_ticks();
+        app.set_lighting_group(Target::Pc, true)?;
+        app.set_lighting_group(Target::Door, true)?;
+        if app.stopped_lighting.is_some()
+            || !app.runtime.group_on(Target::Pc)
+            || !app.runtime.group_on(Target::Door)
+            || owner_ticks.is_none()
+            || app.runtime.owner_ticks() < owner_ticks
+        {
+            return Err(
+                "Turning lights on after Stop did not restore the bindings and groups".into(),
+            );
+        }
+    }
+    settle(state, "stop-then-turn-lights-on", |_| {
+        receiver.recv(&mut [0; 64]).is_ok()
+    })?;
+    if state.editor_window.get() != stopped_editor || state.shell_window.get() != shell.hwnd {
+        return Err("Turning lights on replaced a resident window".into());
+    }
     open_editor(state)?;
     {
         let mut slot = state.app.borrow_mut();
         let a = slot.as_mut().unwrap();
+        a.native_lighting = None;
         let doc = a.runtime.document().clone();
         a.runtime
             .request_outputs_for(doc, plan.clone())
@@ -2175,6 +2271,12 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
 #[cfg(test)]
 thread_local! {
     static TRAY_SCENE_FIXTURE: Cell<bool> = const { Cell::new(false) };
+    static SESSION_FIXTURE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn session_fixture_enabled() -> bool {
+    SESSION_FIXTURE.get()
 }
 
 #[cfg(test)]
@@ -2241,7 +2343,7 @@ fn exercise_tray_scene_selection(state: &State) -> Result<(), String> {
     let scenes = saved_tray_scenes(&dir)?;
     assert_eq!(scenes.len(), 1);
     assert_eq!(scenes[0].id, id);
-    let menu = create_tray_menu(None, &scenes).unwrap();
+    let menu = create_tray_menu(state.language, None, &scenes).unwrap();
     let command = unsafe {
         let submenu = GetSubMenu(menu, 1);
         assert!(!submenu.is_null());
@@ -2300,6 +2402,29 @@ fn exercise_tray_scene_selection(state: &State) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated native Windows editor window"]
+    fn isolated_resident_stop_then_turn_lights_on() {
+        let root = std::env::temp_dir().join(format!(
+            "prismestra-stop-resume-{}-{}",
+            std::process::id(),
+            crate::clock::monotonic_us()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        SESSION_FIXTURE.set(true);
+        let result = super::super::run_inner(
+            vec![
+                "--selftest".into(),
+                "--state-dir".into(),
+                root.clone().into_os_string(),
+            ],
+            None,
+        );
+        SESSION_FIXTURE.set(false);
+        std::fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
 
     #[test]
     #[ignore = "requires an isolated native Windows editor window"]
@@ -2447,28 +2572,38 @@ mod tests {
 
     #[test]
     fn native_tray_menu_marks_open_as_its_first_and_default_command() {
-        let menu = create_tray_menu(None, &[]).expect("native popup menu");
-        let mut label = [0u16; 64];
-        let (first, default, length, updates) = unsafe {
-            let first = GetMenuItemID(menu, 0);
-            let default = GetMenuDefaultItem(menu, 0, 0);
-            let length = GetMenuStringW(
-                menu,
-                OPEN,
-                label.as_mut_ptr(),
-                label.len() as i32,
-                MF_BYCOMMAND,
-            );
-            let updates = GetMenuItemID(menu, 1);
-            DestroyMenu(menu);
-            (first, default, length, updates)
-        };
-        assert_eq!((first, default), (OPEN, OPEN));
-        assert_eq!(updates, CHECK_UPDATES);
-        assert_eq!(
-            String::from_utf16_lossy(&label[..length as usize]),
-            "Открыть Prismestra"
-        );
+        for (language, open, exit) in [
+            (Language::En, "Open Prismestra", "Exit Prismestra"),
+            (Language::Ru, "Открыть Prismestra", "Выйти"),
+        ] {
+            let menu = create_tray_menu(language, None, &[]).expect("native popup menu");
+            let label = |id| {
+                let mut buffer = [0u16; 64];
+                let length = unsafe {
+                    GetMenuStringW(
+                        menu,
+                        id,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as i32,
+                        MF_BYCOMMAND,
+                    )
+                };
+                String::from_utf16_lossy(&buffer[..length as usize])
+            };
+            let labels = (label(OPEN), label(EXIT));
+            let commands = unsafe {
+                let commands = [
+                    GetMenuItemID(menu, 0),
+                    GetMenuDefaultItem(menu, 0, 0),
+                    GetMenuItemID(menu, 1),
+                    GetMenuItemID(menu, 3),
+                ];
+                DestroyMenu(menu);
+                commands
+            };
+            assert_eq!(commands, [OPEN, OPEN, CHECK_UPDATES, EXIT]);
+            assert_eq!(labels, (open.to_owned(), exit.to_owned()));
+        }
     }
 
     #[test]
@@ -2476,7 +2611,12 @@ mod tests {
         use crate::app::release_check::Version;
         let version = Version::from_setup("0.1.0.8").unwrap();
         for enabled in [true, false] {
-            let menu = create_tray_menu(Some((enabled, enabled.then_some(version))), &[]).unwrap();
+            let menu = create_tray_menu(
+                Language::En,
+                Some((enabled, enabled.then_some(version))),
+                &[],
+            )
+            .unwrap();
             unsafe {
                 assert_eq!(GetMenuItemID(menu, 1), CHECK_UPDATES);
                 assert_eq!(

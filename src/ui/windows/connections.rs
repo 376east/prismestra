@@ -32,13 +32,14 @@ const PRUNE: i32 = 1814;
 const PATH: i32 = 1815;
 const RESULT_LABEL: i32 = 1816;
 const PATH_LABEL: i32 = 1817;
-const APPLY_OUTPUTS: i32 = 1818;
+pub(super) const APPLY_OUTPUTS: i32 = 1818;
 const REVERT_OUTPUTS: i32 = 1819;
 const ACTIVE_STATUS: i32 = 1820;
 const SAVE_KEY: i32 = 1821;
 pub(super) const CONFIGURE_PORTABLE_OPENRGB: i32 = 1822;
 const PORTABLE_HELPER_NOTE: i32 = 1823;
-const PORTABLE_HELPER_MESSAGE: &str = "Настройки локального OpenRGB заблокированы существующей авторизацией. Ссылка на задачу находится в data/state/backend-task.json в папке Prismestra. Для замены OpenRGB обратитесь к администратору, который авторизовал задачу.";
+const PORTABLE_HELPER_MESSAGE_EN: &str = "The OpenRGB task pins the executable. Ask an administrator to verify the replacement and update the pin, then confirm it with --reauthorize-portable-openrgb. See managed-openrgb.md.";
+const PORTABLE_HELPER_MESSAGE: &str = "Настройки OpenRGB закреплены за задачей. Для смены EXE попросите администратора проверить новый файл и обновить пин в задаче. Затем подтвердите файл через --reauthorize-portable-openrgb. Инструкция в managed-openrgb.md.";
 type PlanFactory = std::sync::Arc<
     dyn Fn(
             &crate::app::lighting_outputs::Local,
@@ -63,6 +64,133 @@ struct Pending {
     revision: u64,
     local: Option<crate::app::lighting_outputs::Local>,
     previous: Previous,
+}
+
+#[derive(Debug, PartialEq)]
+struct LayoutChange {
+    id: String,
+    label: String,
+    address: u64,
+    configured: usize,
+    detected: usize,
+}
+
+#[derive(Debug, PartialEq)]
+struct LayoutReview {
+    context: u64,
+    document: Document,
+    changes: Vec<LayoutChange>,
+}
+
+impl LayoutReview {
+    fn message(&self) -> String {
+        let rows = self
+            .changes
+            .iter()
+            .map(|change| {
+                format!(
+                    "{}: {} LEDs in the current layout, {} LEDs reported by the controller",
+                    change.label, change.configured, change.detected
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "{rows}\n\nApplying the reported counts will replace each listed device’s layout with a straight line. Replace the layouts and apply connections?"
+        )
+    }
+}
+
+enum LayoutDecision {
+    Ready(Vec<LayoutChange>),
+    Confirm(Box<LayoutReview>),
+}
+
+fn layout_decision(
+    context: u64,
+    document: &Document,
+    bindings: &crate::devices::Bindings,
+    observed: &BTreeMap<String, (u64, usize)>,
+    approved: Option<&LayoutReview>,
+) -> Result<LayoutDecision, String> {
+    let changes: Vec<_> = document
+        .lighting
+        .setup
+        .devices
+        .iter()
+        .filter_map(|device| {
+            let crate::devices::Binding::Ble { address } = bindings.get(&device.id)? else {
+                return None;
+            };
+            let (known, detected) = observed.get(&device.id)?;
+            (device.driver == crate::devices::Driver::SurplifeE1Pixels
+                && known == address
+                && *detected != device.leds)
+                .then(|| LayoutChange {
+                    id: device.id.clone(),
+                    label: device.label.clone(),
+                    address: *address,
+                    configured: device.leds,
+                    detected: *detected,
+                })
+        })
+        .collect();
+    if let Some(approved) = approved {
+        if approved.context != context
+            || &approved.document != document
+            || approved.changes != changes
+        {
+            return Err(
+                "The layout or controller changed. Apply again to review the new LED count.".into(),
+            );
+        }
+    } else if !changes.is_empty() {
+        return Ok(LayoutDecision::Confirm(Box::new(LayoutReview {
+            context,
+            document: document.clone(),
+            changes,
+        })));
+    }
+    Ok(LayoutDecision::Ready(changes))
+}
+
+pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), String> {
+    let review = {
+        let mut slot = state.app.try_borrow_mut().map_err(|_| "Editor is busy")?;
+        let app = slot.as_mut().ok_or("Editor is unavailable")?;
+        if app.shutdown.active() {
+            return Ok(());
+        }
+        if app.connections.pending.is_some() {
+            return app.command(APPLY_OUTPUTS, BN_CLICKED as u16);
+        }
+        let review = app.apply_connections(false, None)?;
+        app.refresh_connections();
+        review
+    };
+    let Some(review) = review else {
+        return Ok(());
+    };
+    // Both UI hosts use this dialog. Release the App borrow before pumping messages.
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd,
+            wide(&review.message()).as_ptr(),
+            wide("Replace Surplife layout?").as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        )
+    };
+    if answer == 0 {
+        return Err("Couldn’t open the layout confirmation. Apply again to retry.".into());
+    }
+    if answer != IDYES {
+        return Ok(());
+    }
+    let mut slot = state.app.try_borrow_mut().map_err(|_| "Editor is busy")?;
+    let app = slot.as_mut().ok_or("Editor is unavailable")?;
+    app.apply_connections(false, Some(&review))?;
+    app.refresh_connections();
+    Ok(())
 }
 
 pub(super) fn is_control(id: i32) -> bool {
@@ -185,12 +313,13 @@ impl App {
     }
 
     pub(super) fn build_connections(&mut self, parent: HWND) -> Result<(), String> {
+        let language = self.language;
         self.control(parent, ACTIVE_STATUS, "STATIC", "", 0)?;
         self.control(
             parent,
             TARGET_LABEL,
             "STATIC",
-            "Устройство или источник экрана",
+            language.text("Устройство или источник экрана", "Device or screen source"),
             0,
         )?;
         self.control(
@@ -204,10 +333,16 @@ impl App {
             parent,
             SCAN,
             "BUTTON",
-            "Найти устройства",
+            language.text("Найти устройства", "Find devices"),
             BS_PUSHBUTTON as u32,
         )?;
-        self.control(parent, RESULT_LABEL, "STATIC", "Результаты поиска", 0)?;
+        self.control(
+            parent,
+            RESULT_LABEL,
+            "STATIC",
+            language.text("Результаты поиска", "Search results"),
+            0,
+        )?;
         self.control(
             parent,
             LIST,
@@ -216,9 +351,21 @@ impl App {
             LBS_NOTIFY as u32 | WS_VSCROLL | WS_BORDER,
         )?;
         for (label, field, text) in [
-            (ENDPOINT_LABEL, ENDPOINT, "Подключение"),
-            (IDENTITY_LABEL, IDENTITY, "Дополнительно"),
-            (SERIAL_LABEL, SERIAL, "ID контроллера (HEX)"),
+            (
+                ENDPOINT_LABEL,
+                ENDPOINT,
+                language.text("Подключение", "Connection"),
+            ),
+            (
+                IDENTITY_LABEL,
+                IDENTITY,
+                language.text("Дополнительно", "Additional settings"),
+            ),
+            (
+                SERIAL_LABEL,
+                SERIAL,
+                language.text("ID контроллера (HEX)", "Controller ID (hex)"),
+            ),
         ] {
             self.control(parent, label, "STATIC", text, 0)?;
             self.control(parent, field, "EDIT", "", WS_BORDER | ES_AUTOHSCROLL as u32)?;
@@ -227,18 +374,33 @@ impl App {
             }
         }
         for (id, label) in [
-            (SAVE_KEY, "Сохранить ключ"),
-            (SAVE_BINDING, "Сохранить"),
-            (RESET_BINDING, "Отменить правки"),
-            (REMOVE, "Удалить привязку"),
-            (PRUNE, "Убрать отсутствующие"),
-            (APPLY_OUTPUTS, "Применить"),
-            (REVERT_OUTPUTS, "Вернуть"),
-            (CONFIGURE_PORTABLE_OPENRGB, "Настроить локальный OpenRGB…"),
+            (SAVE_KEY, language.text("Сохранить ключ", "Save key")),
+            (SAVE_BINDING, language.text("Сохранить", "Save")),
+            (
+                RESET_BINDING,
+                language.text("Отменить правки", "Discard changes"),
+            ),
+            (REMOVE, language.text("Удалить привязку", "Remove binding")),
+            (
+                PRUNE,
+                language.text("Убрать отсутствующие", "Remove unused bindings"),
+            ),
+            (APPLY_OUTPUTS, language.text("Применить", "Apply")),
+            (REVERT_OUTPUTS, language.text("Вернуть", "Revert")),
+            (
+                CONFIGURE_PORTABLE_OPENRGB,
+                language.text("Настроить локальный OpenRGB…", "Set up local OpenRGB…"),
+            ),
         ] {
             self.control(parent, id, "BUTTON", label, BS_PUSHBUTTON as u32)?;
         }
-        self.control(parent, PATH_LABEL, "STATIC", "Локальный файл", 0)?;
+        self.control(
+            parent,
+            PATH_LABEL,
+            "STATIC",
+            language.text("Локальный файл", "Local file"),
+            0,
+        )?;
         self.control(
             parent,
             PATH,
@@ -257,7 +419,7 @@ impl App {
             parent,
             PORTABLE_HELPER_NOTE,
             "STATIC",
-            PORTABLE_HELPER_MESSAGE,
+            language.text(PORTABLE_HELPER_MESSAGE, PORTABLE_HELPER_MESSAGE_EN),
             0,
         )?;
         Ok(())
@@ -267,7 +429,10 @@ impl App {
             && self.portable_openrgb_setup
             && crate::app::managed_backend::provision::helper_reference_present(&self.state_dir)
                 .unwrap_or(false))
-        .then_some(PORTABLE_HELPER_MESSAGE)
+        .then_some(
+            self.language
+                .text(PORTABLE_HELPER_MESSAGE, PORTABLE_HELPER_MESSAGE_EN),
+        )
     }
 
     pub(super) fn connection_visible(&self, id: i32) -> bool {
@@ -459,15 +624,19 @@ impl App {
                 0,
             );
         }
+        let language = self.language;
         self.set_text(
             SERIAL_LABEL,
             if self.connections.home_assistant() {
-                "Новый ключ (пусто = сохранённый)"
+                language.text(
+                    "Новый ключ (пусто = сохранённый)",
+                    "New key (leave empty to use the saved key)",
+                )
             } else {
                 if self.connections.wled() {
-                    "HTTP WLED (пусто = порт 80)"
+                    language.text("HTTP WLED (пусто = порт 80)", "WLED HTTP (default port 80)")
                 } else {
-                    "ID контроллера (HEX)"
+                    language.text("ID контроллера (HEX)", "Controller ID (hex)")
                 }
             },
         );
@@ -491,25 +660,41 @@ impl App {
         let label = match self.connections.current() {
             Some(BindingTarget::Monitor(_)) => r"Экран Windows (например, \\.\DISPLAY1)",
             Some(BindingTarget::Device(d)) => match d.driver {
-                crate::devices::Driver::HomeAssistant => "Адрес Home Assistant (http://IP:8123)",
-                crate::devices::Driver::OpenRgb => "SDK-сервер OpenRGB",
-                crate::devices::Driver::WledDdp => "IP:порт WLED DDP (обычно 4048)",
-                crate::devices::Driver::DoorBle | crate::devices::Driver::SurplifeE1Pixels => {
-                    "MAC Bluetooth-контроллера"
+                crate::devices::Driver::HomeAssistant => language.text(
+                    "Адрес Home Assistant (http://IP:8123)",
+                    "Home Assistant address (http://IP:8123)",
+                ),
+                crate::devices::Driver::OpenRgb => {
+                    language.text("SDK-сервер OpenRGB", "OpenRGB SDK server")
                 }
-                crate::devices::Driver::EneDram => "Проверенный модуль PawnIO",
-                crate::devices::Driver::SkydimoSerial { .. } => "COM-порт контроллера",
-                _ => "Путь интерфейса HID",
+                crate::devices::Driver::WledDdp => language.text(
+                    "IP:порт WLED DDP (обычно 4048)",
+                    "WLED DDP IP:port (usually 4048)",
+                ),
+                crate::devices::Driver::DoorBle | crate::devices::Driver::SurplifeE1Pixels => {
+                    language.text(
+                        "MAC Bluetooth-контроллера",
+                        "Bluetooth controller MAC address",
+                    )
+                }
+                crate::devices::Driver::EneDram => {
+                    language.text("Проверенный модуль PawnIO", "Verified PawnIO module")
+                }
+                crate::devices::Driver::SkydimoSerial { .. } => {
+                    language.text("COM-порт контроллера", "Controller COM port")
+                }
+                _ => language.text("Путь интерфейса HID", "HID interface path"),
             },
-            None => "Подключение",
+            None => language.text("Подключение", "Connection"),
         };
         self.set_text(ENDPOINT_LABEL, label);
-        self.set_text(IDENTITY_LABEL,if self.connections.home_assistant(){"Светильник (light.office)"}else if self.connections.wled(){"Идентичность WLED (из поиска)"}else if matches!(self.connections.current(),Some(BindingTarget::Device(d)) if matches!(d.driver,crate::devices::Driver::EneDram)){"Адрес RAM (0x70..0x76)"}else{"USB instance (из метаданных)"});
+        self.set_text(IDENTITY_LABEL,if self.connections.home_assistant(){language.text("Светильник (light.office)", "Light entity (light.example)")}else if self.connections.wled(){language.text("Идентичность WLED (из поиска)", "WLED identity (from discovery)")}else if matches!(self.connections.current(),Some(BindingTarget::Device(d)) if matches!(d.driver,crate::devices::Driver::EneDram)){language.text("Адрес RAM (0x70..0x76)", "RAM address (0x70–0x76)")}else{language.text("USB instance (из метаданных)", "USB instance (from metadata)")});
         self.refresh_connections();
         self.connections_layout(self.width, self.height);
         self.show_page();
     }
     pub(super) fn refresh_connections(&self) {
+        let language = self.language;
         self.set_text(PATH, &self.connections.path.to_string_lossy());
         let n = self.connections.workspace.as_ref().map_or(0, |w| {
             w.orphan_ids(self.runtime.document()).len()
@@ -531,56 +716,84 @@ impl App {
         let note = if !self.connections.scan.is_idle() {
             if matches!(self.connections.current(),Some(BindingTarget::Device(d)) if d.driver == crate::devices::Driver::SurplifeE1Pixels)
             {
-                "Проверка Surplife: подключение по BLE и чтение возможностей; цвет и конфигурация не меняются.".into()
+                language.text("Проверка Surplife: подключение по BLE и чтение возможностей; цвет и конфигурация не меняются.", "Checking Surplife capabilities over Bluetooth. Lighting and configuration are unchanged.").into()
             } else {
-                "Поиск устройств… RGB-команды не отправляются.".into()
+                language
+                    .text(
+                        "Поиск устройств… RGB-команды не отправляются.",
+                        "Looking for devices. No RGB commands are sent.",
+                    )
+                    .into()
             }
         } else if self.connections.targets.is_empty() {
-            format!(
-                "Сначала добавьте устройство на вкладке «Устройства» или источник экрана. Привязок удалённых источников: {n}."
-            )
+            match language {
+                Language::En => {
+                    format!("Add a device in Devices or add a screen source. Unused bindings: {n}.")
+                }
+                Language::Ru => format!(
+                    "Сначала добавьте устройство на вкладке «Устройства» или источник экрана. Привязок удалённых источников: {n}."
+                ),
+            }
         } else if self.connections.current().is_none() {
-            "Выберите устройство или источник экрана.".into()
+            language
+                .text(
+                    "Выберите устройство или источник экрана.",
+                    "Choose a device or screen source.",
+                )
+                .into()
         } else if let Some(inventory) = &self.connections.inventory {
-            format!(
-                "Найдено: {}. Выберите результат, сохраните привязку и нажмите «Применить». {}",
-                inventory.candidates.len(),
-                inventory.issues.join(" ")
-            )
+            let count = inventory.candidates.len();
+            let issues = inventory.issues.join(" ");
+            match language {
+                Language::En => format!(
+                    "Found: {count}. Select a result, save the binding, then select Apply. {issues}"
+                ),
+                Language::Ru => format!(
+                    "Найдено: {count}. Выберите результат, сохраните привязку и нажмите «Применить». {issues}"
+                ),
+            }
         } else {
             let hint = match self.connections.current() {
                 Some(BindingTarget::Device(d)) => match d.driver {
                     crate::devices::Driver::HomeAssistant => {
-                        "Пустой адрес: найти сервер в сети. Затем сохраните ключ и найдите светильник. Вывод до 1 Гц."
+                        language.text("Пустой адрес: найти сервер в сети. Затем сохраните ключ и найдите светильник. Вывод до 1 Гц.", "Leave the address empty to discover a server. Save the key, then find the light. Output runs at up to 1 Hz.")
                     }
                     crate::devices::Driver::OpenRgb => {
-                        "Поиск читает SDK; «Применить» включает Direct."
+                        language.text("Поиск читает SDK; «Применить» включает Direct.", "Discovery reads the SDK. Apply enables Direct mode.")
                     }
                     crate::devices::Driver::WledDdp => {
-                        "Пустой адрес: найти WLED в сети. Можно указать IP:4048 вручную. Поиск читает число LED и идентичность."
+                        language.text("Пустой адрес: найти WLED в сети. Можно указать IP:4048 вручную. Поиск читает число LED и идентичность.", "Leave the address empty to discover WLED, or enter IP:4048. Discovery reads the LED count and identity.")
                     }
                     crate::devices::Driver::DoorBle | crate::devices::Driver::SurplifeE1Pixels => {
-                        "Укажите MAC-адрес ленты. Автоматический поиск для этого протокола не поддерживается."
+                        language.text("Укажите MAC-адрес ленты. Автоматический поиск для этого протокола не поддерживается.", "Enter the strip MAC address. This protocol requires manual setup.")
                     }
                     crate::devices::Driver::EneDram => {
-                        "Укажите проверенный модуль доступа и адрес. Сканирование шины здесь не выполняется."
+                        language.text("Укажите проверенный модуль доступа и адрес. Сканирование шины здесь не выполняется.", "Enter the verified access module and address. This screen does not scan the bus.")
                     }
                     crate::devices::Driver::SkydimoSerial { .. } => {
-                        "Поиск показывает USB-порты CH340, но не подтверждает модель ленты. Укажите также известный HEX ID контроллера."
+                        language.text("Поиск показывает USB-порты CH340, но не подтверждает модель ленты. Укажите также известный HEX ID контроллера.", "Discovery lists CH340 USB ports. Also enter the known controller ID in hex to identify the strip model.")
                     }
                     _ => {
-                        "Найдите устройство и выберите результат или укажите известный путь вручную."
+                        language.text("Найдите устройство и выберите результат или укажите известный путь вручную.", "Find the device and select the result, or enter its path.")
                     }
                 },
-                _ => "Найдите монитор и выберите его из списка.",
+                _ => language.text("Найдите монитор и выберите его из списка.", "Find the monitor and select it from the list."),
             };
-            format!(
-                "{hint} Сохранение не переключает работающие устройства. Привязок удалённых источников: {n}."
-            )
+            match language {
+                Language::En => {
+                    format!("{hint} Saving does not switch active outputs. Unused bindings: {n}.")
+                }
+                Language::Ru => format!(
+                    "{hint} Сохранение не переключает работающие устройства. Привязок удалённых источников: {n}."
+                ),
+            }
         };
         self.set_text(NOTE, &note);
         let active = if self.connections.pending.is_some() {
-            "Сейчас: меняются подключения подсветки."
+            language.text(
+                "Сейчас: меняются подключения подсветки.",
+                "Updating lighting connections…",
+            )
         } else if let Some(local) = &self.native_lighting {
             let same = self.connections.workspace.as_ref().is_some_and(|saved| {
                 match self.connections.current() {
@@ -606,12 +819,18 @@ impl App {
                 }
             });
             if same {
-                "Сейчас: аппаратный набор. Выбранная привязка совпадает с сохранённой."
+                language.text(
+                    "Сейчас: аппаратный набор. Выбранная привязка совпадает с сохранённой.",
+                    "Hardware output is active. The selected binding matches the saved binding.",
+                )
             } else {
-                "Сейчас: аппаратный набор. Сохранённая привязка отличается от применённой."
+                language.text("Сейчас: аппаратный набор. Сохранённая привязка отличается от применённой.", "Hardware output is active. The saved binding differs from the applied binding.")
             }
         } else {
-            "Сейчас: программный предпросмотр; физические выходы не подключены."
+            language.text(
+                "Сейчас: программный предпросмотр; физические выходы не подключены.",
+                "Preview mode. Physical outputs are disconnected.",
+            )
         };
         let backend = self
             .runtime
@@ -628,17 +847,17 @@ impl App {
         self.set_text(
             APPLY_OUTPUTS,
             if switching {
-                "Повторить"
+                language.text("Повторить", "Retry")
             } else {
-                "Применить"
+                language.text("Применить", "Apply")
             },
         );
         self.set_text(
             RESET_BINDING,
             if switching {
-                "Отменить"
+                language.text("Отменить", "Cancel")
             } else {
-                "Отменить правки"
+                language.text("Отменить правки", "Discard changes")
             },
         );
         let target = self.connections.current().is_some();
@@ -737,12 +956,12 @@ impl App {
             APPLY_OUTPUTS if notice == BN_CLICKED as u16 => {
                 if self.connections.pending.is_some() {
                     self.runtime.retry_configuration()?;
-                } else {
-                    self.apply_connections(false)?;
+                } else if self.apply_connections(false, None)?.is_some() {
+                    return Err("Confirm the Surplife layout replacement before applying.".into());
                 }
             }
             REVERT_OUTPUTS if notice == BN_CLICKED as u16 => {
-                self.apply_connections(true)?;
+                self.apply_connections(true, None)?;
             }
             ENDPOINT | IDENTITY | SERIAL if notice == EN_CHANGE as u16 => {
                 if !self.connections.syncing {
@@ -1055,8 +1274,15 @@ impl App {
         self.refresh_connections();
         Ok(true)
     }
-    fn apply_connections(&mut self, revert: bool) -> Result<(), String> {
-        if self.connections.dirty()
+    fn apply_connections(
+        &mut self,
+        revert: bool,
+        approved: Option<&LayoutReview>,
+    ) -> Result<Option<Box<LayoutReview>>, String> {
+        if self.page != Page::Connections
+            || self.shutdown.active()
+            || self.connections.pending.is_some()
+            || self.connections.dirty()
             || !self.connections.scan.is_idle()
             || self.runtime.pending_configuration()
             || self.pending_open.is_some()
@@ -1095,6 +1321,16 @@ impl App {
             let mut document = self.runtime.document().clone();
             let local =
                 crate::app::lighting_outputs::Local::read_draft(&self.connections.path, &document)?;
+            let changes = match layout_decision(
+                self.context_revision,
+                &document,
+                &local.devices,
+                &self.connections.surplife_points,
+                approved,
+            )? {
+                LayoutDecision::Confirm(review) => return Ok(Some(review)),
+                LayoutDecision::Ready(changes) => changes,
+            };
             for (id, binding) in &local.devices {
                 if let crate::devices::Binding::OpenRgb {
                     identity, topology, ..
@@ -1114,12 +1350,13 @@ impl App {
                 {
                     document = crate::app::device_setup::adopt_wled(&document, id, info)?;
                 }
-                if let crate::devices::Binding::Ble { address } = binding
-                    && let Some((known, points)) = self.connections.surplife_points.get(id)
-                    && known == address
-                {
-                    document = crate::app::device_setup::adopt_surplife(&document, id, *points)?;
-                }
+            }
+            for change in changes {
+                document = crate::app::device_setup::adopt_surplife(
+                    &document,
+                    &change.id,
+                    change.detected,
+                )?;
             }
             local.validate(&document)?;
             let plan = (activation.factory)(&local, &document, &self.asset_root)?;
@@ -1162,7 +1399,7 @@ impl App {
         });
         self.connections.watch_outputs = false;
         self.status = "Смена подключений: ожидаю завершения прежних потоков подсветки.".into();
-        Ok(())
+        Ok(None)
     }
     pub(super) fn connection_switching(&self) -> bool {
         self.connections.pending.is_some()
@@ -1190,6 +1427,7 @@ impl App {
                     self.reset_editor(0);
                 }
                 self.native_lighting = pending.local;
+                self.stopped_lighting = None;
                 self.connections.previous = if pending.reverting {
                     None
                 } else {
@@ -1417,5 +1655,123 @@ mod activation_tests {
         assert!(snapshot.activation.is_none());
         let stand = Editor::new(PathBuf::from("unused.json"), None).activation(true, true);
         assert!(stand.activation.as_ref().is_some_and(|a| !a.native));
+    }
+
+    #[test]
+    fn surplife_layout_confirmation_covers_cancel_retry_and_equal_counts() {
+        use crate::{
+            app::{config::Groups, device_setup},
+            devices::{Binding, Canvas, Point, Setup},
+        };
+        let preset = device_setup::preset("surplife-e1").unwrap();
+        let mut strip = preset.device_with_leds("strip", 120).unwrap();
+        strip.label = "Desk strip".into();
+        let neighbor = preset.device_with_leds("neighbor", 153).unwrap();
+        let points = [&strip, &neighbor]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(row, device)| {
+                (0..device.leds).map(move |led| Point {
+                    device: device.id.clone(),
+                    led,
+                    x: led as u32,
+                    y: 1 + row as u32,
+                })
+            })
+            .collect();
+        let document = Document::from_lighting(crate::app::config::Project {
+            version: 1,
+            setup: Setup {
+                version: 1,
+                devices: vec![strip, neighbor.clone()],
+                canvas: Canvas {
+                    width: 256,
+                    height: 3,
+                    points,
+                },
+            },
+            scene: crate::runtime::scene::example(),
+            schedule: crate::schedule::Config::default(),
+            groups: Groups {
+                pc: vec!["neighbor".into()],
+                door: vec!["strip".into()],
+            },
+        })
+        .unwrap();
+        let bindings = [
+            ("strip".into(), Binding::Ble { address: 1 }),
+            ("neighbor".into(), Binding::Ble { address: 2 }),
+        ]
+        .into();
+        let mut observed = [("strip".into(), (1, 120)), ("neighbor".into(), (2, 153))].into();
+        assert!(matches!(
+            layout_decision(42, &document, &bindings, &observed, None).unwrap(),
+            LayoutDecision::Ready(changes) if changes.is_empty()
+        ));
+
+        observed.insert("strip".into(), (1, 153));
+        let review = || match layout_decision(42, &document, &bindings, &observed, None).unwrap() {
+            LayoutDecision::Confirm(review) => review,
+            _ => panic!("a count change must stop before applying"),
+        };
+        let cancelled = review();
+        assert!(
+            cancelled
+                .message()
+                .contains("120 LEDs in the current layout, 153 LEDs reported")
+        );
+        assert!(cancelled.message().contains("straight line"));
+        assert!(!cancelled.message().contains(&neighbor.label));
+        drop(cancelled);
+        assert_eq!(document.lighting.setup.devices[0].leds, 120);
+        assert_eq!(document.lighting.setup.canvas.points[0].y, 1);
+        let approved = review();
+        assert!(layout_decision(43, &document, &bindings, &observed, Some(&approved)).is_err());
+        let mut changed_probe = observed.clone();
+        changed_probe.insert("strip".into(), (1, 144));
+        assert!(
+            layout_decision(42, &document, &bindings, &changed_probe, Some(&approved)).is_err()
+        );
+        let LayoutDecision::Ready(changes) =
+            layout_decision(42, &document, &bindings, &observed, Some(&approved)).unwrap()
+        else {
+            panic!("a matching approval must allow the change");
+        };
+        assert_eq!(changes.len(), 1);
+        let change = &changes[0];
+        let applied = device_setup::adopt_surplife(&document, &change.id, change.detected).unwrap();
+        assert_eq!(applied.lighting.setup.devices[0].leds, 153);
+        assert_eq!(applied.lighting.setup.devices[1], neighbor);
+        assert!(
+            applied
+                .lighting
+                .setup
+                .canvas
+                .points
+                .iter()
+                .filter(|p| p.device == "strip")
+                .all(|p| p.y == 0)
+        );
+        assert!(
+            applied
+                .lighting
+                .setup
+                .canvas
+                .points
+                .iter()
+                .filter(|p| p.device == "neighbor")
+                .eq(document
+                    .lighting
+                    .setup
+                    .canvas
+                    .points
+                    .iter()
+                    .filter(|p| p.device == "neighbor"))
+        );
+        assert_eq!(applied.lighting.groups, document.lighting.groups);
+        assert!(matches!(
+            layout_decision(42, &applied, &bindings, &observed, None).unwrap(),
+            LayoutDecision::Ready(changes) if changes.is_empty()
+        ));
     }
 }

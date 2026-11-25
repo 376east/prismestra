@@ -642,6 +642,164 @@ impl ReportTransport for Reports {
         Ok(ACK_BYTES)
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn local_rgb_off_waits_for_a_black_submission() {
+    let stand = Stand::new();
+    let mut runtime = stand.runtime(false);
+    let record = Arc::new(Record::default());
+    runtime
+        .attach_rgb(
+            "body",
+            vec![],
+            rgb_factory(
+                &stand.document,
+                "body",
+                record.clone(),
+                Arc::new(AtomicUsize::new(0)),
+            ),
+        )
+        .unwrap();
+    let device = &stand.document.lighting.setup.devices[0];
+    runtime.set_group(Target::Pc, true).unwrap();
+    let start = now();
+    runtime.tick(start, wall()).unwrap();
+    wait(|| matches!(runtime.output_activity(device), OutputActivity::Sent(_)));
+    assert!(
+        record.0.lock().unwrap()[0]
+            .iter()
+            .any(|pixel| *pixel != Rgb::default())
+    );
+
+    runtime.set_group(Target::Pc, false).unwrap();
+    assert!(matches!(
+        runtime.output_activity(device),
+        OutputActivity::TurningOff
+    ));
+    runtime.tick(start + 50_000, wall()).unwrap();
+    wait(|| {
+        matches!(
+            runtime.output_activity(device),
+            OutputActivity::OffSubmitted
+        )
+    });
+    assert_eq!(
+        record.0.lock().unwrap().last().unwrap(),
+        &vec![Rgb::default(); device.leds]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn lcd_off_waits_for_its_blank_ack_and_exposes_a_failure() {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    struct HeldAck {
+        entered: Sender<()>,
+        release: Receiver<bool>,
+        next_ack: u8,
+    }
+
+    impl ReportTransport for HeldAck {
+        fn now_ms(&self) -> u64 {
+            Reports.now_ms()
+        }
+
+        fn write_report(
+            &mut self,
+            report: &[u8; REPORT_BYTES],
+            timeout: u64,
+        ) -> Result<usize, String> {
+            Reports.write_report(report, timeout)
+        }
+
+        fn read_ack(
+            &mut self,
+            response: &mut [u8; ACK_BYTES],
+            timeout: u64,
+        ) -> Result<usize, String> {
+            if self.next_ack == 1 {
+                self.entered.send(()).map_err(|error| error.to_string())?;
+                if !self
+                    .release
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|error| error.to_string())?
+                {
+                    return Err("Injected blank ACK failure".into());
+                }
+            }
+            self.next_ack = self.next_ack.saturating_add(1);
+            Reports.read_ack(response, timeout)
+        }
+    }
+
+    for ack_ok in [true, false] {
+        let mut stand = Stand::new();
+        let assets = stand.root.join("assets");
+        let store = Assets::new(assets.clone()).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([120, 0, 0])))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        stand.document.lcd[0].config.media =
+            Some(store.put(png.get_ref(), 32 * 1024 * 1024).unwrap());
+        let mut runtime = stand.runtime(false);
+        let (entered, waiting) = channel();
+        let (release, released) = channel();
+        let released = Mutex::new(Some(released));
+        runtime
+            .attach_lcd(
+                "lcd",
+                vec![],
+                Arc::new(move |config, _| {
+                    let store = Assets::new(assets.clone())?;
+                    let transport = HeldAck {
+                        entered: entered.clone(),
+                        release: released.lock().unwrap().take().unwrap(),
+                        next_ack: 0,
+                    };
+                    Ok((lcd::Controller::new(config, &store)?, Box::new(transport)))
+                }),
+            )
+            .unwrap();
+        let device = stand
+            .document
+            .lighting
+            .setup
+            .devices
+            .iter()
+            .find(|d| d.id == "lcd")
+            .unwrap();
+        runtime.set_group(Target::Pc, true).unwrap();
+        let start = now();
+        runtime.tick(start, wall()).unwrap();
+        wait(|| matches!(runtime.output_activity(device), OutputActivity::Sent(1)));
+
+        runtime.set_group(Target::Pc, false).unwrap();
+        runtime.tick(start + 1_000, wall()).unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            runtime.output_activity(device),
+            OutputActivity::TurningOff
+        ));
+        release.send(ack_ok).unwrap();
+        if ack_ok {
+            wait(|| runtime.lcd_status("lcd").unwrap().lcd_state == Some(lcd::State::Blanked));
+            assert!(matches!(
+                runtime.output_activity(device),
+                OutputActivity::OffSubmitted
+            ));
+        } else {
+            wait(|| runtime.lcd_status("lcd").unwrap().phase == lcd_worker::Phase::Failed);
+            assert!(matches!(
+                runtime.output_activity(device),
+                OutputActivity::Unavailable(Some(_))
+            ));
+        }
+    }
+}
+
 struct Pixels;
 impl ambient::Provider for Pixels {
     fn poll(
@@ -659,6 +817,75 @@ impl ambient::Provider for Pixels {
         }))
     }
 }
+#[cfg(windows)]
+#[test]
+fn applying_a_scene_reports_only_active_rgb_scene_outputs() {
+    let stand = Stand::new();
+    let mut scene = stand.document.lighting.scene.clone();
+    scene.brightness = 31;
+
+    let mut empty = stand.document.clone();
+    empty.lighting.setup.devices.clear();
+    empty.lighting.setup.canvas.points.clear();
+    empty.lighting.groups.pc.clear();
+    empty.lighting.groups.door.clear();
+    empty.ambient = Default::default();
+    empty.lcd.clear();
+    let mut runtime = Runtime::new(empty.clone(), None).unwrap();
+    let desired = runtime.desired();
+    runtime.apply_native_scene(scene.clone()).unwrap();
+    assert_eq!(runtime.host().scene(), &scene);
+    assert_eq!(runtime.desired(), desired);
+    assert!(!runtime.has_active_scene_rgb());
+
+    empty.lighting.setup.devices.extend(
+        stand
+            .document
+            .lighting
+            .setup
+            .devices
+            .iter()
+            .filter(|device| device.role == Role::Lcd)
+            .cloned(),
+    );
+    empty.lighting.groups.pc.push("lcd".into());
+    empty.lcd.clone_from(&stand.document.lcd);
+    let mut lcd_only = Runtime::new(empty, None).unwrap();
+    lcd_only
+        .attach_lcd("lcd", vec![], stand.lcd_factory())
+        .unwrap();
+    lcd_only.apply_native_scene(scene.clone()).unwrap();
+    wait(|| {
+        lcd_only.tick(now(), wall()).unwrap();
+        lcd_only
+            .lcd_status("lcd")
+            .is_some_and(|status| status.frames_sent > 0)
+    });
+    assert!(!lcd_only.has_active_scene_rgb());
+
+    let mut rgb = stand.runtime(false);
+    let record = Arc::new(Record::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    rgb.apply_native_scene(scene.clone()).unwrap();
+    assert!(!rgb.has_active_scene_rgb());
+    rgb.attach_rgb(
+        "body",
+        vec![],
+        rgb_factory(&stand.document, "body", record, calls),
+    )
+    .unwrap();
+    assert!(!rgb.has_active_scene_rgb());
+    wait(|| {
+        rgb.tick(now(), wall()).unwrap();
+        rgb.has_active_scene_rgb()
+    });
+    rgb.apply_native_scene(scene).unwrap();
+    assert!(rgb.has_active_scene_rgb());
+    rgb.set_group(Target::Pc, false).unwrap();
+    assert!(rgb.group_on(Target::Door));
+    assert!(!rgb.has_active_scene_rgb());
+}
+
 #[test]
 fn actual_workers_share_scene_capture_and_lcd_without_blocking_coordinator() {
     let stand = Stand::new();
@@ -715,6 +942,124 @@ fn actual_workers_share_scene_capture_and_lcd_without_blocking_coordinator() {
     runtime.stop();
     wait(|| runtime.drained());
 }
+
+#[cfg(windows)]
+#[test]
+fn installed_startup_restores_a_saved_lcd_without_rgb_outputs() {
+    use crate::{app::lighting_outputs::Local, devices::Binding};
+
+    let stand = Stand::new();
+    let executable = stand.root.join("unused-openrgb.exe");
+    fs::write(&executable, b"inert fixture").unwrap();
+    fs::write(
+        stand.root.join("managed-openrgb.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1, "enabled": true, "executable": executable,
+            "config_dir": stand.root, "endpoint": "127.0.0.1:17421",
+            "expected_executable_sha256": "0".repeat(64),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        crate::app::managed_backend::Config::read_optional(&stand.root)
+            .unwrap()
+            .is_some()
+    );
+
+    let mut profile = stand.document.clone();
+    profile
+        .lighting
+        .setup
+        .devices
+        .retain(|device| device.id == "lcd");
+    profile.lighting.setup.canvas.points.clear();
+    profile.lighting.groups.pc.retain(|id| id == "lcd");
+    profile.lighting.groups.door.clear();
+    profile.ambient = Default::default();
+    let local = Local {
+        version: 1,
+        devices: [(
+            "lcd".into(),
+            Binding::Hid {
+                path: r"\\?\hid#vid_264a&pid_233c&mi_01#fixture-lcd#{synthetic-interface}".into(),
+            },
+        )]
+        .into(),
+        monitors: Default::default(),
+        door_brightness: 60,
+    };
+    let mut plan = local.prepare(&profile, &stand.root.join("assets")).unwrap();
+    assert!(plan.rgb.is_empty() && plan.capture.is_none());
+    assert_eq!(plan.lcd.len(), 1);
+    // Keep the prepared route and replace only its physical HID transport.
+    plan.lcd[0].2 = stand.lcd_factory();
+    let mut runtime = Guard(Runtime::new(profile.clone(), None).unwrap());
+    let revision = runtime
+        .request_startup_outputs_for(&stand.root, None, &local, profile, plan)
+        .unwrap();
+    wait(|| {
+        runtime.tick(now(), wall()).unwrap();
+        runtime.output_revision() == revision
+            && runtime
+                .lcd_status("lcd")
+                .is_some_and(|snapshot| snapshot.frames_sent > 0)
+    });
+    assert!(runtime.output_plan().rgb.is_empty());
+    assert!(!runtime.has_active_scene_rgb());
+    assert!(runtime.managed_backend.is_none());
+    runtime.stop();
+    wait(|| runtime.drained());
+}
+
+#[test]
+fn intent_receipt_distinguishes_manual_schedule_tray_stop_and_journal() {
+    let mut stand = Stand::new();
+    stand.document.lighting.schedule.enabled = true;
+    let before_pc_on = at("2026-11-07T00:00:00Z");
+    {
+        let mut runtime = stand.runtime(true);
+        let defaults = runtime.intent_receipt();
+        assert_eq!(defaults.origins.pc, IntentOrigin::Default);
+        assert_eq!(defaults.origins.door, IntentOrigin::Default);
+
+        runtime.set_group(Target::Pc, false).unwrap();
+        runtime.schedule_tick(before_pc_on).unwrap();
+        let off = runtime.intent_receipt();
+        assert_eq!(
+            off.desired,
+            Desired {
+                pc: false,
+                door: false
+            }
+        );
+        assert_eq!(off.origins.pc, IntentOrigin::Manual);
+        assert_eq!(off.origins.door, IntentOrigin::Schedule);
+
+        runtime.set_group(Target::Door, false).unwrap();
+        assert_eq!(
+            runtime.intent_receipt(),
+            off,
+            "no-op does not erase the origin"
+        );
+
+        runtime.set_group(Target::Pc, true).unwrap();
+        runtime.mute_for_tray_stop().unwrap();
+        let captured = coordinator::View::capture(&runtime, None);
+        assert_eq!(captured.intent_receipt.origins.pc, IntentOrigin::TrayStop);
+        assert_eq!(captured.intent_receipt.origins.door, IntentOrigin::Schedule);
+    }
+
+    let runtime = stand.runtime(true);
+    assert_eq!(
+        serde_json::to_value(runtime.intent_receipt()).unwrap(),
+        serde_json::json!({
+            "desired": {"pc": false, "door": false},
+            "origins": {"pc": "journal", "door": "journal"}
+        })
+    );
+}
+
 #[test]
 fn journal_commits_intent_before_effect_and_restore_does_not_replay_old_event() {
     let mut stand = Stand::new();
@@ -742,6 +1087,7 @@ fn journal_commits_intent_before_effect_and_restore_does_not_replay_old_event() 
     .unwrap();
     fs::create_dir(stand.root.join("journal.json")).unwrap();
     let desired = runtime.desired();
+    let receipt = runtime.intent_receipt();
     assert!(
         runtime
             .set_group(Target::Pc, false)
@@ -749,6 +1095,7 @@ fn journal_commits_intent_before_effect_and_restore_does_not_replay_old_event() 
             .contains("Runtime journal atomic replace")
     );
     assert_eq!(runtime.desired(), desired);
+    assert_eq!(runtime.intent_receipt(), receipt);
 }
 #[test]
 fn synthetic_power_refresh_reopens_owners_only_after_drain_and_keeps_current_manual_intent() {
@@ -1542,7 +1889,7 @@ fn scene_edges_source_roundtrips_and_renders_without_monitor_capture() {
 }
 
 #[test]
-fn terminal_capture_invalidation_removes_old_host_color() {
+fn terminal_capture_invalidation_returns_to_scene() {
     use std::sync::atomic::AtomicBool;
     struct FailingPixels(Arc<AtomicBool>);
     impl ambient::Provider for FailingPixels {
@@ -1559,7 +1906,8 @@ fn terminal_capture_invalidation_removes_old_host_color() {
             Pixels.poll(source, crop, requested_ms)
         }
     }
-    let stand = Stand::new();
+    let mut stand = Stand::new();
+    stand.document.lighting.scene.colors = vec![0x0000ff; 5];
     let mut runtime = stand.runtime(false);
     let record = Arc::new(Record::default());
     runtime
@@ -1581,9 +1929,7 @@ fn terminal_capture_invalidation_removes_old_host_color() {
         .unwrap();
     wait(|| {
         runtime.tick(now(), wall()).unwrap();
-        record
-            .last()
-            .is_some_and(|v| v.iter().any(|c| *c != Rgb::default()))
+        record.last().is_some_and(|v| v.iter().any(|c| c.r > 0))
     });
     failed.store(true, Ordering::SeqCst);
     wait(|| runtime.capture_status().unwrap().phase == capture_worker::Phase::Failed);
@@ -1591,7 +1937,7 @@ fn terminal_capture_invalidation_removes_old_host_color() {
         runtime.tick(now(), wall()).unwrap();
         record
             .last()
-            .is_some_and(|v| v.iter().all(|c| *c == Rgb::default()))
+            .is_some_and(|v| v.iter().all(|c| c.r == 0 && c.g == 0 && c.b > 0))
     });
     let snapshot = runtime.capture_status().unwrap();
     assert!(snapshot.frames.is_empty());
@@ -2338,6 +2684,105 @@ fn pending_save_as_writes_only_candidate_intent_and_can_be_reopened_before_appli
     assert_eq!(runtime.store.path, Some(saved));
     assert_eq!(runtime.document(), &candidate);
     assert_eq!(fs::read(&a).unwrap(), a_bytes);
+}
+
+#[test]
+fn installed_profile_save_rejects_an_unavailable_target_journal_before_profile_write() {
+    let stand = Stand::new();
+    let mut runtime = stand.runtime(true);
+    let current = runtime.store.path.clone().unwrap();
+    let profile = stand.root.join("profile.json");
+    runtime.document().save(&profile).unwrap();
+    let mut scene = runtime.document().lighting.scene.clone();
+    scene.brightness = 43;
+    runtime.set_scene(scene).unwrap();
+    runtime.set_group(Target::Pc, false).unwrap();
+    let before = fs::read(&profile).unwrap();
+    let journal_before = fs::read(&current).unwrap();
+    let ledger_before = runtime.schedule.encoded().unwrap();
+    let blocked = stand.root.join("blocked-journal");
+    fs::create_dir(&blocked).unwrap();
+    for target in [stand.root.join("missing/journal.json"), blocked] {
+        assert!(
+            runtime
+                .save_profile_with_journal_at(&profile, target)
+                .is_err()
+        );
+        assert_eq!(fs::read(&profile).unwrap(), before);
+        assert_eq!(fs::read(&current).unwrap(), journal_before);
+        assert_eq!(runtime.store.path.as_ref(), Some(&current));
+        assert_eq!(runtime.schedule.encoded().unwrap(), ledger_before);
+    }
+}
+
+#[test]
+fn installed_profile_save_keeps_live_and_previous_target_journals_after_profile_failure() {
+    let stand = Stand::new();
+    let mut runtime = stand.runtime(true);
+    let current = runtime.store.path.clone().unwrap();
+    let target = stand.root.join("startup-journal.json");
+    let blocked_profile = stand.root.join("blocked-profile");
+    #[cfg(windows)]
+    let (previous_profile, profile_lock) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        stand.document.save(&blocked_profile).unwrap();
+        let bytes = fs::read(&blocked_profile).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&blocked_profile)
+            .unwrap();
+        (bytes, lock)
+    };
+    #[cfg(not(windows))]
+    fs::create_dir(&blocked_profile).unwrap();
+    let earlier = fs::read(&current).unwrap();
+    fs::write(&target, &earlier).unwrap();
+    let mut scene = runtime.document().lighting.scene.clone();
+    scene.brightness = 43;
+    runtime.set_scene(scene.clone()).unwrap();
+    runtime.set_group(Target::Pc, false).unwrap();
+    let mut current_bytes = fs::read(&current).unwrap();
+    // Distinguish an untouched journal from a rewrite with equivalent JSON.
+    current_bytes.push(b'\n');
+    fs::write(&current, &current_bytes).unwrap();
+    let ledger = runtime.schedule.encoded().unwrap();
+
+    for journal in [
+        current.clone(),
+        target.clone(),
+        stand.root.join("new-journal.json"),
+    ] {
+        assert!(
+            runtime
+                .save_profile_with_journal_at(&blocked_profile, journal)
+                .is_err()
+        );
+        assert_eq!(fs::read(&current).unwrap(), current_bytes);
+        assert_eq!(fs::read(&target).unwrap(), earlier);
+        assert!(!stand.root.join("new-journal.json").exists());
+        assert_eq!(runtime.store.path.as_ref(), Some(&current));
+        assert_eq!(runtime.schedule.encoded().unwrap(), ledger);
+        #[cfg(windows)]
+        assert_eq!(fs::read(&blocked_profile).unwrap(), previous_profile);
+    }
+
+    #[cfg(windows)]
+    drop(profile_lock);
+    #[cfg(not(windows))]
+    fs::remove_dir(&blocked_profile).unwrap();
+    let profile = blocked_profile;
+    runtime
+        .save_profile_with_journal_at(&profile, target.clone())
+        .unwrap();
+    assert_eq!(runtime.store.path.as_ref(), Some(&target));
+    assert_eq!(fs::read(&current).unwrap(), current_bytes);
+    let restored = Runtime::new(Document::load(&profile).unwrap(), Some(target)).unwrap();
+    assert_eq!(restored.document().lighting.scene, scene);
+    assert!(!restored.group_on(Target::Pc));
+    assert_eq!(restored.schedule.encoded().unwrap(), ledger);
 }
 
 #[test]

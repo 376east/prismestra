@@ -35,10 +35,10 @@ index 0000000000000000000000000000000000000000..8cb0065f32918bcb9ac776402f55cf94
 +}
 diff --git a/DeferredI2CAccess.h b/DeferredI2CAccess.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..6b23c5f3864005da8cbe52adda0c735cabbebbb7
+index 0000000000000000000000000000000000000000..0929a5f3d515e040dfe87051c856f1b7490b5638
 --- /dev/null
 +++ b/DeferredI2CAccess.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,96 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +// Windows-only SMBus access policy. Never include from DetectionManager.h.
 +#pragma once
@@ -63,6 +63,11 @@ index 0000000000000000000000000000000000000000..6b23c5f3864005da8cbe52adda0c735c
 +    explicit ProbeBudget(const std::atomic<bool>* cancelled = nullptr) : previous(current_budget) { budget.cancelled = cancelled; current_budget = &budget; }
 +    ~ProbeBudget() { current_budget = previous; }
 +    bool blocked() const { return budget.blocked || (budget.cancelled && budget.cancelled->load()); }
++    void finish(Phase& phase) const
++    {
++        if(budget.cancelled && budget.cancelled->load()) phase.stop();
++        else phase.finish(budget.blocked);
++    }
 +    ProbeBudget(const ProbeBudget&) = delete;
 +    ProbeBudget& operator=(const ProbeBudget&) = delete;
 +};
@@ -131,7 +136,7 @@ index 0000000000000000000000000000000000000000..6b23c5f3864005da8cbe52adda0c735c
 +}
 +}
 diff --git a/DetectionManager.cpp b/DetectionManager.cpp
-index 4a5290a8ef3bd45b701d52e6436c854b6c308552..f8681e9384e36c01178c83489fccef9ba4170c06 100644
+index 4a5290a8ef3bd45b701d52e6436c854b6c308552..4643da074291c22650c21d5a43226513d266962f 100644
 --- a/DetectionManager.cpp
 +++ b/DetectionManager.cpp
 @@ -14,10 +14,14 @@
@@ -398,7 +403,20 @@ index 4a5290a8ef3bd45b701d52e6436c854b6c308552..f8681e9384e36c01178c83489fccef9b
  
      /*-----------------------------------------------------*\
      | Detect HID devices                                    |
-@@ -920,7 +945,7 @@ void DetectionManager::BackgroundDetectDevices()
+@@ -864,8 +889,10 @@ void DetectionManager::BackgroundDetectDevices()
+     else
+     {
+ #if(HID_HOTPLUG_ENABLED)
+-        StopHIDHotplug();
+-        StartHIDHotplug();
++        if(StopHIDHotplug())
++        {
++            StartHIDHotplug();
++        }
+ #else
+         BackgroundDetectHIDDevices(hid_devices, detector_settings);
+ #endif
+@@ -920,7 +947,7 @@ void DetectionManager::BackgroundDetectDevices()
      /*-----------------------------------------------------*\
      | Unlock detection mutex                                |
      \*-----------------------------------------------------*/
@@ -407,13 +425,18 @@ index 4a5290a8ef3bd45b701d52e6436c854b6c308552..f8681e9384e36c01178c83489fccef9b
  
  #ifdef __linux__
      /*-----------------------------------------------------*\
-@@ -995,6 +1020,63 @@ void DetectionManager::BackgroundDetectDevices()
+@@ -995,6 +1022,76 @@ void DetectionManager::BackgroundDetectDevices()
      }
  }
  
 +void DetectionManager::BackgroundDetectI2CPhase(json& detector_settings)
 +{
-+    if(stopping.load()) { i2c_retry_cancelled = true; return; }
++    if(stopping.load() || i2c_retry_cancelled.load())
++    {
++        i2c_retry_cancelled = true;
++        i2c_phase.stop();
++        return;
++    }
 +#ifdef _WIN32
 +    // Preflight precedes ALL bus creation; the guard in admit() is released
 +    // immediately. Holding it over detection would starve other applications.
@@ -436,13 +459,21 @@ index 4a5290a8ef3bd45b701d52e6436c854b6c308552..f8681e9384e36c01178c83489fccef9b
 +        BackgroundDetectI2CDRAMDevices(detector_settings);
 +        BackgroundDetectI2CPCIDevices(detector_settings);
 +#ifdef _WIN32
-+        i2c_phase.finish(budget.blocked());
++        budget.finish(i2c_phase);
 +#else
-+        i2c_phase.finish(false);
++        if(i2c_retry_cancelled.load()) i2c_phase.stop();
++        else i2c_phase.finish(false);
 +#endif
 +    }
-+    catch(...) { i2c_phase.finish(true); throw; }
-+    if(i2c_phase.stage == deferred_i2c::Stage::Partial)
++    catch(...)
++    {
++        if(i2c_retry_cancelled.load()) i2c_phase.stop();
++        else i2c_phase.finish(true);
++        throw;
++    }
++    if(i2c_phase.stage == deferred_i2c::Stage::Stopped)
++        LOG_INFO("[%s] I2C discovery stopped by cancellation", DETECTIONMANAGER);
++    else if(i2c_phase.stage == deferred_i2c::Stage::Partial)
 +        LOG_WARNING("[%s] I2C discovery partial after contention; automatic rescan disabled to preserve registered controllers. Manual rescan is available", DETECTIONMANAGER);
 +}
 +
@@ -471,7 +502,7 @@ index 4a5290a8ef3bd45b701d52e6436c854b6c308552..f8681e9384e36c01178c83489fccef9b
  void DetectionManager::BackgroundDetectI2CBuses()
  {
      LOG_INFO("------------------------------------------------------");
-@@ -1010,6 +1092,7 @@ void DetectionManager::BackgroundDetectI2CBuses()
+@@ -1010,6 +1107,7 @@ void DetectionManager::BackgroundDetectI2CBuses()
  
      for(std::size_t i2c_bus_detector_idx = 0; i2c_bus_detector_idx < i2c_bus_detectors.size(); i2c_bus_detector_idx++)
      {
@@ -479,7 +510,7 @@ index 4a5290a8ef3bd45b701d52e6436c854b6c308552..f8681e9384e36c01178c83489fccef9b
          if(i2c_bus_detectors[i2c_bus_detector_idx]() == false)
          {
              i2c_interface_fail = true;
-@@ -1040,6 +1123,7 @@ void DetectionManager::BackgroundDetectI2CDevices(json& detector_settings)
+@@ -1040,6 +1138,7 @@ void DetectionManager::BackgroundDetectI2CDevices(json& detector_settings)
  
      for(std::size_t i2c_detector_idx = 0; i2c_detector_idx < i2c_device_detectors.size(); i2c_detector_idx++)
      {
@@ -487,7 +518,7 @@ index 4a5290a8ef3bd45b701d52e6436c854b6c308552..f8681e9384e36c01178c83489fccef9b
          /*-------------------------------------------------*\
          | Update detection string                           |
          \*-------------------------------------------------*/
-@@ -1096,6 +1180,7 @@ void DetectionManager::BackgroundDetectI2CDRAMDevices(json& detector_settings)
+@@ -1096,6 +1195,7 @@ void DetectionManager::BackgroundDetectI2CDRAMDevices(json& detector_settings)
  
      for(std::size_t bus = 0; bus < i2c_buses.size() && IsAnyDimmDetectorEnabled(detector_settings); bus++)
      {
@@ -495,7 +526,7 @@ index 4a5290a8ef3bd45b701d52e6436c854b6c308552..f8681e9384e36c01178c83489fccef9b
          IF_DRAM_SMBUS(i2c_buses[bus]->info.pci_vendor, i2c_buses[bus]->info.pci_device)
          {
              std::vector<SPDWrapper> slots;
-@@ -1865,15 +1950,8 @@ void DetectionManager::ProcessDynamicDetectors()
+@@ -1865,15 +1965,8 @@ void DetectionManager::ProcessDynamicDetectors()
  
  bool DetectionManager::ProcessPreDetection()
  {
@@ -513,8 +544,42 @@ index 4a5290a8ef3bd45b701d52e6436c854b6c308552..f8681e9384e36c01178c83489fccef9b
      /*-----------------------------------------------------*\
      | Process pre-detection hooks                           |
      \*-----------------------------------------------------*/
+@@ -2178,8 +2271,23 @@ void DetectionManager::StartHIDHotplug()
+ #endif
+ }
+ 
+-void DetectionManager::StopHIDHotplug()
++bool DetectionManager::StopHIDHotplug()
+ {
++#ifdef _WIN32
++    const auto stop = [](hid_hotplug_callback_handle& handle) {
++        if(handle == 0) return true;
++        if(hid_hotplug_deregister_callback(handle) != 0)
++        {
++            LOG_WARNING("[%s] HID hotplug stop deferred or failed", DETECTIONMANAGER);
++            return false;
++        }
++        handle = 0;
++        return true;
++    };
++    const bool arrival_stopped = stop(hotplug_callback_handle);
++    const bool removal_stopped = stop(unplug_callback_handle);
++    return arrival_stopped && removal_stopped;
++#else
+     hid_hotplug_deregister_callback(hotplug_callback_handle);
+     hid_hotplug_deregister_callback(unplug_callback_handle);
+ 
+@@ -2191,6 +2299,8 @@ void DetectionManager::StopHIDHotplug()
+         hidapi_libusb_wrapper.hid_hotplug_deregister_callback(libusb_unplug_callback_handle);
+     }
+ #endif
++#endif
++    return true;
+ #endif
+ }
+ 
 diff --git a/DetectionManager.h b/DetectionManager.h
-index 3e334463b96a3eca23501c848f18c2a242d00180..0d3e5b83fc4d9f1979959b078eef524f93bd238d 100644
+index 3e334463b96a3eca23501c848f18c2a242d00180..7932a82cdbb447a7a6a235771150dfcc092af826 100644
 --- a/DetectionManager.h
 +++ b/DetectionManager.h
 @@ -17,6 +17,7 @@
@@ -533,6 +598,17 @@ index 3e334463b96a3eca23501c848f18c2a242d00180..0d3e5b83fc4d9f1979959b078eef524f
  
  using json = nlohmann::json;
  
+@@ -303,8 +305,8 @@ private:
+     | HID Hotplug handles                                   |
+     \*-----------------------------------------------------*/
+ #if(HID_HOTPLUG_ENABLED)
+-    hid_hotplug_callback_handle                 hotplug_callback_handle;
+-    hid_hotplug_callback_handle                 unplug_callback_handle;
++    hid_hotplug_callback_handle                 hotplug_callback_handle = 0;
++    hid_hotplug_callback_handle                 unplug_callback_handle = 0;
+ #ifdef __linux__
+ #ifdef __GLIBC__
+     hid_hotplug_callback_handle                 libusb_hotplug_callback_handle;
 @@ -341,12 +343,15 @@ private:
      | Background Thread Variables                           |
      \*-----------------------------------------------------*/
@@ -559,11 +635,65 @@ index 3e334463b96a3eca23501c848f18c2a242d00180..0d3e5b83fc4d9f1979959b078eef524f
      void BackgroundDetectI2CDevices(json& detector_settings);
      void BackgroundDetectI2CDRAMDevices(json& detector_settings);
      void BackgroundDetectI2CPCIDevices(json& detector_settings);
+@@ -394,7 +401,7 @@ private:
+     | HID hotplug management functions                      |
+     \*-----------------------------------------------------*/
+     void StartHIDHotplug();
+-    void StopHIDHotplug();
++    bool StopHIDHotplug();
+ 
+     /*-----------------------------------------------------*\
+     | HID hotplug callback functions                        |
 diff --git a/NetworkServer.cpp b/NetworkServer.cpp
-index 967a6e74026a19dcf2d165e7ddb1c4ce9ff322a4..15512ae264a16dcf537e234421418970bb83de1a 100644
+index 967a6e74026a19dcf2d165e7ddb1c4ce9ff322a4..4c548e95335e2fa674c12a29eacedd8f1d9b445e 100644
 --- a/NetworkServer.cpp
 +++ b/NetworkServer.cpp
-@@ -1417,6 +1417,14 @@ void NetworkServer::ListenThreadFunction(NetworkClientInfo* client_info)
+@@ -1151,13 +1151,16 @@ void NetworkServer::ConnectionThreadFunction(int socket_idx)
+         /*---------------------------------------------------------*\
+         | We need to lock before the thread could possibly finish   |
+         \*---------------------------------------------------------*/
++        const auto admission_started = std::chrono::steady_clock::now();
+         ServerClientsMutex.lock();
++        const auto registry_locked = std::chrono::steady_clock::now();
+ 
+         /*---------------------------------------------------------*\
+         | Start a listener thread for the new client socket         |
+         \*---------------------------------------------------------*/
+         client_info->client_listen_thread = new std::thread(&NetworkServer::ListenThreadFunction, this, client_info);
+         client_info->client_listen_thread->detach();
++        const auto listener_created = std::chrono::steady_clock::now();
+ 
+         /*-------------------------------------------------*\
+         | Start the per-client send thread. It is joinable  |
+@@ -1167,9 +1170,27 @@ void NetworkServer::ConnectionThreadFunction(int socket_idx)
+         client_info->client_send_running = true;
+         client_info->client_send_thread  = new std::thread(&NetworkServer::ClientSendThreadFunction, this, client_info);
+ 
++        const auto sender_created = std::chrono::steady_clock::now();
+         ServerClients.push_back(client_info);
++        const auto registry_releasing = std::chrono::steady_clock::now();
+         ServerClientsMutex.unlock();
+ 
++        // Measure the registry critical section without logging under its lock.
++        if(lighting_only)
++        {
++            const auto wait = registry_locked - admission_started;
++            const auto held = registry_releasing - registry_locked;
++            if(wait >= 250ms || held >= 250ms)
++            {
++                const auto milliseconds = [](auto duration) {
++                    return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
++                };
++                LOG_WARNING("[%s] Slow SDK client admission: registry_wait_ms=%llu registry_held_ms=%llu listener_create_ms=%llu sender_create_ms=%llu",
++                            NETWORKSERVER, milliseconds(wait), milliseconds(held),
++                            milliseconds(listener_created - registry_locked), milliseconds(sender_created - listener_created));
++            }
++        }
++
+         /*-------------------------------------------------*\
+         | Client info has changed, call the callbacks       |
+         \*-------------------------------------------------*/
+@@ -1417,6 +1438,14 @@ void NetworkServer::ListenThreadFunction(NetworkClientInfo* client_info)
              LOG_ERROR("[%s] received too large packet, closing listener", NETWORKSERVER);
              goto listen_done;
          }
@@ -578,7 +708,7 @@ index 967a6e74026a19dcf2d165e7ddb1c4ce9ff322a4..15512ae264a16dcf537e234421418970
          else if(header.pkt_size > 0)
          {
              data = new unsigned char[header.pkt_size];
-@@ -1441,6 +1449,18 @@ void NetworkServer::ListenThreadFunction(NetworkClientInfo* client_info)
+@@ -1441,6 +1470,18 @@ void NetworkServer::ListenThreadFunction(NetworkClientInfo* client_info)
          | Entire request received, select functionality     |
          | based on request ID                               |
          \*-------------------------------------------------*/
@@ -597,7 +727,7 @@ index 967a6e74026a19dcf2d165e7ddb1c4ce9ff322a4..15512ae264a16dcf537e234421418970
          switch(header.pkt_id)
          {
          /*-------------------------------------------------*\
-@@ -3417,6 +3437,15 @@ NetPacketStatus NetworkServer::ProcessRequest_RGBController_UpdateLEDs(NetworkCl
+@@ -3417,6 +3458,15 @@ NetPacketStatus NetworkServer::ProcessRequest_RGBController_UpdateLEDs(NetworkCl
      | Lock access mutex                                     |
      \*-----------------------------------------------------*/
      controllers[controller_idx]->AccessMutex.lock();
@@ -613,7 +743,7 @@ index 967a6e74026a19dcf2d165e7ddb1c4ce9ff322a4..15512ae264a16dcf537e234421418970
  
      /*-----------------------------------------------------*\
      | Update colors                                         |
-@@ -3472,6 +3501,17 @@ NetPacketStatus NetworkServer::ProcessRequest_RGBController_UpdateSaveMode(Netwo
+@@ -3472,6 +3522,17 @@ NetPacketStatus NetworkServer::ProcessRequest_RGBController_UpdateSaveMode(Netwo
      /*-----------------------------------------------------*\
      | Copy in data size                                     |
      \*-----------------------------------------------------*/
@@ -631,7 +761,7 @@ index 967a6e74026a19dcf2d165e7ddb1c4ce9ff322a4..15512ae264a16dcf537e234421418970
      COPY_DATA_FIELD(data_ptr, data_start, data_size_pkt);
  
      /*-----------------------------------------------------*\
-@@ -3511,6 +3551,17 @@ NetPacketStatus NetworkServer::ProcessRequest_RGBController_UpdateSaveMode(Netwo
+@@ -3511,6 +3572,17 @@ NetPacketStatus NetworkServer::ProcessRequest_RGBController_UpdateSaveMode(Netwo
      \*-----------------------------------------------------*/
      data_ptr = RGBController::SetModeDescription(data_ptr, data_size - (unsigned int)(data_ptr - data_start), &temp_mode, client_info->client_protocol_version);
  
@@ -649,7 +779,7 @@ index 967a6e74026a19dcf2d165e7ddb1c4ce9ff322a4..15512ae264a16dcf537e234421418970
      /*-----------------------------------------------------*\
      | Set mode values and active mode                       |
      \*-----------------------------------------------------*/
-@@ -3520,6 +3571,11 @@ NetPacketStatus NetworkServer::ProcessRequest_RGBController_UpdateSaveMode(Netwo
+@@ -3520,6 +3592,11 @@ NetPacketStatus NetworkServer::ProcessRequest_RGBController_UpdateSaveMode(Netwo
          {
              controllers[controller_idx]->active_mode = mode_idx;
          }
@@ -937,6 +1067,74 @@ index e7e6d616da0cb4f0b28cd04f37ccee11f7b38a63..bdcab12bc97c2d7b6047a7c01ccf3c8d
          else if(option == "--server")
          {
              server_start            = true;
+diff --git a/i2c_smbus/Windows/i2c_smbus_amdadl.cpp b/i2c_smbus/Windows/i2c_smbus_amdadl.cpp
+index 8f38ed48704d459b207e16d273f222b17352471f..aeeecf648d879617f200acff942b642b6de862d1 100644
+--- a/i2c_smbus/Windows/i2c_smbus_amdadl.cpp
++++ b/i2c_smbus/Windows/i2c_smbus_amdadl.cpp
+@@ -9,6 +9,7 @@
+ |   SPDX-License-Identifier: GPL-2.0-or-later               |
+ \*---------------------------------------------------------*/
+ 
++#include <chrono>
+ #include <string>
+ #include "DetectionManager.h"
+ #include "i2c_smbus_amdadl.h"
+@@ -29,6 +30,25 @@ ADL2_ADAPTER_ADAPTERINFOX2_GET    ADL2_Adapter_AdapterInfoX2_Get;
+ ADL2_ADAPTER_ADAPTERINFOX4_GET    ADL2_Adapter_AdapterInfoX4_Get;
+ ADL2_DISPLAY_WRITEANDREADI2C      ADL2_Display_WriteAndReadI2C;
+ 
++template<typename Call>
++static int TimedAdlDiscoveryCall(const char* stage, Call call)
++{
++#ifdef PRISMESTRA_PC_BACKEND
++    const auto began = std::chrono::steady_clock::now();
++    const int status = call();
++    const auto elapsed = std::chrono::steady_clock::now() - began;
++    if(elapsed >= std::chrono::milliseconds(250))
++    {
++        LOG_WARNING("[AMD ADL] Slow discovery stage: %s elapsed_ms=%llu status=%d", stage,
++                    static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()), status);
++    }
++    return status;
++#else
++    (void)stage;
++    return call();
++#endif
++}
++
+ int LoadLibraries()
+ {
+     HINSTANCE hDLL;
+@@ -96,7 +116,7 @@ i2c_smbus_amdadl::i2c_smbus_amdadl(ADL_CONTEXT_HANDLE context, int adapter_index
+ 
+     this->context = context;
+ 
+-    if (ADL_OK != ADL2_Adapter_AdapterInfoX4_Get(context, adapter_index, &num_of_devices, &info))
++    if (ADL_OK != TimedAdlDiscoveryCall("adapter_details", [&] { return ADL2_Adapter_AdapterInfoX4_Get(context, adapter_index, &num_of_devices, &info); }))
+     {
+         printf("Cannot get Adapter Info!\n");
+     }
+@@ -249,9 +269,9 @@ bool i2c_smbus_amdadl_detect()
+ {
+     ADL_CONTEXT_HANDLE context;
+ 
+-    if(ADL_OK == LoadLibraries())
++    if(ADL_OK == TimedAdlDiscoveryCall("load_library", LoadLibraries))
+     {
+-        if (ADL_OK != ADL2_Main_Control_Create(::ADL_Main_Memory_Alloc, 1, &context))
++        if (ADL_OK != TimedAdlDiscoveryCall("create_context", [&] { return ADL2_Main_Control_Create(::ADL_Main_Memory_Alloc, 1, &context); }))
+         {
+             printf("Cannot get handle!\n");
+             return(false);
+@@ -260,7 +280,7 @@ bool i2c_smbus_amdadl_detect()
+         {
+             int num_of_devices;
+             AdapterInfoX2* info;
+-            if (ADL_OK == ADL2_Adapter_AdapterInfoX4_Get(context, -1, &num_of_devices, &info))
++            if (ADL_OK == TimedAdlDiscoveryCall("enumerate_adapters", [&] { return ADL2_Adapter_AdapterInfoX4_Get(context, -1, &num_of_devices, &info); }))
+             {
+                 int last_bus_number = -1;
+                 for(int i = 0; i < num_of_devices; i++)
 diff --git a/i2c_smbus/Windows/i2c_smbus_pawnio.cpp b/i2c_smbus/Windows/i2c_smbus_pawnio.cpp
 index 35cd3fda18f704ee4d4f67483325ce83d1d09371..fd9ce9c7517b35ce254c5cac7bf1fb6ce3caf7f9 100644
 --- a/i2c_smbus/Windows/i2c_smbus_pawnio.cpp
@@ -1540,10 +1738,10 @@ index 522eda75e911b103987e79f16d1fe56104c45a6f..67f2775fe93e497e1ddd26eff90dc38f
      | thread, so we'd otherwise return immediately. Sleep   |
 diff --git a/tests/DeferredI2CPolicyTest.cpp b/tests/DeferredI2CPolicyTest.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d1c224b9327a79f42791753dca4a564d53de3497
+index 0000000000000000000000000000000000000000..670553a52ca329d631607e938b1c954b8aa5b6ea
 --- /dev/null
 +++ b/tests/DeferredI2CPolicyTest.cpp
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,143 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +// Software-only Windows test: every mutex has a private fixture name. No
 +// production mutex, PawnIO module/driver, device enumeration or IOCTL is used.
@@ -1632,7 +1830,7 @@ index 0000000000000000000000000000000000000000..d1c224b9327a79f42791753dca4a564d
 +        Access circuit_open(mutex);
 +        assert(!circuit_open && Clock::now() - began < std::chrono::milliseconds(50));
 +        assert(FAILED(circuit_open.invoke([&]() -> HRESULT { ++io_calls; return S_OK; })));
-+        phase.finish(budget.blocked());
++        budget.finish(phase);
 +    }
 +    assert(phase.stage == Stage::Partial && buses == 1 && io_calls == 1);
 +    assert(!phase.due(now + std::chrono::hours(10)));
@@ -1658,6 +1856,11 @@ index 0000000000000000000000000000000000000000..d1c224b9327a79f42791753dca4a564d
 +    {
 +        std::atomic<bool> cancel{true};
 +        ProbeBudget budget(&cancel);
++        // Closing the owner while a detector is busy stops the pass.
++        // The probe circuit is closed without misreporting bus contention.
++        phase.stage = Stage::Running;
++        budget.finish(phase);
++        assert(phase.stage == Stage::Stopped && !phase.due(Clock::now()));
 +        Access cancelled(mutex);
 +        assert(!cancelled && budget.blocked());
 +        assert(FAILED(cancelled.invoke([&]() -> HRESULT { ++io_calls; return S_OK; })));
