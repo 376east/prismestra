@@ -1,4 +1,5 @@
 import { buildCatalog, findCards, modelWithoutRevision } from './catalog.mjs';
+import { connectWindowsSetup } from '../setup-download.mjs';
 
 const pageSize = 24;
 const exampleQueries = ['B650 Eagle AX', 'Surplife E1', 'NZXT Kraken'];
@@ -7,8 +8,8 @@ const filters = ['peripherals', 'pc', 'strips', 'displays', 'home', 'other', 'ro
 const copy = {
   en: {
     title: 'Check your devices', intro: 'Search for your model to see which features you can try and how to connect it.',
-    installNote: 'Start with Prismestra Setup for Windows. OpenRGB is included.',
-    download: 'Download for Windows', device: 'Model or device type', filter: 'Category', all: 'All devices',
+    installNote: 'Setup includes OpenRGB, which controls compatible PC lighting in the background.',
+    download: 'Get Windows Setup', manualDownload: 'All release files', device: 'Model or device type', filter: 'Category', all: 'All devices',
     examples: 'Try', results: 'Matching devices', more: 'Show more', report: 'Report a device',
     guide: 'Compatibility guide', catalog: 'About the catalog', upstream: 'OpenRGB development catalog',
     placeholder: 'Surplife E1, keyboard, B650 Eagle AX…', loading: 'Loading devices…',
@@ -17,29 +18,30 @@ const copy = {
     partial: ' Part of the catalog could not be loaded.', details: 'Technical details',
     byDevice: 'Device type', bySource: 'Connection source',
     source: 'Developer source', checked: 'What was tested', noCheck: 'Catalog entries and hardware checks cover different devices and operations.',
-    lighting: 'Lighting', display: 'LCD', openrgb: 'Listed in bundled OpenRGB',
+    lighting: 'Lighting', display: 'LCD', openrgb: 'Listed in bundled OpenRGB', 'no-direct': 'Listed in OpenRGB without Direct mode',
     implemented: 'Connection in Prismestra', research: 'Under research',
     board: 'Check the two ARGB headers in Devices.', wired: 'Connect by cable.',
     skydimo: 'Look for an SK model code on the controller or in its documentation.',
     revision: 'Check your hardware revision in the source notes.',
     listedHelp: 'Live scenes require a usable Direct mode from the controller.',
     featureStatuses: {
-      implemented: 'Available to set up', openrgb: 'Possible. Check on your PC',
+      implemented: 'Available to set up', openrgb: 'Scene support unverified', 'no-direct': 'Live scenes unavailable',
       verified: 'Tested on one setup', research: 'Connection not available yet',
     },
     featureSteps: {
       implemented: 'Open Devices and follow the connection steps.',
-      openrgb: 'After installing, open Devices and try a scene on the device.',
+      openrgb: 'OpenRGB lists this model. After installing, check in Devices whether it can run a scene.',
+      'no-direct': 'The included driver offers device effects but cannot stream a Prismestra scene.',
       verified: 'See the test details for the exact device and operation.',
       research: 'Tell us which model you have.',
     },
-    setup: 'Setup guide', testedOne: 'Includes a limited hardware test. See details.',
+    setup: 'Setup guide', testedOne: 'Includes a limited hardware test. See details.', modesSource: 'Driver modes',
     categories: ['Keyboards and mice', 'PC components', 'Strips and controllers', 'Displays', 'Home lighting', 'Other devices', 'OpenRGB listings', 'Prismestra connections', 'Research candidates'],
   },
   ru: {
     title: 'Проверьте свои устройства', intro: 'Найдите свою модель, чтобы узнать, что можно попробовать и как подключить устройство.',
-    installNote: 'Скачайте установщик Prismestra для Windows. OpenRGB уже в комплекте.',
-    download: 'Скачать для Windows', device: 'Модель или тип устройства', filter: 'Категория', all: 'Все устройства',
+    installNote: 'В установщик входит OpenRGB. Он в фоне управляет совместимой подсветкой компьютера.',
+    download: 'Установщик для Windows', manualDownload: 'Все файлы релиза', device: 'Модель или тип устройства', filter: 'Категория', all: 'Все устройства',
     examples: 'Для примера', results: 'Найденные устройства', more: 'Показать ещё', report: 'Сообщить об устройстве',
     guide: 'Справочник совместимости', catalog: 'О каталоге', upstream: 'Каталог новых сборок OpenRGB',
     placeholder: 'Surplife E1, клавиатура, B650 Eagle AX…', loading: 'Загружаем устройства…',
@@ -48,23 +50,24 @@ const copy = {
     partial: ' Часть каталога не загрузилась.', details: 'Технические подробности',
     byDevice: 'Тип устройства', bySource: 'Источник подключения',
     source: 'Исходники для разработчиков', checked: 'Что проверяли', noCheck: 'Каталог и аппаратные проверки покрывают разные модели и функции.',
-    lighting: 'Подсветка', display: 'LCD', openrgb: 'Есть в списке встроенного OpenRGB',
+    lighting: 'Подсветка', display: 'LCD', openrgb: 'Есть в списке встроенного OpenRGB', 'no-direct': 'Есть в OpenRGB без режима Direct',
     implemented: 'Есть подключение в Prismestra', research: 'На этапе исследования',
     board: 'Проверьте два разъёма ARGB в разделе «Устройства».', wired: 'Подключите кабелем.',
     skydimo: 'Поищите код модели SK… на контроллере или в его документации.',
     revision: 'Сверьте ревизию устройства с источником.',
     listedHelp: 'Для вывода общей сцены контроллеру нужен рабочий режим Direct.',
     featureStatuses: {
-      implemented: 'Можно настроить', openrgb: 'Возможна. Проверьте на своём ПК',
+      implemented: 'Можно настроить', openrgb: 'Вывод сцен не проверен', 'no-direct': 'Вывод сцен недоступен',
       verified: 'Проверили на одном комплекте', research: 'Подключение пока недоступно',
     },
     featureSteps: {
       implemented: 'Откройте «Устройства» и настройте подключение.',
-      openrgb: 'После установки откройте «Устройства» и попробуйте запустить сцену на этой модели.',
+      openrgb: 'Модель есть в списке OpenRGB. После установки проверьте в «Устройствах», может ли она выводить сцену.',
+      'no-direct': 'Комплектный драйвер поддерживает встроенные эффекты устройства. Передачу кадров сцены Prismestra он не поддерживает.',
       verified: 'В подробностях указано, какую модель и что именно проверили.',
       research: 'Сообщите, какая у вас модель.',
     },
-    setup: 'Инструкция', testedOne: 'Есть ограниченная проверка на устройстве. См. подробности.',
+    setup: 'Инструкция', testedOne: 'Есть ограниченная проверка на устройстве. См. подробности.', modesSource: 'Режимы драйвера',
     categories: ['Клавиатуры и мыши', 'Компоненты ПК', 'Ленты и контроллеры', 'Экраны', 'Домашнее освещение', 'Другие устройства', 'Каталог OpenRGB', 'Подключения Prismestra', 'Исследуемые устройства'],
   },
 };
@@ -97,7 +100,7 @@ function deviceRow(card, t) {
   for (const capability of ['lighting', 'display']) {
     const entries = card.entries.filter((entry) => entry.capability === capability);
     if (!entries.length) continue;
-    const status = ['implemented', 'openrgb', 'verified', 'research'].find((name) => entries.some((entry) => entry.status === name));
+    const status = ['implemented', 'verified', 'openrgb', 'no-direct', 'research'].find((name) => entries.some((entry) => entry.status === name));
     if (status) {
       const feature = node('p', '', 'feature');
       feature.append(node('strong', t[capability]), ' · ', t.featureStatuses[status]);
@@ -129,6 +132,8 @@ function deviceRow(card, t) {
       }
       const source = sourceLink(entry.source, t.source);
       if (source) group.append(source);
+      const modesSource = sourceLink(entry.modesSource, t.modesSource);
+      if (modesSource) group.append(' · ', modesSource);
     }
     evidence.append(group);
   }
@@ -141,10 +146,12 @@ function deviceRow(card, t) {
 }
 
 async function start() {
+  connectWindowsSetup(document.getElementById('download'));
   const el = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
   const lang = params.get('lang') === 'ru' ? 'ru' : 'en';
   const t = copy[lang];
+  if (lang === 'ru') el('home').href = '../?lang=ru';
   document.documentElement.lang = lang;
   document.title = t.title + ' · Prismestra';
 
@@ -157,7 +164,7 @@ async function start() {
   const examples = el('examples');
   const language = el('language');
   for (const [id, value] of Object.entries({
-    title: t.title, intro: t.intro, 'install-note': t.installNote, download: t.download, 'query-label': t.device,
+    title: t.title, intro: t.intro, 'install-note': t.installNote, download: t.download, 'manual-download': t.manualDownload, 'query-label': t.device,
     'filter-label': t.filter, count: t.loading, report: t.report, guide: t.guide,
     'catalog-label': t.catalog, upstream: t.upstream, more: t.more, 'report-missing': t.report,
   })) el(id).textContent = value;
