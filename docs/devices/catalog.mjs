@@ -1,17 +1,61 @@
+import { familyCoverage, retailModels, revision as coverageRevision } from './openrgb-coverage.mjs';
+
 const board = 'Gigabyte B650 EAGLE AX';
 const fusion = 'Gigabyte RGB Fusion 2 USB';
 const kraken = 'NZXT Kraken Elite RGB 2024';
 const surplife = 'Surplife E1';
 const surplifeMarker = 'Surplife E1 153-point optical marker';
 const openRgbCardNames = new Map([
-  ['NZXT Kraken 2024 ELITE Series RGB', kraken],
-  ['AcerNitroHidKeyboardController', 'Acer Nitro keyboard controller'],
+  ['NZXT Kraken 2024 ELITE Series RGB', [kraken]],
+  ['AcerNitroHidKeyboardController', ['Acer Nitro keyboard controller']],
+  ['Kingston Fury DDR4 DRAM', ['Kingston FURY Beast RGB DDR4']],
+  ['Kingston Fury DDR5 DRAM', ['Kingston FURY Beast RGB DDR5', 'Kingston FURY Renegade RGB DDR5']],
+  ['HyperX DRAM', ['HyperX Fury RGB', 'HyperX Predator RGB']],
+  ['Gigabyte RGB Fusion 2 DRAM', ['Gigabyte AORUS RGB Memory DDR4']],
+  ['T-Force Xtreem DDR4 DRAM', ['TEAMGROUP T-FORCE XTREEM ARGB DDR4']],
+  ['Corsair Vengeance RGB DRAM', ['Corsair Vengeance RGB DDR4']],
+  ['ASRock Motherboard SMBus Controllers', ['ASRock motherboard lighting']],
+  ['EVGA Motherboard SMBus Controllers', ['EVGA motherboard lighting']],
+  ['Keychron Gaming Keyboard 1', ['Keychron K3 V2 Optical RGB']],
+  ['Ionico Keyboard', ['Ionico II 17 keyboard']],
+  ['Ionico Light Bar', ['Ionico II 17 light bar']],
+  ['Lian Li Universal Screen', ['Lian Li 8.8-inch Universal Screen']],
 ]);
-const directEvidenceRevision = '6bf7d9f5348be41dcf6a45dc7ad57f00b0b69b43';
+const openRgbAliases = new Map([
+  ['Lian Li Universal Screen', ['US88v1', 'Lian Li 8.8″ Universal Screen']],
+  ['Elgato Stream Deck MK.2', ['20GBA9901']],
+  ['NZXT Hue 2 Ambient', ['NZXT HUE 2 Ambient RGB Lighting Kit']],
+  ['Robobloq Monitor Light Strip', ['Robobloq Monitor Sync LED Strip Light']],
+  ['Gigabyte GeForce RTX 5070 Gaming OC', ['Gigabyte GeForce RTX 5070 GAMING OC 12G', 'GV-N5070GAMING OC-12GD']],
+  ['Corsair Vengeance RGB DDR5', ['CMH32GX5M2B6000Z30K']],
+]);
+const lightingOnly = new Set([
+  'YICO 14 LCD', 'Lian Li Universal Screen', 'Gigabyte Aorus Waterforce X II 360',
+  'Corsair iCUE Link System Hub',
+]);
+const openRgbFamilyNotes = new Map([
+  ['AcerNitroHidKeyboardController', ['For Acer Nitro laptops with keyboard controller 0CF2:5130.', 'Для ноутбуков Acer Nitro с контроллером клавиатуры 0CF2:5130.']],
+  ['ASRock Motherboard SMBus Controllers', ['For boards with a compatible ASRock RGB LED or Polychrome controller.', 'Для плат с совместимым контроллером ASRock RGB LED или Polychrome.']],
+  ['EVGA Motherboard SMBus Controllers', ['Support depends on the lighting controller on the board.', 'Поддержка зависит от контроллера подсветки на плате.']],
+  ['Corsair DRAM', ['Support depends on the lighting controller in the memory module.', 'Поддержка зависит от контроллера подсветки в модуле памяти.']],
+  ['ENE SMBus DRAM', ['This driver covers several memory brands. Search by the model or part number printed on your module.', 'С этим драйвером работает память разных брендов. Ищите модель или номер с наклейки модуля.']],
+]);
 const withoutDirect = new Map([
+  ['Corsair Vengeance RGB DRAM', { type: 'RAM', source: 'CorsairVengeanceController/RGBController_CorsairVengeance.cpp#L20' }],
   ['Lenovo Legion K510 Mini Pro', { type: 'Keyboard', source: 'LenovoControllers/LenovoLegionK510Controller/RGBController_LenovoK510.cpp#L38' }],
   ['MSI Clutch GM11 controller', { type: 'Mouse', source: 'MSIClutchController/MSIClutchGM11Controller/RGBController_MSIClutchGM11.cpp#L39' }],
+  ['Keychron Gaming Keyboard 1', { type: 'Keyboard', source: 'KeychronKeyboardController/RGBController_KeychronKeyboard.cpp#L419' }],
+  ['MSI Keyboard MS_1565', { type: 'Keyboard', source: 'MSIKeyboardController/MSIKeyboard1565Controller/RGBController_MSIMysticLightKB.cpp#L94' }],
+  ['MSI Katana 15 B13V', { type: 'Keyboard', source: 'MSIKeyboardController/MSIKeyboard1565Controller/RGBController_MSIMysticLightKB.cpp#L94' }],
+  ['Winbond Gaming Keyboard', { type: 'Keyboard', source: 'WinbondGamingKeyboardController/RGBController_WinbondGamingKeyboard.cpp#L17' }],
+  ['Pulsar PCMK TKL', { type: 'Keyboard', source: 'WinbondGamingKeyboardController/RGBController_WinbondGamingKeyboard.cpp#L17' }],
 ]);
+const evisionV1 = '/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardControllerDetect.cpp';
+const goveeConnection = {
+  type: 'Light integration', connection: 'LAN', scope: 'external-openrgb', connectionGuide: 'govee',
+  note: 'Enable LAN Control in Govee Home and add the light’s IP address to a separate OpenRGB server.',
+  noteRu: 'Включите LAN Control в Govee Home и добавьте IP-адрес светильника в отдельный сервер OpenRGB.',
+};
 
 const fold = (value) => String(value ?? '')
   .toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '')
@@ -22,18 +66,36 @@ const driverName = (entry) => (entry.source?.split('/Controllers/')[1]?.split('/
   .replace(/([a-z])([A-Z])/g, '$1 $2');
 
 function entryFor(device, catalog, inherited) {
-  const known = inherited ? withoutDirect.get(device.name) : undefined;
-  const modes = catalog.revision === directEvidenceRevision ? known?.source : undefined;
-  const status = inherited ? (modes ? 'no-direct' : 'openrgb') : device.status;
+  const pinned = inherited && catalog.revision === coverageRevision;
+  const known = pinned ? (device.source?.includes(evisionV1) ? {
+    type: 'Keyboard', source: 'EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.cpp#L26',
+  } : withoutDirect.get(device.name)) : undefined;
+  const modes = known?.source;
+  const status = inherited ? (modes || device.scenes === 'unavailable' ? 'no-direct' : 'openrgb') : device.status;
+  const [note, noteRu] = (inherited && openRgbFamilyNotes.get(device.name)) || [];
+  const [scope, familyNote, familyNoteRu] = pinned ? familyCoverage(device.name) : [];
+  const aliases = pinned ? openRgbAliases.get(device.name) : undefined;
+  const settings = pinned && device.source?.includes('/Controllers/GoveeController/') ? goveeConnection
+    : pinned && lightingOnly.has(device.name) ? {
+    note: 'Controls RGB lighting. Display media is outside this connection.',
+    noteRu: 'Это подключение управляет RGB-подсветкой. Изображения на экран через него не выводятся.',
+  } : device.source?.includes('/QMKKeychronController_Devices.cpp') ? {
+    note: 'Use a firmware version that exposes Keychron RGB over USB.',
+    noteRu: 'Используйте прошивку клавиатуры с поддержкой Keychron RGB по USB.',
+  } : {};
   return {
     ...device,
-    type: device.type ?? known?.type,
+    ...settings,
+    type: device.type ?? settings.type ?? known?.type ?? (device.source?.includes('/MSIMotherboardController/') ? 'Motherboard' : undefined),
     status,
     capability: !inherited && device.type === 'LCD' ? 'display' : 'lighting',
-    route: inherited ? 'openrgb' : status === 'research' ? 'research' : 'native',
-    routeLabel: device.route,
+    route: inherited || status === 'openrgb' ? 'openrgb' : ['research', 'unconfirmed'].includes(status) ? 'research' : 'native',
     source: device.source ?? catalog.source,
-    ...(modes && { modesSource: `https://github.com/hello-nexus/openrgb-headless/blob/${directEvidenceRevision}/Controllers/${modes}` }),
+    ...(note && { note, noteRu }),
+    ...(scope && { scope }),
+    ...(familyNote && { note: familyNote, noteRu: familyNoteRu }),
+    ...(aliases && { aliases: [...(device.aliases ?? []), ...aliases] }),
+    ...(modes && { modesSource: `https://github.com/hello-nexus/openrgb-headless/blob/${coverageRevision}/Controllers/${modes}` }),
   };
 }
 
@@ -45,9 +107,9 @@ function categoryFor(card) {
   const traits = device + ' ' + drivers;
   if (/\b(light integration|smart bulb|zone light)\b/.test(device)) return 'home';
   if (/\b(led strip|light strip|led controller|skydimo|wled)\b/.test(device) || /\bledstrip\b/.test(drivers)) return 'strips';
-  if (/\b(keyboard|mouse|mousemat|headset|headphone|keypad|rival|arctis|sensei)\b/.test(traits)) return 'peripherals';
-  if (/\b(monitor|display)\b/.test(traits)) return 'displays';
-  if (/\b(motherboard|gpu|ram|dram|memory controller|geforce|radeon|nzxt kraken|cooler|chassis|wraith prism)\b/.test(traits)) return 'pc';
+  if (/\b(keyboard|mouse|mousemat|headset|headphone|keypad|joystick|rival|arctis|sensei)\b/.test(traits)) return 'peripherals';
+  if (/\b(monitor|display|screen|lcd)\b/.test(traits)) return 'displays';
+  if (/\b(motherboard|gpu|ram|dram|ddr[345]|memory controller|geforce|radeon|nzxt kraken|cooler|chassis|wraith prism)\b/.test(traits)) return 'pc';
   return 'other';
 }
 
@@ -58,12 +120,16 @@ export function buildCatalog(openrgb, native) {
     if (!cards.has(key)) cards.set(key, { name, entries: [] });
     cards.get(key).entries.push(entry);
   }
-  for (const device of openrgb?.devices ?? []) {
-    add(openRgbCardNames.get(device.name) ?? device.name, entryFor(device, openrgb, true));
+  const pinned = openrgb?.revision === coverageRevision;
+  const inherited = [...(openrgb?.devices ?? []), ...(pinned ? retailModels : [])];
+  for (const device of inherited) {
+    if (device.name === 'Debug Controllers') continue;
+    const entry = entryFor(device, openrgb, true);
+    for (const name of (pinned && openRgbCardNames.get(device.name)) || [device.name]) add(name, entry);
   }
   for (const device of native?.devices ?? []) {
     const entry = entryFor(device, native, false);
-    add(device.name === surplifeMarker ? surplife : device.name, entry);
+    add(device.name === surplifeMarker ? surplife : device.model ?? device.name, entry);
     // The family listing remains available. The B650 card cites the exact board used for the native implementation.
     if (device.name === fusion && device.aliases?.some(boardAlias)) add(board, entry);
   }
@@ -130,9 +196,11 @@ function termRank(card, entry, query, terms) {
   if (/^Skydimo /i.test(entry.name)) deviceTypes.push('ambient lighting');
   if (/\b(rival|sensei)\b/i.test(entry.name)) deviceTypes.push('mouse');
   if (entry.capability === 'display' || /\bmonitor\b/i.test(deviceTypes.join(' '))) deviceTypes.push('display');
-  const words = [...names, fold(deviceTypes.join(' ')), fold(entry.vendor), fold(entry.connection)]
-    .flatMap((value) => value.split(' '));
-  return terms.every((term) => words.some((word) => word.startsWith(term))) ? 2 : Infinity;
+  const context = fold([...deviceTypes, entry.vendor, entry.connection].join(' ')).split(' ');
+  return names.some((name) => {
+    const words = [...name.split(' '), ...context];
+    return terms.every((term) => words.some((word) => word.startsWith(term)));
+  }) ? 2 : Infinity;
 }
 
 export function findCards(cards, query, category = '', route = '') {
