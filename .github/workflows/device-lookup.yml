@@ -4,11 +4,17 @@ on:
   pull_request:
     paths:
       - docs/devices/**
+      - docs/site/**
+      - src/ui/windows/web/assets/favicon.svg
+      - resources/prismestra.ico
       - .github/workflows/device-lookup.yml
   push:
     branches: [master]
     paths:
       - docs/devices/**
+      - docs/site/**
+      - src/ui/windows/web/assets/favicon.svg
+      - resources/prismestra.ico
       - .github/workflows/device-lookup.yml
   workflow_dispatch:
 
@@ -26,12 +32,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: node --test docs/devices/lookup.test.mjs
-      - name: Prepare public catalog
-        if: github.ref == 'refs/heads/master'
+      - run: node --test docs/devices/lookup.test.mjs docs/site/setup-download.test.mjs
+      - name: Prepare product site
         run: |
-          mkdir _site
-          cp docs/devices/{index.html,lookup.css,lookup.mjs,catalog.mjs,openrgb.json,prismestra.json} _site/
+          mkdir -p _site/devices
+          cp docs/site/{index.html,home.css,home.mjs,setup-download.mjs} _site/
+          cp src/ui/windows/web/assets/favicon.svg _site/
+          cp resources/prismestra.ico _site/favicon.ico
+          cp docs/devices/{index.html,lookup.css,lookup.mjs,catalog.mjs,openrgb.json,prismestra.json} _site/devices/
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         if: github.ref == 'refs/heads/master'
         with:
