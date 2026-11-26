@@ -8,7 +8,7 @@ This is the single current Prismestra source repository. It must be a self-conta
 |---|---|
 | `src/` | Rust engine, adapters, device setup and Windows editors; web editor assets live in `src/ui/windows/web/` |
 | `resources/` | Runtime assets and fonts used by the application |
-| `components/openrgb/` | Pinned upstream/dependency revisions, local patch, source/license distribution inventory and notices |
+| `components/openrgb/` | Pinned upstream submodule, dependency locks, local patch and distribution notices |
 | `vendor/openrgb2/` | The explicitly vendored Rust SDK dependency, tracked with its notices |
 | `scripts/` | Maintained packaging/setup/verification tools, with tests beside them |
 | `tests/`, `examples/` | Integration tests and named engineering stands; examples are not the ordinary launch path |
@@ -19,7 +19,16 @@ This is the single current Prismestra source repository. It must be a self-conta
 
 Installed releases, profiles, private captures, rollback backups and raw acceptance results are local artifacts. They are not a second source checkout and must not be copied wholesale into Git. For the maintained product's actual state, read [status](status.md), not a filename containing `final` in an experimental directory.
 
+## Runtime boundaries
+
+- [`src/app/runtime.rs`](../src/app/runtime.rs) coordinates an application session. It applies the saved or requested scene, manages output lifecycles and recovery, and gives the editor a snapshot of the session. Its [coordinator](../src/app/runtime/coordinator.rs) owns the runtime outside the window thread.
+- [`src/runtime/`](../src/runtime/mod.rs) is the frame engine. It renders a shared scene, maps colors to device geometry and schedules output at each device's rate.
+
+Start in `app::runtime` for startup, applying a scene, retrying an output or reporting state to the UI. Start in `runtime` for frame timing, rendering or sending updates to an active output.
+
 ## Check and build
+
+[Windows CI](https://github.com/376east/prismestra/actions/workflows/windows.yml) shows the results for each source revision.
 
 Pull requests and pushes to `master` run formatting and embedded editor checks. In GitHub Actions, dispatch CI with `software` for the full software suite or `setup` to also build and test the installer. Both modes are for validation. A stable release tag runs the [Windows release checks](windows-installer.md#windows-actions-candidates-and-releases) automatically.
 
@@ -59,7 +68,7 @@ This includes the source/dependency/license material and portable launchers. Nev
 
 ## Build and package the PC component
 
-Use the pinned source/dependency locks and patch in `components/openrgb`. The build and static/runtime contracts are in [component verification](openrgb-component-verification.md). The evaluated C++ code is reused upstream source with an isolated patch, not another hand-maintained source tree hidden elsewhere.
+To build the PC backend, initialize the pinned OpenRGB source with `git submodule update --init --depth 1 -- components/openrgb/upstream`. See [component verification](openrgb-component-verification.md) for the patch, build and verification steps.
 
 Maintained entrypoints are `scripts/components/build_openrgb_dependencies.ps1`, `build_openrgb.ps1`, `verify_openrgb_component.py`, `test_actual_openrgb.py` and `test_parent_pipe.py`. Execution gates are opt-in and distinct from static packaging. A component package must carry matching source archives, notices, pins, patch and recipes; use the distribution inventory in `components/openrgb/distribution-assets.json` and its `licenses/` files. Source archives are external build inputs, not repeated multi-megabyte Git attachments. Do not install a kernel driver as a side effect of building or verifying a package.
 
