@@ -8,6 +8,8 @@ Release CI built and published Setup from `2c1675c2`. Quick and Full software ch
 
 The downloaded Setup matched the published SHA-256 `0818ed7e00983a40c9616257d4dcaf440a6cdf207941404e50463828f7625482`. Windows Authenticode inspection of that EXE returned `NotSigned`. Physical output on real devices remains unverified for this exact release, including after Windows sign-in. [Release and checksum](https://github.com/376east/prismestra/releases/tag/v0.2.0)
 
+The upstream-only OpenRGB build passed a cold Windows Setup run, including upgrade from the last stable installer. The component build selects the MSVC and Windows SDK versions recorded in the dependency lock. [Upstream-only build](https://github.com/376east/prismestra/actions/runs/46130538039) · [Component inputs](openrgb-component-verification.md#build-and-inspect)
+
 ## Implemented behavior
 
 Installed startup now restores saved local outputs after a verified prior Prismestra session and its backend have drained. A bounded background search constructs and saves an initial map for supported OpenRGB, Surplife E1 and TT LCD devices, without requiring Add/Apply actions. Existing layout, disabled devices and manual edits take precedence. Paired profile/binding writes recover interrupted commits and preserve conflicting edits. [Startup coordinator](../src/ui/windows/first_run.rs), [discovery and persistence](../src/app/first_run.rs), [migration](../src/app/installed_migration.rs).
