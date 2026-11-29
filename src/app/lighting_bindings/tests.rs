@@ -62,6 +62,39 @@ fn path() -> PathBuf {
     p.join("local.json")
 }
 #[test]
+fn accepted_binding_remains_usable_until_the_route_is_enabled_or_rebound() {
+    let document = document();
+    let mut local = Local {
+        version: 1,
+        devices: [("door".into(), Binding::Ble { address: 1 })].into(),
+        monitors: Default::default(),
+        door_brightness: 15,
+    };
+    assert!(
+        verification_targets(&document, &local, &[Some((&document, &local))])
+            .outputs
+            .is_empty()
+    );
+
+    let mut disabled = document.clone();
+    disabled.lighting.setup.devices[0].enabled = false;
+    assert!(
+        verification_targets(&document, &local, &[Some((&disabled, &local))])
+            .outputs
+            .contains("door")
+    );
+    let previous = local.clone();
+    local
+        .devices
+        .insert("door".into(), Binding::Ble { address: 2 });
+    assert!(
+        verification_targets(&document, &local, &[Some((&document, &previous))])
+            .outputs
+            .contains("door")
+    );
+}
+
+#[test]
 fn workspace_saves_partial_and_complete_bindings_without_touching_the_portable_document() {
     let doc = document();
     let before = doc.clone();

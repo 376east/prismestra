@@ -1,9 +1,10 @@
-//! Private binding authoring; scan and save are deliberately separate from activation.
+//! Private binding authoring and explicit activation.
 use super::*;
 use crate::app::lighting_bindings::{
     Draft, Workspace,
     discovery::{self, Target as BindingTarget},
 };
+use crate::{app::lighting_outputs::Local, devices::Binding};
 #[path = "connections_stand.rs"]
 mod stand;
 pub(super) fn exercise(hwnd: HWND, state: &State) -> Result<(), String> {
@@ -33,7 +34,7 @@ const PATH: i32 = 1815;
 const RESULT_LABEL: i32 = 1816;
 const PATH_LABEL: i32 = 1817;
 pub(super) const APPLY_OUTPUTS: i32 = 1818;
-const REVERT_OUTPUTS: i32 = 1819;
+pub(super) const REVERT_OUTPUTS: i32 = 1819;
 const ACTIVE_STATUS: i32 = 1820;
 const SAVE_KEY: i32 = 1821;
 pub(super) const CONFIGURE_PORTABLE_OPENRGB: i32 = 1822;
@@ -53,109 +54,273 @@ struct Activation {
     factory: PlanFactory,
     native: bool,
 }
+pub(super) fn editor_device_removal_bindings(
+    applied: &Document,
+    proposed: &Document,
+    local: &Local,
+) -> Result<Option<Local>, String> {
+    let mut candidate = local.clone();
+    for old in &applied.lighting.setup.devices {
+        if !proposed
+            .lighting
+            .setup
+            .devices
+            .iter()
+            .any(|next| next.id == old.id)
+        {
+            candidate.devices.remove(&old.id);
+        }
+    }
+    if candidate == *local {
+        return Ok(None);
+    }
+    candidate.validate(proposed)?;
+    Ok(Some(candidate))
+}
+
 struct Previous {
     document: Document,
     applied_document: Document,
+    applied_revision: u64,
+    awaiting_acceptance: bool,
     plan: crate::app::runtime::OutputPlan,
     local: Option<crate::app::lighting_outputs::Local>,
+    verified: Option<(Document, Local)>,
+    stopped: Option<Local>,
+    location: Option<ProfileLocation>,
+}
+impl Previous {
+    fn applies_to(&self, document: &Document, revision: u64) -> bool {
+        self.applied_revision == revision && self.applied_document == *document
+    }
+}
+#[derive(Clone, Copy)]
+enum SwitchKind {
+    Apply,
+    Revert,
+    DeviceRemoval { reuse_applied: bool },
 }
 struct Pending {
-    reverting: bool,
+    kind: SwitchKind,
     revision: u64,
     local: Option<crate::app::lighting_outputs::Local>,
     previous: Previous,
+    retry_unaccepted: bool,
 }
 
 #[derive(Debug, PartialEq)]
 struct LayoutChange {
     id: String,
     label: String,
-    address: u64,
     configured: usize,
     detected: usize,
 }
 
 #[derive(Debug, PartialEq)]
+struct OpenRgbTopologyChange {
+    id: String,
+    label: String,
+    previous: String,
+    proposed: String,
+}
+
+#[derive(Debug, PartialEq)]
 struct LayoutReview {
     context: u64,
-    document: Document,
+    current: Document,
+    proposed: Document,
+    local: Local,
+    observed_counts: BTreeMap<String, usize>,
     changes: Vec<LayoutChange>,
+    openrgb_topologies: Vec<OpenRgbTopologyChange>,
+    disabled: Vec<String>,
 }
 
 impl LayoutReview {
     fn message(&self) -> String {
-        let rows = self
-            .changes
-            .iter()
-            .map(|change| {
-                format!(
-                    "{}: {} LEDs in the current layout, {} LEDs reported by the controller",
-                    change.label, change.configured, change.detected
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "{rows}\n\nApplying the reported counts will replace each listed device’s layout with a straight line. Replace the layouts and apply connections?"
-        )
+        let mut rows = Vec::new();
+        if !self.changes.is_empty() {
+            rows.push("These device maps will be replaced:".to_owned());
+            rows.extend(self.changes.iter().map(|change| {
+                if change.configured == change.detected {
+                    format!(
+                        "{}: LED positions will change ({} LEDs)",
+                        change.label, change.configured
+                    )
+                } else {
+                    format!(
+                        "{}: {} → {} LEDs",
+                        change.label, change.configured, change.detected
+                    )
+                }
+            }));
+        }
+        if !self.openrgb_topologies.is_empty() {
+            rows.push(
+                "OpenRGB reported a different LED layout or output mode for these devices."
+                    .to_owned(),
+            );
+            rows.extend(
+                self.openrgb_topologies
+                    .iter()
+                    .map(|change| change.label.clone()),
+            );
+        }
+        if !self.disabled.is_empty() {
+            rows.push(format!(
+                "These devices will be turned off because their binding was removed: {}.",
+                self.disabled.join(", ")
+            ));
+        }
+        rows.push("\nApply these changes to this session?".into());
+        rows.join("\n")
     }
 }
 
-enum LayoutDecision {
-    Ready(Vec<LayoutChange>),
-    Confirm(Box<LayoutReview>),
+fn canvas_maps(document: &Document) -> BTreeMap<&str, BTreeMap<usize, (u32, u32)>> {
+    let mut maps = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for point in &document.lighting.setup.canvas.points {
+        maps.entry(point.device.as_str())
+            .or_default()
+            .insert(point.led, (point.x, point.y));
+    }
+    maps
 }
 
-fn layout_decision(
-    context: u64,
-    document: &Document,
-    bindings: &crate::devices::Bindings,
-    observed: &BTreeMap<String, (u64, usize)>,
-    approved: Option<&LayoutReview>,
-) -> Result<LayoutDecision, String> {
-    let changes: Vec<_> = document
+fn layout_changes(current: &Document, proposed: &Document) -> Vec<LayoutChange> {
+    if current == proposed {
+        return Vec::new();
+    }
+    let previous_maps = canvas_maps(current);
+    let proposed_maps = canvas_maps(proposed);
+    current
         .lighting
         .setup
         .devices
         .iter()
         .filter_map(|device| {
-            let crate::devices::Binding::Ble { address } = bindings.get(&device.id)? else {
-                return None;
-            };
-            let (known, detected) = observed.get(&device.id)?;
-            (device.driver == crate::devices::Driver::SurplifeE1Pixels
-                && known == address
-                && *detected != device.leds)
-                .then(|| LayoutChange {
-                    id: device.id.clone(),
-                    label: device.label.clone(),
-                    address: *address,
-                    configured: device.leds,
-                    detected: *detected,
-                })
+            let next = proposed
+                .lighting
+                .setup
+                .devices
+                .iter()
+                .find(|d| d.id == device.id)?;
+            (device.leds != next.leds
+                || previous_maps.get(device.id.as_str()) != proposed_maps.get(device.id.as_str()))
+            .then(|| LayoutChange {
+                id: device.id.clone(),
+                label: device.label.clone(),
+                configured: device.leds,
+                detected: next.leds,
+            })
         })
-        .collect();
+        .collect()
+}
+
+const STALE_LAYOUT_REVIEW: &str =
+    "The connections changed. Apply again to review the current proposal.";
+
+fn review_layout(
+    connections: &Editor,
+    context: u64,
+    current: &Document,
+    proposed: &mut Document,
+    (prior, local): (Option<&Local>, &Local),
+    disabled: Vec<String>,
+    approved: Option<&LayoutReview>,
+) -> Result<Option<Box<LayoutReview>>, String> {
+    use crate::{app::device_setup, devices::openrgb};
+
+    // Keep matching observations in the review even when their maps already match.
+    let mut observed_counts = BTreeMap::new();
+    let mut openrgb_topologies = Vec::new();
+    for (id, binding) in &local.devices {
+        if let Binding::OpenRgb {
+            identity, topology, ..
+        } = binding
+            && let Some(Binding::OpenRgb {
+                identity: previous_identity,
+                topology: previous_topology,
+                ..
+            }) = prior.and_then(|prior| prior.devices.get(id))
+            && identity == previous_identity
+            && topology != previous_topology
+            && let Some(device) = current.lighting.setup.devices.iter().find(|d| d.id == *id)
+        {
+            openrgb_topologies.push(OpenRgbTopologyChange {
+                id: id.clone(),
+                label: device.label.clone(),
+                previous: previous_topology.clone(),
+                proposed: topology.clone(),
+            });
+        }
+        let (document, count) = if let Binding::OpenRgb {
+            identity, topology, ..
+        } = binding
+            && let Some(controller) = connections.controllers.get(id)
+            && openrgb::identity(controller) == *identity
+            && openrgb::topology(controller) == *topology
+        {
+            (
+                device_setup::adopt_openrgb(proposed, id, controller)?,
+                controller.leds,
+            )
+        } else if let Binding::WledDdp {
+            controller: Some(controller),
+            ..
+        } = binding
+            && let Some(info) = connections.wled_controllers.get(id)
+            && info.stable_id() == controller.identity
+        {
+            (
+                device_setup::adopt_wled(proposed, id, info)?,
+                info.led_count,
+            )
+        } else if let Binding::Ble { address } = binding
+            && let Some((known, count)) = connections.surplife_points.get(id)
+            && known == address
+            && proposed.lighting.setup.devices.iter().any(|device| {
+                device.id == *id && device.driver == crate::devices::Driver::SurplifeE1Pixels
+            })
+        {
+            (device_setup::adopt_surplife(proposed, id, *count)?, *count)
+        } else {
+            continue;
+        };
+        *proposed = document;
+        observed_counts.insert(id.clone(), count);
+    }
+
+    let changes = layout_changes(current, proposed);
     if let Some(approved) = approved {
         if approved.context != context
-            || &approved.document != document
+            || &approved.current != current
+            || &approved.proposed != proposed
+            || &approved.local != local
+            || approved.observed_counts != observed_counts
             || approved.changes != changes
+            || approved.openrgb_topologies != openrgb_topologies
+            || approved.disabled != disabled
         {
-            return Err(
-                "The layout or controller changed. Apply again to review the new LED count.".into(),
-            );
+            return Err(STALE_LAYOUT_REVIEW.into());
         }
-    } else if !changes.is_empty() {
-        return Ok(LayoutDecision::Confirm(Box::new(LayoutReview {
+    } else if !changes.is_empty() || !openrgb_topologies.is_empty() || !disabled.is_empty() {
+        return Ok(Some(Box::new(LayoutReview {
             context,
-            document: document.clone(),
+            current: current.clone(),
+            proposed: proposed.clone(),
+            local: local.clone(),
+            observed_counts,
             changes,
+            openrgb_topologies,
+            disabled,
         })));
     }
-    Ok(LayoutDecision::Ready(changes))
+    Ok(None)
 }
 
 pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), String> {
-    let review = {
+    let (review, stop_epoch, revision) = {
         let mut slot = state.app.try_borrow_mut().map_err(|_| "Editor is busy")?;
         let app = slot.as_mut().ok_or("Editor is unavailable")?;
         if app.shutdown.active() {
@@ -166,7 +331,11 @@ pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), 
         }
         let review = app.apply_connections(false, None)?;
         app.refresh_connections();
-        review
+        (
+            review,
+            state.final_stop_render.get().epoch,
+            app.output_runtime().output_revision(),
+        )
     };
     let Some(review) = review else {
         return Ok(());
@@ -176,7 +345,7 @@ pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), 
         MessageBoxW(
             hwnd,
             wide(&review.message()).as_ptr(),
-            wide("Replace Surplife layout?").as_ptr(),
+            wide("Review connection changes").as_ptr(),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
         )
     };
@@ -188,6 +357,11 @@ pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), 
     }
     let mut slot = state.app.try_borrow_mut().map_err(|_| "Editor is busy")?;
     let app = slot.as_mut().ok_or("Editor is unavailable")?;
+    if state.final_stop_render.get().epoch != stop_epoch
+        || app.output_runtime().output_revision() != revision
+    {
+        return Err(STALE_LAYOUT_REVIEW.into());
+    }
     app.apply_connections(false, Some(&review))?;
     app.refresh_connections();
     Ok(())
@@ -201,6 +375,9 @@ pub(super) struct Editor {
     pending: Option<Pending>,
     previous: Option<Previous>,
     watch_outputs: bool,
+    verification_pending: bool,
+    verified: Option<(Document, Local)>,
+    prior_verified: Option<(Document, Local)>,
     stand_keys: BTreeMap<String, String>,
     path: PathBuf,
     factory: Option<discovery::Factory>,
@@ -210,6 +387,7 @@ pub(super) struct Editor {
     selected: Option<usize>,
     inventory: Option<discovery::Inventory>,
     scan_endpoint: Option<String>,
+    managed_find_guard: Option<crate::runtime::output::SocketGuard>,
     controllers: BTreeMap<String, crate::transport::openrgb::ControllerInfo>,
     wled_controllers: BTreeMap<String, crate::transport::wled_info::Info>,
     surplife_points: BTreeMap<String, (u64, usize)>,
@@ -224,6 +402,9 @@ impl Editor {
             pending: None,
             previous: None,
             watch_outputs: false,
+            verification_pending: false,
+            verified: None,
+            prior_verified: None,
             stand_keys: BTreeMap::new(),
             path,
             factory,
@@ -234,6 +415,7 @@ impl Editor {
             selected: Some(0),
             inventory: None,
             scan_endpoint: None,
+            managed_find_guard: None,
             controllers: BTreeMap::new(),
             wled_controllers: BTreeMap::new(),
             surplife_points: BTreeMap::new(),
@@ -259,9 +441,20 @@ impl Editor {
         self
     }
     pub(super) fn stopped(&mut self) {
+        self.cancel_find();
         self.pending = None;
         self.previous = None;
         self.watch_outputs = false;
+        self.verification_pending = false;
+    }
+    fn remember_verified(&mut self, verified: (Document, Local)) {
+        if self.verified.as_ref() != Some(&verified) {
+            self.prior_verified = self.verified.replace(verified);
+        }
+    }
+    pub(super) fn cancel_find(&mut self) {
+        self.managed_find_guard = None;
+        self.scan.cancel();
     }
     fn current(&self) -> Option<&BindingTarget> {
         self.selected.and_then(|index| self.targets.get(index))
@@ -305,6 +498,40 @@ impl Editor {
     }
 }
 impl App {
+    pub(super) fn connection_candidate_ready(&self, local: &Local) -> Result<bool, String> {
+        self.runtime.read(|runtime| {
+            Self::connection_candidate_ready_for(
+                runtime,
+                local,
+                self.saved_pair.as_ref(),
+                &self.connections,
+            )
+        })
+    }
+
+    pub(super) fn connection_candidate_ready_for(
+        runtime: &Runtime,
+        local: &Local,
+        saved: Option<&SavedPair>,
+        connections: &Editor,
+    ) -> Result<bool, String> {
+        let known = [
+            saved.and_then(|pair| Some((&pair.document, pair.local.as_ref()?))),
+            connections
+                .verified
+                .as_ref()
+                .map(|(document, local)| (document, local)),
+            connections
+                .prior_verified
+                .as_ref()
+                .map(|(document, local)| (document, local)),
+        ];
+        let targets =
+            crate::app::lighting_bindings::verification_targets(runtime.document(), local, &known);
+        let ready = runtime.candidate_outputs_ready(&targets.outputs, &targets.sources)?;
+        Ok(ready && !targets.unverified_address)
+    }
+
     pub(super) fn can_stage_connection_save(&self) -> bool {
         self.page == Page::Connections
             && self.connections.workspace.is_some()
@@ -348,7 +575,7 @@ impl App {
             LIST,
             "LISTBOX",
             "",
-            LBS_NOTIFY as u32 | WS_VSCROLL | WS_BORDER,
+            LBS_NOTIFY as u32 | WS_VSCROLL | WS_HSCROLL | WS_BORDER,
         )?;
         for (label, field, text) in [
             (
@@ -375,7 +602,14 @@ impl App {
         }
         for (id, label) in [
             (SAVE_KEY, language.text("Сохранить ключ", "Save key")),
-            (SAVE_BINDING, language.text("Сохранить", "Save")),
+            (
+                SAVE_BINDING,
+                if self.installed_profile_root.is_some() {
+                    language.text("Сохранить черновик", "Save draft")
+                } else {
+                    language.text("Сохранить", "Save")
+                },
+            ),
             (
                 RESET_BINDING,
                 language.text("Отменить правки", "Discard changes"),
@@ -481,6 +715,7 @@ impl App {
             left,
             (h - 416 - helper_height).max(120),
         );
+        self.size_connection_results();
         self.pos(PORTABLE_HELPER_NOTE, CONTENT_LEFT, h - 220, left, 76);
         self.pos(NOTE, CONTENT_LEFT, h - 140, left, 64);
         for (label, field, y) in [
@@ -533,10 +768,12 @@ impl App {
         if !self.connections.scan.is_idle() {
             return Err("Дождитесь завершения поиска устройств.".into());
         }
-        self.connections.workspace = Some(Workspace::open(
-            &self.connections.path,
-            self.runtime.document(),
-        )?);
+        let path = &self.connections.path;
+        let document = self.runtime.document();
+        self.connections.workspace = Some(match &self.saved_pair {
+            Some(saved) => Workspace::open_seeded(path, document, saved.local.as_ref())?,
+            None => Workspace::open(path, document)?,
+        });
         let targets = self
             .runtime
             .document()
@@ -755,13 +992,28 @@ impl App {
         } else if let Some(inventory) = &self.connections.inventory {
             let count = inventory.candidates.len();
             let issues = inventory.issues.join(" ");
-            match language {
-                Language::En => format!(
-                    "Found: {count}. Select a result, save the binding, then select Apply. {issues}"
-                ),
-                Language::Ru => format!(
-                    "Найдено: {count}. Выберите результат, сохраните привязку и нажмите «Применить». {issues}"
-                ),
+            if !inventory.unconfigured_argb.is_empty() && count == 0 {
+                language.text(
+                    "Нет доступного выхода ARGB. Для привязки нужен выход с настроенными LED.",
+                    "No ARGB output is available. A binding requires an output with configured LEDs.",
+                ).to_owned()
+            } else {
+                let channels = if inventory.unconfigured_argb.is_empty() {
+                    ""
+                } else {
+                    language.text(
+                        "Будут подключены каналы с LED. 0 LED — пустой канал. ",
+                        "Channels with LEDs will be connected. 0 LEDs marks an empty channel. ",
+                    )
+                };
+                match language {
+                    Language::En => format!(
+                        "Found: {count}. Select a result, save the binding, then select Apply. {channels}{issues}"
+                    ),
+                    Language::Ru => format!(
+                        "Найдено: {count}. Выберите результат, сохраните привязку и нажмите «Применить». {channels}{issues}"
+                    ),
+                }
             }
         } else {
             let hint = match self.connections.current() {
@@ -892,13 +1144,13 @@ impl App {
                 SAVE_KEY,
                 ready && target && self.connections.activation.is_some(),
             ),
-            (SAVE_BINDING, ready && target && self.connections.dirty()),
+            (SAVE_BINDING, ready && self.connections.dirty()),
             (RESET_BINDING, ready || switching),
             (
                 APPLY_OUTPUTS,
                 self.connections.activation.is_some()
                     && if switching {
-                        self.runtime.configuration_error().is_some()
+                        self.output_runtime().configuration_error().is_some()
                     } else {
                         ready
                             && !self.connections.dirty()
@@ -968,9 +1220,9 @@ impl App {
             }
             APPLY_OUTPUTS if notice == BN_CLICKED as u16 => {
                 if self.connections.pending.is_some() {
-                    self.runtime.retry_configuration()?;
+                    self.output_runtime_mut().retry_configuration()?;
                 } else if self.apply_connections(false, None)?.is_some() {
-                    return Err("Confirm the Surplife layout replacement before applying.".into());
+                    return Err("Review and confirm the connection changes before applying.".into());
                 }
             }
             REVERT_OUTPUTS if notice == BN_CLICKED as u16 => {
@@ -980,6 +1232,9 @@ impl App {
                 if !self.connections.syncing {
                     self.connections.edited = true;
                     self.connections.removed = false;
+                    if id == ENDPOINT {
+                        self.connections.managed_find_guard = None;
+                    }
                 }
             }
             TARGET if notice == CBN_SELCHANGE as u16 => {
@@ -996,11 +1251,15 @@ impl App {
                 }
                 let selected = unsafe { SendMessageW(self.h(TARGET), CB_GETCURSEL, 0, 0) };
                 if selected >= 0 && (selected as usize) < self.connections.targets.len() {
+                    self.connections.managed_find_guard = None;
                     self.connections.selected = Some(selected as usize);
                     self.load_connection_fields();
                 }
             }
             SCAN if notice == BN_CLICKED as u16 => {
+                if !self.connections.scan.is_idle() {
+                    return Err("Дождитесь завершения текущего поиска.".into());
+                }
                 if !self.connections.scannable() {
                     return Err("Для этого семейства подключение задаётся вручную.".into());
                 }
@@ -1023,6 +1282,7 @@ impl App {
                     self.connections.key(&key)?;
                 }
                 let network = matches!(&target,BindingTarget::Device(d) if matches!(d.driver,crate::devices::Driver::OpenRgb|crate::devices::Driver::HomeAssistant|crate::devices::Driver::WledDdp|crate::devices::Driver::SurplifeE1Pixels));
+                let mut managed_find_guard = None;
                 let factory = if network
                     && self
                         .connections
@@ -1075,8 +1335,8 @@ impl App {
                         discovery::wled_factory(endpoint, http)
                     } else {
                         let endpoint = if endpoint.trim().is_empty() {
-                            crate::app::managed_backend::Config::read_optional(&self.state_dir)?
-                                .map(|config| config.endpoint().to_string())
+                            Runtime::managed_discovery_endpoint(&self.state_dir)?
+                                .map(|endpoint| endpoint.to_string())
                                 .unwrap_or_else(|| "127.0.0.1:6742".into())
                         } else {
                             endpoint.trim().to_owned()
@@ -1088,9 +1348,11 @@ impl App {
                         );
                         self.connections.scan_endpoint = Some(self.text(ENDPOINT));
                         let factory = discovery::openrgb_factory(endpoint);
-                        if let Some(guard) = self.runtime.with(|runtime, _| {
-                            runtime.managed_discovery_guard(&self.state_dir, endpoint)
+                        let state_dir = self.state_dir.clone();
+                        if let Some(guard) = self.output_runtime_mut().with(|runtime, _| {
+                            runtime.managed_connection_discovery_guard(&state_dir, endpoint)
                         })? {
+                            managed_find_guard = Some(guard.clone());
                             std::sync::Arc::new(
                                 move |target, cancel: crate::runtime::output::Cancellation| {
                                     let until = Instant::now() + std::time::Duration::from_secs(35);
@@ -1098,7 +1360,7 @@ impl App {
                                         if cancel.cancelled() {
                                             return Err("OpenRGB discovery cancelled".into());
                                         }
-                                        match guard() {
+                                        match guard(None) {
                                             Ok(()) => break,
                                             Err(error) if Instant::now() >= until => {
                                                 return Err(error);
@@ -1108,7 +1370,7 @@ impl App {
                                             ),
                                         }
                                     }
-                                    factory(target, cancel.with_guard(guard.clone()))
+                                    factory(target, cancel.with_socket_guard(guard.clone()))
                                 },
                             ) as discovery::Factory
                         } else {
@@ -1120,12 +1382,14 @@ impl App {
                     factory
                 };
                 self.connections.scan.start(target, factory)?;
+                self.connections.managed_find_guard = managed_find_guard;
                 if network {
                     self.connections.edited = false;
                 }
                 self.connections.inventory = None;
                 unsafe {
                     SendMessageW(self.h(LIST), LB_RESETCONTENT, 0, 0);
+                    SendMessageW(self.h(LIST), LB_SETHORIZONTALEXTENT, 0, 0);
                 }
             }
             LIST if notice == LBN_SELCHANGE as u16 => {
@@ -1213,7 +1477,8 @@ impl App {
                     .workspace
                     .as_mut()
                     .ok_or("Файл привязок не открыт")?;
-                if !self.connections.removed
+                if target.is_some()
+                    && !self.connections.removed
                     && [&draft.endpoint, &draft.identity, &draft.serial]
                         .iter()
                         .any(|s| !s.is_empty())
@@ -1234,16 +1499,23 @@ impl App {
                 self.connections.edited = false;
                 self.connections.removed = false;
                 self.load_connection_fields();
-                self.status="Привязки сохранены локально. Текущие подключения не переключались; новый файл применяется при аппаратном запуске.".into();
+                self.status = if self.installed_profile_root.is_some() {
+                    self.language.text(
+                        "Черновик сохранён. Нажмите «Применить», чтобы проверить подключения в этой сессии.",
+                        "Draft saved. Select Apply to try these connections in this session.",
+                    )
+                } else {
+                    "Привязки сохранены локально. Текущие подключения не переключались; новый файл применяется при аппаратном запуске."
+                }.into();
             }
             RESET_BINDING if notice == BN_CLICKED as u16 => {
                 if self.connections.pending.is_some() {
-                    self.runtime.cancel_configuration()?;
+                    self.output_runtime_mut().cancel_configuration()?;
                     self.status = "Отменяю применение подключений…".into();
                     self.refresh_connections();
                     return Ok(true);
                 }
-                self.connections.scan.cancel();
+                self.connections.cancel_find();
                 if !self.connections.scan.is_idle() {
                     return Err("Поиск отменяется; нажмите ещё раз после завершения.".into());
                 }
@@ -1268,6 +1540,7 @@ impl App {
                     BindingTarget::Device(d) => w.remove(&d.id),
                     BindingTarget::Monitor(key) => w.remove_monitor(&key),
                 }
+                self.connections.managed_find_guard = None;
                 self.connections.removed = true;
                 self.connections.edited = true;
                 self.status =
@@ -1304,22 +1577,20 @@ impl App {
             return Err("Сохраните или отмените правки и дождитесь текущих операций.".into());
         }
         if revert
-            && self
-                .connections
-                .previous
-                .as_ref()
-                .is_some_and(|old| self.runtime.document() != &old.applied_document)
+            && self.connections.previous.as_ref().is_some_and(|old| {
+                !old.applies_to(self.runtime.document(), self.runtime.output_revision())
+            })
         {
             self.connections.previous = None;
             self.refresh_connections();
-            return Err("После применения профиль изменён. Возврат отменён, чтобы сохранить новые настройки; выберите и примените подключения заново.".into());
+            return Err("После применения профиль или подключения изменились. Выберите и примените нужные подключения заново.".into());
         }
         let activation = self
             .connections
             .activation
             .as_ref()
             .ok_or("Применение к устройствам в этом снимке отключено")?;
-        let (document, mut plan, local) = if revert {
+        let (document, plan, local) = if revert {
             let old = self
                 .connections
                 .previous
@@ -1332,100 +1603,361 @@ impl App {
             };
             (old.document.clone(), plan, old.local.clone())
         } else {
-            let mut document = self.runtime.document().clone();
-            let local =
-                crate::app::lighting_outputs::Local::read_draft(&self.connections.path, &document)?;
-            let changes = match layout_decision(
-                self.context_revision,
-                &document,
-                &local.devices,
-                &self.connections.surplife_points,
-                approved,
-            )? {
-                LayoutDecision::Confirm(review) => return Ok(Some(review)),
-                LayoutDecision::Ready(changes) => changes,
+            let current = self.runtime.document();
+            let mut document = current.clone();
+            let mut disabled = Vec::new();
+            let prior = self
+                .native_lighting
+                .as_ref()
+                .or(self.stopped_lighting.as_ref())
+                .or_else(|| {
+                    self.preview_owner
+                        .as_ref()
+                        .and_then(|owner| owner.local.as_ref().or(owner.stopped.as_ref()))
+                })
+                .or_else(|| {
+                    self.saved_pair
+                        .as_ref()
+                        .and_then(|saved| saved.local.as_ref())
+                });
+            let local = if self.installed_profile_root.is_some() {
+                let workspace = self
+                    .connections
+                    .workspace
+                    .as_ref()
+                    .ok_or("Черновик подключений не открыт")?;
+                workspace.check_unchanged(&document)?;
+                let local = workspace.local.clone();
+                if let Some(prior) = prior {
+                    for device in &mut document.lighting.setup.devices {
+                        if device.enabled
+                            && prior.devices.contains_key(&device.id)
+                            && !local.devices.contains_key(&device.id)
+                        {
+                            disabled.push(device.label.clone());
+                            device.enabled = false;
+                        }
+                    }
+                }
+                local
+            } else {
+                crate::app::lighting_outputs::Local::read_draft(&self.connections.path, &document)?
             };
-            for (id, binding) in &local.devices {
-                if let crate::devices::Binding::OpenRgb {
-                    identity, topology, ..
-                } = binding
-                    && let Some(controller) = self.connections.controllers.get(id)
-                    && &crate::devices::openrgb::identity(controller) == identity
-                    && &crate::devices::openrgb::topology(controller) == topology
-                {
-                    document = crate::app::device_setup::adopt_openrgb(&document, id, controller)?;
-                }
-                if let crate::devices::Binding::WledDdp {
-                    controller: Some(controller),
-                    ..
-                } = binding
-                    && let Some(info) = self.connections.wled_controllers.get(id)
-                    && info.stable_id() == controller.identity
-                {
-                    document = crate::app::device_setup::adopt_wled(&document, id, info)?;
-                }
-            }
-            for change in changes {
-                document = crate::app::device_setup::adopt_surplife(
-                    &document,
-                    &change.id,
-                    change.detected,
-                )?;
-            }
+            let review = review_layout(
+                &self.connections,
+                self.context_revision,
+                current,
+                &mut document,
+                (prior, &local),
+                disabled,
+                approved,
+            )?;
             local.validate(&document)?;
+            if review.is_some() {
+                return Ok(review);
+            }
             let plan = (activation.factory)(&local, &document, &self.asset_root)?;
             (document, plan, activation.native.then_some(local))
         };
-        let previous = Previous {
-            applied_document: document.clone(),
-            document: self.runtime.document().clone(),
-            plan: self.runtime.output_plan(),
-            local: self.native_lighting.clone(),
+        let path = if revert {
+            self.connections
+                .previous
+                .as_ref()
+                .and_then(|previous| previous.location.as_ref())
+                .map_or(self.path.as_deref(), |location| location.path.as_deref())
+        } else {
+            self.path.as_deref()
         };
-        plan.validate(&document)?;
-        let revision = self.runtime.with(|runtime, _| {
-            let created = if let Some(local) = &local {
-                runtime.prepare_managed_outputs(
-                    &self.state_dir,
-                    previous.local.as_ref(),
-                    local,
-                    &document,
-                    &mut plan,
-                )?
-            } else {
-                false
-            };
-            match runtime.request_outputs_for(document, plan) {
-                Ok(revision) => Ok(revision),
-                Err(error) => {
-                    if created {
-                        runtime.release_managed_backend();
-                    }
-                    Err(error)
-                }
+        let journal = journal_path(&self.state_dir, path, &document);
+        let kind = if revert {
+            SwitchKind::Revert
+        } else {
+            SwitchKind::Apply
+        };
+        self.queue_connection_switch(document, plan, local, journal, kind)?;
+        self.connections.managed_find_guard = None;
+        Ok(None)
+    }
+
+    pub(super) fn apply_editor_device_removal(
+        &mut self,
+        document: Document,
+        local: Local,
+        journal: PathBuf,
+    ) -> Result<(), String> {
+        let current = self.runtime.document();
+        let mut removal_only = current.clone();
+        for old in &current.lighting.setup.devices {
+            if !document
+                .lighting
+                .setup
+                .devices
+                .iter()
+                .any(|next| next.id == old.id)
+            {
+                removal_only = crate::app::device_setup::remove(&removal_only, &old.id)?;
             }
+        }
+        let reuse_applied = removal_only == document;
+        let plan = if reuse_applied {
+            // Existing factories already carry their transport and ownership checks.
+            let mut plan = self.runtime.output_plan();
+            plan.rgb.retain(|(id, _, _)| local.devices.contains_key(id));
+            plan.lcd.retain(|(id, _, _)| local.devices.contains_key(id));
+            if !document.ambient.routes.iter().any(|route| route.enabled) {
+                plan.capture = None;
+            }
+            plan
+        } else {
+            local.prepare(&document, &self.asset_root)?
+        };
+        self.queue_connection_switch(
+            document,
+            plan,
+            Some(local),
+            journal,
+            SwitchKind::DeviceRemoval { reuse_applied },
+        )
+    }
+
+    fn queue_connection_switch(
+        &mut self,
+        document: Document,
+        plan: crate::app::runtime::OutputPlan,
+        local: Option<Local>,
+        journal: PathBuf,
+        kind: SwitchKind,
+    ) -> Result<(), String> {
+        plan.validate(&document)?;
+        let (runtime, current_local, stopped_local, location) = match self.preview_owner.as_mut() {
+            Some(owner) => (
+                &mut owner.runtime,
+                owner.local.as_ref(),
+                owner.stopped.as_ref(),
+                Some(owner.location.clone()),
+            ),
+            None => (
+                &mut self.runtime,
+                self.native_lighting.as_ref(),
+                self.stopped_lighting.as_ref(),
+                None,
+            ),
+        };
+        let installed = self.installed_profile_root.is_some();
+        let connections = &self.connections;
+        let saved = self.saved_pair.as_ref();
+        let change_journal = installed
+            || location.is_some()
+            || (matches!(kind, SwitchKind::Revert)
+                && connections
+                    .previous
+                    .as_ref()
+                    .is_some_and(|old| old.location.is_some()));
+        let (previous, retry_unaccepted) = runtime.with(|runtime, _| {
+            let document_before = runtime.document().clone();
+            let plan_before = runtime.output_plan();
+            let accepted_local = current_local.or(stopped_local).filter(|local| {
+                installed
+                    && Self::connection_candidate_ready_for(runtime, local, saved, connections)
+                        == Ok(true)
+            });
+            let retry_unaccepted = matches!(kind, SwitchKind::Apply)
+                && connections.previous.as_ref().is_some_and(|old| {
+                    old.awaiting_acceptance
+                        && old.applies_to(&document_before, runtime.output_revision())
+                })
+                && match current_local.filter(|_| installed) {
+                    Some(_) => accepted_local.is_none(),
+                    None => runtime.outputs_ready() != Ok(true),
+                };
+            // The active binding may only be known through the current Save.
+            // Keep that evidence with Return even if a later Save replaces it.
+            let verified = accepted_local
+                .map(|local| (document_before.clone(), local.clone()))
+                .or_else(|| connections.verified.clone());
+            let applied_document = document.clone();
+            let revision = if matches!(
+                kind,
+                SwitchKind::DeviceRemoval {
+                    reuse_applied: true
+                }
+            ) {
+                runtime.request_outputs_for_at(document, plan, journal)
+            } else if let Some(local) = &local {
+                if installed && matches!(kind, SwitchKind::Revert) {
+                    runtime.request_startup_outputs_at(
+                        &self.state_dir,
+                        current_local,
+                        local,
+                        document,
+                        plan,
+                        Some(journal),
+                    )
+                } else {
+                    runtime.request_native_outputs_at(
+                        &self.state_dir,
+                        current_local,
+                        local,
+                        document,
+                        plan,
+                        change_journal.then_some(journal),
+                    )
+                }
+            } else if change_journal {
+                runtime.request_outputs_for_at(document, plan, journal)
+            } else {
+                runtime.request_outputs_for(document, plan)
+            }?;
+            Ok((
+                Previous {
+                    document: document_before,
+                    applied_document,
+                    applied_revision: revision,
+                    awaiting_acceptance: matches!(kind, SwitchKind::Apply),
+                    plan: plan_before,
+                    local: current_local.cloned(),
+                    verified,
+                    stopped: stopped_local.cloned(),
+                    location,
+                },
+                retry_unaccepted,
+            ))
         })?;
         self.connections.pending = Some(Pending {
-            reverting: revert,
-            revision,
+            kind,
+            revision: previous.applied_revision,
             local,
             previous,
+            retry_unaccepted,
         });
         self.connections.watch_outputs = false;
         self.status = "Смена подключений: ожидаю завершения прежних потоков подсветки.".into();
-        Ok(None)
+        Ok(())
     }
     pub(super) fn connection_switching(&self) -> bool {
         self.connections.pending.is_some()
     }
+
+    pub(super) fn accept_connection_switch(&mut self) {
+        if let Some(previous) = &mut self.connections.previous
+            && previous.applies_to(self.runtime.document(), self.runtime.output_revision())
+        {
+            previous.awaiting_acceptance = false;
+        }
+    }
+    pub(super) fn keep_committed_connections_on_stop(&mut self) {
+        // Stop holds the runtime lock. No output revision can commit after this read.
+        if self
+            .connections
+            .pending
+            .as_ref()
+            .is_some_and(|pending| self.output_runtime().output_revision() == pending.revision)
+        {
+            let pending = self.connections.pending.take().unwrap();
+            self.publish_connection_switch(pending);
+        }
+    }
+
+    fn publish_connection_switch(&mut self, pending: Pending) {
+        let switched_profile = self.take_preview_owner().is_some();
+        if switched_profile {
+            self.sources.release_lighting();
+        }
+        if self.installed_profile_root.is_some() && pending.local != pending.previous.local {
+            self.dirty = true;
+        }
+        if switched_profile || self.runtime.document() != &pending.previous.document {
+            self.dirty = true;
+            self.context_revision = self.context_revision.wrapping_add(1);
+            self.reset_editor(0);
+        }
+        self.native_lighting = pending.local;
+        let mut restored_location = None;
+        self.stopped_lighting = None;
+        if matches!(pending.kind, SwitchKind::Revert) {
+            if let Some(previous) = self.connections.previous.take() {
+                self.stopped_lighting = previous.stopped;
+                restored_location = previous.location;
+                if let Some(verified) = previous.verified {
+                    self.connections.remember_verified(verified);
+                }
+            }
+        } else if let Some(previous) = self
+            .connections
+            .previous
+            .as_mut()
+            .filter(|_| pending.retry_unaccepted)
+        {
+            // A retry replaces the unaccepted candidate, preserving the
+            // last working Return target until a replacement is accepted.
+            previous.applied_document = pending.previous.applied_document;
+            previous.applied_revision = pending.revision;
+        } else {
+            self.connections.previous = Some(pending.previous);
+        }
+        self.connections.watch_outputs = true;
+        self.connections.verification_pending = self.installed_profile_root.is_some();
+        self.status =
+            "Подключения выбраны; ожидаю открытия устройств. Файл привязок не изменён.".into();
+        if let Some(mut location) = restored_location {
+            location.dirty |= self.saved_pair.as_ref().is_some_and(|saved| {
+                location.saved_baseline.as_ref() != Some(&saved.baseline)
+                    && (&saved.document != self.runtime.document()
+                        || saved.local.as_ref()
+                            != self
+                                .native_lighting
+                                .as_ref()
+                                .or(self.stopped_lighting.as_ref()))
+            });
+            self.restore_profile_location(location);
+            if self.page == Page::Connections
+                && let Err(error) = self.open_connections()
+            {
+                self.status = error;
+            }
+        }
+        self.set_text(
+            PC_ON,
+            if self.native_lighting.is_some() {
+                "Подсветка ПК"
+            } else {
+                "ПК в предпросмотре"
+            },
+        );
+        self.set_text(
+            DOOR_ON,
+            if self.native_lighting.is_some() {
+                "Лента у двери"
+            } else {
+                "Лента в предпросмотре"
+            },
+        );
+        self.set_text(
+            SCHED_ON,
+            if self.native_lighting.is_some() {
+                "Включить расписание подсветки"
+            } else {
+                "Включить расписание предпросмотра"
+            },
+        );
+        self.set_text(
+            APPLY_SCHED,
+            if self.native_lighting.is_some() {
+                "Применить к устройствам"
+            } else {
+                "Применить к предпросмотру"
+            },
+        );
+    }
+
     pub(super) fn poll_connection_switch(&mut self) -> bool {
         if self.shutdown.active() {
             return false;
         }
         let previous_status = self.status.clone();
         if self.connections.pending.is_some() {
-            if self.runtime.pending_configuration() {
-                if let Some(error) = self.runtime.configuration_error() {
+            if self.output_runtime().pending_configuration() {
+                if let Some(error) = self.output_runtime().configuration_error() {
                     self.status = format!(
                         "Подключения не применены: {error}. Повторите или отмените применение."
                     );
@@ -1434,62 +1966,23 @@ impl App {
                 return previous_status != self.status;
             }
             let pending = self.connections.pending.take().unwrap();
-            if self.runtime.output_revision() == pending.revision {
-                if self.runtime.document() != &pending.previous.document {
-                    self.dirty = true;
-                    self.context_revision = self.context_revision.wrapping_add(1);
-                    self.reset_editor(0);
-                }
-                self.native_lighting = pending.local;
-                self.stopped_lighting = None;
-                self.connections.previous = if pending.reverting {
-                    None
-                } else {
-                    Some(pending.previous)
-                };
-                self.connections.watch_outputs = true;
-                self.status =
-                    "Подключения выбраны; ожидаю открытия устройств. Файл привязок не изменён."
-                        .into();
-                self.set_text(
-                    PC_ON,
-                    if self.native_lighting.is_some() {
-                        "Подсветка ПК"
-                    } else {
-                        "ПК в предпросмотре"
-                    },
-                );
-                self.set_text(
-                    DOOR_ON,
-                    if self.native_lighting.is_some() {
-                        "Лента у двери"
-                    } else {
-                        "Лента в предпросмотре"
-                    },
-                );
-                self.set_text(
-                    SCHED_ON,
-                    if self.native_lighting.is_some() {
-                        "Включить расписание подсветки"
-                    } else {
-                        "Включить расписание предпросмотра"
-                    },
-                );
-                self.set_text(
-                    APPLY_SCHED,
-                    if self.native_lighting.is_some() {
-                        "Применить к устройствам"
-                    } else {
-                        "Применить к предпросмотру"
-                    },
-                );
+            if self.output_runtime().output_revision() == pending.revision {
+                self.publish_connection_switch(pending);
             } else {
-                self.connections.watch_outputs = true;
+                if matches!(pending.kind, SwitchKind::DeviceRemoval { .. }) {
+                    let index = self.editor.as_ref().map_or(0, |editor| editor.index);
+                    self.reset_editor_preserving_device(index);
+                }
+                self.connections.watch_outputs = self.preview_owner.is_none();
                 self.status="Применение отменено. Восстанавливаются прежние подключения; файл привязок не изменён.".into();
             }
-            if let Err(error) = self.runtime.with(|runtime, _| {
+            let (runtime, local) = match self.preview_owner.as_mut() {
+                Some(owner) => (&mut owner.runtime, owner.local.as_ref()),
+                None => (&mut self.runtime, self.native_lighting.as_ref()),
+            };
+            if let Err(error) = runtime.with(|runtime, _| {
                 runtime.enable_registered_output_recovery();
-                if let Some(local) = &self.native_lighting {
+                if let Some(local) = local {
                     runtime.configure_managed_backend(&self.state_dir, local)?;
                 } else {
                     runtime.release_managed_backend();
@@ -1501,11 +1994,23 @@ impl App {
             self.refresh_connections();
             self.show_page();
         }
+        if self.connections.verification_pending
+            && let Some(local) = &self.native_lighting
+            && self.connection_candidate_ready(local) == Ok(true)
+        {
+            self.connections
+                .remember_verified((self.runtime.document().clone(), local.clone()));
+            self.connections.verification_pending = false;
+            self.accept_connection_switch();
+        }
         if self.connections.watch_outputs {
             match self.runtime.outputs_ready() {
                 Ok(false) => {}
                 Ok(true) => {
                     self.connections.watch_outputs = false;
+                    if self.installed_profile_root.is_none() {
+                        self.accept_connection_switch();
+                    }
                     self.status="Подключения открыты. Проверяйте передачу и вид устройств; «Вернуть» восстановит предыдущий набор без изменения файла.".into();
                 }
                 Err(error) => {
@@ -1518,17 +2023,52 @@ impl App {
         }
         previous_status != self.status
     }
+    fn size_connection_results(&self) {
+        let list = self.h(LIST);
+        let mut width = 0;
+        if let Some(inventory) = &self.connections.inventory {
+            let dc = unsafe { GetDC(list) };
+            if !dc.is_null() {
+                let old = unsafe { SelectObject(dc, self.painter.body_font()) };
+                for candidate in &inventory.candidates {
+                    let label = wide(&candidate.label);
+                    let mut size = SIZE::default();
+                    if unsafe {
+                        GetTextExtentPoint32W(
+                            dc,
+                            label.as_ptr(),
+                            (label.len() - 1) as i32,
+                            &mut size,
+                        )
+                    } != 0
+                    {
+                        width = width.max(size.cx + px(8, self.dpi));
+                    }
+                }
+                unsafe {
+                    SelectObject(dc, old);
+                    ReleaseDC(list, dc);
+                }
+            }
+        }
+        unsafe { SendMessageW(list, LB_SETHORIZONTALEXTENT, width as usize, 0) };
+    }
+
     pub(super) fn poll_connections(&mut self) -> bool {
+        let editing_connections = self.page == Page::Connections && !self.widgets.is_empty();
+        if !editing_connections {
+            self.connections.cancel_find();
+        }
         let Some((target, result)) = self.connections.scan.poll() else {
             return false;
         };
-        if self
+        let changed_endpoint = self
             .connections
             .scan_endpoint
             .take()
-            .is_some_and(|endpoint| endpoint != self.text(ENDPOINT))
-            || self.connections.current() != Some(&target)
-        {
+            .is_some_and(|endpoint| endpoint != self.text(ENDPOINT));
+        if !editing_connections || changed_endpoint || self.connections.current() != Some(&target) {
+            self.connections.managed_find_guard = None;
             return false;
         }
         match result {
@@ -1551,8 +2091,10 @@ impl App {
             Err(e) => {
                 self.status = e;
                 self.connections.inventory = None;
+                self.connections.managed_find_guard = None;
             }
         }
+        self.size_connection_results();
         self.refresh_connections();
         true
     }
@@ -1671,18 +2213,13 @@ mod activation_tests {
         assert!(stand.activation.as_ref().is_some_and(|a| !a.native));
     }
 
-    #[test]
-    fn surplife_layout_confirmation_covers_cancel_retry_and_equal_counts() {
+    fn canvas_document(devices: Vec<crate::devices::Device>) -> Document {
         use crate::{
-            app::{config::Groups, device_setup},
-            devices::{Binding, Canvas, Point, Setup},
+            app::config::Groups,
+            devices::{Canvas, Point, Setup},
         };
-        let preset = device_setup::preset("surplife-e1").unwrap();
-        let mut strip = preset.device_with_leds("strip", 120).unwrap();
-        strip.label = "Desk strip".into();
-        let neighbor = preset.device_with_leds("neighbor", 153).unwrap();
-        let points = [&strip, &neighbor]
-            .into_iter()
+        let points = devices
+            .iter()
             .enumerate()
             .flat_map(|(row, device)| {
                 (0..device.leds).map(move |led| Point {
@@ -1693,11 +2230,15 @@ mod activation_tests {
                 })
             })
             .collect();
-        let document = Document::from_lighting(crate::app::config::Project {
+        let groups = Groups {
+            pc: devices.iter().skip(1).map(|d| d.id.clone()).collect(),
+            door: vec![devices[0].id.clone()],
+        };
+        Document::from_lighting(crate::app::config::Project {
             version: 1,
             setup: Setup {
                 version: 1,
-                devices: vec![strip, neighbor.clone()],
+                devices,
                 canvas: Canvas {
                     width: 256,
                     height: 3,
@@ -1706,54 +2247,122 @@ mod activation_tests {
             },
             scene: crate::runtime::scene::example(),
             schedule: crate::schedule::Config::default(),
-            groups: Groups {
-                pc: vec!["neighbor".into()],
-                door: vec!["strip".into()],
-            },
+            groups,
         })
-        .unwrap();
-        let bindings = [
-            ("strip".into(), Binding::Ble { address: 1 }),
-            ("neighbor".into(), Binding::Ble { address: 2 }),
-        ]
-        .into();
-        let mut observed = [("strip".into(), (1, 120)), ("neighbor".into(), (2, 153))].into();
-        assert!(matches!(
-            layout_decision(42, &document, &bindings, &observed, None).unwrap(),
-            LayoutDecision::Ready(changes) if changes.is_empty()
-        ));
+        .unwrap()
+    }
 
-        observed.insert("strip".into(), (1, 153));
-        let review = || match layout_decision(42, &document, &bindings, &observed, None).unwrap() {
-            LayoutDecision::Confirm(review) => review,
-            _ => panic!("a count change must stop before applying"),
+    #[test]
+    fn editor_deletion_removes_only_the_bound_id_present_in_the_applied_document() {
+        let preset = crate::app::device_setup::preset("wled-ddp").unwrap();
+        let previous = canvas_document(vec![
+            preset.device_with_leds("removed", 16).unwrap(),
+            preset.device_with_leds("neighbor", 16).unwrap(),
+        ]);
+        let candidate = crate::app::device_setup::remove(&previous, "removed").unwrap();
+        let bindings = |ip| Binding::WledDdp {
+            endpoint: ([192, 0, 2, ip], 4048).into(),
+            controller: None,
         };
-        let cancelled = review();
+        let current = Local {
+            version: 1,
+            devices: [
+                ("removed".into(), bindings(1)),
+                ("neighbor".into(), bindings(2)),
+            ]
+            .into(),
+            monitors: Default::default(),
+            door_brightness: 60,
+        };
+        assert!(current.validate(&candidate).is_err());
+        let trimmed = editor_device_removal_bindings(&previous, &candidate, &current)
+            .unwrap()
+            .unwrap();
+        assert_eq!(trimmed.devices, [("neighbor".into(), bindings(2))].into());
+        assert_eq!(trimmed.monitors, current.monitors);
+        assert_eq!(trimmed.door_brightness, current.door_brightness);
+        assert!(current.validate(&previous).is_ok());
         assert!(
-            cancelled
-                .message()
-                .contains("120 LEDs in the current layout, 153 LEDs reported")
+            editor_device_removal_bindings(&previous, &previous, &current)
+                .unwrap()
+                .is_none()
         );
-        assert!(cancelled.message().contains("straight line"));
+        let mut unrelated_orphan = current.clone();
+        unrelated_orphan
+            .devices
+            .insert("already-absent".into(), bindings(3));
+        assert!(editor_device_removal_bindings(&previous, &candidate, &unrelated_orphan).is_err());
+    }
+
+    fn proposed_layout(
+        editor: &Editor,
+        context: u64,
+        document: &Document,
+        local: &Local,
+        approved: Option<&LayoutReview>,
+    ) -> Result<(Document, Option<Box<LayoutReview>>), String> {
+        let mut proposed = document.clone();
+        let review = review_layout(
+            editor,
+            context,
+            document,
+            &mut proposed,
+            (None, local),
+            vec![],
+            approved,
+        )?;
+        Ok((proposed, review))
+    }
+
+    #[test]
+    fn surplife_layout_confirmation_covers_cancel_retry_and_equal_counts() {
+        let preset = crate::app::device_setup::preset("surplife-e1").unwrap();
+        let mut strip = preset.device_with_leds("strip", 120).unwrap();
+        strip.label = "Desk strip".into();
+        let neighbor = preset.device_with_leds("neighbor", 153).unwrap();
+        let document = canvas_document(vec![strip, neighbor.clone()]);
+        let local = Local {
+            version: 1,
+            devices: [
+                ("strip".into(), Binding::Ble { address: 1 }),
+                ("neighbor".into(), Binding::Ble { address: 2 }),
+            ]
+            .into(),
+            monitors: Default::default(),
+            door_brightness: 100,
+        };
+        let mut editor = Editor::new(PathBuf::from("unused.json"), None);
+        editor.surplife_points = [("strip".into(), (1, 120)), ("neighbor".into(), (2, 153))].into();
+        assert!(
+            proposed_layout(&editor, 42, &document, &local, None)
+                .unwrap()
+                .1
+                .is_none()
+        );
+
+        editor.surplife_points.insert("strip".into(), (1, 153));
+        let (_, cancelled) = proposed_layout(&editor, 42, &document, &local, None).unwrap();
+        let cancelled = cancelled.unwrap();
+        assert!(cancelled.message().contains("Desk strip: 120 → 153 LEDs"));
         assert!(!cancelled.message().contains(&neighbor.label));
         drop(cancelled);
         assert_eq!(document.lighting.setup.devices[0].leds, 120);
         assert_eq!(document.lighting.setup.canvas.points[0].y, 1);
-        let approved = review();
-        assert!(layout_decision(43, &document, &bindings, &observed, Some(&approved)).is_err());
-        let mut changed_probe = observed.clone();
-        changed_probe.insert("strip".into(), (1, 144));
-        assert!(
-            layout_decision(42, &document, &bindings, &changed_probe, Some(&approved)).is_err()
+        let (_, approved) = proposed_layout(&editor, 42, &document, &local, None).unwrap();
+        let approved = approved.unwrap();
+        assert_eq!(
+            proposed_layout(&editor, 43, &document, &local, Some(&approved)).unwrap_err(),
+            STALE_LAYOUT_REVIEW
         );
-        let LayoutDecision::Ready(changes) =
-            layout_decision(42, &document, &bindings, &observed, Some(&approved)).unwrap()
-        else {
-            panic!("a matching approval must allow the change");
-        };
-        assert_eq!(changes.len(), 1);
-        let change = &changes[0];
-        let applied = device_setup::adopt_surplife(&document, &change.id, change.detected).unwrap();
+        editor.surplife_points.insert("strip".into(), (1, 144));
+        assert_eq!(
+            proposed_layout(&editor, 42, &document, &local, Some(&approved)).unwrap_err(),
+            STALE_LAYOUT_REVIEW
+        );
+        editor.surplife_points.insert("strip".into(), (1, 153));
+        let (applied, review) =
+            proposed_layout(&editor, 42, &document, &local, Some(&approved)).unwrap();
+        assert!(review.is_none());
         assert_eq!(applied.lighting.setup.devices[0].leds, 153);
         assert_eq!(applied.lighting.setup.devices[1], neighbor);
         assert!(
@@ -1783,9 +2392,214 @@ mod activation_tests {
                     .filter(|p| p.device == "neighbor"))
         );
         assert_eq!(applied.lighting.groups, document.lighting.groups);
-        assert!(matches!(
-            layout_decision(42, &applied, &bindings, &observed, None).unwrap(),
-            LayoutDecision::Ready(changes) if changes.is_empty()
-        ));
+        assert!(
+            proposed_layout(&editor, 42, &applied, &local, None)
+                .unwrap()
+                .1
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn openrgb_and_wled_share_one_review_and_require_the_approved_sources() {
+        use crate::devices::{Device, Driver, Role, openrgb, wled};
+
+        let mut controller = stand::openrgb_controller();
+        let info = crate::transport::wled_info::parse_info(
+            br#"{"leds":{"count":4},"mac":"02aabbccddee"}"#,
+        )
+        .unwrap();
+        let openrgb = Device {
+            id: "sdk".into(),
+            label: "SDK keys".into(),
+            role: Role::Canvas,
+            driver: Driver::OpenRgb,
+            leds: 1,
+            rate_hz: 25,
+            enabled: true,
+        };
+        let strip = Device {
+            id: "wled".into(),
+            label: "WLED strip".into(),
+            driver: Driver::WledDdp,
+            ..openrgb.clone()
+        };
+        let document = canvas_document(vec![openrgb, strip]);
+        let local = Local {
+            version: 1,
+            devices: [
+                (
+                    "sdk".into(),
+                    Binding::OpenRgb {
+                        endpoint: "127.0.0.1:6742".parse().unwrap(),
+                        identity: openrgb::identity(&controller),
+                        topology: openrgb::topology(&controller),
+                    },
+                ),
+                (
+                    "wled".into(),
+                    Binding::WledDdp {
+                        endpoint: "127.0.0.1:4048".parse().unwrap(),
+                        controller: Some(wled::Controller {
+                            http_endpoint: "http://127.0.0.1:80".into(),
+                            identity: info.stable_id(),
+                        }),
+                    },
+                ),
+            ]
+            .into(),
+            monitors: Default::default(),
+            door_brightness: 100,
+        };
+        let mut editor = Editor::new(PathBuf::from("unused.json"), None);
+        editor.controllers.insert("sdk".into(), controller.clone());
+        editor.wled_controllers.insert("wled".into(), info);
+        let (proposed, review) = proposed_layout(&editor, 1, &document, &local, None).unwrap();
+        let review = review.unwrap();
+        assert_eq!(
+            review
+                .changes
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["sdk", "wled"]
+        );
+        assert!(review.message().contains("SDK keys: 1 → 3 LEDs"));
+        assert!(review.message().contains("WLED strip: 1 → 4 LEDs"));
+        local.validate(&proposed).unwrap();
+
+        let mut edited_local = local.clone();
+        edited_local.door_brightness = 25;
+        assert_eq!(
+            proposed_layout(&editor, 1, &document, &edited_local, Some(&review)).unwrap_err(),
+            STALE_LAYOUT_REVIEW
+        );
+        let (accepted, next_review) =
+            proposed_layout(&editor, 1, &document, &local, Some(&review)).unwrap();
+        assert_eq!(accepted, proposed);
+        assert!(next_review.is_none());
+        assert!(
+            proposed_layout(&editor, 1, &accepted, &local, None)
+                .unwrap()
+                .1
+                .is_none()
+        );
+
+        // The SDK map already matches. Changing its source still invalidates
+        // a WLED review whose proposed document would otherwise be identical.
+        let current_sdk =
+            crate::app::device_setup::adopt_openrgb(&document, "sdk", &controller).unwrap();
+        let (wled_proposal, wled_review) =
+            proposed_layout(&editor, 1, &current_sdk, &local, None).unwrap();
+        let wled_review = wled_review.unwrap();
+        assert_eq!(wled_review.changes.len(), 1);
+        assert_eq!(wled_review.changes[0].id, "wled");
+        controller.led_names.swap(0, 1);
+        editor.controllers.insert("sdk".into(), controller);
+        assert_eq!(
+            proposed_layout(&editor, 1, &current_sdk, &local, None)
+                .unwrap()
+                .0,
+            wled_proposal
+        );
+        assert_eq!(
+            proposed_layout(&editor, 1, &current_sdk, &local, Some(&wled_review)).unwrap_err(),
+            STALE_LAYOUT_REVIEW
+        );
+    }
+
+    #[test]
+    fn the_common_review_detects_same_size_remapping_by_wire_index() {
+        let preset = crate::app::device_setup::preset("surplife-e1").unwrap();
+        let document = canvas_document(vec![preset.device_with_leds("strip", 120).unwrap()]);
+        let mut proposed = document.clone();
+        proposed.lighting.setup.canvas.points.reverse();
+        assert!(layout_changes(&document, &proposed).is_empty());
+
+        proposed.lighting.setup.canvas.points[0].y = 0;
+        let changes = layout_changes(&document, &proposed);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].id, "strip");
+        assert_eq!(changes[0].configured, changes[0].detected);
+    }
+
+    #[test]
+    fn same_size_openrgb_topology_requires_review_without_remapping_the_canvas() {
+        use crate::devices::openrgb;
+
+        let controller = stand::openrgb_controller();
+        let mut observed = controller.clone();
+        observed.zones[0]
+            .matrix
+            .as_mut()
+            .unwrap()
+            .led_indices
+            .swap(0, 1);
+        let before = openrgb::topology(&controller);
+        let after = openrgb::topology(&observed);
+        assert_ne!(before, after);
+        let mut device = crate::app::device_setup::preset("openrgb-controller")
+            .unwrap()
+            .device_with_leds("sdk", controller.leds)
+            .unwrap();
+        device.label = "SDK keys".into();
+        let document = canvas_document(vec![device]);
+        let binding = |topology: String| Binding::OpenRgb {
+            endpoint: "127.0.0.1:6742".parse().unwrap(),
+            identity: openrgb::identity(&controller),
+            topology,
+        };
+        let previous = Local {
+            version: 1,
+            devices: [("sdk".into(), binding(before.clone()))].into(),
+            monitors: Default::default(),
+            door_brightness: 100,
+        };
+        let mut next = previous.clone();
+        next.devices.insert("sdk".into(), binding(after.clone()));
+        let mut editor = Editor::new(PathBuf::from("unused.json"), None);
+        editor.controllers.insert("sdk".into(), observed);
+        let review = |prior: &Local, approved: Option<&LayoutReview>| {
+            let mut proposed = document.clone();
+            let review = review_layout(
+                &editor,
+                42,
+                &document,
+                &mut proposed,
+                (Some(prior), &next),
+                vec![],
+                approved,
+            )?;
+            assert_eq!(proposed, document);
+            Ok::<_, String>(review)
+        };
+        let approved = review(&previous, None).unwrap().unwrap();
+        assert!(approved.changes.is_empty());
+        assert_eq!(
+            approved.openrgb_topologies,
+            [OpenRgbTopologyChange {
+                id: "sdk".into(),
+                label: "SDK keys".into(),
+                previous: before.clone(),
+                proposed: after.clone(),
+            }]
+        );
+        assert!(
+            approved
+                .message()
+                .contains("OpenRGB reported a different LED layout")
+        );
+        assert!(approved.message().contains("SDK keys"));
+        assert!(review(&previous, Some(&approved)).unwrap().is_none());
+        assert!(review(&next, None).unwrap().is_none());
+
+        let mut changed_previous = previous;
+        changed_previous
+            .devices
+            .insert("sdk".into(), binding("3".repeat(64)));
+        assert_eq!(
+            review(&changed_previous, Some(&approved)).unwrap_err(),
+            STALE_LAYOUT_REVIEW
+        );
     }
 }

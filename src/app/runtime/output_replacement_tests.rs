@@ -262,3 +262,262 @@ fn autonomous_runtime_survives_configuration_and_simulated_resume_without_os_pow
     assert!(runtime.host().clock_status().unwrap().running);
     assert!(runtime.power.error().is_none());
 }
+
+#[test]
+fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
+    struct HeldAck {
+        gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl ReportTransport for HeldAck {
+        fn now_ms(&self) -> u64 {
+            Reports.now_ms()
+        }
+        fn write_report(
+            &mut self,
+            report: &[u8; REPORT_BYTES],
+            deadline: u64,
+        ) -> Result<usize, String> {
+            Reports.write_report(report, deadline)
+        }
+        fn read_ack(&mut self, ack: &mut [u8; ACK_BYTES], deadline: u64) -> Result<usize, String> {
+            if let Some(gate) = self.gate.take() {
+                let (lock, wake) = &*gate;
+                self.entered.store(true, Ordering::SeqCst);
+                let (_open, timed) = wake
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(2), |open| !*open)
+                    .unwrap();
+                if timed.timed_out() {
+                    return Err("LCD ACK drain gate timed out".into());
+                }
+            }
+            Reports.read_ack(ack, deadline)
+        }
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum Edit {
+        Binding,
+        CancelBinding,
+        Settings,
+        DisablePlayback,
+        DisableDevice,
+        Remove,
+    }
+
+    for edit in [
+        Edit::Binding,
+        Edit::CancelBinding,
+        Edit::Settings,
+        Edit::DisablePlayback,
+        Edit::DisableDevice,
+        Edit::Remove,
+    ] {
+        let mut stand = Stand::new();
+        let mut peer_device = stand.document.lighting.setup.devices[3].clone();
+        peer_device.id = "lcd-peer".into();
+        stand.document.lighting.setup.devices.push(peer_device);
+        stand.document.lighting.groups.pc.push("lcd-peer".into());
+        let mut peer = stand.document.lcd[0].clone();
+        peer.device = "lcd-peer".into();
+        stand.document.lcd.push(peer);
+        stand.document.temperatures.sources.push(sensors::Source {
+            key: "gpu".into(),
+            value: sensors::Value::Sensor {
+                input: "gpu-slot".into(),
+            },
+        });
+        let mut runtime = stand.runtime(true);
+        let gate = ConfigurationGate::new();
+        let ack_gate = Mutex::new(Some(gate.0.clone()));
+        let ack_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = ack_entered.clone();
+        let configurations = Arc::new(Mutex::new(Vec::new()));
+        let opened = configurations.clone();
+        let assets = stand.root.join("assets");
+        let old_key = format!(
+            "lcd-old-{}",
+            stand.root.file_name().unwrap().to_string_lossy()
+        );
+        runtime
+            .attach_lcd(
+                "lcd",
+                vec![format!("hid:{old_key}")],
+                Arc::new(move |config, _| {
+                    opened.lock().unwrap().push(config.clone());
+                    let controller = lcd::Controller::new(config, &Assets::new(assets.clone())?)?;
+                    Ok((
+                        controller,
+                        Box::new(HeldAck {
+                            gate: ack_gate.lock().unwrap().take(),
+                            entered: entered.clone(),
+                        }),
+                    ))
+                }),
+            )
+            .unwrap();
+        runtime.enable_output_recovery("lcd").unwrap();
+        runtime
+            .attach_lcd("lcd-peer", vec![], stand.lcd_factory())
+            .unwrap();
+
+        let rgb_opens = Arc::new(AtomicUsize::new(0));
+        runtime
+            .attach_rgb(
+                "body",
+                vec![],
+                rgb_factory(
+                    &stand.document,
+                    "body",
+                    Arc::new(Record::default()),
+                    rgb_opens.clone(),
+                ),
+            )
+            .unwrap();
+        runtime
+            .attach_capture(Arc::new(|_| Ok(Box::new(Pixels))))
+            .unwrap();
+        runtime
+            .attach_sensor(
+                "gpu-slot",
+                vec![],
+                gpu_factory(
+                    Arc::new(std::sync::atomic::AtomicI32::new(42)),
+                    Arc::new(AtomicUsize::new(0)),
+                ),
+            )
+            .unwrap();
+        wait(|| {
+            runtime.tick(now(), wall()).unwrap();
+            ack_entered.load(Ordering::SeqCst)
+                && runtime.host.status("body").unwrap().submitted > 0
+                && runtime.lcd_status("lcd-peer").unwrap().frames_sent > 0
+                && runtime.capture_status().unwrap().frame_revision > 0
+                && runtime.sensor_status("gpu-slot").unwrap().reading.is_some()
+        });
+        let rgb = runtime.host.status("body").unwrap();
+        let capture = runtime.capture_status().unwrap().generation;
+        let sensor = runtime.sensor_status("gpu-slot").unwrap().generation;
+        let peer = runtime.lcd_status("lcd-peer").unwrap().generation;
+        let old_generation = runtime.lcd_status("lcd").unwrap().generation;
+        let restore_plan = (edit == Edit::DisablePlayback).then(|| runtime.output_plan());
+        let original = runtime.document().clone();
+        let mut candidate = original.clone();
+        let candidate_opens = Arc::new(AtomicUsize::new(0));
+        let revision = match edit {
+            Edit::Binding | Edit::CancelBinding => {
+                let mut plan = runtime.output_plan();
+                let (_, keys, factory) =
+                    plan.lcd.iter_mut().find(|(id, _, _)| id == "lcd").unwrap();
+                *keys = vec![format!("hid:{old_key}-replacement")];
+                let opens = candidate_opens.clone();
+                let open = stand.lcd_factory();
+                *factory = Arc::new(move |config, cancel| {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    open(config, cancel)
+                });
+                runtime.request_outputs(plan).unwrap()
+            }
+            Edit::Settings | Edit::DisablePlayback | Edit::DisableDevice | Edit::Remove => {
+                match edit {
+                    Edit::Settings => candidate.lcd[0].config.rotation = 90,
+                    Edit::DisablePlayback => {
+                        candidate.lcd[0].config.enabled = false;
+                        candidate.lighting.setup.devices[3].enabled = false;
+                    }
+                    Edit::DisableDevice => candidate.lighting.setup.devices[3].enabled = false,
+                    Edit::Remove => {
+                        candidate = crate::app::device_setup::remove(&candidate, "lcd").unwrap()
+                    }
+                    _ => unreachable!(),
+                }
+                runtime.request_document(candidate.clone()).unwrap();
+                0
+            }
+        };
+        if edit == Edit::Binding || edit == Edit::CancelBinding {
+            runtime.lcd_interface_removed(&old_key);
+        }
+        if edit == Edit::CancelBinding {
+            runtime.lcd_interface_arrived(&old_key, true);
+        }
+        assert!(runtime.pending_configuration());
+        wait(|| {
+            runtime.tick(now(), wall()).unwrap();
+            runtime.host.status("body").unwrap().submitted > rgb.submitted
+        });
+        assert!(runtime.pending_configuration());
+        assert_eq!(runtime.output_revision(), 0);
+        assert_eq!(candidate_opens.load(Ordering::SeqCst), 0);
+        assert_eq!(configurations.lock().unwrap().len(), 1);
+        if edit == Edit::CancelBinding {
+            runtime.cancel_configuration().unwrap();
+        }
+        gate.open();
+        let removing = matches!(
+            edit,
+            Edit::DisablePlayback | Edit::DisableDevice | Edit::Remove
+        );
+        wait(|| {
+            runtime.tick(now(), wall()).unwrap();
+            !runtime.pending_configuration()
+                && if removing {
+                    runtime.lcd_status("lcd").is_none()
+                } else {
+                    runtime.lcd_status("lcd").unwrap().frames_sent > 0
+                }
+        });
+        assert_eq!(runtime.document(), &candidate);
+        assert_eq!(
+            runtime.output_revision(),
+            if edit == Edit::CancelBinding {
+                0
+            } else {
+                revision
+            }
+        );
+        assert_eq!(
+            candidate_opens.load(Ordering::SeqCst),
+            usize::from(edit == Edit::Binding)
+        );
+        assert_eq!(
+            configurations.lock().unwrap().len(),
+            1 + usize::from(edit == Edit::CancelBinding || edit == Edit::Settings)
+        );
+        if edit == Edit::Settings {
+            assert_eq!(configurations.lock().unwrap().last().unwrap().rotation, 90);
+        }
+        if removing {
+            assert!(!runtime.lcd_specs.contains_key("lcd"));
+        } else {
+            assert_ne!(
+                runtime.lcd_status("lcd").unwrap().generation,
+                old_generation
+            );
+        }
+        if let Some(plan) = restore_plan {
+            let revision = runtime.request_outputs_for(original.clone(), plan).unwrap();
+            wait(|| {
+                runtime.tick(now(), wall()).unwrap();
+                !runtime.pending_configuration()
+                    && runtime
+                        .lcd_status("lcd")
+                        .is_some_and(|status| status.frames_sent > 0)
+            });
+            assert_eq!(runtime.document(), &original);
+            assert_eq!(runtime.output_revision(), revision);
+            assert_eq!(configurations.lock().unwrap().len(), 2);
+        }
+        assert_eq!(
+            runtime.host.status("body").unwrap().generation,
+            rgb.generation
+        );
+        assert_eq!(rgb_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.host.external_feed_generation(), Some(capture));
+        assert_eq!(
+            runtime.sensor_status("gpu-slot").unwrap().generation,
+            sensor
+        );
+        assert_eq!(runtime.lcd_status("lcd-peer").unwrap().generation, peer);
+    }
+}

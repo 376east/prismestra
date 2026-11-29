@@ -65,14 +65,46 @@ fn read(s: &mut TcpStream) -> Option<(u32, u32, Vec<u8>)> {
     ))
 }
 fn ack(s: &mut TcpStream, device: u32, id: u32) {
+    ack_with_status(s, device, id, 0);
+}
+fn ack_with_status(s: &mut TcpStream, device: u32, id: u32, status: u32) {
     let mut b = vec![];
     u32v(&mut b, id);
-    u32v(&mut b, 0);
+    u32v(&mut b, status);
     packet(s, device, 10, &b);
+}
+fn controller_update(reason: u32, description: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    u32v(&mut body, (8 + description.len()) as u32);
+    u32v(&mut body, reason);
+    body.extend_from_slice(description);
+    body
 }
 fn controller(serial: &str, future: bool) -> Vec<u8> {
     controller_matrices(serial, future, &[None], false)
 }
+
+fn controller_with_incomplete_colors(serial: &str) -> Vec<u8> {
+    omit_controller_color(controller(serial, false))
+}
+
+fn omit_controller_color(mut payload: Vec<u8>) -> Vec<u8> {
+    // The fixture enumerated two LEDs but has only one color. Keep the
+    // descriptor size, vector length and trailing SDK6 fields consistent.
+    let trailer_len = 2 + 4 + 2 + 3; // Alternate names, flags, and the length-prefixed "{}".
+    let colors_end = payload.len() - trailer_len;
+    let colors_count = colors_end - 2 * 4 - 2;
+    assert_eq!(
+        &payload[colors_count..colors_count + 2],
+        &2u16.to_le_bytes()
+    );
+    payload[colors_count..colors_count + 2].copy_from_slice(&1u16.to_le_bytes());
+    drop(payload.drain(colors_end - 4..colors_end));
+    let size = payload.len() as u32;
+    payload[..4].copy_from_slice(&size.to_le_bytes());
+    payload
+}
+
 fn controller_matrices(
     serial: &str,
     future: bool,
@@ -110,16 +142,29 @@ fn controller_layout_with_manual_zone(
     mode: &str,
     manual_zones: &[(usize, u32)],
 ) -> Vec<u8> {
+    controller_layout_at(
+        (serial, "USB:fixture"),
+        future,
+        matrices,
+        effects_only,
+        zone_layout,
+        mode,
+        manual_zones,
+    )
+}
+
+fn controller_layout_at(
+    (serial, location): (&str, &str),
+    future: bool,
+    matrices: &[Option<&[u32]>],
+    effects_only: bool,
+    zone_layout: Option<&[(&str, u32)]>,
+    mode: &str,
+    manual_zones: &[(usize, u32)],
+) -> Vec<u8> {
     let mut b = vec![0; 4];
     u32v(&mut b, if future { 99 } else { 14 });
-    for value in [
-        "Fixture",
-        "Vendor",
-        "Description",
-        "v1",
-        serial,
-        "USB:fixture",
-    ] {
+    for value in ["Fixture", "Vendor", "Description", "v1", serial, location] {
         string(&mut b, value);
     }
     u16v(&mut b, 1);
@@ -457,6 +502,12 @@ fn inventory_notification_before_frame_blocks_rgb_without_rescan() {
             .submit(&[[1, 2, 3]; 2], deadline(), &|| false)
             .is_err()
     );
+    assert!(
+        session
+            .scan(deadline(), &|| false)
+            .unwrap_err()
+            .contains("discarded")
+    );
     drop(session);
     h.join().unwrap();
     assert!(!calls.lock().unwrap().iter().any(|c| c.1 == 1050));
@@ -592,6 +643,162 @@ fn cancellation_while_waiting_for_reply_closes_socket() {
     h.join().unwrap();
 }
 
+#[test]
+fn initial_openrgb_worker_classifies_tcp_outages_and_rejects_protocol_errors() {
+    use crate::{
+        devices::Driver,
+        runtime::{
+            network::OpenRgb,
+            output::{Output, Phase},
+        },
+    };
+
+    let (endpoint, _, discovery) = matrix_server(vec![controller("saved", false)]);
+    let mut session = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let saved = session.scan(deadline(), &|| false).unwrap().remove(0);
+    drop(session);
+    discovery.join().unwrap();
+    let outcome = |endpoint, guard: Option<crate::runtime::output::SocketGuard>| {
+        let identity = crate::devices::openrgb::identity(&saved);
+        let topology = crate::devices::openrgb::topology(&saved);
+        let leds = saved.leds;
+        let worker = Output::start(Driver::OpenRgb, leds, 1, move |cancel| {
+            let cancel = match guard {
+                Some(guard) => cancel.with_socket_guard(guard),
+                None => cancel,
+            };
+            Ok(Box::new(OpenRgb::connect_bound(
+                endpoint, &identity, &topology, leds, &cancel,
+            )?))
+        })
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(4);
+        let status = loop {
+            let status = worker.snapshot();
+            if status.phase == Phase::Failed {
+                break status;
+            }
+            assert!(Instant::now() < until, "{status:?}");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(status.submitted, 0);
+        status
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    drop(listener);
+    let status = outcome(endpoint, None);
+    assert!(status.temporarily_unavailable, "{status:?}");
+
+    for (reply, temporarily_unavailable, diagnostic) in [
+        (Some(&b""[..]), true, "Failed exchanging data"),
+        (None, true, "timed out"),
+        (Some(&b"BAD!xxxxxxxxxxxx"[..]), false, "OpenRGB magic value"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            read(&mut stream).unwrap();
+            if let Some(reply) = reply {
+                stream.write_all(reply).unwrap();
+            } else {
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            }
+        });
+        let status = outcome(endpoint, None);
+        server.join().unwrap();
+        assert_eq!(
+            status.temporarily_unavailable, temporarily_unavailable,
+            "{status:?}"
+        );
+        assert!(
+            status.error.as_deref().unwrap().contains(diagnostic),
+            "{status:?}"
+        );
+    }
+
+    let (endpoint, requests, server) = matrix_server(vec![]);
+    let guard: crate::runtime::output::SocketGuard = Arc::new(|socket| {
+        if socket.is_some() {
+            return Err("Injected foreign OpenRGB peer".into());
+        }
+        Ok(())
+    });
+    let status = outcome(endpoint, Some(guard));
+    server.join().unwrap();
+    assert!(!status.temporarily_unavailable, "{status:?}");
+    assert!(
+        status
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Injected foreign OpenRGB peer")
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    let (endpoint, requests, server) = matrix_server(vec![controller("other", false)]);
+    let status = outcome(endpoint, None);
+    server.join().unwrap();
+    assert!(!status.temporarily_unavailable, "{status:?}");
+    assert!(
+        status
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("identity is no longer available")
+    );
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, id, _)| matches!(id, 1101 | 1050))
+    );
+}
+
+#[test]
+fn managed_output_rejects_a_foreign_connected_peer_before_sdk_negotiation() {
+    use crate::runtime::{network::OpenRgb, output::Cancellation};
+
+    let (endpoint, requests, server) = matrix_server(vec![]);
+    let cancel = Cancellation::default().with_socket_guard(Arc::new(move |socket| {
+        if let Some((local, peer)) = socket {
+            assert_ne!(local.port(), 0);
+            assert_ne!(local, peer);
+            assert_eq!(peer, endpoint);
+            return Err("Injected foreign OpenRGB peer".into());
+        }
+        Ok(())
+    }));
+    let result = OpenRgb::connect(endpoint, "unused", "unused", 1, &cancel);
+    assert!(matches!(result, Err(message) if message.contains("Injected foreign OpenRGB peer")));
+    server.join().unwrap();
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn openrgb_drops_the_socket_if_cancelled_during_the_ownership_check() {
+    use crate::runtime::output::Cancellation;
+
+    let (endpoint, requests, server) = matrix_server(vec![]);
+    let cancel = Cancellation::default();
+    let result =
+        OpenRgbSession::connect_checked(endpoint, deadline(), &|| cancel.cancelled(), |_, _| {
+            cancel.cancel_for_test();
+            Ok(())
+        });
+    assert!(
+        matches!(result, Err(Error::Sdk(OpenRgbError::ProtocolError(message))) if message.contains("cancelled before SDK negotiation"))
+    );
+    server.join().unwrap();
+    assert!(requests.lock().unwrap().is_empty());
+}
+
 fn matrix_server(payloads: Vec<Vec<u8>>) -> (SocketAddr, Captured, thread::JoinHandle<()>) {
     matrix_server_sessions(vec![payloads])
 }
@@ -615,7 +822,7 @@ fn matrix_server_with_controllers(
             for payloads in sessions {
                 let (s, _) = listener.accept().unwrap();
                 let saved = saved.clone();
-                scope.spawn(move || serve_matrix_session(s, controller_ids, payloads, &saved));
+                scope.spawn(move || serve_matrix_session(s, controller_ids, payloads, &saved, ack));
             }
         });
     });
@@ -627,8 +834,10 @@ fn serve_matrix_session(
     controller_ids: &[u32],
     payloads: Vec<Vec<u8>>,
     saved: &Captured,
+    mut send_ack: impl FnMut(&mut TcpStream, u32, u32),
 ) {
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.set_nodelay(true).unwrap();
     let mut descriptors = payloads.into_iter();
     while let Some((device, id, body)) = read(&mut s) {
         saved.lock().unwrap().push((device, id, body));
@@ -649,13 +858,14 @@ fn serve_matrix_session(
                 id,
                 &descriptors.next().expect("unexpected descriptor read"),
             ),
-            1101 | 1050 => (),
+            1101 | 1050 | 1051 | 1052 => (),
             _ => panic!("unexpected write"),
         }
-        ack(&mut s, device, id);
+        send_ack(&mut s, device, id);
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn discovery_direct_warning_does_not_cancel_an_open_output() {
     use crate::{
@@ -752,11 +962,20 @@ fn argb_inventory_reads_empty_manual_and_fixed_zones_without_writes() {
     );
     let (endpoint, calls, server) = matrix_server(vec![payload.clone(), payload]);
     let mut session = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
-    let controller = session.scan(deadline(), &|| false).unwrap().remove(0);
+    let entry = session
+        .scan_inventory(deadline(), &|| false)
+        .unwrap()
+        .remove(0);
+    let controller = entry.description.unwrap();
+    assert_eq!(controller.leds, 2);
+    let preview = entry
+        .unconfigured_argb
+        .expect("empty manual zone alongside fixed output");
     let inventory = session
         .read_channels(&identity(&controller), deadline(), &|| false)
         .unwrap();
     assert_eq!(inventory.topology, topology(&controller));
+    assert_eq!(preview.channels, inventory.channels);
     let [manual, fixed] = &inventory.channels[..] else {
         panic!("expected both channels")
     };
@@ -773,6 +992,747 @@ fn argb_inventory_reads_empty_manual_and_fixed_zones_without_writes() {
     );
     assert_eq!((fixed.leds, fixed.mode), (2, "autoUnsupported"));
     drop(session);
+    server.join().unwrap();
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, id, _)| matches!(id, 0 | 1 | 40 | 52))
+    );
+}
+
+#[test]
+fn argb_topology_notification_stops_active_led_c_until_fresh_rebind() {
+    use crate::{
+        devices::openrgb::{identity, topology},
+        lighting::color::Rgb,
+        runtime::{
+            network::OpenRgb,
+            output::{Cancellation, RgbDriver, WriteResult},
+        },
+    };
+
+    let descriptor = |argb_leds| {
+        controller_layout_with_manual_zone(
+            "B650-FIXTURE",
+            false,
+            &[None, None],
+            false,
+            Some(&[("ARGB_V2_1/ARGB_V2_3", argb_leds), ("LED_C", 1)]),
+            "Direct",
+            &[(0, 64)],
+        )
+    };
+    let old = descriptor(0);
+    let new = descriptor(2);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let calls: Captured = Arc::new(Mutex::new(vec![]));
+    let saved = calls.clone();
+    let (notify, notified) = std::sync::mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut notify = Some(notify);
+        serve_matrix_session(
+            stream,
+            &[7],
+            vec![old.clone(), old],
+            &saved,
+            |stream, device, id| {
+                ack(stream, device, id);
+                if id == 1050
+                    && let Some(notify) = notify.take()
+                {
+                    packet(stream, 0, 100, &[]);
+                    notify.send(()).unwrap();
+                }
+            },
+        );
+        for descriptors in [vec![new.clone()], vec![new.clone()], vec![new.clone(), new]] {
+            let (stream, _) = listener.accept().unwrap();
+            serve_matrix_session(stream, &[7], descriptors, &saved, ack);
+        }
+    });
+
+    let mut active = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let entry = active
+        .scan_inventory(deadline(), &|| false)
+        .unwrap()
+        .remove(0);
+    let old = entry.description.unwrap();
+    assert_eq!(old.leds, 1);
+    assert_eq!(
+        (old.zones[0].leds, old.zones[1].name.as_str()),
+        (0, "LED_C")
+    );
+    assert_eq!(entry.unconfigured_argb.unwrap().channels[0].mode, "manual");
+    active.open_output(&old, deadline(), &|| false).unwrap();
+    active.submit(&[[1, 2, 3]], deadline(), &|| false).unwrap();
+    notified.recv_timeout(Duration::from_secs(2)).unwrap();
+    let error = active
+        .submit(&[[4, 5, 6]], deadline(), &|| false)
+        .unwrap_err();
+    assert!(error.contains("inventory changed"), "{error}");
+    assert!(
+        active
+            .scan(deadline(), &|| false)
+            .unwrap_err()
+            .contains("discarded")
+    );
+    drop(active);
+
+    let cancel = Cancellation::default();
+    let stale = OpenRgb::connect(
+        endpoint,
+        &identity(&old),
+        &topology(&old),
+        old.leds,
+        &cancel,
+    );
+    assert!(matches!(stale, Err(error) if error.contains("topology changed")));
+
+    let mut discovery = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let fresh = discovery.scan(deadline(), &|| false).unwrap().remove(0);
+    drop(discovery);
+    assert_eq!(identity(&fresh), identity(&old));
+    assert_ne!(topology(&fresh), topology(&old));
+    assert_eq!((fresh.leds, fresh.zones[1].led_offset), (3, 2));
+    let mut rebound = OpenRgb::connect(
+        endpoint,
+        &identity(&fresh),
+        &topology(&fresh),
+        fresh.leds,
+        &cancel,
+    )
+    .unwrap();
+    let colors = (7..10).map(|r| Rgb { r, g: 0, b: 0 }).collect::<Vec<_>>();
+    assert!(matches!(
+        rebound.write(&colors, &cancel).unwrap(),
+        WriteResult::Submitted
+    ));
+    drop(rebound);
+    server.join().unwrap();
+
+    let calls = calls.lock().unwrap();
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|(_, id, _)| !matches!(id, 0 | 1 | 40 | 52))
+        .collect();
+    assert_eq!(
+        writes
+            .iter()
+            .map(|(device, id, _)| (*device, *id))
+            .collect::<Vec<_>>(),
+        [(7, 1101), (7, 1050), (7, 1101), (7, 1050)]
+    );
+    assert_eq!(writes[1].2, [10, 0, 0, 0, 1, 0, 1, 2, 3, 0]);
+    assert_eq!(
+        writes[3].2,
+        [18, 0, 0, 0, 3, 0, 7, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0]
+    );
+}
+
+#[test]
+fn resize_applied_before_lost_ack_requires_fresh_binding() {
+    use crate::{
+        devices::openrgb::{identity, topology},
+        lighting::color::Rgb,
+        runtime::{
+            network::OpenRgb,
+            output::{Cancellation, RgbDriver, WriteResult},
+        },
+    };
+
+    let descriptor = |device, argb_leds| {
+        controller_layout_at(
+            device,
+            false,
+            &[None, None],
+            false,
+            Some(&[("ARGB_V2_1/ARGB_V2_3", argb_leds), ("LED_C", 1)]),
+            "Direct",
+            &[(0, 64)],
+        )
+    };
+    let target = ("B650-RESIZE-FIXTURE", "USB:resize-target");
+    let old = descriptor(target, 0);
+    let neighbor = descriptor(("B650-NEIGHBOR-FIXTURE", "USB:resize-neighbor"), 0);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let calls: Captured = Arc::new(Mutex::new(vec![]));
+    let saved = calls.clone();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        serve_matrix_session(stream, &[7], vec![old.clone()], &saved, ack);
+
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        for (device, id, response_id, response) in [
+            (0, 40, 40, 6u32.to_le_bytes().to_vec()),
+            (0, 52, 53, 1u32.to_le_bytes().to_vec()),
+            (0, 0, 0, vec![1, 0, 0, 0, 7, 0, 0, 0]),
+            (7, 1, 1, old),
+        ] {
+            let request = read(&mut stream).unwrap();
+            assert_eq!((request.0, request.1), (device, id));
+            saved.lock().unwrap().push(request);
+            packet(&mut stream, device, response_id, &response);
+            ack(&mut stream, device, id);
+        }
+        let resize = read(&mut stream).unwrap();
+        assert_eq!(
+            (resize.0, resize.1, resize.2.as_slice()),
+            (7, 1000, &[0, 0, 0, 0, 2, 0, 0, 0][..])
+        );
+        let new = descriptor(
+            target,
+            u32::from_le_bytes(resize.2[4..].try_into().unwrap()),
+        );
+        saved.lock().unwrap().push(resize);
+        // Apply the change, then close this connection before emitting its ACK.
+        drop(stream);
+
+        // The neighbor takes the old SDK ID and still has the old zone layout.
+        let inventory = vec![neighbor, new];
+        let two_reads = [inventory.clone(), inventory.clone()].concat();
+        for descriptors in [two_reads.clone(), inventory, two_reads] {
+            let (stream, _) = listener.accept().unwrap();
+            serve_matrix_session(stream, &[7, 19], descriptors, &saved, ack);
+        }
+    });
+
+    let mut discovery = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let old = discovery.scan(deadline(), &|| false).unwrap().remove(0);
+    assert_eq!(
+        (old.id, old.leds, old.zones[0].leds, old.zones[1].led_offset),
+        (7, 1, 0, 0)
+    );
+    drop(discovery);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let resize_error = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let client = OpenRgbClient::connect_to(endpoint, 6).await.unwrap();
+            let controllers = client.get_all_controllers().await.unwrap();
+            let controller = controllers.iter().next().unwrap();
+            assert_eq!(controller.id(), 7);
+            let zone = controller.get_zone(0).unwrap();
+            assert_eq!(zone.num_leds(), 0);
+            zone.resize(2).await.unwrap_err()
+        })
+        .await
+        .unwrap()
+    });
+    assert!(
+        matches!(resize_error, openrgb2::OpenRgbError::CommunicationError { source: error }
+        if error.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+
+    let mut readback = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let inventory = readback.scan(deadline(), &|| false).unwrap();
+    let [neighbor, fresh] = inventory.as_slice() else {
+        panic!("expected the neighbor and the resized controller");
+    };
+    assert_eq!((neighbor.id, fresh.id), (7, 19));
+    assert_ne!(identity(neighbor), identity(&old));
+    assert_eq!(topology(neighbor), topology(&old));
+    let channels = readback
+        .read_channels(&identity(&old), deadline(), &|| false)
+        .unwrap();
+    assert_eq!(identity(fresh), identity(&old));
+    assert_ne!(topology(fresh), topology(&old));
+    assert_eq!(channels.topology, topology(fresh));
+    assert_eq!(
+        (
+            channels.channels[0].leds,
+            channels.channels[1].label.as_str()
+        ),
+        (2, "LED_C")
+    );
+    assert_eq!((fresh.leds, fresh.zones[1].led_offset), (3, 2));
+    drop(readback);
+
+    let cancel = Cancellation::default();
+    let stale = OpenRgb::connect(
+        endpoint,
+        &identity(&old),
+        &topology(&old),
+        old.leds,
+        &cancel,
+    );
+    assert!(matches!(stale, Err(error) if error.contains("topology changed")));
+
+    let mut rebound = OpenRgb::connect(
+        endpoint,
+        &identity(fresh),
+        &topology(fresh),
+        fresh.leds,
+        &cancel,
+    )
+    .unwrap();
+    let colors = [
+        Rgb { r: 1, g: 0, b: 0 },
+        Rgb { r: 2, g: 0, b: 0 },
+        Rgb { r: 3, g: 0, b: 0 },
+    ];
+    assert!(matches!(
+        rebound.write(&colors, &cancel).unwrap(),
+        WriteResult::Submitted
+    ));
+    drop(rebound);
+    server.join().unwrap();
+
+    let calls = calls.lock().unwrap();
+    let writes = calls
+        .iter()
+        .filter(|(_, id, _)| !matches!(id, 0 | 1 | 40 | 52))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes
+            .iter()
+            .map(|(device, id, _)| (*device, *id))
+            .collect::<Vec<_>>(),
+        [(7, 1000), (19, 1101), (19, 1050)]
+    );
+    assert_eq!(
+        writes[2].2,
+        [18, 0, 0, 0, 3, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]
+    );
+}
+
+#[test]
+fn zone_led_update_targets_one_zone_and_returns_rejected_ack() {
+    let descriptors = vec![
+        controller("PEER-FIXTURE", false),
+        controller_layout(
+            "ZONE-FIXTURE",
+            false,
+            &[None, None],
+            false,
+            Some(&[("ARGB", 1), ("LED_C", 2)]),
+            "Direct",
+        ),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let calls: Captured = Arc::new(Mutex::new(vec![]));
+    let saved = calls.clone();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        serve_matrix_session(
+            stream,
+            &[7, 19],
+            descriptors,
+            &saved,
+            |stream, device, id| {
+                if id == 1051 {
+                    ack_with_status(stream, device, id, 3);
+                } else {
+                    ack(stream, device, id);
+                }
+            },
+        );
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let error = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let client = OpenRgbClient::connect_to(endpoint, 6).await.unwrap();
+            let controllers = client.get_all_controllers().await.unwrap();
+            let controller = controllers
+                .iter()
+                .find(|controller| controller.id() == 19)
+                .unwrap();
+            assert_eq!(controller.get_zone(1).unwrap().num_leds(), 2);
+            controller
+                .set_zone_leds(1, [Color::new(1, 20, 30), Color::new(40, 5, 60)])
+                .await
+                .unwrap_err()
+        })
+        .await
+        .unwrap()
+    });
+    assert!(
+        matches!(error, openrgb2::OpenRgbError::ProtocolError(message)
+        if message.contains("RGBControllerUpdateZoneLeds") && message.contains("NotAllowed"))
+    );
+    server.join().unwrap();
+
+    let calls = calls.lock().unwrap();
+    let writes = calls
+        .iter()
+        .filter(|(_, id, _)| !matches!(id, 0 | 1 | 40 | 52))
+        .collect::<Vec<_>>();
+    let [(device, id, body)] = writes.as_slice() else {
+        panic!("expected exactly one SDK output request, got {writes:?}");
+    };
+    assert_eq!((*device, *id), (19, 1051));
+    assert_eq!(
+        body.as_slice(),
+        [18, 0, 0, 0, 1, 0, 0, 0, 2, 0, 1, 20, 30, 0, 40, 5, 60, 0]
+    );
+}
+
+#[test]
+fn zone_led_update_drains_queued_topology_notice_before_writing() {
+    exercise_zone_led_topology_notice(false);
+}
+
+#[test]
+fn zone_led_update_rejects_topology_notice_during_ack_and_keeps_peer_usable() {
+    exercise_zone_led_topology_notice(true);
+}
+
+fn exercise_zone_led_topology_notice(before_ack: bool) {
+    let descriptors = vec![
+        controller("CHANGED-ZONE", false),
+        controller("UNCHANGED-PEER", false),
+    ];
+    let notice = controller_update(3, &descriptors[0][4..]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let calls: Captured = Arc::new(Mutex::new(vec![]));
+    let saved = calls.clone();
+    let (sent, received) = std::sync::mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut notify = Some(sent);
+        serve_matrix_session(
+            stream,
+            &[7, 19],
+            descriptors,
+            &saved,
+            |stream, device, id| {
+                let send_notice = if (device, id) == (7, 1051) {
+                    notify.take()
+                } else {
+                    None
+                };
+                if before_ack && send_notice.is_some() {
+                    packet(stream, 7, 1150, &notice);
+                }
+                ack(stream, device, id);
+                if !before_ack && let Some(sent) = send_notice {
+                    packet(stream, 7, 1150, &notice);
+                    sent.send(()).unwrap();
+                }
+            },
+        );
+    });
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let client = OpenRgbClient::connect_to(endpoint, 6).await.unwrap();
+            let controllers = client.get_all_controllers().await.unwrap();
+            let mut controllers = controllers.iter();
+            let changed = controllers.next().unwrap();
+            let peer = controllers.next().unwrap();
+            let colors = [Color::new(1, 20, 30), Color::new(40, 5, 60)];
+            let first = changed.set_zone_leds(0, colors).await;
+            let rejected = if before_ack {
+                first
+            } else {
+                first.unwrap();
+                received.recv_timeout(Duration::from_secs(2)).unwrap();
+                changed.set_zone_leds(0, colors).await
+            };
+            for result in [rejected, changed.set_zone_leds(0, colors).await] {
+                let error = result.expect_err("stale zone output accepted");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("controller topology changed for ID 7"),
+                    "{error}"
+                );
+            }
+            peer.set_zone_leds(0, colors).await.unwrap();
+        })
+        .await
+        .unwrap();
+    });
+    server.join().unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter_map(|&(device, id, _)| (id == 1051).then_some(device))
+            .collect::<Vec<_>>(),
+        [7, 19]
+    );
+}
+
+#[test]
+fn scoped_controller_update_guards_frame_preflight_and_ack() {
+    let descriptor = |zones: [u32; 2]| {
+        controller_layout_with_manual_zone(
+            "ARGB-FIXTURE",
+            false,
+            &[None, None],
+            false,
+            Some(&[("ARGB", zones[0]), ("LED_C", zones[1])]),
+            "Direct",
+            &[(0, 64)],
+        )
+    };
+    let old = descriptor([0, 2]);
+    let changed = descriptor([1, 1]);
+    let peer = controller("SECOND-FIXTURE", false);
+    let mut incorrect_size = controller_update(3, &changed[4..]);
+    incorrect_size[0] ^= 1;
+    for (notice, before_ack, expected_error) in [
+        (
+            controller_update(3, &changed[4..]),
+            false,
+            "controller topology changed",
+        ),
+        (
+            controller_update(8, &changed[4..]),
+            false,
+            "controller topology changed",
+        ),
+        (
+            controller_update(9, &changed[4..]),
+            true,
+            "controller topology changed",
+        ),
+        (
+            controller_update(10, &changed[4..]),
+            false,
+            "controller topology changed",
+        ),
+        (
+            controller_update(11, &changed[4..]),
+            true,
+            "controller topology changed",
+        ),
+        (incorrect_size, false, "malformed controller update"),
+        (vec![4, 0, 0, 0], false, "malformed controller update"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let calls: Captured = Arc::new(Mutex::new(vec![]));
+        let saved = calls.clone();
+        let (sent, received) = std::sync::mpsc::sync_channel(1);
+        let old = old.clone();
+        let peer = peer.clone();
+        let server = thread::spawn(move || {
+            thread::scope(|scope| {
+                for target in [7, 19] {
+                    let (stream, _) = listener.accept().unwrap();
+                    let saved = saved.clone();
+                    let descriptors = vec![old.clone(), peer.clone(), old.clone(), peer.clone()];
+                    let mode = if target == 7 { &old } else { &peer };
+                    let notice = &notice;
+                    let mut notify = Some(sent.clone());
+                    scope.spawn(move || {
+                        serve_matrix_session(
+                            stream,
+                            &[7, 19],
+                            descriptors,
+                            &saved,
+                            |stream, device, id| {
+                                if id == 1101 {
+                                    packet(stream, device, 1150, &controller_update(1, &mode[4..]));
+                                }
+                                if id == 1050 {
+                                    packet(
+                                        stream,
+                                        device,
+                                        1150,
+                                        &controller_update(0, &[2, 0, 1, 2, 3, 0, 1, 2, 3, 0]),
+                                    );
+                                    if before_ack || target == 19 {
+                                        packet(stream, 7, 1150, notice);
+                                    }
+                                }
+                                ack(stream, device, id);
+                                if id == 1050
+                                    && target == 7
+                                    && !before_ack
+                                    && let Some(notify) = notify.take()
+                                {
+                                    packet(stream, 7, 1150, notice);
+                                    notify.send(()).unwrap();
+                                }
+                            },
+                        );
+                    });
+                }
+            });
+        });
+        let mut active = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+        let info = active.scan(deadline(), &|| false).unwrap().remove(0);
+        active.open_output(&info, deadline(), &|| false).unwrap();
+        let mut unaffected = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+        let other = unaffected.scan(deadline(), &|| false).unwrap().remove(1);
+        unaffected
+            .open_output(&other, deadline(), &|| false)
+            .unwrap();
+        let frame = [[1, 2, 3]; 2];
+        let submitted = active.submit(&frame, deadline(), &|| false);
+        let rejected = if before_ack {
+            submitted
+        } else {
+            submitted.unwrap();
+            received.recv_timeout(Duration::from_secs(2)).unwrap();
+            active.submit(&frame, deadline(), &|| false)
+        };
+        let error = rejected.unwrap_err();
+        assert!(
+            error.contains(expected_error) && error.contains("ID 7"),
+            "{error}"
+        );
+        assert!(
+            active
+                .scan(deadline(), &|| false)
+                .unwrap_err()
+                .contains("discarded")
+        );
+        drop(active);
+        unaffected.submit(&frame, deadline(), &|| false).unwrap();
+        drop(unaffected);
+        server.join().unwrap();
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|&(device, id, _)| (id == 1050).then_some(device))
+                .collect::<Vec<_>>(),
+            [7, 19]
+        );
+    }
+}
+
+#[test]
+fn scoped_controller_update_during_other_descriptor_guards_activation() {
+    let controller_a = controller("FIRST", false);
+    let controller_b = controller("SECOND", false);
+    let changed = controller_layout(
+        "FIRST",
+        false,
+        &[None, None],
+        false,
+        Some(&[("ARGB", 1), ("LED_C", 1)]),
+        "Direct",
+    );
+    let notice = controller_update(3, &changed[4..]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let calls: Captured = Arc::new(Mutex::new(vec![]));
+    let saved = calls.clone();
+    let server = thread::spawn(move || {
+        for (target, newest) in [(19, controller_a.clone()), (7, changed)] {
+            let (stream, _) = listener.accept().unwrap();
+            let mut descriptor_reads = 0;
+            serve_matrix_session(
+                stream,
+                &[7, 19],
+                vec![
+                    newest.clone(),
+                    controller_b.clone(),
+                    newest,
+                    controller_b.clone(),
+                ],
+                &saved,
+                |stream, device, id| {
+                    if id == 1 {
+                        descriptor_reads += 1;
+                        if target == 19 && descriptor_reads == 4 {
+                            packet(stream, 7, 1150, &notice);
+                        }
+                    }
+                    ack(stream, device, id);
+                },
+            );
+        }
+    });
+    let mut active = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let old = active.scan(deadline(), &|| false).unwrap().remove(0);
+    let error = active.open_output(&old, deadline(), &|| false).unwrap_err();
+    assert!(
+        error.contains("controller topology changed for ID 7"),
+        "{error}"
+    );
+    drop(active);
+    let mut refreshed = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let fresh = refreshed.scan(deadline(), &|| false).unwrap().remove(0);
+    assert_eq!(old.physical_identity(), fresh.physical_identity());
+    assert_eq!(old.leds, fresh.leds);
+    assert_ne!(old.zones, fresh.zones);
+    refreshed
+        .open_output(&fresh, deadline(), &|| false)
+        .unwrap();
+    refreshed
+        .submit(&[[1, 2, 3]; 2], deadline(), &|| false)
+        .unwrap();
+    drop(refreshed);
+    server.join().unwrap();
+    let writes = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|&(device, id, _)| matches!(id, 1101 | 1050).then_some((device, id)))
+        .collect::<Vec<_>>();
+    assert_eq!(writes, [(7, 1101), (7, 1050)]);
+}
+
+#[cfg(windows)]
+#[test]
+fn manual_discovery_lists_named_argb_channels_with_the_available_output_first() {
+    use crate::app::{
+        device_setup,
+        lighting_bindings::discovery::{Target, openrgb_autodiscovery_factory, openrgb_factory},
+    };
+
+    let payload = controller_layout_with_manual_zone(
+        "PARTIAL-ARGB",
+        false,
+        &[None, None, None],
+        false,
+        Some(&[("ARGB_V2_1", 0), ("ARGB_V2_3", 0), ("LED_C", 1)]),
+        "Direct",
+        &[(0, 64), (1, 120)],
+    );
+    let (endpoint, calls, server) =
+        matrix_server_sessions(vec![vec![payload.clone()], vec![payload]]);
+    let target = Target::Device(
+        device_setup::preset("openrgb-controller")
+            .unwrap()
+            .device("fixture")
+            .unwrap(),
+    );
+
+    let manual = openrgb_factory(endpoint)(target.clone(), Default::default()).unwrap();
+    let [candidate] = manual.candidates.as_slice() else {
+        panic!(
+            "expected one manually selectable controller: {:?}",
+            manual.issues
+        );
+    };
+    assert_eq!(
+        candidate.label,
+        format!("Fixture · LED_C: 1 LED · ARGB_V2_1: 0 LED · ARGB_V2_3: 0 LED · {endpoint}")
+    );
+    assert_eq!(candidate.controller.as_ref().unwrap().leds, 1);
+
+    let automatic = openrgb_autodiscovery_factory(endpoint)(target, Default::default()).unwrap();
+    assert!(automatic.candidates.is_empty());
+    assert_eq!(automatic.unconfigured_argb.len(), 1);
+    assert_eq!(manual.unconfigured_argb, automatic.unconfigured_argb);
     server.join().unwrap();
     assert!(
         calls
@@ -859,6 +1819,403 @@ fn discovery_previews_zero_led_argb_without_applying_a_binding() {
                 .all(|(_, id, _)| matches!(id, 0 | 1 | 40 | 52))
         );
     }
+}
+
+#[test]
+fn duplicate_sdk6_controller_ids_reject_inventory_before_descriptor_reads() {
+    let (endpoint, calls, server) = matrix_server_with_controllers(
+        &[7, 7],
+        vec![vec![
+            controller("FIRST", false),
+            controller("SECOND", false),
+        ]],
+    );
+
+    let mut session = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let result = session.scan(deadline(), &|| false);
+    drop(session);
+    server.join().unwrap();
+
+    assert!(
+        result
+            .unwrap_err()
+            .contains("OpenRGB duplicate controller ID 7")
+    );
+    let requests = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, id, _)| *id)
+        .collect::<Vec<_>>();
+    assert_eq!(requests, [40, 52, 0]);
+}
+
+#[test]
+fn incomplete_sdk6_descriptor_keeps_a_distinct_controller_usable() {
+    use crate::devices::openrgb::{identity, topology};
+
+    let rows = [
+        controller_with_incomplete_colors("INCOMPLETE"),
+        controller("HEALTHY", false),
+    ];
+    let payloads = (0..3).flat_map(|_| rows.clone()).collect();
+    let (endpoint, calls, server) =
+        matrix_server_with_controllers(&[7, 19], vec![payloads, rows.to_vec()]);
+    let mut session = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let inventory = session.scan_inventory(deadline(), &|| false).unwrap();
+    assert_eq!(inventory.len(), 2);
+    assert!(inventory[0].description.is_err());
+    let healthy = inventory[1].description.as_ref().unwrap();
+    assert_eq!(
+        (healthy.id, healthy.serial.as_str(), healthy.leds),
+        (19, "HEALTHY", 2)
+    );
+    let channels = session
+        .read_channels(&identity(healthy), deadline(), &|| false)
+        .unwrap();
+    assert_eq!(channels.topology, topology(healthy));
+    assert_eq!(channels.channels.len(), 1);
+    assert_eq!(channels.channels[0].leds, 2);
+    session.open_output(healthy, deadline(), &|| false).unwrap();
+    session
+        .submit(&[[1, 2, 3], [4, 5, 6]], deadline(), &|| false)
+        .unwrap();
+    drop(session);
+    let mut strict = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let error = strict.scan(deadline(), &|| false).unwrap_err();
+    assert!(error.contains("LED/color count mismatch"), "{error}");
+    assert!(
+        strict
+            .scan(deadline(), &|| false)
+            .unwrap_err()
+            .contains("discarded")
+    );
+    drop(strict);
+    server.join().unwrap();
+
+    let calls = calls.lock().unwrap();
+    let writes = calls
+        .iter()
+        .filter(|(_, id, _)| matches!(id, 1101 | 1050 | 1051 | 1052))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writes
+            .iter()
+            .map(|(target, id, _)| (*target, *id))
+            .collect::<Vec<_>>(),
+        [(19, 1101), (19, 1050)]
+    );
+    assert_eq!(writes[1].2, [14, 0, 0, 0, 2, 0, 1, 2, 3, 0, 4, 5, 6, 0]);
+}
+
+#[cfg(windows)]
+#[test]
+fn incomplete_sdk6_native_alias_blocks_autostart_but_allows_manual_discovery() {
+    use crate::{
+        app::{
+            device_setup,
+            lighting_bindings::discovery::{
+                Target, openrgb_autodiscovery_factory, openrgb_factory,
+            },
+        },
+        devices::openrgb::native_route,
+    };
+    let target = Target::Device(
+        device_setup::preset("openrgb-controller")
+            .unwrap()
+            .device("fixture")
+            .unwrap(),
+    );
+    for (healthy_location, failed_location) in [
+        ("Serial: COM4", r"serial: \\.\com4"),
+        (
+            r"HID: \\?\HID#VID_1234&PID_5678#fixture",
+            r"hid: \\?\hid#vid_1234&pid_5678#fixture",
+        ),
+    ] {
+        let route = native_route(healthy_location).expect("expected a native endpoint");
+        assert_eq!(native_route(failed_location).as_ref(), Some(&route));
+        let descriptor = |serial, location| {
+            controller_layout_at(
+                (serial, location),
+                false,
+                &[None],
+                false,
+                None,
+                "Direct",
+                &[],
+            )
+        };
+        let rows = vec![
+            omit_controller_color(descriptor("INCOMPLETE", failed_location)),
+            descriptor("HEALTHY", healthy_location),
+        ];
+        let (endpoint, calls, server) =
+            matrix_server_with_controllers(&[7, 19], vec![rows.clone(), rows]);
+
+        let manual = openrgb_factory(endpoint)(target.clone(), Default::default());
+        let automatic = openrgb_autodiscovery_factory(endpoint)(target.clone(), Default::default());
+        server.join().unwrap();
+        let manual = manual.unwrap();
+        let automatic = automatic.unwrap();
+        let [candidate] = manual.candidates.as_slice() else {
+            panic!("expected one healthy manual candidate: {:?}", manual.issues);
+        };
+        let controller = candidate.controller.as_ref().unwrap();
+        assert_eq!((controller.id, controller.serial.as_str()), (19, "HEALTHY"));
+        assert_eq!(controller.location, healthy_location);
+        assert!(automatic.candidates.is_empty(), "{healthy_location}");
+        assert!(
+            automatic
+                .issues
+                .iter()
+                .any(|issue| issue.contains("того же HID/COM-подключения")),
+            "{:?}",
+            automatic.issues
+        );
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, id, _)| matches!(id, 40 | 52 | 0 | 1))
+        );
+    }
+}
+
+#[test]
+fn incomplete_sdk6_descriptor_blocks_output_when_ownership_is_uncertain() {
+    use crate::devices::openrgb::identity;
+
+    // Omit the identity after the device type while keeping the SDK6 reply
+    // fully framed and matched to the request with the usual ACK.
+    let mut missing_identity = Vec::new();
+    u32v(&mut missing_identity, 8);
+    u32v(&mut missing_identity, 14);
+    let mut incorrect_length = controller_with_incomplete_colors("INCOMPLETE");
+    incorrect_length[0] ^= 1;
+    for failed in [
+        controller_with_incomplete_colors("HEALTHY"),
+        missing_identity,
+        incorrect_length,
+    ] {
+        let healthy = controller("HEALTHY", false);
+        let refreshed = vec![failed, healthy.clone()];
+        let mut activation = vec![controller_with_incomplete_colors("INCOMPLETE"), healthy];
+        activation.extend(refreshed.clone());
+        let (endpoint, calls, server) =
+            matrix_server_with_controllers(&[7, 19], vec![activation, refreshed]);
+        let mut session = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+        let mut channels = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+        let mut inventory = session.scan_inventory(deadline(), &|| false).unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert!(inventory[0].description.is_err());
+        let selected = inventory.remove(1).description.unwrap();
+        assert_eq!(selected.id, 19);
+        assert!(
+            session
+                .open_output(&selected, deadline(), &|| false)
+                .is_err()
+        );
+        drop(session);
+
+        assert!(
+            channels
+                .read_channels(&identity(&selected), deadline(), &|| false)
+                .is_err()
+        );
+        drop(channels);
+        server.join().unwrap();
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, id, _)| matches!(id, 40 | 52 | 0 | 1))
+        );
+    }
+}
+
+#[test]
+fn incomplete_sdk6_descriptor_with_invalid_ack_discards_session() {
+    for (status, extra, expected) in [
+        (3, false, "NotAllowed"),
+        (0, true, "acknowledge length mismatch"),
+    ] {
+        check_incomplete_descriptor_ack(status, extra, expected);
+    }
+}
+
+fn check_incomplete_descriptor_ack(status: u32, extra: bool, expected: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let calls: Captured = Arc::new(Mutex::new(vec![]));
+    let saved = calls.clone();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        serve_matrix_session(
+            stream,
+            &[7, 19],
+            vec![controller_with_incomplete_colors("INCOMPLETE")],
+            &saved,
+            |stream, device, id| {
+                if (device, id) == (7, 1) {
+                    if extra {
+                        let mut ack_body = id.to_le_bytes().to_vec();
+                        ack_body.extend_from_slice(&status.to_le_bytes());
+                        ack_body.push(0);
+                        packet(stream, device, 10, &ack_body);
+                    } else {
+                        ack_with_status(stream, device, id, status);
+                    }
+                } else {
+                    ack(stream, device, id);
+                }
+            },
+        );
+    });
+
+    let mut session = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let error = session
+        .scan_inventory(deadline(), &|| false)
+        .map_err(String::from)
+        .err()
+        .expect("descriptor ACK must abort the entire inventory");
+    assert!(error.contains(expected), "{error}");
+    assert!(
+        session
+            .scan(deadline(), &|| false)
+            .unwrap_err()
+            .contains("discarded")
+    );
+    drop(session);
+    server.join().unwrap();
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&(device, _, _)| device != 19)
+    );
+}
+
+#[test]
+fn controller_notice_invalidates_an_incomplete_peers_identity_before_activation() {
+    let failed = controller_with_incomplete_colors("INCOMPLETE");
+    let healthy = controller("HEALTHY", false);
+    let notice = controller_update(10, &controller("HEALTHY", false)[4..]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let calls: Captured = Arc::new(Mutex::new(vec![]));
+    let saved = calls.clone();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut healthy_reads = 0;
+        serve_matrix_session(
+            stream,
+            &[7, 19],
+            vec![failed.clone(), healthy.clone(), failed, healthy],
+            &saved,
+            |stream, device, id| {
+                if (device, id) == (19, 1) {
+                    healthy_reads += 1;
+                    if healthy_reads == 2 {
+                        packet(stream, 7, 1150, &notice);
+                    }
+                }
+                ack(stream, device, id);
+            },
+        );
+    });
+
+    let mut session = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let healthy = session
+        .scan_inventory(deadline(), &|| false)
+        .unwrap()
+        .remove(1)
+        .description
+        .unwrap();
+    let error = session
+        .open_output(&healthy, deadline(), &|| false)
+        .unwrap_err();
+    assert!(error.contains("identity is ambiguous"), "{error}");
+    drop(session);
+    server.join().unwrap();
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, id, _)| matches!(id, 40 | 52 | 0 | 1))
+    );
+}
+
+#[test]
+fn queued_peer_notice_blocks_mode_after_inventory_was_read() {
+    let failed = controller_with_incomplete_colors("INCOMPLETE");
+    let healthy = controller("HEALTHY", false);
+    let notice = controller_update(10, &healthy[4..]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let calls: Captured = Arc::new(Mutex::new(vec![]));
+    let saved = calls.clone();
+    let (sent, queued) = std::sync::mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        serve_matrix_session(
+            stream,
+            &[7, 19],
+            vec![failed, healthy],
+            &saved,
+            |stream, device, id| {
+                ack(stream, device, id);
+                if (device, id) == (19, 1) {
+                    packet(stream, 7, 1150, &notice);
+                    sent.send(()).unwrap();
+                }
+            },
+        );
+    });
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let client = OpenRgbClient::connect_to(endpoint, 6).await.unwrap();
+            let entries = client.get_controller_inventory().await.unwrap();
+            let [
+                ControllerInventoryEntry::Unavailable {
+                    identity: Some(_), ..
+                },
+                ControllerInventoryEntry::Ready(healthy),
+            ] = entries.as_slice()
+            else {
+                panic!("expected a distinct incomplete peer and a healthy controller");
+            };
+            queued.recv_timeout(Duration::from_secs(2)).unwrap();
+            let error = healthy
+                .set_controllable_mode()
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("controller topology changed for ID 7"),
+                "{error}"
+            );
+        })
+        .await
+        .unwrap();
+    });
+    server.join().unwrap();
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, id, _)| matches!(id, 40 | 52 | 0 | 1))
+    );
 }
 
 #[test]
@@ -958,4 +2315,57 @@ fn effects_only_virtual_matrix_uses_truthful_fallback_and_physical_offsets() {
     );
     drop(session);
     h.join().unwrap();
+}
+
+#[test]
+fn sdk_zone_addresses_only_effective_leds() {
+    let cells = [0, u32::MAX, 1, u32::MAX];
+    let payload = controller_matrices("SERIAL", false, &[Some(&cells), Some(&cells)], true);
+    let (addr, calls, server) = matrix_server(vec![payload]);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let client = OpenRgbClient::connect_to(addr, 6).await.unwrap();
+            let controllers = client.get_all_controllers().await.unwrap();
+            let controller = controllers.iter().next().unwrap();
+            let effects_only = controller.get_zone(0).unwrap();
+            let next = controller.get_zone(1).unwrap();
+            assert_eq!(effects_only.num_leds(), 2);
+            assert_eq!(effects_only.num_output_leds(), 1);
+            assert_eq!(
+                effects_only
+                    .led_iter()
+                    .map(|led| led.id())
+                    .collect::<Vec<_>>(),
+                [0]
+            );
+            assert_eq!(
+                next.led_iter().map(|led| led.id()).collect::<Vec<_>>(),
+                [1, 2]
+            );
+
+            let color = Color::new(1, 20, 30);
+            assert!(effects_only.set_led(1, color).await.is_err());
+            assert!(controller.set_zone_leds(0, [color; 2]).await.is_err());
+            assert!(controller.cmd().set_zone_led(0, 1, color).is_err());
+            assert!(controller.cmd().set_zone_leds(0, [color; 2]).is_err());
+            next.set_led(0, color).await.unwrap();
+        })
+        .await
+        .unwrap();
+    });
+    server.join().unwrap();
+    let calls = calls.lock().unwrap();
+    let writes = calls
+        .iter()
+        .filter(|(_, id, _)| !matches!(id, 0 | 1 | 40 | 52))
+        .collect::<Vec<_>>();
+    let [(device, id, body)] = writes.as_slice() else {
+        panic!("expected one SDK output request, got {writes:?}");
+    };
+    assert_eq!((*device, *id), (7, 1052));
+    assert_eq!(body.as_slice(), [1, 0, 0, 0, 1, 20, 30, 0]);
 }

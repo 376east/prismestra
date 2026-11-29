@@ -82,11 +82,15 @@ impl Drop for Lease {
     }
 }
 
+/// An optional pair names the connected socket as (local address, peer address).
+pub(crate) type SocketGuard = Arc<
+    dyn Fn(Option<(std::net::SocketAddr, std::net::SocketAddr)>) -> Result<(), String>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone, Default)]
-pub struct Cancellation(
-    Arc<AtomicBool>,
-    Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
-);
+pub struct Cancellation(Arc<AtomicBool>, Option<SocketGuard>);
 impl Cancellation {
     pub(crate) fn cancel(&self) {
         self.0.store(true, Ordering::Release);
@@ -96,20 +100,41 @@ impl Cancellation {
         self.0.store(true, Ordering::Release);
     }
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) || self.1.as_ref().is_some_and(|guard| guard().is_err())
+        self.0.load(Ordering::Acquire)
+            || self
+                .1
+                .as_ref()
+                .is_some_and(|guard| guard(None).is_err() || self.0.load(Ordering::Acquire))
     }
     /// Carry ownership checks through native connection setup, including mode writes.
     pub fn with_guard(&self, guard: Arc<dyn Fn() -> Result<(), String> + Send + Sync>) -> Self {
+        self.with_socket_guard(Arc::new(move |_| guard()))
+    }
+    pub(crate) fn with_socket_guard(&self, guard: SocketGuard) -> Self {
         let previous = self.1.clone();
         Self(
             self.0.clone(),
-            Some(Arc::new(move || {
+            Some(Arc::new(move |socket| {
                 if let Some(previous) = &previous {
-                    previous()?;
+                    previous(socket)?;
                 }
-                guard()
+                guard(socket)
             })),
         )
+    }
+
+    pub(crate) fn check_socket(
+        &self,
+        local: std::net::SocketAddr,
+        peer: std::net::SocketAddr,
+    ) -> Result<(), String> {
+        if self.0.load(Ordering::Acquire) {
+            return Err("Connection cancelled before ownership check".into());
+        }
+        if let Some(guard) = &self.1 {
+            guard(Some((local, peer)))?;
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +162,7 @@ pub enum WriteResult {
 pub enum PrepareError {
     Failed(String),
     RequiresAction(String),
+    Unavailable(String),
 }
 pub trait RgbDriver {
     fn protocol(&self) -> Driver;
@@ -169,6 +195,7 @@ pub struct Snapshot {
     pub last_submitted: Option<Ticket>,
     pub error: Option<String>,
     pub requires_action: bool,
+    pub temporarily_unavailable: bool,
 }
 struct Frame {
     ticket: Ticket,
@@ -246,6 +273,7 @@ impl Output {
                     last_submitted: None,
                     error: None,
                     requires_action: false,
+                    temporarily_unavailable: false,
                 },
             }),
             wake: Condvar::new(),
@@ -268,6 +296,11 @@ impl Output {
                         state.snapshot.phase = Phase::Failed;
                         state.snapshot.error = Some(error);
                         state.snapshot.requires_action = true;
+                    }
+                    Ok(Ok(Stop::Unavailable(error))) => {
+                        state.snapshot.phase = Phase::Failed;
+                        state.snapshot.error = Some(error);
+                        state.snapshot.temporarily_unavailable = true;
                     }
                     Ok(Err(error)) => {
                         state.snapshot.phase = Phase::Failed;
@@ -380,6 +413,7 @@ impl Drop for Output {
 enum Stop {
     Cancelled,
     RequiresAction(String),
+    Unavailable(String),
 }
 
 fn run<F>(shared: &Arc<Shared>, protocol: Driver, leds: usize, factory: F) -> Result<Stop, String>
@@ -400,6 +434,7 @@ where
         Ok(()) => {}
         Err(PrepareError::Failed(error)) => return Err(error),
         Err(PrepareError::RequiresAction(error)) => return Ok(Stop::RequiresAction(error)),
+        Err(PrepareError::Unavailable(error)) => return Ok(Stop::Unavailable(error)),
     }
     {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -481,6 +516,58 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prepare_reports_unavailable_separately_from_required_action() {
+        struct Broken(Option<PrepareError>);
+        impl RgbDriver for Broken {
+            fn protocol(&self) -> Driver {
+                Driver::DoorBle
+            }
+            fn leds(&self) -> usize {
+                20
+            }
+            fn prepare(&mut self, _: &Cancellation) -> Result<(), PrepareError> {
+                Err(self.0.take().unwrap())
+            }
+            fn write(&mut self, _: &[Rgb], _: &Cancellation) -> Result<WriteResult, String> {
+                panic!("failed preparation must prevent output")
+            }
+        }
+        for (error, offline) in [
+            (PrepareError::Unavailable("unplugged".into()), true),
+            (
+                PrepareError::RequiresAction("identity changed".into()),
+                false,
+            ),
+        ] {
+            let mut output = Output::start(Driver::DoorBle, 20, 1, move |_| {
+                Ok(Box::new(Broken(Some(error))))
+            })
+            .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while output.snapshot().phase != Phase::Failed {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let status = output.snapshot();
+            assert_eq!(status.temporarily_unavailable, offline);
+            assert_ne!(status.requires_action, offline);
+            assert_eq!(status.submitted, 0);
+            output.join();
+        }
+    }
+
+    #[test]
+    fn connection_guard_observes_cancellation_during_a_successful_check() {
+        let original = Cancellation::default();
+        let stop = original.clone();
+        let guarded = original.with_guard(Arc::new(move || {
+            stop.cancel_for_test();
+            Ok(())
+        }));
+        assert!(guarded.cancelled());
+    }
+
     #[test]
     fn connection_guard_rechecks_ownership_and_preserves_shared_cancellation() {
         let original = Cancellation::default();

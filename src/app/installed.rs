@@ -19,6 +19,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf, Prefix},
     sync::OnceLock,
@@ -32,10 +33,16 @@ use windows_sys::Win32::{
 };
 
 const BACKEND_PATH: &str = "components/openrgb/runtime/OpenRGB.exe";
+const BUNDLED_ENDPOINT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17422);
 const CONFIG_LIMIT: usize = 16 * 1024;
 const MANIFEST_LIMIT: usize = 256 * 1024;
+static BUNDLED_BACKEND: OnceLock<BundledBackend> = OnceLock::new();
 static SESSION: OnceLock<Session> = OnceLock::new();
 static RELEASE_VERSION: OnceLock<super::release_check::Version> = OnceLock::new();
+#[cfg(test)]
+thread_local! {
+    static TEST_BUNDLE: std::cell::RefCell<Option<BundledBackend>> = const { std::cell::RefCell::new(None) };
+}
 
 pub(crate) fn release_version() -> Option<super::release_check::Version> {
     RELEASE_VERSION.get().copied()
@@ -170,6 +177,7 @@ pub fn dispatch(args: Vec<OsString>) -> Result<Dispatch, String> {
             Ok(Dispatch::Exit(0))
         }
         Command::LaunchForSetup => {
+            verify_backend(&Manifest::read(&executable)?, &executable)?;
             let directory = executable
                 .parent()
                 .ok_or("Missing installed application directory")?;
@@ -183,13 +191,24 @@ pub fn dispatch(args: Vec<OsString>) -> Result<Dispatch, String> {
         Command::Start(_) | Command::Prepare | Command::PrepareForSetup(_) => {
             require_ordinary_user()?;
             let manifest = Manifest::read(&executable)?;
-            verify_backend(&manifest, &executable)?;
+            if manifest.data_namespace.is_none() && super::installed_policy::update_pending()? {
+                if command == Command::Start(Session::Autostart) {
+                    return Ok(Dispatch::Exit(0));
+                }
+                return Err(
+                    "Prismestra Setup is unfinished. Run the same Setup to recover.".into(),
+                );
+            }
+            if !matches!(command, Command::Start(_)) {
+                verify_backend(&manifest, &executable)?;
+            }
             let local = env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?;
             let local = checked_local_path(Path::new(&local)).map_err(|e| e.to_string())?;
             let user_root = profile_root(&manifest, &local.join("Prismestra"))?;
             let state = directory(&user_root.join("state"))?;
             let Command::Start(mode) = command else {
-                bootstrap(&manifest, &executable, &user_root, &state)?;
+                let mut bundle = BundledBackend::new(&manifest, &executable, &state, None)?;
+                bootstrap(&manifest, &executable, &user_root, &state, &mut bundle)?;
                 return Ok(Dispatch::Exit(0)); // Setup prepares user data, never hardware or a UI.
             };
             // Repeated launches must resolve the resident before touching its
@@ -198,7 +217,12 @@ pub fn dispatch(args: Vec<OsString>) -> Result<Dispatch, String> {
             else {
                 return Ok(Dispatch::Exit(0));
             };
-            let args = bootstrap(&manifest, &executable, &user_root, &state)?;
+            let issue = verify_backend(&manifest, &executable).err();
+            let mut bundle = BundledBackend::new(&manifest, &executable, &state, issue)?;
+            let args = bootstrap(&manifest, &executable, &user_root, &state, &mut bundle)?;
+            BUNDLED_BACKEND
+                .set(bundle)
+                .map_err(|_| "Installed backend already configured for this session")?;
             SESSION
                 .set(mode)
                 .map_err(|_| "Installed frontend already dispatched")?;
@@ -365,8 +389,9 @@ fn bootstrap(
     executable: &Path,
     user_root: &Path,
     state: &Path,
+    bundle: &mut BundledBackend,
 ) -> Result<Vec<OsString>, String> {
-    bootstrap_with_migration(manifest, executable, user_root, state, |root| {
+    bootstrap_with_migration(manifest, executable, user_root, state, bundle, |root| {
         super::installed_migration::migrate_if_pristine(
             root,
             &empty_document()?,
@@ -401,15 +426,149 @@ fn verify_backend(manifest: &Manifest, executable: &Path) -> Result<(), String> 
     verify_hash(&backend, &manifest.backend.sha256)
 }
 
+struct BundledBackend {
+    state: PathBuf,
+    executable: PathBuf,
+    sha256: String,
+    repair: Option<String>,
+    claim_default: bool,
+}
+
+impl BundledBackend {
+    fn new(
+        manifest: &Manifest,
+        executable: &Path,
+        state: &Path,
+        issue: Option<String>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            state: state.to_owned(),
+            executable: install_root(executable)?.join(BACKEND_PATH),
+            sha256: manifest.backend.sha256.clone(),
+            repair: issue.map(|error| bundled_repair_message(&error)),
+            claim_default: false,
+        })
+    }
+
+    fn claims(&self, config: &super::managed_backend::Config) -> Result<bool, String> {
+        let expected = self.executable.as_os_str();
+        if config
+            .executable()
+            .as_os_str()
+            .eq_ignore_ascii_case(expected)
+        {
+            return Ok(true);
+        }
+        if config.endpoint() == BUNDLED_ENDPOINT {
+            return backend_default_owned(&self.state);
+        }
+        Ok(false)
+    }
+
+    fn verify(&self, config: &super::managed_backend::Config) -> Result<(), String> {
+        // Full config validation checked that this path is local before it reaches launch admission.
+        let same_image = fs::canonicalize(config.executable()).is_ok_and(|path| {
+            path.as_os_str()
+                .eq_ignore_ascii_case(self.executable.as_os_str())
+        });
+        if self.claims(config)? || same_image {
+            if let Some(error) = &self.repair {
+                return Err(error.clone());
+            }
+            verify_hash(&self.executable, &self.sha256)
+                .map_err(|error| bundled_repair_message(&error))?;
+            config.require_identity(&self.executable, &self.sha256)?;
+        }
+        Ok(())
+    }
+}
+
+fn bundled_repair_message(error: &str) -> String {
+    format!("Bundled OpenRGB is unavailable. Repair Prismestra using Setup and restart it. {error}")
+}
+
+fn with_bundled_backend<T>(
+    state: &Path,
+    use_bundle: impl FnOnce(Option<&BundledBackend>) -> T,
+) -> T {
+    let matches_state = |bundle: &&BundledBackend| {
+        bundle
+            .state
+            .as_os_str()
+            .eq_ignore_ascii_case(state.as_os_str())
+    };
+    #[cfg(test)]
+    if BUNDLED_BACKEND.get().is_none() {
+        return TEST_BUNDLE.with_borrow(|bundle| use_bundle(bundle.as_ref().filter(matches_state)));
+    }
+    use_bundle(BUNDLED_BACKEND.get().filter(matches_state))
+}
+
+pub(crate) fn verify_managed_bundle(
+    state: &Path,
+    config: &super::managed_backend::Config,
+) -> Result<(), String> {
+    with_bundled_backend(state, |bundle| {
+        bundle.map_or(Ok(()), |bundle| bundle.verify(config))
+    })
+}
+
+pub(crate) fn managed_bundle_repair(
+    state: &Path,
+    config: Option<&super::managed_backend::Config>,
+) -> Result<Option<(SocketAddr, String)>, String> {
+    with_bundled_backend(state, |bundle| {
+        bundle.map_or(Ok(None), |bundle| bundle.repair_selection(config))
+    })
+}
+
+pub(crate) fn session_state_dir() -> Option<&'static Path> {
+    Some(&BUNDLED_BACKEND.get()?.state)
+}
+
+pub(crate) fn bundled_backend_detail() -> Option<&'static str> {
+    BUNDLED_BACKEND.get()?.repair.as_deref()
+}
+
+impl BundledBackend {
+    fn repair_selection(
+        &self,
+        config: Option<&super::managed_backend::Config>,
+    ) -> Result<Option<(SocketAddr, String)>, String> {
+        let Some(error) = &self.repair else {
+            return Ok(None);
+        };
+        let endpoint = match config {
+            Some(config) if config.enabled() && self.claims(config)? => config.endpoint(),
+            None if self.claim_default => BUNDLED_ENDPOINT,
+            _ => return Ok(None),
+        };
+        Ok(Some((endpoint, error.clone())))
+    }
+}
+
+fn backend_default_history(state: &Path) -> bool {
+    optional_bytes(&state.join("installed-openrgb-default.json"))
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<DefaultMarker>(&bytes).ok())
+        .is_some_and(|marker| {
+            marker.version == 1
+                && marker
+                    .current
+                    .or(marker.pending)
+                    .is_some_and(|pin| valid_hex(&pin, 64))
+        })
+}
+
 fn bootstrap_with_migration(
     manifest: &Manifest,
     executable: &Path,
     user_root: &Path,
     state: &Path,
+    bundle: &mut BundledBackend,
     migrate: impl FnOnce(&Path) -> Result<super::installed_migration::MigrationOutcome, String>,
 ) -> Result<Vec<OsString>, String> {
-    let backend = install_root(executable)?.join(BACKEND_PATH);
-
     let _guard = OpenOptions::new()
         .read(true)
         .write(true)
@@ -444,12 +603,26 @@ fn bootstrap_with_migration(
     );
     let new_profile = absent(&profile)?;
     let new_local = absent(&local)?;
-    configure_default_backend(
-        state,
-        &backend,
-        &manifest.backend.sha256,
-        (new_profile && new_local && !imported_external_port) || imported_owned_backend,
-    )?;
+    let default_expected =
+        (new_profile && new_local && !imported_external_port) || imported_owned_backend;
+    if bundle.repair.is_none() {
+        configure_default_backend(state, &bundle.executable, &bundle.sha256, default_expected)?;
+    } else if !imported_external_port {
+        bundle.claim_default = default_expected || backend_default_history(state);
+        if default_expected
+            && matches!(
+                optional_bytes(&state.join("managed-openrgb.json")),
+                Ok(None)
+            )
+            && matches!(
+                optional_bytes(&state.join("installed-openrgb-default.json")),
+                Ok(None)
+            )
+        {
+            // A fresh profile keeps its ordinary fixed pin across repair-mode restarts.
+            configure_default_backend(state, &bundle.executable, &bundle.sha256, true)?;
+        }
+    }
     if imported_external_port && backend_default_owned(state)? {
         // An imported external SDK already uses this port. Never claim it with our worker.
         let path = state.join("managed-openrgb.json");
@@ -460,7 +633,8 @@ fn bootstrap_with_migration(
         let bytes = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
         storage::atomic_write(&path, &bytes, CONFIG_LIMIT).map_err(|e| e.to_string())?;
     }
-    if manifest.data_namespace.is_none()
+    if bundle.repair.is_none()
+        && manifest.data_namespace.is_none()
         && let Err(error) =
             super::backend_helper::configure_installed_client(state, install_root(executable)?)
     {
@@ -685,7 +859,7 @@ fn configure_default_backend(
         "enabled": true,
         "executable": backend,
         "config_dir": dir,
-        "endpoint": "127.0.0.1:17422",
+        "endpoint": BUNDLED_ENDPOINT,
         "expected_executable_sha256": hash,
         "graceful_shutdown": true,
     }))
@@ -760,9 +934,15 @@ pub(crate) mod tests {
         verify_backend(manifest, executable)?;
         let user_root = profile_root(manifest, user_root)?;
         let state = directory(&user_root.join("state"))?;
-        bootstrap_with_migration(manifest, executable, &user_root, &state, |_| {
-            Ok(super::super::installed_migration::MigrationOutcome::None)
-        })
+        let mut bundle = BundledBackend::new(manifest, executable, &state, None)?;
+        bootstrap_with_migration(
+            manifest,
+            executable,
+            &user_root,
+            &state,
+            &mut bundle,
+            |_| Ok(super::super::installed_migration::MigrationOutcome::None),
+        )
     }
 
     pub(crate) struct Fixture(PathBuf);
@@ -930,6 +1110,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn interrupted_installed_save_retains_intent_for_the_recovered_pair() {
+        use crate::{
+            app::{first_run, runtime::Runtime},
+            schedule::Target,
+        };
+        use std::{cell::Cell, os::windows::fs::OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let (fixture, profile, state, _) = fresh_profile();
+        let old = Document::load(&profile).unwrap();
+        let bindings = state.join("lighting-local.json");
+        let mut local = Local::read(&bindings, &old).unwrap();
+        let baseline = first_run::baseline(&state, &profile, &old, &local).unwrap();
+        let mut candidate = old.clone();
+        candidate.lighting.setup.canvas.width += 1;
+        local.door_brightness = 18;
+        let journal = state.join("startup-candidate-journal.json");
+        let mut runtime =
+            Runtime::new(candidate.clone(), Some(state.join("external-journal.json"))).unwrap();
+        runtime.set_group(Target::Pc, false).unwrap();
+        runtime.set_group(Target::Door, false).unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&profile)
+            .unwrap();
+        let prepared = Cell::new(false);
+        assert!(
+            runtime
+                .save_with_journal_at(
+                    journal.clone(),
+                    |document| {
+                        first_run::persist_pair_with(
+                            &state,
+                            &profile,
+                            &baseline,
+                            document,
+                            &local,
+                            || prepared.set(true),
+                        )
+                    },
+                    || prepared.get(),
+                )
+                .is_err()
+        );
+        assert!(prepared.get());
+        assert!(first_run::recovery_is_pending(&state));
+        assert_eq!(Document::load(&profile).unwrap(), old);
+        drop(locked);
+
+        fixture.reopen_profile().unwrap();
+        let restored = Document::load(&profile).unwrap();
+        assert_eq!(restored, candidate);
+        assert_eq!(Local::read(&bindings, &restored).unwrap(), local);
+        let restored = Runtime::new(restored, Some(journal)).unwrap();
+        assert!(!restored.group_on(Target::Pc));
+        assert!(!restored.group_on(Target::Door));
+    }
+
+    #[test]
     fn first_launch_builds_valid_profile_and_defers_activation_until_handover() {
         let (fixture, profile, state, args) = fresh_profile();
         let document = Document::load(&profile).unwrap();
@@ -1039,14 +1279,22 @@ pub(crate) mod tests {
         );
         local.validate(&old).unwrap();
         fs::write(&bindings, serde_json::to_vec(&local).unwrap()).unwrap();
-        let original_bindings = fs::read(&bindings).unwrap();
         let draft = state.join("editor-scene-draft.json");
         fs::write(&draft, b"separate draft fixture").unwrap();
         let saved = startup_profile_destination(&user).unwrap();
         let mut runtime =
             crate::app::runtime::Runtime::new(Document::load(&external).unwrap(), None).unwrap();
+        let baseline = super::super::first_run::baseline(&state, &saved, &old, &local).unwrap();
         runtime
-            .save_profile_with_journal_at(&saved, state.join("startup-fixture-journal.json"))
+            .save_with_journal_at(
+                state.join("startup-fixture-journal.json"),
+                |document| {
+                    super::super::first_run::persist_pair(
+                        &state, &saved, &baseline, document, &local,
+                    )
+                },
+                || false,
+            )
             .unwrap();
         assert_eq!(saved, startup);
         let fresh_args = bootstrap(&manifest, &exe, &user).unwrap();
@@ -1059,7 +1307,7 @@ pub(crate) mod tests {
         assert!(profile_copy_destination(&user, &startup).is_err());
         assert!(profile_copy_destination(&user, &bindings).is_err());
         assert!(profile_copy_destination(&user, &draft).is_err());
-        assert_eq!(fs::read(bindings).unwrap(), original_bindings);
+        assert_eq!(Local::read(&bindings, &edited).unwrap(), local);
         assert_eq!(fs::read(draft).unwrap(), b"separate draft fixture");
         assert_eq!(Document::load(&external).unwrap(), edited);
     }
@@ -1147,6 +1395,360 @@ pub(crate) mod tests {
         let (_, second) = fixture.payload(b"upgraded backend");
         bootstrap(&second, &exe, &user).unwrap();
         assert!(!config.exists());
+    }
+
+    #[test]
+    fn damaged_bundled_backend_restores_independent_saved_output_without_connecting_sdk() {
+        use crate::{
+            app::runtime::Runtime,
+            devices::{Binding, Device, Driver, Point, Role},
+            lighting::color::Rgb,
+            runtime::output::{Cancellation, Phase, RgbDriver, WriteResult},
+        };
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+
+        struct VirtualOutput(Driver);
+        impl RgbDriver for VirtualOutput {
+            fn protocol(&self) -> Driver {
+                self.0.clone()
+            }
+            fn leds(&self) -> usize {
+                1
+            }
+            fn write(&mut self, _: &[Rgb], _: &Cancellation) -> Result<WriteResult, String> {
+                Ok(WriteResult::Submitted)
+            }
+        }
+
+        let (fixture, profile, state, _) = fresh_profile();
+        let executable = fixture.0.join("Prismestra.exe");
+        let manifest = Manifest::read(&executable).unwrap();
+        let user = profile.parent().unwrap();
+        let endpoint = BUNDLED_ENDPOINT;
+        let mut document = Document::load(&profile).unwrap();
+        let mut local = Local::read(&state.join("lighting-local.json"), &document).unwrap();
+        for (x, id, driver, binding) in [
+            (
+                0,
+                "sdk",
+                Driver::OpenRgb,
+                Binding::OpenRgb {
+                    endpoint,
+                    identity: "1".repeat(64),
+                    topology: "2".repeat(64),
+                },
+            ),
+            (
+                1,
+                "network",
+                Driver::WledDdp,
+                Binding::WledDdp {
+                    endpoint: "192.0.2.1:23331".parse().unwrap(),
+                    controller: None,
+                },
+            ),
+        ] {
+            document.lighting.setup.devices.push(Device {
+                id: id.into(),
+                label: id.into(),
+                role: Role::Canvas,
+                driver,
+                leds: 1,
+                enabled: true,
+                rate_hz: 25,
+            });
+            document.lighting.setup.canvas.points.push(Point {
+                device: id.into(),
+                led: 0,
+                x,
+                y: 0,
+            });
+            document.lighting.groups.pc.push(id.into());
+            local.devices.insert(id.into(), binding);
+        }
+        document.lighting.setup.canvas.width = 2;
+        document.save(&profile).unwrap();
+        let bindings = state.join("lighting-local.json");
+        let config = state.join("managed-openrgb.json");
+        let saved_profile = fs::read(&profile).unwrap();
+        let saved_bindings = serde_json::to_vec(&local).unwrap();
+        let saved_config = fs::read(&config).unwrap();
+        fs::write(&bindings, &saved_bindings).unwrap();
+
+        let payload = fixture.0.join(BACKEND_PATH);
+        for damaged_bytes in [None, Some(b"changed backend".as_slice())] {
+            match damaged_bytes {
+                Some(bytes) => fs::write(&payload, bytes).unwrap(),
+                None => fs::remove_file(&payload).unwrap(),
+            }
+            let issue = verify_backend(&manifest, &executable).unwrap_err();
+            // Setup must still reject the exact same profile installation before bootstrap.
+            assert!(fixture.reopen_profile().is_err());
+            let mut bundle =
+                BundledBackend::new(&manifest, &executable, &state, Some(issue)).unwrap();
+            let args =
+                bootstrap_with_migration(&manifest, &executable, user, &state, &mut bundle, |_| {
+                    Ok(super::super::installed_migration::MigrationOutcome::None)
+                })
+                .unwrap();
+            assert_eq!(Path::new(&args[3]), profile);
+            assert_eq!(fs::read(&profile).unwrap(), saved_profile);
+            assert_eq!(fs::read(&bindings).unwrap(), saved_bindings);
+            assert_eq!(fs::read(&config).unwrap(), saved_config);
+
+            TEST_BUNDLE.with(|slot| slot.replace(Some(bundle)));
+            let mut runtime = Runtime::new(document.clone(), None).unwrap();
+            let mut outputs = local.prepare(&document, &state.join("assets")).unwrap();
+            let sdk_opens = Arc::new(AtomicUsize::new(0));
+            for (id, _, factory) in &mut outputs.rgb {
+                *factory = if id == "sdk" {
+                    let opens = sdk_opens.clone();
+                    Arc::new(move |_| {
+                        opens.fetch_add(1, Ordering::Relaxed);
+                        Ok(Box::new(VirtualOutput(Driver::OpenRgb)))
+                    })
+                } else {
+                    Arc::new(|_| Ok(Box::new(VirtualOutput(Driver::WledDdp))))
+                };
+            }
+            runtime
+                .request_startup_outputs_for(
+                    &state,
+                    None,
+                    &local,
+                    document.clone(),
+                    outputs.clone(),
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut now = 0;
+            loop {
+                now += 50_000;
+                runtime.tick(now, 1_800_000_000).unwrap();
+                if runtime
+                    .host()
+                    .status("network")
+                    .is_some_and(|status| status.submitted > 0)
+                    && runtime
+                        .host()
+                        .status("sdk")
+                        .is_some_and(|status| status.phase == Phase::Failed)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Saved independent output did not start"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                runtime
+                    .managed_backend_detail()
+                    .unwrap()
+                    .contains("Repair Prismestra")
+            );
+            assert_eq!(
+                Runtime::managed_discovery_endpoint(&state).unwrap(),
+                Some(endpoint)
+            );
+            assert!(
+                runtime
+                    .managed_discovery_guard(&state, endpoint)
+                    .err()
+                    .unwrap()
+                    .contains("Repair Prismestra")
+            );
+            assert!(
+                runtime
+                    .managed_discovery_guard(&state, "192.0.2.20:6742".parse().unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(sdk_opens.load(Ordering::Relaxed), 0);
+            assert!(
+                !runtime
+                    .prepare_managed_outputs(&state, Some(&local), &local, &document, &mut outputs)
+                    .unwrap()
+            );
+            let failed_open = &outputs.rgb.iter().find(|(id, _, _)| id == "sdk").unwrap().2;
+            assert!(
+                failed_open(Cancellation::default())
+                    .err()
+                    .unwrap()
+                    .contains("Repair Prismestra")
+            );
+            assert_eq!(sdk_opens.load(Ordering::Relaxed), 0);
+            runtime.stop();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !runtime.drained() {
+                assert!(
+                    Instant::now() < deadline,
+                    "Repair fixture output did not drain"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            TEST_BUNDLE.with(|slot| slot.replace(None));
+        }
+    }
+
+    #[test]
+    fn repair_preserves_claim_for_missing_owned_config_and_honors_explicit_disable() {
+        use crate::app::managed_backend::Config;
+
+        let (fixture, profile, state, _) = fresh_profile();
+        let executable = fixture.0.join("Prismestra.exe");
+        let manifest = Manifest::read(&executable).unwrap();
+        let config = state.join("managed-openrgb.json");
+        let mut disabled: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        disabled["enabled"] = false.into();
+        fs::remove_file(&config).unwrap();
+        fs::remove_file(fixture.0.join(BACKEND_PATH)).unwrap();
+        let issue = verify_backend(&manifest, &executable).unwrap_err();
+        let mut bundle = BundledBackend::new(&manifest, &executable, &state, Some(issue)).unwrap();
+        bootstrap_with_migration(
+            &manifest,
+            &executable,
+            profile.parent().unwrap(),
+            &state,
+            &mut bundle,
+            |_| Ok(super::super::installed_migration::MigrationOutcome::None),
+        )
+        .unwrap();
+        assert!(!config.exists());
+        assert_eq!(
+            bundle.repair_selection(None).unwrap().unwrap().0,
+            BUNDLED_ENDPOINT
+        );
+        fs::write(&config, serde_json::to_vec(&disabled).unwrap()).unwrap();
+        let config = Config::read_for_admission(&state).unwrap().unwrap();
+        assert!(bundle.repair_selection(Some(&config)).unwrap().is_none());
+    }
+
+    #[test]
+    fn repair_migration_preserves_an_external_sdk_at_the_bundled_endpoint() {
+        use crate::{
+            app::{installed_migration, managed_backend::Config, runtime::Runtime},
+            devices::{Binding, Device, Driver, Point, Role},
+        };
+
+        let (fixture, profile, state, _) = fresh_profile();
+        let executable = fixture.0.join("Prismestra.exe");
+        let manifest = Manifest::read(&executable).unwrap();
+        let payload = fixture.0.join(BACKEND_PATH);
+        let original_payload = fs::read(&payload).unwrap();
+        let config_path = state.join("managed-openrgb.json");
+        let marker_path = state.join("installed-openrgb-default.json");
+        let mut expected_config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        let marker = fs::read(&marker_path).unwrap();
+        assert!(backend_default_owned(&state).unwrap());
+        assert_eq!(expected_config["enabled"], true);
+        expected_config["enabled"] = false.into();
+
+        let pristine = empty_document().unwrap();
+        let mut imported = pristine.clone();
+        imported.lighting.setup.devices.push(Device {
+            id: "external".into(),
+            label: "External SDK".into(),
+            driver: Driver::OpenRgb,
+            role: Role::Canvas,
+            leds: 1,
+            enabled: true,
+            rate_hz: 25,
+        });
+        imported.lighting.setup.canvas.points.push(Point {
+            device: "external".into(),
+            led: 0,
+            x: 0,
+            y: 0,
+        });
+        imported.lighting.groups.pc.push("external".into());
+        let source_profile = fixture.0.join("previous-profile.json");
+        imported.save(&source_profile).unwrap();
+        let source_state = directory(&fixture.0.join("previous-state")).unwrap();
+        let mut local = Local::read(&state.join("lighting-local.json"), &pristine).unwrap();
+        local.devices.insert(
+            "external".into(),
+            Binding::OpenRgb {
+                endpoint: BUNDLED_ENDPOINT,
+                identity: "1".repeat(64),
+                topology: "2".repeat(64),
+            },
+        );
+        fs::write(
+            source_state.join("lighting-local.json"),
+            serde_json::to_vec(&local).unwrap(),
+        )
+        .unwrap();
+
+        fs::remove_file(&payload).unwrap();
+        let issue = verify_backend(&manifest, &executable).unwrap_err();
+        let mut bundle = BundledBackend::new(&manifest, &executable, &state, Some(issue)).unwrap();
+        bootstrap_with_migration(
+            &manifest,
+            &executable,
+            profile.parent().unwrap(),
+            &state,
+            &mut bundle,
+            |root| {
+                let outcome = installed_migration::migrate_from(
+                    root,
+                    &pristine,
+                    BUNDLED_ENDPOINT,
+                    &source_profile,
+                    &source_state,
+                    false,
+                )?;
+                assert_eq!(
+                    outcome,
+                    installed_migration::MigrationOutcome::Imported {
+                        source_running: false,
+                        used_bundled_backend: false,
+                        external_uses_bundled_endpoint: true,
+                    }
+                );
+                Ok(outcome)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(Document::load(&profile).unwrap(), imported);
+        assert_eq!(
+            Local::read(&state.join("lighting-local.json"), &imported).unwrap(),
+            local
+        );
+        let bytes = fs::read(&config_path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            expected_config
+        );
+        assert_eq!(fs::read(&marker_path).unwrap(), marker);
+        let disabled = Config::read_for_admission(&state).unwrap().unwrap();
+        assert!(!disabled.enabled());
+        assert!(bundle.repair_selection(Some(&disabled)).unwrap().is_none());
+        TEST_BUNDLE.with(|slot| slot.replace(Some(bundle)));
+        assert_eq!(Runtime::managed_discovery_endpoint(&state).unwrap(), None);
+        let mut runtime = Runtime::new(imported, None).unwrap();
+        assert!(
+            runtime
+                .managed_discovery_guard(&state, BUNDLED_ENDPOINT)
+                .unwrap()
+                .is_none()
+        );
+        TEST_BUNDLE.with(|slot| slot.replace(None));
+
+        fs::write(&payload, original_payload).unwrap();
+        fixture.reopen_profile().unwrap();
+        assert_eq!(fs::read(&config_path).unwrap(), bytes);
+        assert_eq!(fs::read(&marker_path).unwrap(), marker);
     }
 
     #[test]

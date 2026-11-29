@@ -1,7 +1,11 @@
 //! Actual owned controls/worker/files; no native metadata or output providers.
 use super::*;
+use crate::runtime::output::{Cancellation, Phase, RgbDriver, WriteResult};
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 fn directory(state: &State) -> Result<PathBuf, String> {
@@ -57,6 +61,25 @@ pub(super) fn openrgb_controller() -> crate::transport::openrgb::ControllerInfo 
             matrix_warning: None,
         }],
     }
+}
+
+fn apply_openrgb_review(app: &mut App) -> Result<(), String> {
+    let original = app.runtime.document().clone();
+    let revision = app.runtime.output_revision();
+    let frame_size = app.runtime.colors().len();
+    let review = app
+        .apply_connections(false, None)?
+        .ok_or("OpenRGB map replacement skipped review")?;
+    if app.connection_switching()
+        || app.runtime.pending_configuration()
+        || app.runtime.output_revision() != revision
+        || app.runtime.document() != &original
+        || app.runtime.colors().len() != frame_size
+    {
+        return Err("OpenRGB map review disturbed the current configuration or frame".into());
+    }
+    app.apply_connections(false, Some(&review))?;
+    Ok(())
 }
 
 pub(super) fn exercise_openrgb(state: &State) -> Result<(), String> {
@@ -128,7 +151,7 @@ pub(super) fn exercise_openrgb(state: &State) -> Result<(), String> {
         {
             return Err("Saving OpenRGB metadata activated or changed the portable model".into());
         }
-        a.connections_command(APPLY_OUTPUTS, BN_CLICKED as u16)?;
+        apply_openrgb_review(a)?;
     }
     settle(state)?;
     {
@@ -161,7 +184,7 @@ pub(super) fn exercise_openrgb(state: &State) -> Result<(), String> {
                 "OpenRGB UI reversion did not restore the previous document geometry".into(),
             );
         }
-        a.connections_command(APPLY_OUTPUTS, BN_CLICKED as u16)?;
+        apply_openrgb_review(a)?;
     }
     settle(state)?;
     {
@@ -186,7 +209,7 @@ pub(super) fn exercise_openrgb(state: &State) -> Result<(), String> {
             .connections_command(REVERT_OUTPUTS, BN_CLICKED as u16)
             .err()
             .ok_or("Revert discarded later profile edits")?;
-        if !error.contains("профиль изменён")
+        if !error.contains("профиль или подключения изменились")
             || a.connections.previous.is_some()
             || a.runtime.document() != &changed
             || a.runtime.pending_configuration()
@@ -388,6 +411,333 @@ fn settle(state: &State) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+const SAVE_WLED: &str = "save-wled-stand";
+const SAVE_WLED_OFFLINE: &str = "WLED stand output is unreachable";
+
+struct SaveWled(Arc<AtomicBool>);
+impl RgbDriver for SaveWled {
+    fn protocol(&self) -> crate::devices::Driver {
+        crate::devices::Driver::WledDdp
+    }
+    fn leds(&self) -> usize {
+        1
+    }
+    fn write(
+        &mut self,
+        _: &[crate::lighting::color::Rgb],
+        _: &Cancellation,
+    ) -> Result<WriteResult, String> {
+        if self.0.load(Ordering::Acquire) {
+            Ok(WriteResult::Retrying(
+                Duration::from_secs(30),
+                "WLED stand lost the output after the initial readiness check".into(),
+            ))
+        } else {
+            Ok(WriteResult::Submitted)
+        }
+    }
+}
+
+fn wait_for_wled(app: &mut App, phase: Phase) -> Result<(), String> {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.runtime.refresh();
+        app.poll_connection_switch();
+        if !app.connection_switching()
+            && app.runtime.read(|runtime| {
+                runtime.host().status(SAVE_WLED).is_some_and(|status| {
+                    status.phase == phase
+                        && if phase == Phase::Failed {
+                            status.error.as_deref() == Some(SAVE_WLED_OFFLINE)
+                        } else {
+                            status.submitted > 0
+                        }
+                })
+            })
+        {
+            app.poll_connection_switch();
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err(format!("Installed Save stand did not reach {phase:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn exercise_installed_save(app: &mut App, root: &Path) -> Result<(), String> {
+    use crate::{
+        app::runtime::{OutputPlan, Runtime},
+        devices::{Canvas, Device, Driver, Point, Role, Setup, wled},
+    };
+
+    let root = root.join("installed-save");
+    let state = root.join("state");
+    let path = root.join("profile.json");
+    let bindings = state.join("lighting-local.json");
+    std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    let startup = Document::from_lighting(crate::app::config::Project {
+        version: 1,
+        setup: Setup {
+            version: 1,
+            devices: vec![Device {
+                id: SAVE_WLED.into(),
+                label: "Software WLED Save fixture".into(),
+                role: Role::Canvas,
+                driver: Driver::WledDdp,
+                leds: 1,
+                rate_hz: 25,
+                enabled: true,
+            }],
+            canvas: Canvas {
+                width: 1,
+                height: 1,
+                points: vec![Point {
+                    device: SAVE_WLED.into(),
+                    led: 0,
+                    x: 0,
+                    y: 0,
+                }],
+            },
+        },
+        scene: default_scene(),
+        schedule: Default::default(),
+        groups: Groups {
+            pc: vec![SAVE_WLED.into()],
+            door: vec![],
+        },
+    })?;
+    let local = |address: std::net::Ipv4Addr, mac: &str| Local {
+        version: 1,
+        devices: [(
+            SAVE_WLED.into(),
+            Binding::WledDdp {
+                endpoint: (address, 4048).into(),
+                controller: Some(wled::Controller {
+                    http_endpoint: format!("http://{address}"),
+                    identity: format!("wled:{mac}"),
+                }),
+            },
+        )]
+        .into(),
+        monitors: Default::default(),
+        door_brightness: 100,
+    };
+    let saved_local = local("127.0.0.1".parse().unwrap(), "02aabbccddee");
+    let candidate_local = local("127.0.0.2".parse().unwrap(), "02aabbccddef");
+    let return_local = local("127.0.0.3".parse().unwrap(), "02aabbccddf0");
+    let replacement_local = local("127.0.0.4".parse().unwrap(), "02aabbccddf1");
+    startup.save(&path)?;
+    std::fs::write(&bindings, serde_json::to_vec_pretty(&saved_local).unwrap())
+        .map_err(|e| e.to_string())?;
+    let saved = SavedPair::read(&state, &path, &startup)?;
+    let startup_journal = journal_path(&state, Some(&path), &startup);
+    Runtime::new(startup.clone(), Some(startup_journal.clone()))?.set_group(Target::Pc, false)?;
+
+    let mut candidate = startup.clone();
+    candidate.lighting.scene.brightness = if candidate.lighting.scene.brightness == 43 {
+        44
+    } else {
+        43
+    };
+    let session_journal = state.join("session-journal.json");
+    let mut runtime = Runtime::new(candidate.clone(), Some(session_journal.clone()))?;
+    runtime.set_group(Target::Door, false)?;
+    let offline = Arc::new(AtomicBool::new(false));
+    let output = offline.clone();
+    runtime.attach_rgb(
+        SAVE_WLED,
+        candidate_local.devices[SAVE_WLED].endpoint_keys(),
+        Arc::new(move |_| Ok(Box::new(SaveWled(output.clone())))),
+    )?;
+    let client = Client::new(runtime, true)?;
+    let old_client = std::mem::replace(&mut app.runtime, client);
+    let old_state = std::mem::replace(&mut app.state_dir, state);
+    let old_root = app.installed_profile_root.replace(root);
+    let old_saved = app.saved_pair.replace(saved);
+    let old_local = app.native_lighting.replace(candidate_local.clone());
+    let old_stopped = app.stopped_lighting.take();
+    let old_path = app.path.replace(path.clone());
+    let old_page = std::mem::replace(&mut app.page, Page::Connections);
+    let old_editor = std::mem::replace(&mut app.connections, Editor::new(bindings.clone(), None));
+    let old_dirty = app.dirty;
+    let old_status = app.status.clone();
+    let old_captions = [PC_ON, DOOR_ON, SCHED_ON, APPLY_SCHED].map(|id| (id, app.text(id)));
+    app.connections.previous = Some(Previous {
+        document: startup.clone(),
+        applied_document: candidate.clone(),
+        applied_revision: app.runtime.output_revision(),
+        awaiting_acceptance: true,
+        plan: Default::default(),
+        local: Some(saved_local.clone()),
+        verified: None,
+        stopped: None,
+        location: None,
+    });
+
+    let result = (|| {
+        wait_for_wled(app, Phase::Ready)?;
+        if !app.connection_candidate_ready(&candidate_local)? {
+            return Err("New WLED binding did not initially qualify for Save".into());
+        }
+        let revision = app.runtime.output_revision();
+        let files = [&path, &bindings, &startup_journal, &session_journal];
+        let snapshot = || {
+            files
+                .iter()
+                .map(|path| std::fs::read(*path))
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())
+        };
+        let before = snapshot()?;
+        offline.store(true, Ordering::Release);
+        wait_for_wled(app, Phase::Connecting)?;
+        if app.connection_candidate_ready(&candidate_local)? {
+            return Err("WLED fixture did not lose readiness before Save".into());
+        }
+        for approved in [
+            None,
+            Some((&candidate, revision.wrapping_add(1))),
+            Some((&startup, revision)),
+        ] {
+            if app.save_installed_profile(&path, approved).is_ok()
+                || !app
+                    .connections
+                    .previous
+                    .as_ref()
+                    .unwrap()
+                    .awaiting_acceptance
+                || snapshot()? != before
+                || crate::app::first_run::recovery_is_pending(&app.state_dir)
+            {
+                return Err("Unapproved WLED Save changed the installed pair or journals".into());
+            }
+        }
+        app.save_installed_profile(&path, Some((&candidate, revision)))?;
+        let document = Document::load(&path)?;
+        let local = Local::read(&bindings, &document)?;
+        let reopened = Runtime::new(document.clone(), Some(startup_journal.clone()))?;
+        if document != candidate
+            || local != candidate_local
+            || app
+                .connections
+                .previous
+                .as_ref()
+                .unwrap()
+                .awaiting_acceptance
+            || !reopened.group_on(Target::Pc)
+            || reopened.group_on(Target::Door)
+            || std::fs::read(&session_journal).map_err(|e| e.to_string())? != before[3]
+            || crate::app::first_run::recovery_is_pending(&app.state_dir)
+        {
+            return Err("Approved WLED Save did not persist the candidate and its intent".into());
+        }
+        let before_return = snapshot()?;
+        let return_offline = Arc::new(AtomicBool::new(false));
+        let replacement_offline = Arc::new(AtomicBool::new(false));
+        let outputs = [
+            (
+                return_local.devices[SAVE_WLED].clone(),
+                return_offline.clone(),
+            ),
+            (
+                replacement_local.devices[SAVE_WLED].clone(),
+                replacement_offline.clone(),
+            ),
+        ];
+        app.connections.activation = Some(Activation {
+            native: true,
+            factory: Arc::new(move |local, _, _| {
+                let (_, output) = outputs
+                    .iter()
+                    .find(|(binding, _)| binding == &local.devices[SAVE_WLED])
+                    .ok_or("Unexpected WLED stand binding")?;
+                let output = output.clone();
+                Ok(OutputPlan {
+                    rgb: vec![(
+                        SAVE_WLED.into(),
+                        local.devices[SAVE_WLED].endpoint_keys(),
+                        Arc::new(move |_| {
+                            if output.load(Ordering::Acquire) {
+                                return Err(SAVE_WLED_OFFLINE.into());
+                            }
+                            Ok(Box::new(SaveWled(output.clone())))
+                        }),
+                    )],
+                    ..Default::default()
+                })
+            }),
+        });
+        app.open_connections()?;
+        for local in [&return_local, &replacement_local] {
+            app.connections.workspace.as_mut().unwrap().local = local.clone();
+            app.connections_command(APPLY_OUTPUTS, BN_CLICKED as u16)?;
+            wait_for_wled(app, Phase::Ready)?;
+            if !app
+                .connections
+                .verified
+                .as_ref()
+                .is_some_and(|(doc, bound)| doc == &candidate && bound == local)
+            {
+                return Err("Applied WLED binding was not verified".into());
+            }
+        }
+
+        return_offline.store(true, Ordering::Release);
+        app.connections_command(REVERT_OUTPUTS, BN_CLICKED as u16)?;
+        wait_for_wled(app, Phase::Failed)?;
+        if app.connections.previous.is_some()
+            || app.native_lighting.as_ref() != Some(&return_local)
+            || snapshot()?[..2] != before_return[..2]
+        {
+            return Err("WLED Return did not restore the earlier binding in memory".into());
+        }
+        app.save_installed_profile(&path, None)?;
+        let document = Document::load(&path)?;
+        if document != candidate
+            || Local::read(&bindings, &document)? != return_local
+            || crate::app::first_run::recovery_is_pending(&app.state_dir)
+        {
+            return Err("Ordinary Save did not persist the returned WLED binding".into());
+        }
+
+        replacement_offline.store(true, Ordering::Release);
+        app.open_connections()?;
+        app.connections.workspace.as_mut().unwrap().local = replacement_local.clone();
+        app.connections_command(APPLY_OUTPUTS, BN_CLICKED as u16)?;
+        wait_for_wled(app, Phase::Failed)?;
+        app.save_installed_profile(&path, None)?;
+        let document = Document::load(&path)?;
+        if document != candidate
+            || Local::read(&bindings, &document)? != replacement_local
+            || crate::app::first_run::recovery_is_pending(&app.state_dir)
+        {
+            return Err("Ordinary Save did not persist the reapplied WLED binding".into());
+        }
+        Ok(())
+    })();
+    app.runtime = old_client;
+    app.state_dir = old_state;
+    app.installed_profile_root = old_root;
+    app.saved_pair = old_saved;
+    app.native_lighting = old_local;
+    app.stopped_lighting = old_stopped;
+    app.path = old_path;
+    app.page = old_page;
+    app.connections = old_editor;
+    app.dirty = old_dirty;
+    app.status = old_status;
+    for (id, text) in old_captions {
+        app.set_text(id, &text);
+    }
+    if result.is_ok() && old_page == Page::Connections {
+        app.open_connections()?;
+    }
+    app.show_page();
+    result
+}
+
 pub(super) fn snapshot_scan(state: &State) -> Result<(), String> {
     {
         let mut slot = state.app.borrow_mut();
@@ -505,7 +855,7 @@ pub(super) fn exercise(_hwnd: HWND, state: &State) -> Result<(), String> {
         a.connections_command(APPLY_OUTPUTS, BN_CLICKED as u16)?;
     }
     settle(state)?;
-    {
+    let accepted_factory = {
         let mut slot = state.app.borrow_mut();
         let a = slot.as_mut().unwrap();
         if a.runtime.output_revision() != original_revision + 1
@@ -517,7 +867,8 @@ pub(super) fn exercise(_hwnd: HWND, state: &State) -> Result<(), String> {
                 "Connections GUI did not apply injected software outputs independently".into(),
             );
         }
-    }
+        a.runtime.output_plan().rgb.remove(0).2
+    };
     // Exercise retry/cancel controls on a real failed replacement of our own journal.
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -558,11 +909,21 @@ pub(super) fn exercise(_hwnd: HWND, state: &State) -> Result<(), String> {
             let mut slot = state.app.borrow_mut();
             let a = slot.as_mut().unwrap();
             let _ = a.tick();
-            if a.runtime.output_revision() != revision
-                || unsafe { IsWindowEnabled(a.h(APPLY_OUTPUTS)) } == 0
-                || a.text(APPLY_OUTPUTS) != "Повторить"
-            {
-                return Err("GUI failed journal lost its retry action or changed outputs".into());
+            let current_revision = a.runtime.output_revision();
+            if current_revision != revision {
+                return Err(format!(
+                    "GUI journal failure changed the output revision from {revision} to {current_revision}"
+                ));
+            }
+            if unsafe { IsWindowEnabled(a.h(APPLY_OUTPUTS)) } == 0 {
+                return Err("GUI journal failure disabled the retry action".into());
+            }
+            let expected = a.language.text("Повторить", "Retry");
+            let label = a.text(APPLY_OUTPUTS);
+            if label != expected {
+                return Err(format!(
+                    "GUI journal failure displayed {label:?} instead of {expected:?}"
+                ));
             }
             a.connections_command(RESET_BINDING, BN_CLICKED as u16)?;
         }
@@ -583,7 +944,7 @@ pub(super) fn exercise(_hwnd: HWND, state: &State) -> Result<(), String> {
     {
         let mut slot = state.app.borrow_mut();
         let a = slot.as_mut().unwrap();
-        // A real worker open failure must keep explicit reversion possible.
+        // Each Apply commits a fresh plan whose worker fails to open.
         a.connections.activation = Some(Activation {
             native: false,
             factory: std::sync::Arc::new(|_, doc, root| {
@@ -597,16 +958,26 @@ pub(super) fn exercise(_hwnd: HWND, state: &State) -> Result<(), String> {
                 Ok(plan)
             }),
         });
-        a.connections_command(APPLY_OUTPUTS, BN_CLICKED as u16)?;
     }
-    settle(state)?;
+    for attempt in 1..=2 {
+        {
+            let mut slot = state.app.borrow_mut();
+            let a = slot.as_mut().unwrap();
+            a.connections_command(APPLY_OUTPUTS, BN_CLICKED as u16)?;
+        }
+        settle(state)?;
+        let slot = state.app.borrow();
+        let a = slot.as_ref().unwrap();
+        if a.runtime.outputs_ready().is_ok() || !a.status.contains("Сбой подключения")
+        {
+            return Err(format!(
+                "GUI concealed the injected open failure on attempt {attempt}"
+            ));
+        }
+    }
     {
         let mut slot = state.app.borrow_mut();
         let a = slot.as_mut().unwrap();
-        if a.runtime.outputs_ready().is_ok() || !a.status.contains("Сбой подключения")
-        {
-            return Err("GUI concealed the injected open failure".into());
-        }
         a.connections_command(REVERT_OUTPUTS, BN_CLICKED as u16)?;
     }
     settle(state)?;
@@ -614,6 +985,7 @@ pub(super) fn exercise(_hwnd: HWND, state: &State) -> Result<(), String> {
         let mut slot = state.app.borrow_mut();
         let a = slot.as_mut().unwrap();
         if a.runtime.outputs_ready() != Ok(true)
+            || !Arc::ptr_eq(&a.runtime.output_plan().rgb[0].2, &accepted_factory)
             || a.connections.previous.is_some()
             || std::fs::read(&file).map_err(|e| e.to_string())? != before
         {
@@ -696,9 +1068,10 @@ pub(super) fn exercise(_hwnd: HWND, state: &State) -> Result<(), String> {
         if a.runtime.document() != &original {
             return Err("Connections stand changed the portable document".into());
         }
+        exercise_installed_save(a, &root)?;
     }
     eprintln!(
-        "Connections stand PASS: metadata selection, save, apply, journal failure/cancel, injected open failure, explicit reversion, invalid input, external edit and removal exercised through owned controls; only software providers"
+        "Connections stand PASS: metadata selection, save, apply, journal failure/cancel, repeated open failures, restoration of the accepted output, invalid input, external edit, removal and installed WLED Save consent and Return; only software providers"
     );
     Ok(())
 }

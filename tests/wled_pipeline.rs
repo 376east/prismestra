@@ -136,8 +136,8 @@ fn verified_wled_checks_identity_before_any_udp_output_and_adopts_geometry() {
         document::Document,
         lighting_bindings::discovery,
     };
-    use pc_control::runtime::output::Cancellation;
-    use std::io::{Read, Write};
+    use pc_control::runtime::output::{Cancellation, PrepareError};
+    use std::io::{ErrorKind, Write};
     use std::net::TcpListener;
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let http = format!("http://{}", tcp.local_addr().unwrap());
@@ -148,17 +148,8 @@ fn verified_wled_checks_identity_before_any_udp_output_and_adopts_geometry() {
     let peer = std::thread::spawn(move || {
         for count in [3, 4] {
             let (mut stream, _) = tcp.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut bytes = Vec::new();
-            while !bytes.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                bytes.push(byte[0]);
-                assert!(bytes.len() < 8192);
-            }
-            assert!(bytes.starts_with(b"GET /json/info HTTP/1.1"));
+            let request = metadata_headers(&mut stream).expect("metadata fixture request headers");
+            assert!(request.starts_with(b"GET /json/info HTTP/1.1"));
             let body =
                 format!(r#"{{"mac":"02aabbccddee","name":"Fixture","leds":{{"count":{count}}}}}"#);
             write!(
@@ -196,14 +187,18 @@ fn verified_wled_checks_identity_before_any_udp_output_and_adopts_geometry() {
         .unwrap();
     let bindings = [("wled".into(), binding)].into();
     let (_, factory) = native::bound_factory(&after.lighting.setup, "wled", &bindings, 15).unwrap();
+    let cancel = Cancellation::default();
+    let mut driver = factory(cancel.clone()).expect("construct the WLED driver before preparation");
+    let result = driver.prepare(&cancel);
     assert!(
-        factory(Cancellation::default()).is_err(),
-        "changed count must reject activation"
+        matches!(&result, Err(PrepareError::RequiresAction(error)) if error.contains("LED count changed to 4")),
+        "changed count must reject preparation, got {result:?}"
     );
     let mut packet = [0; 64];
+    let received = udp.recv(&mut packet);
     assert!(
-        udp.recv(&mut packet).is_err(),
-        "metadata queries or failed activation must not send RGB"
+        matches!(&received, Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)),
+        "expected no UDP data after failed preparation, got {received:?}"
     );
     peer.join().unwrap();
 }

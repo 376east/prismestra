@@ -226,6 +226,7 @@ enum ConfigurationPhase {
 struct Configuration {
     outputs: Option<OutputPlan>,
     live_rgb: Option<LiveRgbPlan>,
+    capture_update: Option<(capture_worker::Graph, BTreeSet<String>)>,
     #[cfg(windows)]
     startup_managed_ids: Option<BTreeSet<String>>,
     document: Document,
@@ -236,7 +237,10 @@ struct Configuration {
 struct LiveRgbPlan {
     retained: BTreeSet<String>,
     retiring: BTreeSet<String>,
-    added_lcd: BTreeSet<String>,
+    retiring_lcd: BTreeSet<String>,
+    starting_lcd: BTreeSet<String>,
+    replace_capture: bool,
+    retained_capture_routes: Option<BTreeSet<String>>,
 }
 #[derive(PartialEq, Eq)]
 struct RgbView {
@@ -339,6 +343,12 @@ pub struct Runtime {
     sample_freshness: Vec<bool>,
     #[cfg(windows)]
     managed_backend: Option<super::backend_helper::Backend>,
+    #[cfg(windows)]
+    scoped_managed_owner: Option<managed_backend::ScopedOwner>,
+    #[cfg(windows)]
+    managed_retirements: Vec<super::backend_helper::RetirementCompletion>,
+    #[cfg(windows)]
+    managed_retirement_workers: Vec<std::thread::JoinHandle<()>>,
     #[cfg(windows)]
     managed_startup_guard: Option<managed_backend::StartupGuard>,
     #[cfg(windows)]
@@ -449,6 +459,12 @@ impl Runtime {
             sample_freshness: vec![],
             #[cfg(windows)]
             managed_backend: None,
+            #[cfg(windows)]
+            scoped_managed_owner: None,
+            #[cfg(windows)]
+            managed_retirements: Vec::new(),
+            #[cfg(windows)]
+            managed_retirement_workers: Vec::new(),
             #[cfg(windows)]
             managed_startup_guard: None,
             #[cfg(windows)]
@@ -834,17 +850,97 @@ impl Runtime {
         {
             return Ok(());
         }
+        if outputs.is_none()
+            && self.power.error().is_none()
+            && journal_override
+                .as_ref()
+                .is_some_and(|path| Some(path) != self.store.path.as_ref())
+            && self.device_labels_only(&document)
+        {
+            let store = Store::new(journal_override, &document)?;
+            store.persist(self.desired, &self.schedule.encoded()?)?;
+            // Labels belong to the application document. Keep the renderer,
+            // frame history and all running workers intact.
+            self.document = document;
+            self.document_revision = self.document_revision.wrapping_add(1);
+            self.store = store;
+            self.bump_view();
+            return Ok(());
+        }
+        let document_only = outputs.is_none();
+        // A newly bound monitor needs a prepared factory. Document-only edits
+        // can reuse the current factory for sources it already knows about.
+        let ambient_route_edit = self.can_live_edit_ambient_routes(&document)
+            && (!document_only
+                || document.ambient.routes.iter().all(|route| {
+                    !route.enabled
+                        || route.scene_edges
+                        || self
+                            .document
+                            .ambient
+                            .sources
+                            .iter()
+                            .any(|source| source.key == route.source)
+                }));
+        let lcd_edit = document_only && self.can_live_edit_lcd(&document);
+        let applied_outputs = (document_only && (ambient_route_edit || lcd_edit)).then(|| {
+            let mut plan = self.output_plan();
+            plan.rgb.retain(|(id, _, _)| {
+                document
+                    .lighting
+                    .setup
+                    .devices
+                    .iter()
+                    .any(|device| device.id == *id && device.enabled)
+            });
+            plan.lcd
+                .retain(|(id, _, _)| Self::active_lcd_config(&document, id).is_some());
+            plan
+        });
         let live_rgb = outputs
             .as_ref()
-            .and_then(|plan| self.live_rgb_plan(&document, plan, startup_managed_ids.is_some()));
+            .or(applied_outputs.as_ref())
+            .and_then(|plan| {
+                self.live_rgb_plan(
+                    &document,
+                    plan,
+                    startup_managed_ids.is_some(),
+                    ambient_route_edit,
+                    document_only,
+                )
+            });
+        let capture_update = live_rgb
+            .as_ref()
+            .and_then(|live| live.retained_capture_routes.clone())
+            .map(|retained| {
+                let graph =
+                    capture_worker::Graph::new(document.ambient.clone(), &document.lighting.setup)?;
+                Ok::<_, String>((graph, retained))
+            })
+            .transpose()?;
         if let Some(live) = &live_rgb {
             self.host.stop_rgb_outputs(&live.retiring);
+            for id in &live.retiring_lcd {
+                if let Some(worker) = self.lcd.get(id) {
+                    worker.stop();
+                }
+            }
+            if live.replace_capture {
+                if let Some(inputs) = &mut self.resume_inputs {
+                    inputs.capture = false;
+                }
+                if let Some(worker) = &self.capture {
+                    worker.stop();
+                }
+                self.host.clear_external_feed();
+            }
         } else {
             self.stop_channels();
         }
         self.pending = Some(Configuration {
             outputs,
             live_rgb,
+            capture_update,
             #[cfg(windows)]
             startup_managed_ids,
             document,
@@ -856,62 +952,255 @@ impl Runtime {
         Ok(())
     }
 
+    fn device_labels_only(&self, document: &Document) -> bool {
+        let mut renamed = self.document.clone();
+        let mut changed = false;
+        for (current, candidate) in renamed
+            .lighting
+            .setup
+            .devices
+            .iter_mut()
+            .zip(&document.lighting.setup.devices)
+        {
+            if current.label != candidate.label {
+                current.label.clone_from(&candidate.label);
+                changed = true;
+            }
+        }
+        changed && renamed == *document
+    }
+
+    fn can_live_edit_ambient_routes(&self, document: &Document) -> bool {
+        if self.document == *document {
+            return false;
+        }
+        let mut expected = self.document.clone();
+        expected.ambient.clone_from(&document.ambient);
+        // Ambient Apply can change the device's enable gate and output rate.
+        // Every other device field, the canvas and groups must match.
+        for (old, next) in expected
+            .lighting
+            .setup
+            .devices
+            .iter_mut()
+            .zip(&document.lighting.setup.devices)
+        {
+            if old.id == next.id && old.role == Role::Ambient {
+                old.enabled = next.enabled;
+                if old.rate_hz != next.rate_hz
+                    && self
+                        .document
+                        .ambient
+                        .routes
+                        .iter()
+                        .chain(&document.ambient.routes)
+                        .any(|route| route.device == old.id)
+                {
+                    old.rate_hz = next.rate_hz;
+                }
+            }
+        }
+        expected == *document
+    }
+
+    fn can_live_edit_lcd(&self, document: &Document) -> bool {
+        let old = &self.document.lighting.setup;
+        let new = &document.lighting.setup;
+        (self.document.lcd != document.lcd
+            || !old
+                .devices
+                .iter()
+                .filter(|device| device.role == Role::Lcd)
+                .eq(new.devices.iter().filter(|device| device.role == Role::Lcd)))
+            && old.canvas == new.canvas
+            && old
+                .devices
+                .iter()
+                .filter(|device| device.role != Role::Lcd)
+                .eq(new.devices.iter().filter(|device| device.role != Role::Lcd))
+    }
+
+    fn active_lcd_config<'a>(document: &'a Document, id: &str) -> Option<&'a lcd::Config> {
+        if !document
+            .lighting
+            .setup
+            .devices
+            .iter()
+            .any(|device| device.id == id && device.enabled && device.role == Role::Lcd)
+        {
+            return None;
+        }
+        document
+            .lcd
+            .iter()
+            .find(|entry| entry.device == id && entry.config.enabled)
+            .map(|entry| &entry.config)
+    }
+
     fn live_rgb_plan(
         &self,
         document: &Document,
         outputs: &OutputPlan,
         startup: bool,
+        ambient_route_edit: bool,
+        document_only: bool,
     ) -> Option<LiveRgbPlan> {
         // RGB layout and route changes can leave the other owners running
         // when they require no rebuild.
-        if self.power.error().is_some()
-            || self.capture_factory.is_some()
-            || self.capture.is_some()
-            || outputs.capture.is_some()
-            || !self.sensor_specs.is_empty()
-            || !self.sensors.is_empty()
-            || !self.document.ambient.routes.is_empty()
-        {
+        if self.power.error().is_some() {
             return None;
         }
-        let mut layout = self.document.clone();
-        layout.lighting.setup = document.lighting.setup.clone();
-        layout.lighting.groups = document.lighting.groups.clone();
-        // First-run probes can discover a new LCD after RGB already started.
-        // Preserve the live layout only for appended LCD definitions.
-        if document.lcd.starts_with(&layout.lcd) {
+        let mut affected_ambient_outputs = BTreeSet::new();
+        if ambient_route_edit {
+            // Rebuild cadence only for outputs whose FPS changed. Their old
+            // capture controller state must not replace the newly rated route.
+            affected_ambient_outputs.extend(
+                self.document
+                    .lighting
+                    .setup
+                    .devices
+                    .iter()
+                    .zip(&document.lighting.setup.devices)
+                    .filter_map(|(old, next)| {
+                        (old.rate_hz != next.rate_hz).then_some(old.id.as_str())
+                    }),
+            );
+            let previous = &self.document.ambient;
+            let next = &document.ambient;
+            let old_routes: BTreeMap<_, _> = previous
+                .routes
+                .iter()
+                .filter(|route| route.enabled)
+                .map(|route| (route.device.as_str(), route))
+                .collect();
+            let new_routes: BTreeMap<_, _> = next
+                .routes
+                .iter()
+                .filter(|route| route.enabled)
+                .map(|route| (route.device.as_str(), route))
+                .collect();
+            affected_ambient_outputs.extend(
+                old_routes
+                    .keys()
+                    .chain(new_routes.keys())
+                    .copied()
+                    .filter(|id| {
+                        let old = old_routes.get(id);
+                        let new = new_routes.get(id);
+                        old != new
+                            || new.is_some_and(|route| {
+                                !route.scene_edges
+                                    && previous
+                                        .sources
+                                        .iter()
+                                        .find(|source| source.key == route.source)
+                                        != next
+                                            .sources
+                                            .iter()
+                                            .find(|source| source.key == route.source)
+                            })
+                    }),
+            );
+        } else {
+            let mut layout = self.document.clone();
+            layout.lighting.setup = document.lighting.setup.clone();
+            layout.lighting.groups = document.lighting.groups.clone();
             layout.lcd.clone_from(&document.lcd);
+            if layout != *document
+                || document
+                    .ambient
+                    .routes
+                    .iter()
+                    .any(|route| !self.device_unchanged(document, &route.device))
+            {
+                return None;
+            }
         }
-        if layout != *document {
-            return None;
+
+        let monitor_routes = || {
+            self.document
+                .ambient
+                .routes
+                .iter()
+                .chain(&document.ambient.routes)
+                .filter(|route| route.enabled && !route.scene_edges)
+        };
+        let monitor_route_changed =
+            monitor_routes().any(|route| affected_ambient_outputs.contains(route.device.as_str()));
+        let capture_binding_changed = match (&self.capture_factory, &outputs.capture) {
+            (None, None) => false,
+            (Some(previous), Some(next)) => !Arc::ptr_eq(previous, next),
+            _ => true,
+        };
+        let capture_running = self.capture.as_ref().is_some_and(|worker| {
+            matches!(
+                worker.snapshot().phase,
+                capture_worker::Phase::Connecting | capture_worker::Phase::Ready
+            )
+        });
+        let reconfigure_capture = ambient_route_edit
+            && monitor_route_changed
+            && !capture_binding_changed
+            && capture_running
+            && !document.ambient.scene_edges_without_capture();
+        let replace_capture = if document_only && !ambient_route_edit {
+            false
+        } else if document.ambient.scene_edges_without_capture() {
+            self.capture.is_some()
+        } else {
+            capture_binding_changed
+                || match self.capture {
+                    Some(_) => outputs.capture.is_none() || !capture_running,
+                    None => outputs.capture.is_some(),
+                }
+        };
+        // A physical monitor rebinding drains every consumer of that feed.
+        // A route edit on the same monitors only drains the changed outputs.
+        if replace_capture && (!ambient_route_edit || capture_binding_changed) {
+            affected_ambient_outputs.extend(monitor_routes().map(|route| route.device.as_str()));
         }
-        // An unchanged LCD with its own recovery may keep waiting while other routes change.
-        if self.lcd.keys().any(|id| !self.lcd_specs.contains_key(id))
-            || self.lcd_specs.iter().any(|(id, previous)| {
-                !outputs.lcd.iter().any(|(next, keys, factory)| {
-                    next == id && previous.keys == *keys && Arc::ptr_eq(&previous.factory, factory)
-                }) || !self.device_unchanged(document, id)
-                    || (!self.output_recovery.contains_key(id)
-                        && self.lcd.get(id).is_none_or(|worker| {
-                            !matches!(
+        let retained_lcd: BTreeSet<_> = outputs
+            .lcd
+            .iter()
+            .filter_map(|(id, keys, factory)| {
+                let old = self.lcd_specs.get(id)?;
+                (old.keys == *keys
+                    && Arc::ptr_eq(&old.factory, factory)
+                    && self.device_unchanged(document, id)
+                    && Self::active_lcd_config(&self.document, id)
+                        == Self::active_lcd_config(document, id)
+                    && (document_only
+                        || self.output_recovery.contains_key(id)
+                        || self.lcd.get(id).is_some_and(|worker| {
+                            matches!(
                                 worker.snapshot().phase,
                                 lcd_worker::Phase::Connecting | lcd_worker::Phase::Ready
                             )
-                        }))
+                        })))
+                .then_some(id.clone())
             })
-        {
-            return None;
-        }
-        let added_lcd = outputs
+            .collect();
+        let retiring_lcd = self
+            .lcd_specs
+            .keys()
+            .chain(self.lcd.keys())
+            .filter(|id| !retained_lcd.contains(*id))
+            .cloned()
+            .collect();
+        let starting_lcd = outputs
             .lcd
             .iter()
-            .filter(|(id, _, _)| !self.lcd_specs.contains_key(id))
+            .filter(|(id, _, _)| !retained_lcd.contains(id))
             .map(|(id, _, _)| id.clone())
             .collect();
         let retained: BTreeSet<_> = outputs
             .rgb
             .iter()
+            .filter(|(id, _, _)| !affected_ambient_outputs.contains(id.as_str()))
             .filter_map(|(id, keys, factory)| {
+                if document_only {
+                    return Some(id.clone());
+                }
                 let previous = self.rgb_specs.get(id)?;
                 let old = self
                     .document
@@ -928,19 +1217,23 @@ impl Runtime {
                     .find(|device| device.id == *id)?;
                 (old.driver == new.driver
                     && old.leds == new.leds
-                    && old.role == Role::Canvas
-                    && new.role == Role::Canvas
+                    && old.role == new.role
                     && previous.keys == *keys
                     && Arc::ptr_eq(&previous.factory, factory)
                     && {
                         let phase = self.host.status(id).map(|snapshot| snapshot.phase);
-                        matches!(phase, Some(Phase::Connecting | Phase::Ready))
+                        ambient_route_edit
+                            || matches!(phase, Some(Phase::Connecting | Phase::Ready))
                             || (startup && old == new && self.can_keep_rgb_failure(id, phase))
                     })
                 .then(|| id.clone())
             })
             .collect();
-        if retained.is_empty() && self.lcd.is_empty() {
+        if retained.is_empty()
+            && retained_lcd.is_empty()
+            && self.sensors.is_empty()
+            && (replace_capture || self.capture.is_none())
+        {
             return None;
         }
         let retiring = self
@@ -952,7 +1245,22 @@ impl Runtime {
         Some(LiveRgbPlan {
             retained,
             retiring,
-            added_lcd,
+            retiring_lcd,
+            starting_lcd,
+            replace_capture,
+            retained_capture_routes: reconfigure_capture.then(|| {
+                document
+                    .ambient
+                    .routes
+                    .iter()
+                    .filter(|route| {
+                        route.enabled
+                            && !route.scene_edges
+                            && !affected_ambient_outputs.contains(route.device.as_str())
+                    })
+                    .map(|route| route.device.clone())
+                    .collect()
+            }),
         })
     }
 
@@ -992,18 +1300,28 @@ impl Runtime {
         Ok(())
     }
     /// Save an applied installed profile under the same runtime lock as its journal.
-    #[cfg(any(windows, test))]
+    #[cfg(test)]
     pub(crate) fn save_profile_with_journal_at(
         &mut self,
         profile: &Path,
         journal: PathBuf,
     ) -> Result<(), String> {
+        self.save_with_journal_at(journal, |document| document.save(profile), || false)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn save_with_journal_at<T>(
+        &mut self,
+        journal: PathBuf,
+        save: impl FnOnce(&Document) -> Result<T, String>,
+        retain_prepared_on_error: impl FnOnce() -> bool,
+    ) -> Result<T, String> {
         if self.pending.is_some() {
             return Err("Wait for the configuration to finish before saving the profile.".into());
         }
         Self::journal_path(&journal)?;
         if self.store.path.as_ref() == Some(&journal) {
-            return self.document.save(profile);
+            return save(&self.document);
         }
 
         let store = Store::new(Some(journal.clone()), &self.document)?;
@@ -1011,25 +1329,31 @@ impl Runtime {
         let prepared = store.encoded(self.desired, &self.schedule.encoded()?)?;
         storage::atomic_write(&journal, &prepared, LIMIT)
             .map_err(|error| format!("Prepare profile journal: {error}"))?;
-        if let Err(profile_error) = self.document.save(profile) {
-            let rollback = Store::read_bytes(&journal).and_then(|current| {
-                if current.as_deref() != Some(prepared.as_slice()) {
-                    return Err("Prepared journal changed during save".into());
-                }
-                match previous {
-                    Some(bytes) => storage::atomic_write(&journal, &bytes, LIMIT),
-                    None => std::fs::remove_file(&journal),
-                }
-                .map_err(|error| error.to_string())
-            });
-            return Err(match rollback {
-                Ok(()) => profile_error,
-                Err(error) => format!("{profile_error}. Restore previous startup journal: {error}"),
-            });
-        }
+        let saved = match save(&self.document) {
+            Ok(saved) => saved,
+            Err(error) if retain_prepared_on_error() => return Err(error),
+            Err(profile_error) => {
+                let rollback = Store::read_bytes(&journal).and_then(|current| {
+                    if current.as_deref() != Some(prepared.as_slice()) {
+                        return Err("Prepared journal changed during save".into());
+                    }
+                    match previous {
+                        Some(bytes) => storage::atomic_write(&journal, &bytes, LIMIT),
+                        None => std::fs::remove_file(&journal),
+                    }
+                    .map_err(|error| error.to_string())
+                });
+                return Err(match rollback {
+                    Ok(()) => profile_error,
+                    Err(error) => {
+                        format!("{profile_error}. Restore previous startup journal: {error}")
+                    }
+                });
+            }
+        };
         self.store = store;
         self.bump_view();
-        Ok(())
+        Ok(saved)
     }
 
     /// Export intent for a saved editor draft without queuing/applying it or relocating this runtime.
@@ -1073,7 +1397,8 @@ impl Runtime {
         self.bump_view();
         Ok(())
     }
-    /// Called only on timer/refresh boundaries; persistence failure retains the entire old model.
+    /// Commit at a timer, refresh or fresh-runtime resume boundary. Persistence
+    /// failure retains the entire old model.
     fn configuration_tick(&mut self, restart: bool) -> Result<bool, String> {
         let Some(pending) = &self.pending else {
             return Ok(false);
@@ -1083,30 +1408,32 @@ impl Runtime {
             return Ok(false);
         }
         let drained = if let Some(live) = &live {
-            self.host.rgb_outputs_drained(&live.retiring)
+            let rgb_drained = self.host.rgb_outputs_drained(&live.retiring);
+            let capture_drained =
+                !live.replace_capture || self.capture.as_mut().is_none_or(|worker| worker.reap());
+            let lcd_drained = live
+                .retiring_lcd
+                .iter()
+                .all(|id| self.lcd.get_mut(id).is_none_or(lcd_worker::Worker::reap));
+            rgb_drained && capture_drained && lcd_drained
         } else {
             self.lighting_drained()
         };
         if !drained {
             return Ok(false);
         }
-        if matches!(
+        let cancelling = matches!(
             self.pending.as_ref().unwrap().phase,
             ConfigurationPhase::Cancelling
-        ) {
+        );
+        if cancelling {
             // The old model/intent were already committed; cancellation discards only the proposal.
             self.pending = None;
             self.error = None;
-            self.capture = None;
             if live.is_none() {
                 self.lcd.clear();
+                self.sensors.clear();
             }
-
-            self.sensors.clear();
-
-            self.capture_active = None;
-            self.host.clear_external_feed();
-            self.bump()?;
             self.bump_view();
         } else {
             let prepared = (|| {
@@ -1169,20 +1496,41 @@ impl Runtime {
             };
             let pending = self.pending.take().unwrap();
             let outputs = pending.outputs;
-            let preserve_action_failures = outputs.is_none();
+            let ambient_route_edit =
+                live.is_some() && self.can_live_edit_ambient_routes(&pending.document);
+            let preserve_action_failures = outputs.is_none() || ambient_route_edit;
             #[cfg(windows)]
             let preserve_action_failures =
                 preserve_action_failures || pending.startup_managed_ids.is_some();
             let proposal = pending.document;
+            if let (Some(live), Some(outputs)) = (&live, &outputs) {
+                for (id, keys, _) in &outputs.lcd {
+                    if live.retiring_lcd.contains(id)
+                        && self.lcd_specs.get(id).is_some_and(|old| old.keys != *keys)
+                    {
+                        self.reset_output_recovery(id);
+                        if let Some(recovery) = self.output_recovery.get_mut(id) {
+                            recovery.start_error = None;
+                        }
+                    }
+                }
+            }
             let old = &self.document.lighting.setup.devices;
             let new = &proposal.lighting.setup.devices;
             self.rgb_specs.retain(|id,_| {
                 let a=old.iter().find(|d|&d.id==id);let b=new.iter().find(|d|&d.id==id);
                 matches!((a,b),(Some(a),Some(b)) if a.enabled&&b.enabled&&a.driver==b.driver&&a.leds==b.leds&&b.role!=Role::Lcd)
             });
-            self.lcd_specs.retain(|id,_| {
-                let a=old.iter().find(|d|&d.id==id);let b=new.iter().find(|d|&d.id==id);
-                matches!((a,b),(Some(a),Some(b)) if a.enabled&&b.enabled&&a.role==Role::Lcd&&b.role==Role::Lcd&&a.driver==b.driver)
+            self.lcd_specs.retain(|id, _| {
+                Self::active_lcd_config(&proposal, id).is_some()
+                    && old.iter().any(|device| {
+                        &device.id == id
+                            && device.enabled
+                            && device.role == Role::Lcd
+                            && new
+                                .iter()
+                                .any(|next| &next.id == id && next.driver == device.driver)
+                    })
             });
             let old_keys = self
                 .document
@@ -1197,7 +1545,7 @@ impl Runtime {
                 .iter()
                 .map(|s| s.key.clone())
                 .collect::<BTreeSet<_>>();
-            if old_keys != new_keys {
+            if old_keys != new_keys && !ambient_route_edit {
                 self.capture_factory = None;
             }
             if self.document.temperatures.sources != proposal.temperatures.sources {
@@ -1268,6 +1616,25 @@ impl Runtime {
             }
             #[cfg(windows)]
             self.revoke_capture_on_effect_change(proposal.lighting.scene.effect);
+            // The old graph remains live until persistence succeeds. Invalidate
+            // affected capture frames before the corresponding RGB owners reopen.
+            if restart
+                && let Some((graph, retained)) = pending.capture_update
+                && !self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|worker| worker.reconfigure(revision, graph, retained))
+            {
+                // The provider can fail while the configuration is being saved.
+                // Reopen it only after that owner has exited.
+                self.resume_inputs
+                    .get_or_insert_with(|| ResumeInputs {
+                        capture: false,
+                        sensors: BTreeSet::new(),
+                    })
+                    .capture = true;
+                self.capture_active = None;
+            }
             self.document = proposal;
             self.document_revision = self.document_revision.wrapping_add(1);
             if let Some(host) = host {
@@ -1280,7 +1647,11 @@ impl Runtime {
                     .filter(|device| device.role != Role::Lcd)
                     .map(|device| (device.id.clone(), !self.desired.on(self.target(&device.id))))
                     .collect();
-                self.host.install_rgb_setup(setup, &live.retiring, muted);
+                let ambient = &self.document.ambient;
+                let canvas = ambient.render_canvas(&setup);
+                let fallback = ambient.monitor_fallback_routes(&setup);
+                self.host
+                    .install_rgb_setup(setup, &live.retiring, muted, canvas, fallback);
             }
             self.store = store;
             self.schedule = schedule;
@@ -1290,17 +1661,31 @@ impl Runtime {
             if live.is_none() {
                 self.lcd.clear();
                 self.lcd_view.clear();
+                self.sensors.clear();
             }
 
-            self.sensors.clear();
-
-            self.capture = None;
-            self.capture_active = None;
             self.last_wall = None;
             self.error = None;
             self.rgb_view.clear();
-            self.capture_view = None;
             self.bump_view();
+        }
+        if let Some(live) = &live {
+            for id in &live.retiring_lcd {
+                self.lcd.remove(id);
+                self.lcd_view.remove(id);
+                if !self.lcd_specs.contains_key(id) {
+                    self.lcd_arrivals.remove(id);
+                }
+            }
+        }
+        if live.as_ref().is_none_or(|live| live.replace_capture) {
+            self.capture = None;
+            self.capture_active = None;
+            self.capture_view = None;
+            self.host.clear_external_feed();
+        }
+        if cancelling {
+            self.bump()?;
         }
         if self.power.error().is_some() && !self.power.pending() {
             // Failed refresh has no completion outstanding after drain. Preserve diagnostics,
@@ -1316,9 +1701,17 @@ impl Runtime {
         if restart {
             if let Some(live) = &live {
                 let rgb = self.restart_registered_rgb(Some(live), false);
-                let lcd = self.restart_registered_lcd(Some(&live.added_lcd));
-                rgb.and(lcd)?;
-                self.bump()?;
+                let lcd = self.restart_registered_lcd(Some(if cancelling {
+                    &live.retiring_lcd
+                } else {
+                    &live.starting_lcd
+                }));
+                let capture = if live.replace_capture {
+                    self.restart_registered_capture()
+                } else {
+                    Ok(())
+                };
+                rgb.and(lcd).and(capture).and(self.bump())?;
             } else if let Err(error) = self.restart_registered(false) {
                 self.stop_channels();
                 return Err(error);
@@ -1636,7 +2029,10 @@ impl Runtime {
     ) -> Result<(), String> {
         self.usable()?;
         #[cfg(windows)]
-        let factory = self.guard_managed_rgb(id, factory);
+        let factory = {
+            self.check_rgb_attachment(&keys)?;
+            self.guard_managed_rgb(id, factory)
+        };
         let f = factory.clone();
         self.host.attach_claimed(id, keys.clone(), move |c| f(c))?;
         self.rgb_specs.insert(
@@ -1788,11 +2184,16 @@ impl Runtime {
         {
             self.sound.reap();
             self.reactive.reap();
+            self.reap_managed_retirement_workers();
         }
         let lighting = self.lighting_drained();
         let sensors = self.sensors.values_mut().all(|w| w.reap());
         let registry = self.registry_drained();
-        lighting && sensors && registry
+        let drained = lighting && sensors && registry;
+        // Wait for the exit attempt. Ownership proof separately gates new RGB admission.
+        #[cfg(windows)]
+        let drained = drained && self.managed_retirement_workers.is_empty();
+        drained
     }
     fn lighting_drained(&mut self) -> bool {
         let rgb_drained = self.host.drained();
@@ -1853,6 +2254,7 @@ impl Runtime {
         if suspended || self.power.resumes != resumes {
             if let Some(pending) = &mut self.pending {
                 pending.live_rgb = None;
+                pending.capture_update = None;
             }
             self.stop_channels();
             for d in &self.document.lighting.setup.devices {
@@ -1924,16 +2326,21 @@ impl Runtime {
         first_error.map_or(Ok(()), Err)
     }
 
+    fn restart_registered_capture(&mut self) -> Result<(), String> {
+        if !self.document.ambient.scene_edges_without_capture()
+            && let Some(factory) = self.capture_factory.clone()
+        {
+            self.restart_capture(factory)?;
+        }
+        Ok(())
+    }
+
     fn restart_registered(&mut self, retry_action_required: bool) -> Result<(), String> {
         // Every reopened owner revalidates its binding. A recoverable RGB
         // owner that is still stopping is deferred to its own recovery.
         self.restart_registered_rgb(None, retry_action_required)?;
         self.restart_registered_lcd(None)?;
-        if !self.document.ambient.scene_edges_without_capture()
-            && let Some(f) = self.capture_factory.clone()
-        {
-            self.restart_capture(f)?;
-        }
+        self.restart_registered_capture()?;
         let sensors = self
             .sensor_specs
             .iter()
@@ -2033,11 +2440,20 @@ impl Runtime {
         recovers_independently: impl Fn(&str) -> bool,
         wait_for_capture: bool,
     ) -> Result<bool, String> {
+        self.ready_for(|_| true, recovers_independently, wait_for_capture)
+    }
+
+    fn ready_for(
+        &self,
+        included: impl Fn(&str) -> bool,
+        recovers_independently: impl Fn(&str) -> bool,
+        wait_for_capture: bool,
+    ) -> Result<bool, String> {
         let mut ready = true;
         if let Some(error) = self
             .output_recovery
             .iter()
-            .filter(|(id, _)| !recovers_independently(id))
+            .filter(|(id, _)| included(id) && !recovers_independently(id))
             .find_map(|(_, state)| state.start_error.as_ref())
         {
             return Err(error.message().into());
@@ -2053,7 +2469,7 @@ impl Runtime {
         };
         // This is lighting-output readiness. Optional temperature readers may
         // connect/fail independently; absence is not a temperature reading.
-        for (id, spec) in &self.rgb_specs {
+        for (id, spec) in self.rgb_specs.iter().filter(|(id, _)| included(id)) {
             if let Some(error) = &spec.action_required_error {
                 if recovers_independently(id) {
                     continue;
@@ -2076,7 +2492,7 @@ impl Runtime {
                 _ => return Err(s.error.unwrap_or_else(|| "RGB refresh stopped".into())),
             }
         }
-        for (id, worker) in &self.lcd {
+        for (id, worker) in self.lcd.iter().filter(|(id, _)| included(id)) {
             if retry_start(id) {
                 continue;
             }
@@ -2264,7 +2680,10 @@ impl Runtime {
         }
         self.observe(now_us)?;
         #[cfg(windows)]
-        self.poll_managed_backend();
+        {
+            self.reap_managed_retirement_workers();
+            self.poll_managed_backend();
+        }
         let registry_result = self.registry_tick(now_us);
         let result: Result<(), String> = (|| {
             registry_result?;
@@ -2343,6 +2762,8 @@ impl Runtime {
             self.host.tick(now_us)?;
             Ok(())
         })();
+        #[cfg(windows)]
+        self.retire_idle_managed_backend();
         if let Err(e) = &result {
             self.error = Some(e.clone());
         }
@@ -2355,6 +2776,10 @@ impl Drop for Runtime {
         self.stopped = true;
         let _ = self.release_registry_input(crate::clock::monotonic_us());
         self.stop_channels();
+        #[cfg(windows)]
+        for worker in self.managed_retirement_workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 

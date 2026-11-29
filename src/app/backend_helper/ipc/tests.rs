@@ -13,8 +13,63 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[test]
+fn terminal_retirement_must_follow_the_acknowledged_exit_of_the_exact_helper() {
+    let owner = Identity {
+        pid: 10,
+        created: 11,
+        executable: PathBuf::from("fixture.exe"),
+    };
+    let helper = Identity {
+        pid: 20,
+        created: 21,
+        executable: owner.executable.clone(),
+    };
+    let request = Request {
+        version: clock::PROTOCOL,
+        clock_domain: clock::DOMAIN.into(),
+        nonce: "current-owner-lease".into(),
+        parent: owner.clone(),
+        timestamp_ms: 200,
+        previous_timestamp_ms: None,
+        restarting: true,
+    };
+    let ticket = CloseTicket {
+        nonce: request.nonce.clone(),
+        owner: owner.clone(),
+        helper: helper.clone(),
+        command: ExitCommand {
+            sequence: 5,
+            sent_at: 400,
+        },
+    };
+    let mut record = TerminalRetirement {
+        exit: ticket.clone(),
+        finished_at: 450,
+    };
+    assert!(ticket.matches_request(&request));
+    assert!(record.confirms(&ticket, 500));
+    assert!(!record.confirms(&ticket, 449));
+    record.finished_at = 399;
+    assert!(!record.confirms(&ticket, 500));
+    record.finished_at = 450;
+    record.exit.command.sequence += 1;
+    assert!(!record.confirms(&ticket, 500));
+    record.exit.command = ticket.command;
+    record.exit.helper.created += 1; // Same PID reused by another helper.
+    assert!(!record.confirms(&ticket, 500));
+    record.exit.helper = helper;
+    record.exit.owner.created += 1;
+    assert!(!record.confirms(&ticket, 500));
+    record.exit.owner = owner;
+    record.exit.nonce = "prior-owner-lease".into();
+    assert!(!record.confirms(&ticket, 500));
+    assert!(!record.exit.matches_request(&request));
+}
+
 const CHILD_DIRECTORY: &str = "PRISMESTRA_TEST_IPC_DIRECTORY";
 const CHILD_ENDPOINT: &str = "PRISMESTRA_TEST_IPC_ENDPOINT";
+const CHILD_OFFER_ONLY: &str = "PRISMESTRA_TEST_IPC_OFFER_ONLY";
 
 struct FixtureSdk {
     child: Child,
@@ -155,6 +210,15 @@ fn inert_helper_child() {
     );
     let helper = identity(std::process::id()).unwrap();
     let output = directory.join("outbox");
+    let offer = make_offer(&request, &helper);
+    if std::env::var_os(CHILD_OFFER_ONLY).is_some() {
+        write_live_record(&output.join(OFFER_FILE), &offer).unwrap();
+        assert_eq!(
+            io::copy(&mut io::stdin().lock(), &mut io::sink()).unwrap(),
+            0
+        );
+        return;
+    }
     let sdk = std::cell::RefCell::new(None::<FixtureSdk>);
     let dropped_sdk = std::cell::Cell::new(false);
     let replaced_sdk = std::cell::Cell::new(false);
@@ -206,9 +270,9 @@ fn inert_helper_child() {
             sdk.borrow_mut().take();
         }
     };
-    serve(
+    let exit = serve(
         &output,
-        make_offer(&request, &helper),
+        offer,
         &crate::app::installed_policy::fixture_logon_sid().unwrap(),
         verify,
         started,
@@ -217,6 +281,8 @@ fn inert_helper_child() {
     )
     .unwrap();
     assert!(paused.get());
+    assert!(sdk.borrow().is_none());
+    publish_retirement(&output, &request, &helper, exit).unwrap();
 }
 
 struct Fixtures {
@@ -240,7 +306,12 @@ impl Fixtures {
     }
 
     fn spawn_helper(&self, endpoint: SocketAddr) -> io::Result<Child> {
-        Program::new(std::env::current_exe()?)
+        self.helper_program(endpoint)?.spawn()
+    }
+
+    fn helper_program(&self, endpoint: SocketAddr) -> io::Result<Program> {
+        let mut program = Program::new(std::env::current_exe()?);
+        program
             .args([
                 "--exact",
                 "app::backend_helper::ipc::tests::inert_helper_child",
@@ -248,8 +319,8 @@ impl Fixtures {
             ])
             .env(CHILD_DIRECTORY, &self.directory)
             .env(CHILD_ENDPOINT, endpoint.to_string())
-            .creation_flags(0x0800_0000)
-            .spawn()
+            .creation_flags(0x0800_0000);
+        Ok(program)
     }
 }
 
@@ -263,6 +334,9 @@ impl Drop for Fixtures {
         }
         for path in [
             "outbox/helper-ipc-offer.json",
+            "outbox/helper-ipc-retirement.json",
+            "managed-rgb-reservation",
+            "managed-rgb-reservation.lock",
             "owner-request.json",
             "backend-client.lock",
             "fixture-paused",
@@ -286,7 +360,65 @@ fn until(mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
-fn pause_waits_behind_a_staged_heartbeat_and_preserves_owned_listener_until_exit() {
+fn failed_installed_proxy_bootstrap_retires_only_its_unstarted_reservation() {
+    use crate::app::backend_helper::{Backend as Owner, ProxyMode, client_lock, reservation};
+
+    let fixture = Fixtures::new();
+    let reservation = reservation::PendingIpcReservation::new(
+        reservation::Reservation::acquire(&fixture.directory).unwrap(),
+    );
+    let _busy = client_lock(&fixture.directory).unwrap();
+    let (polls, _requests) = mpsc::sync_channel(0);
+    let attempted = Proxy::start_with(
+        &fixture.directory,
+        &fixture.directory.join("outbox"),
+        "never launched".into(),
+        None,
+        polls,
+        |_, _| panic!("A failed bootstrap cannot launch"),
+        ProxyMode {
+            live_ipc: true,
+            reservation: Some(reservation),
+        },
+    );
+    assert!(attempted.is_err());
+    assert!(!Owner::blocks_direct_rgb(&fixture.directory));
+    assert!(!fixture.directory.join("owner-request.json").exists());
+}
+
+#[test]
+fn installed_proxy_shutdown_before_first_heartbeat_retires_its_reservation() {
+    use crate::app::backend_helper::{ProxyMode, reservation};
+
+    let fixture = Fixtures::new();
+    let reservation = reservation::PendingIpcReservation::new(
+        reservation::Reservation::acquire(&fixture.directory).unwrap(),
+    );
+    let (polls, requests) = mpsc::sync_channel(0);
+    let mut proxy = Proxy::start_with(
+        &fixture.directory,
+        &fixture.directory.join("outbox"),
+        "never launched".into(),
+        None,
+        polls,
+        |_, _| panic!("There is no offer reply to trigger a launch"),
+        ProxyMode {
+            live_ipc: true,
+            reservation: Some(reservation),
+        },
+    )
+    .unwrap();
+    // Keep the offer read pending. This proves the worker took ownership
+    // of the reservation without giving it a chance to send Heartbeat.
+    let _pending = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(BackendOwner::blocks_direct_rgb(&fixture.directory));
+    assert!(proxy.shutdown());
+    assert!(!BackendOwner::blocks_direct_rgb(&fixture.directory));
+    assert!(!fixture.directory.join("owner-cancel.json").exists());
+}
+
+#[test]
+fn failed_first_heartbeat_keeps_retirement_unconfirmed_after_session_loss() {
     let fixture = Fixtures::new();
     let endpoint = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -295,7 +427,153 @@ fn pause_waits_behind_a_staged_heartbeat_and_preserves_owned_listener_until_exit
     let request = Request {
         version: clock::PROTOCOL,
         clock_domain: clock::DOMAIN.into(),
-        nonce: "pause-write-slot-fixture".into(),
+        nonce: "failed-first-heartbeat".into(),
+        parent: identity(std::process::id()).unwrap(),
+        timestamp_ms: active_ms().unwrap(),
+        previous_timestamp_ms: None,
+        restarting: true,
+    };
+    write_live_record(&fixture.directory.join("owner-request.json"), &request).unwrap();
+    let helper = fixture.spawn_helper(endpoint).unwrap();
+    fixture.children.lock().unwrap().push(helper);
+    let path = fixture.directory.join("outbox").join(OFFER_FILE);
+    let mut offer = None;
+    until(|| {
+        offer = read_json_typed::<Offer>(&path).ok();
+        offer.is_some()
+    });
+    let output = Mutex::new(Snapshot::default());
+    let mut resident = Resident::new();
+    resident.open(offer.unwrap(), &request, &output).unwrap();
+    // Force send to fail before it can advance the sequence or see any reply.
+    resident.session.as_mut().unwrap().sequence = u64::MAX;
+    assert!(resident.tick(&request, true).is_err());
+    {
+        let mut children = fixture.children.lock().unwrap();
+        children[0].kill().unwrap();
+        children[0].wait().unwrap();
+    }
+    resident.lost();
+    assert!(matches!(
+        resident.exit(&request, |_| panic!("No Exit was acknowledged")),
+        Retirement::Unconfirmed
+    ));
+}
+
+#[test]
+fn failed_pipe_admission_does_not_block_a_later_helpers_retirement() {
+    let fixture = Fixtures::new();
+    let mut reservation =
+        crate::app::backend_helper::reservation::Reservation::acquire(&fixture.directory).unwrap();
+    let endpoint = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut request = Request {
+        version: clock::PROTOCOL,
+        clock_domain: clock::DOMAIN.into(),
+        nonce: reservation.token().unwrap().into(),
+        parent: identity(std::process::id()).unwrap(),
+        timestamp_ms: active_ms().unwrap(),
+        previous_timestamp_ms: None,
+        restarting: true,
+    };
+    let owner = fixture.directory.join("owner-request.json");
+    write_live_record(&owner, &request).unwrap();
+    let first = fixture
+        .helper_program(endpoint)
+        .unwrap()
+        .env(CHILD_OFFER_ONLY, "1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let first_pid = first.id();
+    fixture.children.lock().unwrap().push(first);
+    let outbox = fixture.directory.join("outbox");
+    let path = outbox.join(OFFER_FILE);
+    let wait_for_offer = |pid| {
+        let mut offer = None;
+        until(|| {
+            offer = read_json_typed::<Offer>(&path)
+                .ok()
+                .filter(|offer| offer.helper.pid == pid);
+            offer.is_some()
+        });
+        offer.unwrap()
+    };
+    let output = Mutex::new(Snapshot::default());
+    let mut resident = Resident::new();
+    let offer = wait_for_offer(first_pid);
+    let first_epoch = offer.epoch;
+    assert!(resident.open(offer, &request, &output).is_err());
+    assert_eq!(resident.highest_epoch, first_epoch);
+    assert!(resident.session.is_none());
+    let replay = resident
+        .open(wait_for_offer(first_pid), &request, &output)
+        .unwrap_err();
+    assert_eq!(
+        replay.to_string(),
+        "Installed IPC offer epoch is retired or invalid"
+    );
+
+    drop(fixture.children.lock().unwrap()[0].stdin.take());
+    until(|| {
+        fixture.children.lock().unwrap()[0]
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+    assert!(resident.retired.unwrap().complete(endpoint));
+    request.timestamp_ms = active_ms().unwrap();
+    write_live_record(&owner, &request).unwrap();
+    let second = fixture.spawn_helper(endpoint).unwrap();
+    let second_pid = second.id();
+    fixture.children.lock().unwrap().push(second);
+    resident
+        .open(wait_for_offer(second_pid), &request, &output)
+        .unwrap();
+    until(|| {
+        resident
+            .tick(&request, true)
+            .unwrap()
+            .is_some_and(|status| status.ready)
+    });
+    until(|| {
+        resident.tick(&request, false).unwrap();
+        resident.session.as_ref().unwrap().paused
+    });
+    let Retirement::Acknowledged(ticket) =
+        resident.exit(&request, |ticket| reservation.record_exit(ticket).unwrap())
+    else {
+        panic!("A replaced offer without Heartbeat must not block authenticated retirement");
+    };
+    assert_eq!(ticket.helper.pid, second_pid);
+    until(|| {
+        fixture.children.lock().unwrap()[1]
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+    let terminal: TerminalRetirement = read_json_typed(&outbox.join(RETIREMENT_FILE)).ok().unwrap();
+    assert!(terminal.confirms(&ticket, active_ms().unwrap()));
+    assert!(retry::old_processes_absent([second_pid; 2]));
+    assert!(reservation.retire());
+    assert!(!BackendOwner::blocks_direct_rgb(&fixture.directory));
+}
+
+#[test]
+fn pause_waits_behind_a_staged_heartbeat_and_preserves_owned_listener_until_exit() {
+    let fixture = Fixtures::new();
+    let reservation =
+        crate::app::backend_helper::reservation::Reservation::acquire(&fixture.directory).unwrap();
+    let endpoint = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let request = Request {
+        version: clock::PROTOCOL,
+        clock_domain: clock::DOMAIN.into(),
+        nonce: reservation.token().unwrap().into(),
         parent: identity(std::process::id()).unwrap(),
         timestamp_ms: active_ms().unwrap(),
         previous_timestamp_ms: None,
@@ -339,8 +617,9 @@ fn pause_waits_behind_a_staged_heartbeat_and_preserves_owned_listener_until_exit
     assert_eq!(session.sequence, sequence);
     assert_eq!(session.expected, expected);
     assert!(!session.paused);
-    session.tick(&request, false).unwrap();
-    assert_eq!(session.sequence, sequence); // Busy did not consume a sequence.
+    resident.tick(&request, false).unwrap();
+    // Busy did not consume a sequence.
+    assert_eq!(resident.session.as_ref().unwrap().sequence, sequence);
     until(|| {
         resident.tick(&request, false).unwrap();
         resident.session.as_ref().unwrap().paused
@@ -357,7 +636,12 @@ fn pause_waits_behind_a_staged_heartbeat_and_preserves_owned_listener_until_exit
             .unwrap()
             .is_none()
     );
-    resident.exit();
+    let Retirement::Acknowledged(ticket) =
+        resident.exit(&request, |ticket| reservation.record_exit(ticket).unwrap())
+    else {
+        panic!("Expected the helper to acknowledge Exit");
+    };
+    drop(reservation);
     until(|| {
         fixture.children.lock().unwrap()[0]
             .try_wait()
@@ -368,12 +652,22 @@ fn pause_waits_behind_a_staged_heartbeat_and_preserves_owned_listener_until_exit
         crate::app::managed_backend::listener_owner(endpoint).unwrap(),
         None
     );
+    let terminal: TerminalRetirement =
+        read_json_typed(&fixture.directory.join("outbox").join(RETIREMENT_FILE))
+            .ok()
+            .unwrap();
+    assert!(terminal.confirms(&ticket, active_ms().unwrap()));
+    assert!(crate::app::backend_helper::Backend::blocks_direct_rgb(
+        &fixture.directory
+    ));
     assert!(!fixture.directory.join("owner-pause.json").exists());
     assert!(!fixture.directory.join("owner-cancel.json").exists());
 }
 
 #[test]
 fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
+    use crate::app::backend_helper::{ProxyMode, reservation};
+
     let fixture = Arc::new(Fixtures::new());
     let directory = fixture.directory.clone();
     let outbox = directory.join("outbox");
@@ -415,6 +709,9 @@ fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
             Ok(())
         }
     };
+    let reservation = reservation::PendingIpcReservation::new(
+        reservation::Reservation::acquire(&directory).unwrap(),
+    );
     let proxy = Proxy::start_with(
         &directory,
         &outbox,
@@ -422,16 +719,21 @@ fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
         Some(endpoint),
         polls,
         launch,
-        true,
+        ProxyMode {
+            live_ipc: true,
+            reservation: Some(reservation),
+        },
     )
     .unwrap();
     let backend = BackendOwner {
         endpoint,
+        retirement: proxy.retirement.clone(),
         inner: Inner::Task(proxy),
         ownership: Arc::new(()),
+        reservation: None,
     };
     let guard = backend.guard();
-    until(|| guard().is_ok());
+    until(|| guard(None).is_ok());
     let first = backend.snapshot();
     let first_sdk = first.backend_pid.unwrap();
     let helper_pid = fixture.children.lock().unwrap()[0].id();
@@ -448,7 +750,7 @@ fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
             && current.timestamp_ms > first.timestamp_ms
             && current.detail == "Authenticated backend IPC"
     });
-    assert!(guard().is_err());
+    assert!(guard(None).is_err());
     assert!(retry::old_processes_absent([first_sdk; 2]));
     assert!(
         fixture.children.lock().unwrap()[0]
@@ -457,7 +759,7 @@ fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
             .is_none()
     );
     fs::write(directory.join("fixture-replace-sdk"), []).unwrap();
-    until(|| guard().is_ok() && backend.snapshot().ready_generation > first.ready_generation);
+    until(|| guard(None).is_ok() && backend.snapshot().ready_generation > first.ready_generation);
     let replacement = backend.snapshot();
     assert_ne!(replacement.backend_pid, Some(first_sdk));
     {
@@ -478,7 +780,7 @@ fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
     thread::sleep(Duration::from_millis(clock::LEASE_MS + 300));
     assert!(active_ms().unwrap() - hold_started >= clock::LEASE_MS);
     assert!(
-        guard().is_ok(),
+        guard(None).is_ok(),
         "an old file must be irrelevant once pipe is ready"
     );
     assert_eq!(
@@ -491,7 +793,7 @@ fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
         children[0].wait().unwrap();
     }
     until(|| !backend.snapshot().ready);
-    assert!(guard().is_err());
+    assert!(guard(None).is_err());
     let retired_sdk = replacement.backend_pid.unwrap();
     until(|| retry::old_processes_absent([helper_pid, retired_sdk]));
     // Occupy the exact endpoint while the file lock still prevents bootstrap.
@@ -506,10 +808,12 @@ fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
         backend.snapshot().detail == "Waiting for the previous helper and SDK listener to exit"
     });
     assert!(!backend.snapshot().ready);
-    assert!(guard().is_err());
+    assert!(guard(None).is_err());
     assert_eq!(fixture.children.lock().unwrap().len(), 1);
     drop(foreign);
-    until(|| guard().is_ok() && backend.snapshot().ready_generation > replacement.ready_generation);
+    until(|| {
+        guard(None).is_ok() && backend.snapshot().ready_generation > replacement.ready_generation
+    });
     assert_ne!(backend.snapshot().backend_pid, replacement.backend_pid);
     assert_eq!(fixture.children.lock().unwrap().len(), 2);
     let recovered_owner: Request = read_json_typed(&owner_path).ok().unwrap();
@@ -528,7 +832,8 @@ fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
     assert!(!directory.join("owner-pause.json").exists());
     drop(backend);
     assert!(!directory.join("owner-cancel.json").exists());
-    assert!(guard().is_err());
+    assert!(BackendOwner::blocks_direct_rgb(&directory));
+    assert!(guard(None).is_err());
     drop(owner_lock);
     until(|| {
         fixture.children.lock().unwrap()[1]

@@ -26,7 +26,10 @@ impl RgbDriver for RgbLink {
         self.1.clone()
     }
     fn leds(&self) -> usize {
-        1
+        match self.1 {
+            Driver::Fusion2 { headers } => headers.iter().sum(),
+            _ => 1,
+        }
     }
     fn write(&mut self, colors: &[Rgb], _: &Cancellation) -> Result<WriteResult, String> {
         if self.0.retry.load(Ordering::SeqCst) {
@@ -869,6 +872,704 @@ fn managed_candidate_without_matching_bindings_keeps_live_owner_until_commit() {
     assert_eq!(runtime.managed_backend_generation, 0);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(root).unwrap();
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+struct OwnershipStand {
+    state: PathBuf,
+    endpoint: std::net::SocketAddr,
+    network_port: u16,
+    direct: Arc<Link>,
+    managed: Arc<Link>,
+    network: Arc<Link>,
+}
+
+#[cfg(windows)]
+impl OwnershipStand {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, Ordering::Relaxed);
+        let state = std::env::temp_dir().join(format!(
+            "prismestra-ownership-admission-{}-{}-{index}",
+            std::process::id(),
+            crate::clock::monotonic_us()
+        ));
+        std::fs::create_dir(&state).unwrap();
+        let endpoint = "127.0.0.1:6742".parse().unwrap();
+        std::fs::write(
+            state.join("managed-openrgb.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "enabled": true, "executable": std::env::current_exe().unwrap(),
+                "config_dir": state, "endpoint": endpoint, "expected_executable_sha256": "0".repeat(64)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // A missed admission check must stop at task config parsing, without launching anything.
+        std::fs::write(state.join("backend-task.json"), b"not JSON").unwrap();
+        Self {
+            state,
+            endpoint,
+            network_port: 60142 + u16::try_from(index).unwrap(),
+            direct: Arc::default(),
+            managed: Arc::default(),
+            network: Arc::default(),
+        }
+    }
+
+    fn candidate(
+        &self,
+        direct: bool,
+        managed: bool,
+    ) -> (Document, crate::app::lighting_outputs::Local, OutputPlan) {
+        use crate::devices::Binding;
+
+        let mut document = runtime().document().clone();
+        let setup = &mut document.lighting.setup;
+        let mut sdk = setup.devices[0].clone();
+        sdk.id = "sdk".into();
+        sdk.driver = Driver::OpenRgb;
+        sdk.enabled = managed;
+        let direct_driver = Driver::Fusion2 { headers: [1, 1] };
+        setup.devices[0].driver = direct_driver.clone();
+        setup.devices[0].leds = 2;
+        setup.devices[0].enabled = direct;
+        setup.devices.push(sdk);
+        setup.canvas.width = 4;
+        setup.canvas.points.extend([
+            Point {
+                device: "a".into(),
+                led: 1,
+                x: 2,
+                y: 0,
+            },
+            Point {
+                device: "sdk".into(),
+                led: 0,
+                x: 3,
+                y: 0,
+            },
+        ]);
+        document.lighting.groups.pc.push("sdk".into());
+        let local = crate::app::lighting_outputs::Local {
+            version: 1,
+            devices: [
+                (
+                    "a",
+                    direct.then_some(Binding::Hid {
+                        path: format!(
+                            r"\\?\hid#vid_048d&pid_5702#fixture-{}#display-guid",
+                            self.state.file_name().unwrap().to_string_lossy()
+                        ),
+                    }),
+                ),
+                (
+                    "b",
+                    Some(Binding::WledDdp {
+                        endpoint: ([127, 0, 0, 1], self.network_port).into(),
+                        controller: None,
+                    }),
+                ),
+                (
+                    "sdk",
+                    managed.then_some(Binding::OpenRgb {
+                        endpoint: self.endpoint,
+                        identity: format!("{:064x}", self.network_port),
+                        topology: "2".repeat(64),
+                    }),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(id, binding)| binding.map(|binding| (id.into(), binding)))
+            .collect(),
+            monitors: Default::default(),
+            door_brightness: 60,
+        };
+        let mut outputs = local.prepare(&document, &self.state).unwrap();
+        for (id, _, open) in &mut outputs.rgb {
+            *open = match id.as_str() {
+                "a" => factory_for(&self.direct, direct_driver.clone()),
+                "b" => factory(&self.network),
+                "sdk" => factory_for(&self.managed, Driver::OpenRgb),
+                _ => unreachable!(),
+            };
+        }
+        (document, local, outputs)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnershipStand {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.state);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_cold_admission_preserves_reserved_direct_and_independent_outputs() {
+    let stand = OwnershipStand::new();
+    let (document, _, outputs) = stand.candidate(true, false);
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    runtime.request_outputs_for(document, outputs).unwrap();
+    let find = |runtime: &mut Runtime| {
+        runtime
+            .managed_discovery_guard(&stand.state, stand.endpoint)
+            .err()
+            .expect("Local Find must not launch the backend")
+    };
+    assert!(find(&mut runtime).contains("reserved for direct local RGB"));
+    let mapped = format!("[::ffff:127.0.0.1]:{}", stand.endpoint.port())
+        .parse()
+        .unwrap();
+    assert!(
+        runtime
+            .managed_discovery_guard(&stand.state, mapped)
+            .err()
+            .is_some_and(|error| error.contains("reserved for direct local RGB"))
+    );
+    let mut now = 0;
+    working(&mut runtime, "a", &mut now);
+    working(&mut runtime, "b", &mut now);
+    let direct_generation = runtime.host.status("a").unwrap().generation;
+    let network_generation = runtime.host.status("b").unwrap().generation;
+    assert!(find(&mut runtime).contains("reserved for direct local RGB"));
+    assert!(
+        runtime
+            .managed_discovery_guard(&stand.state, "192.0.2.1:6742".parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
+
+    let (managed, local, plan) = stand.candidate(false, true);
+    assert!(
+        runtime
+            .request_native_outputs_at(&stand.state, None, &local, managed, plan, None)
+            .unwrap_err()
+            .contains("reserved for direct local RGB")
+    );
+    let (mixed, local, mut plan) = stand.candidate(true, true);
+    assert!(
+        runtime
+            .prepare_managed_outputs(&stand.state, None, &local, &mixed, &mut plan)
+            .unwrap_err()
+            .contains("same output plan")
+    );
+    assert!(runtime.managed_backend.is_none());
+    assert!(!runtime.pending_configuration());
+    assert_eq!(
+        runtime.host.status("a").unwrap().generation,
+        direct_generation
+    );
+    assert_eq!(
+        runtime.host.status("b").unwrap().generation,
+        network_generation
+    );
+    assert_eq!(stand.managed.calls.load(Ordering::SeqCst), 0);
+
+    let direct = BTreeSet::from(["a".to_owned()]);
+    runtime.host.stop_rgb_outputs(&direct);
+    assert!(find(&mut runtime).contains("reserved for direct local RGB"));
+    wait(|| runtime.host.rgb_outputs_drained(&direct));
+    assert!(find(&mut runtime).contains("reserved for direct local RGB"));
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+#[test]
+fn legacy_mixed_cold_start_opens_only_direct_and_independent_outputs() {
+    let stand = OwnershipStand::new();
+    for queued_startup in [true, false] {
+        let (document, local, outputs) = stand.candidate(true, true);
+        let mut runtime = Runtime::new(document.clone(), None).unwrap();
+        if queued_startup {
+            runtime
+                .request_startup_outputs_for(&stand.state, None, &local, document, outputs)
+                .unwrap();
+        } else {
+            runtime
+                .configure_managed_backend(&stand.state, &local)
+                .unwrap();
+            for (id, keys, factory) in outputs.rgb {
+                runtime.attach_rgb(&id, keys, factory).unwrap();
+            }
+        }
+        let mut now = 0;
+        working(&mut runtime, "a", &mut now);
+        working(&mut runtime, "b", &mut now);
+        wait(|| {
+            runtime.host.status("sdk").is_some_and(|status| {
+                status.phase == Phase::Failed
+                    && status
+                        .error
+                        .is_some_and(|error| error.contains("same output plan"))
+            })
+        });
+        assert!(runtime.managed_backend.is_none());
+        assert_eq!(stand.managed.calls.load(Ordering::SeqCst), 0);
+        drain(&mut runtime);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn direct_admission_rejects_starting_managed_and_unconfirmed_release() {
+    let stand = OwnershipStand::new();
+    let (document, _, outputs) = stand.candidate(false, false);
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    runtime.request_outputs_for(document, outputs).unwrap();
+    let mut now = 0;
+    working(&mut runtime, "b", &mut now);
+    let neighbor = runtime.host.status("b").unwrap().generation;
+    let (release, wait_for_release) = std::sync::mpsc::channel();
+    let backend = crate::app::backend_helper::Backend::fixture_with_status_reader(
+        stand.endpoint,
+        &stand.state,
+        move || {
+            wait_for_release
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|err| err.to_string())
+        },
+    );
+    assert!(!backend.snapshot().ready);
+    runtime.managed_backend = Some(backend);
+    let (document, local, mut plan) = stand.candidate(true, false);
+    let rejected = |runtime: &mut Runtime, outputs: &mut OutputPlan| {
+        assert!(
+            runtime
+                .prepare_managed_outputs(&stand.state, None, &local, &document, outputs)
+                .unwrap_err()
+                .contains("may still be releasing")
+        );
+    };
+    rejected(&mut runtime, &mut plan);
+    let (id, keys, factory) = plan.rgb.iter().find(|(id, _, _)| id == "a").unwrap();
+    assert!(
+        runtime
+            .attach_rgb(id, keys.clone(), factory.clone())
+            .unwrap_err()
+            .contains("may still be releasing")
+    );
+    assert_eq!(runtime.host.status("b").unwrap().generation, neighbor);
+    assert!(!runtime.pending_configuration());
+    assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 0);
+
+    release.send(()).unwrap();
+    runtime.release_managed_backend();
+    rejected(&mut runtime, &mut plan);
+    let mut replacement = Runtime::new(document.clone(), None).unwrap();
+    replacement.inherit_managed_ownership(&runtime);
+    rejected(&mut replacement, &mut plan);
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+#[test]
+fn same_resident_receives_delayed_retirement_even_after_replacing_its_runtime() {
+    use crate::app::backend_helper::Backend;
+
+    let stand = OwnershipStand::new();
+    let (document, _, plan) = stand.candidate(true, false);
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    let (release, completion) = std::sync::mpsc::channel();
+    runtime.managed_backend = Some(Backend::fixture_delayed_task_retirement(
+        stand.endpoint,
+        &stand.state,
+        completion,
+    ));
+    let mut replacement = Runtime::new(document, None).unwrap();
+    replacement.inherit_managed_ownership(&runtime);
+    let (_, keys, _) = plan.rgb.iter().find(|(id, _, _)| id == "a").unwrap();
+    runtime.release_managed_backend();
+    replacement.inherit_managed_ownership(&runtime);
+    assert!(Backend::blocks_direct_rgb(&stand.state));
+    assert!(runtime.check_rgb_attachment(keys).is_err());
+    assert!(replacement.check_rgb_attachment(keys).is_err());
+    assert_eq!(replacement.managed_retirements.len(), 1);
+
+    release.send(()).unwrap();
+    wait(|| {
+        !Backend::blocks_direct_rgb(&stand.state)
+            && runtime.check_rgb_attachment(keys).is_ok()
+            && replacement.check_rgb_attachment(keys).is_ok()
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn resumed_startup_runs_its_neighbor_while_waiting_for_inherited_backend_retirement() {
+    use crate::app::backend_helper::Backend;
+
+    let stand = OwnershipStand::new();
+    let (document, local, outputs) = stand.candidate(true, false);
+    let journal = stand.state.join("resume-journal.json");
+    let parked_journal = stand.state.join("stand-held-resume-journal");
+    let mut previous = Runtime::new(document.clone(), Some(journal.clone())).unwrap();
+    previous.set_group(Target::Pc, false).unwrap();
+    let (release, completion) = std::sync::mpsc::channel();
+    let backend =
+        Backend::fixture_delayed_task_retirement(stand.endpoint, &stand.state, completion);
+    let retirement = backend.retirement_completion();
+    previous.managed_backend = Some(backend);
+    previous.release_managed_backend();
+    assert!(previous.managed_backend.is_none());
+    assert!(!retirement.confirmed());
+
+    assert!(Backend::blocks_direct_rgb(&stand.state));
+    let marker = stand.state.join("managed-rgb-reservation");
+    let held = stand.state.join("stand-held-retirement-marker");
+    // Observe startup with only the inherited in-memory fence. The fixture
+    // still needs its own exact marker back to confirm authenticated retirement.
+    std::fs::rename(&marker, &held).unwrap();
+    assert!(!Backend::blocks_direct_rgb(&stand.state));
+
+    let mut failed = Runtime::new(document.clone(), Some(journal.clone())).unwrap();
+    failed.inherit_managed_ownership(&previous);
+    assert!(!failed.group_on(Target::Pc));
+    std::fs::rename(&journal, &parked_journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    assert!(
+        failed
+            .resume_startup_outputs(&stand.state, &local, outputs.clone(), Target::Pc, true)
+            .unwrap_err()
+            .contains("Runtime journal atomic replace")
+    );
+    assert!(!failed.group_on(Target::Pc));
+    assert!(!previous.group_on(Target::Pc));
+    assert_eq!(failed.output_revision(), 0);
+    assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stand.network.calls.load(Ordering::SeqCst), 0);
+    drop(failed);
+    std::fs::remove_dir(&journal).unwrap();
+    std::fs::rename(&parked_journal, &journal).unwrap();
+
+    let mut next = Runtime::new(document, Some(journal)).unwrap();
+    next.inherit_managed_ownership(&previous);
+    drop(previous);
+    assert_eq!(next.managed_retirements.len(), 1);
+    assert!(!next.group_on(Target::Pc));
+    next.resume_startup_outputs(&stand.state, &local, outputs, Target::Pc, true)
+        .unwrap();
+    assert!(next.group_on(Target::Pc));
+    assert!(next.autonomous_rgb());
+    assert_eq!(next.output_revision(), 1);
+    assert!(!next.pending_configuration());
+    let mut now = 0;
+    working(&mut next, "b", &mut now);
+    let neighbor = next.host.status("b").unwrap();
+    wait(|| {
+        tick(&mut next, &mut now);
+        next.host.status("a").is_some_and(|status| {
+            status.phase == Phase::Failed
+                && status
+                    .error
+                    .is_some_and(|error| error.contains("may still be releasing"))
+        }) && next.host.status("b").unwrap().submitted > neighbor.submitted
+    });
+    assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 0);
+    assert!(!retirement.confirmed());
+
+    std::fs::rename(&held, &marker).unwrap();
+    release.send(()).unwrap();
+    wait(|| retirement.confirmed() && !Backend::blocks_direct_rgb(&stand.state));
+    working(&mut next, "a", &mut now);
+    assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(stand.network.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        next.host.status("b").unwrap().generation,
+        neighbor.generation
+    );
+    drain(&mut next);
+}
+
+#[cfg(windows)]
+#[test]
+fn fresh_runtime_keeps_independent_outputs_working_with_a_retained_managed_reservation() {
+    use crate::app::backend_helper::Backend;
+
+    let stand = OwnershipStand::new();
+    let (document, local, plan) = stand.candidate(true, false);
+    Backend::fixture_unconfirmed_reservation(&stand.state);
+    assert!(Backend::blocks_direct_rgb(&stand.state));
+
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    let mut manual = plan.clone();
+    assert!(
+        runtime
+            .prepare_managed_outputs(&stand.state, None, &local, &document, &mut manual)
+            .unwrap_err()
+            .contains("may still be releasing")
+    );
+    runtime
+        .request_startup_outputs_for(&stand.state, None, &local, document, plan)
+        .unwrap();
+    let mut now = 0;
+    working(&mut runtime, "b", &mut now);
+    wait(|| {
+        runtime.host.status("a").is_some_and(|status| {
+            status.phase == Phase::Failed
+                && status
+                    .error
+                    .is_some_and(|error| error.contains("may still be releasing"))
+        })
+    });
+    assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 0);
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+#[test]
+fn startup_reopens_direct_output_after_previous_owner_retires_without_restarting_neighbor() {
+    use crate::app::backend_helper::Backend;
+
+    let stand = OwnershipStand::new();
+    std::fs::remove_file(stand.state.join("backend-task.json")).unwrap();
+    let (document, local, plan) = stand.candidate(true, false);
+    let mut previous = Runtime::new(document.clone(), None).unwrap();
+    // The deliberately invalid executable pin prevents a hardware process launch.
+    assert!(
+        previous
+            .managed_discovery_guard(&stand.state, stand.endpoint)
+            .unwrap()
+            .is_some()
+    );
+    assert!(Backend::blocks_direct_rgb(&stand.state));
+    let mut next = Runtime::new(document.clone(), None).unwrap();
+    next.request_startup_outputs_for(&stand.state, None, &local, document, plan)
+        .unwrap();
+    let mut now = 0;
+    let mut neighbor = None;
+    let mut failed_generations = BTreeSet::new();
+    wait(|| {
+        tick(&mut next, &mut now);
+        if neighbor.is_none() {
+            neighbor = next.host.status("b").filter(|status| status.submitted > 0);
+        }
+        if let Some(status) = next
+            .host
+            .status("a")
+            .filter(|status| status.phase == Phase::Failed)
+        {
+            failed_generations.insert(status.generation);
+        }
+        neighbor.is_some()
+            && failed_generations.len() == 4
+            && next.output_recovery["a"].retry_scheduled()
+    });
+    let neighbor = neighbor.unwrap();
+    assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 0);
+
+    drop(previous);
+    assert!(!Backend::blocks_direct_rgb(&stand.state));
+    working(&mut next, "a", &mut now);
+    assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 1);
+    wait(|| {
+        tick(&mut next, &mut now);
+        let current = next.host.status("b").unwrap();
+        assert_eq!(current.generation, neighbor.generation);
+        current.submitted > neighbor.submitted
+    });
+    drain(&mut next);
+}
+
+#[cfg(windows)]
+#[test]
+fn safe_manager_retirement_releases_only_the_reservation_it_created() {
+    use crate::app::backend_helper::Backend;
+
+    let stand = OwnershipStand::new();
+    std::fs::remove_file(stand.state.join("backend-task.json")).unwrap();
+    let (document, _, _) = stand.candidate(false, false);
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    // The configured invalid pin prevents the manager from starting a real process.
+    assert!(
+        runtime
+            .managed_discovery_guard(&stand.state, stand.endpoint)
+            .unwrap()
+            .is_some()
+    );
+    assert!(Backend::blocks_direct_rgb(&stand.state));
+    drop(runtime);
+    assert!(!Backend::blocks_direct_rgb(&stand.state));
+
+    Backend::fixture_unconfirmed_reservation(&stand.state);
+    let mut runtime = Runtime::new(document, None).unwrap();
+    assert!(
+        runtime
+            .managed_discovery_guard(&stand.state, stand.endpoint)
+            .err()
+            .unwrap()
+            .contains("previous managed OpenRGB owner")
+    );
+    assert!(runtime.managed_backend.is_none());
+    assert!(Backend::blocks_direct_rgb(&stand.state));
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_find_retires_after_last_reader_drops_and_keeps_neighbor_writing() {
+    use crate::app::backend_helper::Backend;
+
+    let stand = OwnershipStand::new();
+    std::fs::remove_file(stand.state.join("backend-task.json")).unwrap();
+    let (document, old_local, plan) = stand.candidate(false, false);
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    runtime.request_outputs_for(document, plan).unwrap();
+    let mut now = 0;
+    working(&mut runtime, "b", &mut now);
+    let neighbor = runtime.host.status("b").unwrap();
+
+    let find = runtime
+        .managed_connection_discovery_guard(&stand.state, stand.endpoint)
+        .unwrap()
+        .unwrap();
+    let reader = find.clone();
+    // Dismissing the Find result does not close a worker's existing socket guard.
+    drop(find);
+    tick(&mut runtime, &mut now);
+    assert!(runtime.managed_backend.is_some());
+    let (document, local, plan) = stand.candidate(true, false);
+    assert!(
+        runtime
+            .request_native_outputs_at(
+                &stand.state,
+                Some(&old_local),
+                &local,
+                document.clone(),
+                plan.clone(),
+                None
+            )
+            .unwrap_err()
+            .contains("may still be releasing")
+    );
+    assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 0);
+
+    drop(reader);
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        runtime.managed_backend.is_none() && !Backend::blocks_direct_rgb(&stand.state)
+    });
+    runtime
+        .request_native_outputs_at(&stand.state, Some(&old_local), &local, document, plan, None)
+        .unwrap();
+    working(&mut runtime, "a", &mut now);
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        let current = runtime.host.status("b").unwrap();
+        assert_eq!(current.generation, neighbor.generation);
+        current.submitted > neighbor.submitted
+    });
+    assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 1);
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+#[test]
+fn cancelled_native_rgb_proposal_retires_its_backend_without_restart_of_neighbor() {
+    use crate::app::backend_helper::Backend;
+
+    let stand = OwnershipStand::new();
+    std::fs::remove_file(stand.state.join("backend-task.json")).unwrap();
+    let (document, old_local, plan) = stand.candidate(false, false);
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    runtime.request_outputs_for(document.clone(), plan).unwrap();
+    let mut now = 0;
+    working(&mut runtime, "b", &mut now);
+    let neighbor = runtime.host.status("b").unwrap();
+    let previous_revision = runtime.output_revision();
+    let (proposed, local, plan) = stand.candidate(false, true);
+    runtime
+        .request_native_outputs_at(&stand.state, Some(&old_local), &local, proposed, plan, None)
+        .unwrap();
+    assert!(runtime.managed_backend.is_some());
+    assert!(Backend::blocks_direct_rgb(&stand.state));
+    runtime.cancel_configuration().unwrap();
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        !runtime.pending_configuration()
+            && runtime.managed_backend.is_none()
+            && !Backend::blocks_direct_rgb(&stand.state)
+    });
+    assert_eq!(runtime.output_revision(), previous_revision);
+    assert_eq!(runtime.document(), &document);
+    assert_eq!(stand.managed.calls.load(Ordering::SeqCst), 0);
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        let current = runtime.host.status("b").unwrap();
+        assert_eq!(current.generation, neighbor.generation);
+        current.submitted > neighbor.submitted
+    });
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+#[test]
+fn shutdown_waits_for_scoped_managed_retirement_to_finish() {
+    use crate::app::backend_helper::Backend;
+
+    for confirms_retirement in [true, false] {
+        let stand = OwnershipStand::new();
+        let (release, command) = std::sync::mpsc::channel();
+        let mut runtime = runtime();
+        let backend =
+            Backend::fixture_delayed_task_retirement(stand.endpoint, &stand.state, command);
+        let completion = backend.retirement_completion();
+        runtime.managed_backend = Some(backend);
+        runtime.scope_managed_backend();
+
+        let mut now = 0;
+        tick(&mut runtime, &mut now);
+        assert!(runtime.managed_backend.is_none());
+        assert!(!completion.confirmed());
+        assert!(Backend::blocks_direct_rgb(&stand.state));
+        runtime.stop();
+        assert!(!runtime.drained());
+
+        if confirms_retirement {
+            release.send(()).unwrap();
+        }
+        drop(release);
+        wait(|| runtime.drained());
+        assert_eq!(completion.confirmed(), confirms_retirement);
+        assert_eq!(
+            Backend::blocks_direct_rgb(&stand.state),
+            !confirms_retirement
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_find_release_keeps_backend_of_a_committed_sdk_output() {
+    let stand = OwnershipStand::new();
+    std::fs::remove_file(stand.state.join("backend-task.json")).unwrap();
+    let (document, old_local, plan) = stand.candidate(false, false);
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    runtime.request_outputs_for(document, plan).unwrap();
+    let mut now = 0;
+    working(&mut runtime, "b", &mut now);
+
+    let find = runtime
+        .managed_connection_discovery_guard(&stand.state, stand.endpoint)
+        .unwrap()
+        .unwrap();
+    let owner = runtime.managed_backend.as_ref().unwrap().ownership();
+    let (document, local, plan) = stand.candidate(false, true);
+    let revision = runtime
+        .request_native_outputs_at(&stand.state, Some(&old_local), &local, document, plan, None)
+        .unwrap();
+    drop(find);
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        runtime.output_revision() == revision
+    });
+    tick(&mut runtime, &mut now);
+    assert!(Arc::ptr_eq(
+        &owner,
+        &runtime.managed_backend.as_ref().unwrap().ownership()
+    ));
+    assert!(runtime.rgb_specs.contains_key("sdk"));
     drain(&mut runtime);
 }
 

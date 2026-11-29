@@ -13,6 +13,7 @@ mod ipc_cutover;
 mod ipc_offer;
 #[cfg(test)]
 mod ipc_ready;
+mod reservation;
 mod retry;
 use clock::{ActiveClock, Clock};
 use control_tick::{Sample, Stage, Tick, Trace};
@@ -144,10 +145,29 @@ impl<K: Eq> ReadyGeneration<K> {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct RetirementCompletion(Arc<AtomicBool>);
+
+impl RetirementCompletion {
+    fn confirm(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(super) fn confirmed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(super) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub struct Backend {
     endpoint: SocketAddr,
     inner: Inner,
     ownership: Arc<()>,
+    reservation: Option<reservation::Reservation>,
+    retirement: RetirementCompletion,
 }
 enum Inner {
     Direct(Manager),
@@ -162,7 +182,23 @@ struct Proxy {
     stop: Arc<AtomicBool>,
     restarting: Arc<AtomicBool>,
     live_ipc: bool,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<bool>>,
+    retirement: RetirementCompletion,
+}
+
+struct ProxyMode {
+    live_ipc: bool,
+    reservation: Option<reservation::PendingIpcReservation>,
+}
+
+impl ProxyMode {
+    #[cfg(test)]
+    fn fixture(live_ipc: bool) -> Self {
+        Self {
+            live_ipc,
+            reservation: None,
+        }
+    }
 }
 
 impl Backend {
@@ -202,13 +238,16 @@ impl Backend {
             None,
             polls,
             |_, _| panic!("the fixture must never launch a task"),
-            false,
+            ProxyMode::fixture(false),
         )
         .unwrap();
+        let retirement = proxy.retirement.clone();
         Self {
             endpoint,
             inner: Inner::Task(proxy),
             ownership: Arc::new(()),
+            reservation: None,
+            retirement,
         }
     }
 
@@ -223,6 +262,8 @@ impl Backend {
                 detail: "Software readiness fixture".into(),
                 ..Snapshot::default()
             }),
+            reservation: None,
+            retirement: RetirementCompletion::default(),
         }
     }
     pub fn start(state_dir: &Path) -> Result<Option<Self>, String> {
@@ -231,39 +272,131 @@ impl Backend {
         };
         let endpoint = config.endpoint();
         let task_path = state_dir.join("backend-task.json");
-        let inner = match fs::symlink_metadata(&task_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Inner::Direct(Manager::start(config)?)
-            }
-            Err(e) => return Err(e.to_string()),
+        let task = match fs::symlink_metadata(&task_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
             Ok(_) => {
                 let task: TaskConfig = read_json(&task_path)?;
                 task.validate()?;
-                if task.version == 1 {
-                    Inner::Task(Proxy::start(state_dir, state_dir, task.task_name, None)?)
-                } else {
-                    #[cfg(windows)]
-                    if let Some(policy) = resolve_installed_task(state_dir, &config, &task) {
-                        return Ok(Some(Self {
-                            endpoint,
-                            ownership: Arc::new(()),
-                            inner: Inner::Task(Proxy::start(
-                                state_dir,
-                                &policy.outbox,
-                                policy.task_name,
-                                Some(endpoint),
-                            )?),
-                        }));
-                    }
-                    Inner::Direct(Manager::start(config)?)
+                Some(task)
+            }
+        };
+        let mut reservation = Some(reservation::Reservation::acquire(state_dir)?);
+        let proxy = if let Some(task) = &task {
+            if task.version == 1 {
+                Some(Proxy::start(
+                    state_dir,
+                    state_dir,
+                    task.task_name.clone(),
+                    None,
+                    None,
+                )?)
+            } else if let Some(policy) = resolve_installed_task(state_dir, &config, task) {
+                Some(Proxy::start(
+                    state_dir,
+                    &policy.outbox,
+                    policy.task_name,
+                    Some(endpoint),
+                    reservation.take(),
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let inner = if let Some(proxy) = proxy {
+            Inner::Task(proxy)
+        } else {
+            match Manager::start(config) {
+                Ok(manager) => Inner::Direct(manager),
+                Err(error) => {
+                    // A failed Manager::start never created a worker.
+                    reservation.as_mut().unwrap().retire();
+                    return Err(error);
                 }
             }
+        };
+        let retirement = match &inner {
+            Inner::Task(proxy) => proxy.retirement.clone(),
+            _ => RetirementCompletion::default(),
         };
         Ok(Some(Self {
             endpoint,
             inner,
             ownership: Arc::new(()),
+            reservation,
+            retirement,
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_unconfirmed_reservation(state_dir: &Path) {
+        let _reservation = reservation::Reservation::acquire(state_dir).unwrap();
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn fixture_delayed_task_retirement(
+        endpoint: SocketAddr,
+        state_dir: &Path,
+        release: mpsc::Receiver<()>,
+    ) -> Self {
+        let mut reservation = reservation::Reservation::acquire(state_dir).unwrap();
+        let retirement = RetirementCompletion::default();
+        let worker_completion = retirement.clone();
+        let worker = thread::spawn(move || {
+            // The fixture controls the timing of a successful owner's release.
+            let confirmed =
+                release.recv_timeout(Duration::from_secs(10)).is_ok() && reservation.retire();
+            if confirmed {
+                worker_completion.confirm();
+            }
+            confirmed
+        });
+        Self {
+            endpoint,
+            inner: Inner::Task(Proxy {
+                state_dir: state_dir.to_owned(),
+                nonce: String::new(),
+                snapshot: Arc::new(Mutex::new(Snapshot::default())),
+                stop: Arc::new(AtomicBool::new(false)),
+                restarting: Arc::new(AtomicBool::new(false)),
+                live_ipc: true,
+                worker: Some(worker),
+                retirement: retirement.clone(),
+            }),
+            ownership: Arc::new(()),
+            reservation: None,
+            retirement,
+        }
+    }
+
+    pub(crate) fn blocks_direct_rgb(state_dir: &Path) -> bool {
+        reservation::Reservation::blocks_direct(state_dir)
+    }
+
+    pub(super) fn retirement_completion(&self) -> RetirementCompletion {
+        self.retirement.clone()
+    }
+
+    pub(super) fn retire(mut self) -> RetirementCompletion {
+        self.retire_owner();
+        self.retirement_completion()
+    }
+
+    fn retire_owner(&mut self) {
+        let confirmed = match &mut self.inner {
+            Inner::Direct(manager) => self
+                .reservation
+                .take()
+                .is_some_and(|mut reservation| manager.stop_and_confirm() && reservation.retire()),
+            Inner::Task(proxy) => proxy.shutdown(),
+            #[cfg(test)]
+            Inner::Software(_) => false,
+        };
+        if confirmed {
+            self.retirement.confirm();
+        }
     }
     pub(super) fn ownership(&self) -> Arc<()> {
         self.ownership.clone()
@@ -292,14 +425,14 @@ impl Backend {
             Inner::Software(snapshot) => snapshot.clone(),
         }
     }
-    pub fn guard(&self) -> Arc<dyn Fn() -> Result<(), String> + Send + Sync> {
+    pub(crate) fn guard(&self) -> crate::runtime::output::SocketGuard {
         match &self.inner {
             Inner::Direct(manager) => manager.guard(),
             Inner::Task(proxy) => {
                 task_guard(self.endpoint, proxy.snapshot.clone(), proxy.stop.clone())
             }
             #[cfg(test)]
-            Inner::Software(_) => Arc::new(|| Err("Software fixture cannot own a backend".into())),
+            Inner::Software(_) => Arc::new(|_| Err("Software fixture cannot own a backend".into())),
         }
     }
     pub fn stop_restarting(&self) {
@@ -324,13 +457,21 @@ impl Backend {
     }
 }
 
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.retire_owner();
+    }
+}
+
 impl Proxy {
     fn start(
         state_dir: &Path,
         status_dir: &Path,
         task_name: String,
         recovery_endpoint: Option<SocketAddr>,
+        reservation: Option<reservation::Reservation>,
     ) -> Result<Self, String> {
+        let reservation = reservation.map(reservation::PendingIpcReservation::new);
         static STATUS_POLLS: OnceLock<Result<SyncSender<StatusPoll>, String>> = OnceLock::new();
         let polls = STATUS_POLLS
             .get_or_init(|| start_status_worker(read_status))
@@ -344,7 +485,10 @@ impl Proxy {
             recovery_endpoint,
             polls.clone(),
             move |name, permission| launch_task(name, permission, installed),
-            installed,
+            ProxyMode {
+                live_ipc: installed,
+                reservation,
+            },
         )
     }
 
@@ -355,16 +499,26 @@ impl Proxy {
         recovery_endpoint: Option<SocketAddr>,
         polls: SyncSender<StatusPoll>,
         launcher: impl Fn(&str, LaunchPermission<'_>) -> Result<(), String> + Clone + Send + 'static,
-        live_ipc: bool,
+        mode: ProxyMode,
     ) -> Result<Self, String> {
+        let ProxyMode {
+            live_ipc,
+            reservation,
+        } = mode;
         let client_lock = client_lock(state_dir)?;
         let parent = identity(std::process::id())?;
-        let nonce = format!(
-            "{}-{}-{}",
-            parent.pid,
-            now_ms()?,
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        let nonce = match reservation
+            .as_ref()
+            .and_then(reservation::PendingIpcReservation::token)
+        {
+            Some(token) => token.to_owned(),
+            None => format!(
+                "{}-{}-{}",
+                parent.pid,
+                now_ms()?,
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ),
+        };
         let request = Request {
             version: clock::PROTOCOL,
             clock_domain: clock::DOMAIN.into(),
@@ -381,6 +535,8 @@ impl Proxy {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let restarting = Arc::new(AtomicBool::new(true));
+        let retirement_completion = RetirementCompletion::default();
+        let worker_completion = retirement_completion.clone();
         let (output, cancel, restart, directory, status_dir) = (
             snapshot.clone(),
             stop.clone(),
@@ -391,12 +547,14 @@ impl Proxy {
         let worker = thread::Builder::new()
             .name("backend-helper-client".into())
             .spawn(move || {
-                proxy_loop(
+                let reservation = reservation.map(reservation::PendingIpcReservation::activate);
+                let retirement = proxy_loop(
                     ProxyPaths {
                         directory: &directory,
                         status_dir: &status_dir,
                         recovery_endpoint,
                         live_ipc,
+                        reservation: reservation.as_ref(),
                     },
                     &task_name,
                     &request,
@@ -409,6 +567,22 @@ impl Proxy {
                     launcher,
                     &polls,
                 );
+                let Some(mut reservation) =
+                    reservation.filter(reservation::Reservation::can_retire)
+                else {
+                    return false;
+                };
+                let confirmed = match retirement {
+                    ipc::Retirement::Unused => reservation.retire(),
+                    ipc::Retirement::Acknowledged(exit) => {
+                        ipc::confirms_retirement(&status_dir, &exit) && reservation.retire()
+                    }
+                    ipc::Retirement::Unconfirmed => false,
+                };
+                if confirmed {
+                    worker_completion.confirm();
+                }
+                confirmed
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -419,11 +593,14 @@ impl Proxy {
             restarting,
             live_ipc,
             worker: Some(worker),
+            retirement: retirement_completion,
         })
     }
-}
-impl Drop for Proxy {
-    fn drop(&mut self) {
+
+    fn shutdown(&mut self) -> bool {
+        let Some(worker) = self.worker.take() else {
+            return false;
+        };
         self.stop.store(true, Ordering::SeqCst);
         self.snapshot
             .lock()
@@ -440,14 +617,16 @@ impl Drop for Proxy {
             );
         }
         let until = Instant::now() + Duration::from_millis(1_800);
-        if let Some(worker) = self.worker.take() {
-            while !worker.is_finished() && Instant::now() < until {
-                thread::sleep(Duration::from_millis(10));
-            }
-            if worker.is_finished() {
-                let _ = worker.join();
-            }
+        while !worker.is_finished() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
         }
+        worker.is_finished() && matches!(worker.join(), Ok(true))
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -462,6 +641,7 @@ struct ProxyPaths<'a> {
     status_dir: &'a Path,
     recovery_endpoint: Option<SocketAddr>,
     live_ipc: bool,
+    reservation: Option<&'a reservation::Reservation>,
 }
 
 enum Polled {
@@ -541,6 +721,7 @@ fn proxy_loop(
         status_dir,
         recovery_endpoint,
         live_ipc,
+        reservation,
     }: ProxyPaths<'_>,
     task_name: &str,
     request: &Request,
@@ -548,7 +729,7 @@ fn proxy_loop(
     control: &ProxyControl,
     launcher: impl Fn(&str, LaunchPermission<'_>) -> Result<(), String> + Clone + Send + 'static,
     polls: &SyncSender<StatusPoll>,
-) {
+) -> ipc::Retirement {
     let stop = &control.stop;
     let restarting = &control.restarting;
     let status_path = status_dir.join("helper-status.json");
@@ -904,13 +1085,22 @@ fn proxy_loop(
         tick.sleep(POLL, thread::sleep);
     }
     stop.store(true, Ordering::SeqCst);
-    #[cfg(windows)]
-    if let Some(ipc) = &mut ipc_state {
-        ipc.exit();
-    }
+    let retirement = ipc_state
+        .as_mut()
+        .map_or(ipc::Retirement::Unconfirmed, |ipc| {
+            ipc.exit(request, |ticket| {
+                if let Some(reservation) =
+                    reservation.filter(|reservation| reservation.can_retire())
+                    && let Err(error) = reservation.record_exit(ticket)
+                {
+                    eprintln!("Record acknowledged managed OpenRGB exit: {error}");
+                }
+            })
+        });
     let mut snapshot = output.lock().unwrap_or_else(|p| p.into_inner());
     snapshot.ready = false;
     snapshot.detail = "Backend helper client ownership ended".into();
+    retirement
 }
 
 fn read_status(path: &Path, installed: bool) -> Result<Option<Status>, String> {
@@ -1117,22 +1307,25 @@ fn task_guard(
     endpoint: SocketAddr,
     snapshot: Arc<Mutex<Snapshot>>,
     stop: Arc<AtomicBool>,
-) -> Arc<dyn Fn() -> Result<(), String> + Send + Sync> {
-    task_guard_with_owner_query(snapshot, stop, move || {
-        super::managed_backend::listener_owner(endpoint)
+) -> crate::runtime::output::SocketGuard {
+    task_guard_with_owner_query(snapshot, stop, move |socket| {
+        super::managed_backend::sdk_endpoint_owner(endpoint, socket)
     })
 }
 
 fn task_guard_with_owner_query(
     snapshot: Arc<Mutex<Snapshot>>,
     stop: Arc<AtomicBool>,
-    listener_owner: impl Fn() -> Result<Option<u32>, String> + Send + Sync + 'static,
-) -> Arc<dyn Fn() -> Result<(), String> + Send + Sync> {
-    Arc::new(move || {
+    endpoint_owner: impl Fn(Option<(SocketAddr, SocketAddr)>) -> Result<Option<u32>, String>
+    + Send
+    + Sync
+    + 'static,
+) -> crate::runtime::output::SocketGuard {
+    Arc::new(move |socket| {
         let expected = current_task_owner(&snapshot, &stop)?;
         // A system TCP-table query can block. The proxy must be able to
         // publish its snapshot and continue renewing the owner's lease.
-        if listener_owner()? != Some(expected.0) {
+        if endpoint_owner(socket)? != Some(expected.0) {
             return Err("OpenRGB endpoint is not owned by the managed backend child".into());
         }
         if current_task_owner(&snapshot, &stop)? != expected {
@@ -1190,6 +1383,9 @@ fn run_helper_inner(state_dir: &Path, pin: Option<(&Path, &str)>) -> Result<(), 
 /// Task Scheduler action. All paths and the endpoint are resolved by trusted policy.
 #[cfg(windows)]
 pub fn run_installed_helper() -> Result<(), String> {
+    if super::installed_policy::update_pending()? {
+        return Err("Prismestra Setup is unfinished. Run the same Setup to recover.".into());
+    }
     use windows_sys::Win32::System::{
         EventLog::{EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE},
         Threading::GetCurrentProcess,
@@ -1435,9 +1631,11 @@ fn own_backend(
             }
         }
     };
+    let mut acknowledged_exit = None;
     #[cfg(windows)]
     let result = if installed {
         ipc::supervise(channels, request, helper, start, snapshot, backend_control)
+            .map(|command| acknowledged_exit = Some(command))
     } else {
         start(&|| Ok(()))?;
         supervise_channels(
@@ -1463,7 +1661,7 @@ fn own_backend(
             false,
         )
     };
-    let Some(manager) = manager.into_inner() else {
+    let Some(mut manager) = manager.into_inner() else {
         return result;
     };
     // Also cover errors that have no explicit terminal journal event.
@@ -1478,7 +1676,15 @@ fn own_backend(
             .err()
             .map_or("Supervisor ended; draining owned backend", String::as_str),
     );
-    drop(manager); // Owns and terminates only this helper's backend child.
+    let retired = manager.stop_and_confirm();
+    drop(manager);
+    // Installed supervise returns Ok only after accepting an authenticated Exit.
+    if retired
+        && let Some(command) = acknowledged_exit
+        && let Err(error) = ipc::publish_retirement(channels.output, request, helper, command)
+    {
+        eprintln!("Publish installed backend retirement: {error}");
+    }
     result
 }
 
@@ -2011,8 +2217,13 @@ fn matches_control(control: &Cancel, request: &Request) -> bool {
 
 #[cfg(windows)]
 fn client_lock(directory: &Path) -> Result<File, String> {
+    exclusive_backend_lock(directory, "backend-client.lock")
+}
+
+#[cfg(windows)]
+fn exclusive_backend_lock(directory: &Path, name: &str) -> Result<File, String> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    let path = directory.join("backend-client.lock");
+    let path = directory.join(name);
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2021,7 +2232,7 @@ fn client_lock(directory: &Path) -> Result<File, String> {
         .share_mode(0)
         .custom_flags(0x0020_0000)
         .open(&path)
-        .map_err(|e| format!("Backend client lock: {e}"))?;
+        .map_err(|e| format!("Backend lock {name}: {e}"))?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file()
         || fs::symlink_metadata(&path)
             .map_err(|e| e.to_string())?
@@ -2029,7 +2240,7 @@ fn client_lock(directory: &Path) -> Result<File, String> {
             & 0x400
             != 0
     {
-        return Err("Backend client lock must be a regular file".into());
+        return Err("Backend ownership lock must be a regular file".into());
     }
     Ok(file)
 }
@@ -3476,6 +3687,7 @@ mod tests {
                         status_dir: &outbox,
                         recovery_endpoint: None,
                         live_ipc: false,
+                        reservation: None,
                     },
                     "fixture",
                     &request,
@@ -3568,6 +3780,7 @@ mod tests {
                         status_dir: &directory,
                         recovery_endpoint: None,
                         live_ipc: false,
+                        reservation: None,
                     },
                     "fixture",
                     &request,
@@ -3654,6 +3867,7 @@ mod tests {
                         status_dir: outbox_ref,
                         recovery_endpoint: None,
                         live_ipc: false,
+                        reservation: None,
                     },
                     "fixture",
                     request_ref,
@@ -3776,6 +3990,7 @@ mod tests {
                             status_dir: &outbox,
                             recovery_endpoint: None,
                             live_ipc: false,
+                            reservation: None,
                         },
                         "fixture",
                         request,
@@ -3915,7 +4130,7 @@ mod tests {
                 None,
                 polls.clone(),
                 launch.clone(),
-                false,
+                ProxyMode::fixture(false),
             )
             .unwrap()
         };
@@ -4000,7 +4215,7 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let during_lookup = snapshot.clone();
             let cancel = stop.clone();
-            let guard = task_guard_with_owner_query(snapshot, stop, move || {
+            let guard = task_guard_with_owner_query(snapshot, stop, move |_| {
                 // A slow listener query can overlap the proxy publishing its status.
                 let mut status = during_lookup
                     .try_lock()
@@ -4016,7 +4231,7 @@ mod tests {
                 }
                 Ok(Some(pid))
             });
-            assert_eq!(guard().is_ok(), change == "refresh", "{change}");
+            assert_eq!(guard(None).is_ok(), change == "refresh", "{change}");
         }
     }
 
@@ -4034,11 +4249,11 @@ mod tests {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let guard = task_guard(endpoint, snapshot.clone(), stop.clone());
-        assert!(guard().unwrap_err().contains("not owned"));
+        assert!(guard(None).unwrap_err().contains("not owned"));
         snapshot.lock().unwrap().backend_pid = Some(std::process::id());
-        guard().unwrap();
+        guard(None).unwrap();
         snapshot.lock().unwrap().timestamp_ms = now_ms().unwrap().saturating_sub(FRESH_MS + 1);
-        assert!(guard().unwrap_err().contains("stale"));
+        assert!(guard(None).unwrap_err().contains("stale"));
         snapshot.lock().unwrap().timestamp_ms = now_ms().unwrap();
         let directory = std::env::temp_dir().join(format!(
             "backend-guard-test-{}-{}",
@@ -4053,11 +4268,13 @@ mod tests {
             stop,
             restarting: Arc::new(AtomicBool::new(true)),
             live_ipc: false,
-            worker: None,
+            // An active proxy owns its worker handle until shutdown takes it.
+            worker: Some(thread::spawn(|| false)),
+            retirement: RetirementCompletion::default(),
         };
         drop(proxy);
         assert!(!snapshot.lock().unwrap().ready);
-        assert!(guard().is_err());
+        assert!(guard(None).is_err());
         fs::remove_file(directory.join("owner-cancel.json")).unwrap();
         let _ = fs::remove_file(directory.join("backend-events.json"));
         fs::remove_dir(directory).unwrap();

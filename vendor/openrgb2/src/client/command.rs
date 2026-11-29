@@ -224,10 +224,11 @@ impl<'a> Command<'a> {
         led_idx: usize,
         color: C,
     ) -> OpenRgbResult<()> {
-        self.add_command(SetLedCommand::Single {
-            led_id: self.controller.get_zone_led_offset(zone_id)? + led_idx,
-            color: color.into(),
-        })
+        let led_id = self
+            .controller
+            .get_zone(zone_id)?
+            .output_led_index(led_idx)?;
+        self.set_led(led_id, color)
     }
 
     /// Adds a command to update multiple LEDs in a zone in this controller.
@@ -254,16 +255,19 @@ impl<'a> Command<'a> {
         led_idx: usize,
         color: C,
     ) -> OpenRgbResult<()> {
-        let led_id = led_idx
-            + self
-                .controller
-                .get_zone(zone_id)?
-                .get_segment(segment_id)?
-                .offset();
-        self.add_command(SetLedCommand::Single {
-            led_id,
-            color: color.into(),
-        })
+        let zone = self.controller.get_zone(zone_id)?;
+        let segment = zone.get_segment(segment_id)?;
+        let local = segment
+            .offset()
+            .checked_add(led_idx)
+            .filter(|_| led_idx < segment.num_leds())
+            .ok_or_else(|| {
+                OpenRgbError::CommandError(format!(
+                    "Index {led_idx} exceeds the output bounds for segment {}",
+                    segment.name()
+                ))
+            })?;
+        self.set_led(zone.output_led_index(local)?, color)
     }
 
     /// Adds a command to update multiple LEDs in a segment in a zone in this controller.
@@ -301,13 +305,14 @@ impl<'a> Command<'a> {
             }
             SetLedCommand::Zone { zone_id, colors } => {
                 let zone = self.controller.get_zone(zone_id)?;
-                if colors.len() > zone.num_leds() {
+                let leds = zone.num_output_leds();
+                if colors.len() > leds {
                     return Err(OpenRgbError::CommandError(format!(
                         "Zone {} for controller {} was given {} colors, while its length is {}.",
                         zone.name(),
                         self.controller.name(),
                         colors.len(),
-                        zone.num_leds()
+                        leds
                     )));
                 }
 
@@ -320,14 +325,17 @@ impl<'a> Command<'a> {
             } => {
                 let zone = self.controller.get_zone(zone_id)?;
                 let seg = zone.get_segment(segment_id)?;
-                if colors.len() > seg.num_leds() {
+                if colors.len() > seg.num_leds()
+                    || seg
+                        .offset()
+                        .checked_add(colors.len())
+                        .is_none_or(|end| end > zone.num_output_leds())
+                {
                     return Err(OpenRgbError::CommandError(format!(
-                        "Segment {} for zone {} in controller {} was given {} colors, while its length is {}.",
+                        "Colors exceed the output bounds for segment {} of zone {} in controller {}",
                         seg.name(),
                         zone.name(),
-                        self.controller.name(),
-                        colors.len(),
-                        seg.num_leds()
+                        self.controller.name()
                     )));
                 }
 

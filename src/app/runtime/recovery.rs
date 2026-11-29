@@ -3,6 +3,9 @@ use super::*;
 use crate::runtime::output::OutputStartError;
 
 const RETRY_DELAYS_US: [u64; 3] = [1_000_000, 5_000_000, 15_000_000];
+// One final check after the initial 21 seconds covers the helper's 35-second
+// retirement confirmation window without extending ordinary transport retries.
+const FINAL_RETIREMENT_RETRY_US: u64 = 20_000_000;
 
 const BEFORE_FIRST_RGB_WORKER: u64 = 0;
 
@@ -51,12 +54,21 @@ pub(super) struct Recovery {
     lcd_presence: LcdPresence,
 }
 impl Recovery {
-    fn observe(&mut self, generation: u64, failed: bool, now: u64) -> bool {
+    fn observe(
+        &mut self,
+        generation: u64,
+        failed: bool,
+        now: u64,
+        awaiting_retirement: bool,
+    ) -> bool {
         if failed && self.failed_generation != Some(generation) {
             self.failed_generation = Some(generation);
-            self.due_us = RETRY_DELAYS_US
-                .get(self.attempts)
-                .map(|delay| now.saturating_add(*delay));
+            let delay = if awaiting_retirement && self.attempts == RETRY_DELAYS_US.len() {
+                Some(FINAL_RETIREMENT_RETRY_US)
+            } else {
+                RETRY_DELAYS_US.get(self.attempts).copied()
+            };
+            self.due_us = delay.map(|delay| now.saturating_add(delay));
             return self.due_us.is_some();
         }
         false
@@ -238,6 +250,10 @@ impl Runtime {
         }
         let paused = self.automatic_recovery_paused();
         let key = format!("hid:{}", path.to_ascii_lowercase());
+        let live = self
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.live_rgb.as_ref());
         let mut returned = false;
         for (id, spec) in &self.lcd_specs {
             if !spec.keys.contains(&key) {
@@ -251,6 +267,7 @@ impl Runtime {
                 returned = true;
             } else if recovery.lcd_presence == LcdPresence::Unknown
                 && !paused
+                && !live.is_some_and(|live| live.retiring_lcd.contains(id))
                 && self.lcd.get(id).is_none_or(|worker| {
                     reappeared || worker.snapshot().phase != lcd_worker::Phase::Ready
                 })
@@ -530,8 +547,7 @@ impl Runtime {
         let mut scheduled_retry = false;
         for (id, state) in &mut self.output_recovery {
             if let Some(spec) = self.rgb_specs.get(id) {
-                // A live plan leaves retained RGB and all existing LCD routes in place.
-                // Retiring RGB routes belong to the pending plan's drain.
+                // Retiring workers belong to the pending plan's drain.
                 if live.is_some_and(|plan| !plan.retained.contains(id)) {
                     continue;
                 }
@@ -559,8 +575,18 @@ impl Runtime {
                 }
                 let failed = state.start_error.is_some()
                     || snapshot.as_ref().is_some_and(|s| s.phase == Phase::Failed);
-                scheduled_retry |=
-                    state.observe(snapshot.as_ref().map_or(0, |s| s.generation), failed, now);
+                #[cfg(windows)]
+                let awaiting_retirement = snapshot.as_ref().is_some_and(|status| {
+                    status.error.as_deref() == Some(super::managed_backend::MANAGED_RGB_RESERVED)
+                });
+                #[cfg(not(windows))]
+                let awaiting_retirement = false;
+                scheduled_retry |= state.observe(
+                    snapshot.as_ref().map_or(0, |s| s.generation),
+                    failed,
+                    now,
+                    awaiting_retirement,
+                );
                 if state.manual_retry.is_some_and(|ticket| {
                     !failed
                         || ticket.document_revision != self.document_revision
@@ -588,6 +614,9 @@ impl Runtime {
                     ));
                 }
             } else if let Some(spec) = self.lcd_specs.get(id) {
+                if live.is_some_and(|live| live.retiring_lcd.contains(id)) {
+                    continue;
+                }
                 let worker = self.lcd.get(id);
                 let reaped = worker.is_none_or(lcd_worker::Worker::is_reaped);
                 match state.lcd_presence {
@@ -614,8 +643,12 @@ impl Runtime {
                         ..Recovery::default()
                     };
                 }
-                scheduled_retry |=
-                    state.observe(snapshot.as_ref().map_or(0, |s| s.generation), failed, now);
+                scheduled_retry |= state.observe(
+                    snapshot.as_ref().map_or(0, |s| s.generation),
+                    failed,
+                    now,
+                    false,
+                );
                 if failed && state.take_attempt(now, reaped) {
                     lcd.push((id.clone(), spec.keys.clone(), spec.factory.clone()));
                 }
@@ -663,17 +696,33 @@ mod tests {
     #[test]
     fn recovery_delays_and_budget_also_bound_failed_reconnection_factories() {
         let mut state = Recovery::default();
-        state.observe(1, false, 0);
+        state.observe(1, false, 0, false);
         assert!(!state.take_attempt(u64::MAX, true));
         let mut now = 0;
         for (generation, delay) in [(1, 1_000_000), (2, 5_000_000), (3, 15_000_000)] {
-            state.observe(generation, true, now);
+            state.observe(generation, true, now, false);
             assert!(!state.take_attempt(now + delay - 1, true));
             assert!(!state.take_attempt(now + delay, false));
             now += delay;
             assert!(state.take_attempt(now, true));
         }
-        state.observe(4, true, now);
+        state.observe(4, true, now, false);
+        assert!(!state.take_attempt(u64::MAX, true));
+    }
+
+    #[test]
+    fn reservation_recovery_checks_once_after_the_ordinary_budget() {
+        let mut state = Recovery::default();
+        let mut now = 0;
+        for (generation, delay) in [(1, 1_000_000), (2, 5_000_000), (3, 15_000_000)] {
+            state.observe(generation, true, now, true);
+            now += delay;
+            assert!(state.take_attempt(now, true));
+        }
+        assert!(state.observe(4, true, now, true));
+        assert!(!state.take_attempt(35_000_000, true));
+        assert!(state.take_attempt(41_000_000, true));
+        assert!(!state.observe(5, true, 41_000_000, true));
         assert!(!state.take_attempt(u64::MAX, true));
     }
 }

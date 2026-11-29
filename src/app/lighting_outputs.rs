@@ -10,7 +10,7 @@ use std::{
 };
 
 /// Private machine bindings; deliberately separate from the portable document.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Local {
     pub version: u8,

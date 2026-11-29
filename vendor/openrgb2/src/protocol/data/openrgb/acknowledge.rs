@@ -33,6 +33,11 @@ pub(crate) struct Acknowledge {
 
 impl DeserFromBuf for Acknowledge {
     fn deserialize(buf: &mut crate::ReceivedMessage<'_>) -> crate::OpenRgbResult<Self> {
+        if buf.protocol_version() == 6 && buf.available_buf().len() != 8 {
+            return Err(crate::OpenRgbError::ProtocolError(
+                "OpenRGB SDK6 acknowledge length mismatch".into(),
+            ));
+        }
         let packet_id = buf.read_value()?;
         let status_code = buf.read_value()?;
         Ok(Self {

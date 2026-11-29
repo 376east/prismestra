@@ -14,6 +14,13 @@ fn response(status: &str, body: &[u8]) -> Vec<u8> {
     response
 }
 fn server(responses: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
+    server_observing_requests(responses, || {})
+}
+
+fn server_observing_requests(
+    responses: Vec<Vec<u8>>,
+    mut request_observed: impl FnMut() + Send + 'static,
+) -> (String, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/ha", listener.local_addr().unwrap());
@@ -63,6 +70,7 @@ fn server(responses: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
                 }
             }
             requests.push(String::from_utf8(data).unwrap());
+            request_observed();
             let _ = stream.write_all(&response);
         }
         requests
@@ -376,64 +384,52 @@ fn cancellation_and_expired_deadline_do_not_connect() {
 }
 
 #[test]
-fn cancellation_and_deadline_are_checked_after_blocking_io() {
+fn cancellation_and_deadline_are_checked_after_sending_request() {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
     for cancel in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let server_cancelled = Arc::clone(&cancelled);
-        let server = thread::spawn(move || {
-            let until = deadline();
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until =>
-                    {
-                        thread::sleep(Duration::from_millis(1))
-                    }
-                    Err(e) => panic!("loopback accept: {e}"),
-                }
-            };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            let mut request = [0u8; 16_384];
-            let mut received = 0;
-            while !request[..received].ends_with(b"\r\n\r\n") {
-                let len = stream.read(&mut request[received..]).unwrap();
-                assert_ne!(len, 0, "incomplete or oversized fixture request");
-                received += len;
+        let sent_request = Arc::new(AtomicBool::new(false));
+        let server_received_request = sent_request.clone();
+        // A terminal HTTP response gives the client another chance to check
+        // after I/O if its post-send check raced the server reading the GET.
+        let (url, peer) =
+            server_observing_requests(vec![response("401 Unauthorized", b"{}")], move || {
+                server_received_request.store(true, Ordering::Release)
+            });
+
+        let until = deadline();
+        let mut checked_after_request = false;
+        let result = client(&url).lights(until, || {
+            if !sent_request.load(Ordering::Acquire) {
+                return false;
             }
-            thread::sleep(Duration::from_millis(150));
-            server_cancelled.store(cancel, Ordering::Relaxed);
-            let _ = stream.write_all(&response("200 OK", b"[]"));
+            checked_after_request = true;
+            if !cancel {
+                // Expire the app deadline at a check after the complete GET.
+                // The native I/O cap and millisecond rounding cannot race it.
+                while Instant::now() < until {
+                    thread::sleep(until.saturating_duration_since(Instant::now()));
+                }
+            }
+            cancel
         });
-        let until = if cancel {
-            deadline()
-        } else {
-            Instant::now() + Duration::from_millis(100)
-        };
-        let error = client(&url)
-            .lights(until, || cancelled.load(Ordering::Relaxed))
-            .unwrap_err();
+
+        let requests = peer.join();
         assert_eq!(
-            error,
-            if cancel {
+            result,
+            Err(if cancel {
                 Error::Cancelled
             } else {
                 Error::Deadline
-            }
+            }),
+            "expected a late stop after sending the request (cancel = {cancel})"
         );
-        server.join().unwrap();
+        assert!(checked_after_request, "the client must check after the GET");
+        let requests = requests.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /ha/api/states "));
     }
 }

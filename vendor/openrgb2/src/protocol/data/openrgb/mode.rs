@@ -572,7 +572,7 @@ mod tests {
             id: u32::MAX,
             name: "test".to_owned(),
             value: Some(46),
-            flags: HasDirection | HasSpeed | HasBrightness,
+            flags: F::HasDirection | F::HasSpeed | F::HasBrightness,
             speed_min: 10,
             speed_max: 1000,
             brightness_min: ProtocolOption::Some(1),

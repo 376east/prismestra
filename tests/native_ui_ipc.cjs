@@ -2014,11 +2014,24 @@ function checkOutputPageLanguage(target,isEnglish) {
  if(isEnglish)assert.equal(find('#native-runtime-detail').title,diagnostic);
 
  selectPage('ambient');
- receive('snapshot',{...base,editor:{page:'ambient',index:0,deviceId:screen.id,targets:[screen.label],dirty:false,
+ const ambientEditor={page:'ambient',index:0,deviceId:screen.id,targets:[screen.label],dirty:false,
   fields:[{key:'source',label:'Источник',value:'@scene_edges',choices:[
-   {label:'desk-right',value:'desk-right'},{label:'Края общей сцены',value:'@scene_edges'}]}]}});
+   {label:'desk-right',value:'desk-right'},{label:'Края общей сцены',value:'@scene_edges'}]},
+   {key:'reverse',label:'Развернуть направление',value:'false',hint:'Разворачивает обход всего периметра сцены.'}]};
+ const ambientAux={page:'ambient',fields:[],actions:[],notes:[]};
+ receive('snapshot',{...base,editor:ambientEditor,nativeAux:ambientAux});
  assert.match(mainMarkup,isEnglish?/Source.*value="desk-right"[^>]*>desk-right.*value="@scene_edges" selected>Scene edges/s:
   /Источник.*value="desk-right"[^>]*>desk-right.*value="@scene_edges" selected>Края общей сцены/s);
+ assert.match(mainMarkup,isEnglish?/Reverses the direction along the entire perimeter/:/Разворачивает обход всего периметра сцены/);
+ assert.doesNotMatch(mainMarkup,/Check capture source|Проверить источник экрана/);
+ const monitorEditor=structuredClone(ambientEditor);
+ monitorEditor.fields[0].value='desk-right';
+ monitorEditor.fields[1].hint='Зеркально разворачивает горизонтальную карту светодиодов.';
+ receive('snapshot',{...base,editor:monitorEditor,nativeAux:{...ambientAux,actions:[{
+  id:713,label:isEnglish?'Check capture source':'Проверить источник экрана',enabled:true,
+ }]}});
+ assert.match(mainMarkup,isEnglish?/Mirrors the horizontal LED mapping/:/Зеркально разворачивает горизонтальную карту светодиодов/);
+ assert.match(mainMarkup,isEnglish?/Check capture source/:/Проверить источник экрана/);
  receive('status',{status:'Захват выбранного экрана запрошен; проверьте статус источника.'});
  assert.match(find('#player-status').textContent,isEnglish?/Capture requested/:/Захват выбранного экрана/);
  receive('status',{detail:'Базовая сцена · кадр монитора устарел'});

@@ -43,7 +43,28 @@ pub struct Config {
 
 impl Config {
     pub fn read_optional(state_dir: &Path) -> Result<Option<Self>, String> {
-        Ok(Self::read_saved(state_dir)?.filter(|config| config.enabled))
+        let config = Self::read_saved(state_dir)?.filter(|config| config.enabled);
+        #[cfg(windows)]
+        if let Some(config) = &config {
+            super::installed::verify_managed_bundle(state_dir, config)?;
+        }
+        Ok(config)
+    }
+
+    /// Endpoint classification only. A launch still reads and validates the full policy.
+    #[cfg(windows)]
+    pub(crate) fn read_for_admission(state_dir: &Path) -> Result<Option<Self>, String> {
+        Self::read_saved_with(state_dir, Self::validate_fields)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[cfg(windows)]
+    pub(super) fn executable(&self) -> &Path {
+        &self.executable
     }
 
     fn read_saved(state_dir: &Path) -> Result<Option<Self>, String> {
@@ -239,7 +260,7 @@ struct Shared {
 
 pub struct Manager {
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<bool>>,
     endpoint: SocketAddr,
     // Installed helpers retain admission through their terminal journal.
     // Direct backends keep the lock on the worker, as before.
@@ -342,7 +363,7 @@ impl Manager {
                 .name("managed-openrgb".into())
                 .spawn(move || {
                     let _lock = worker_lock;
-                    run(config, installed.as_ref(), &state);
+                    run(config, installed.as_ref(), &state)
                 })
                 .map_err(err)?;
             Ok(Self {
@@ -362,23 +383,31 @@ impl Manager {
             .clone()
     }
 
-    pub fn guard(&self) -> Arc<dyn Fn() -> Result<(), String> + Send + Sync> {
+    pub(crate) fn guard(&self) -> crate::runtime::output::SocketGuard {
         let state = self.shared.clone();
         let endpoint = self.endpoint;
-        Arc::new(move || {
-            let snapshot = state
-                .snapshot
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            if state.cancel.load(Ordering::SeqCst) || !snapshot.ready {
-                return Err(format!("Managed OpenRGB is not ready: {}", snapshot.detail));
+        Arc::new(move |socket| {
+            let current_owner = || {
+                let snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                if state.cancel.load(Ordering::SeqCst) || !snapshot.ready {
+                    return Err(format!("Managed OpenRGB is not ready: {}", snapshot.detail));
+                }
+                let pid = snapshot
+                    .backend_pid
+                    .ok_or("Managed OpenRGB child is missing")?;
+                Ok((pid, snapshot.ready_generation))
+            };
+            let expected = current_owner()?;
+            if sdk_endpoint_owner(endpoint, socket)? != Some(expected.0) {
+                let reason = if socket.is_some() {
+                    "Managed OpenRGB connection ownership changed"
+                } else {
+                    "Managed OpenRGB listener ownership changed"
+                };
+                return Err(reason.into());
             }
-            let pid = snapshot
-                .backend_pid
-                .ok_or("Managed OpenRGB child is missing")?;
-            if listener_owner(endpoint)? != Some(pid) {
-                return Err("Managed OpenRGB listener ownership changed".into());
+            if socket.is_some() && current_owner()? != expected {
+                return Err("Managed OpenRGB changed while checking the connection".into());
             }
             Ok(())
         })
@@ -396,14 +425,17 @@ impl Manager {
         self.shared.cancel.store(true, Ordering::SeqCst);
         self.shared.wake.notify_all();
     }
+    pub(super) fn stop_and_confirm(&mut self) -> bool {
+        self.request_stop();
+        self.worker
+            .take()
+            .is_some_and(|worker| matches!(worker.join(), Ok(true)))
+    }
 }
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        self.request_stop();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.stop_and_confirm();
     }
 }
 
@@ -642,6 +674,44 @@ impl OwnedChild {
     }
 }
 
+#[cfg(windows)]
+impl OwnedChild {
+    fn job_drained(&self) -> bool {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Accounting {
+            times: [i64; 4],
+            page_faults: u32,
+            total_processes: u32,
+            active_processes: u32,
+            terminated_processes: u32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryInformationJobObject(
+                job: windows_sys::Win32::Foundation::HANDLE,
+                class: u32,
+                info: *mut std::ffi::c_void,
+                bytes: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
+
+        let mut accounting = Accounting::default();
+        let queried = unsafe {
+            QueryInformationJobObject(
+                self._job.0,
+                1, // JobObjectBasicAccountingInformation
+                (&mut accounting as *mut Accounting).cast(),
+                std::mem::size_of::<Accounting>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        queried != 0 && accounting.active_processes == 0
+    }
+}
+
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         self.shutdown();
@@ -731,8 +801,9 @@ fn installed_command(command: &mut Command, config: &Config, launch: &InstalledL
         .env("PRISMESTRA_PARENT_PIPE", "1");
 }
 
-fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) {
+fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) -> bool {
     let mut retry = Retry::default();
+    let mut confirmed = true;
     while !state.cancel.load(Ordering::SeqCst) {
         if !state.restarting.load(Ordering::SeqCst) {
             state.detail("Managed OpenRGB restarts stopped");
@@ -779,6 +850,8 @@ fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) {
         let mut owned = match launch {
             Ok(child) => child,
             Err(e) => {
+                // Launch can fail after process creation and before publishing its PID.
+                confirmed = false;
                 state.detail(format!("Managed OpenRGB launch failed: {e}"));
                 state.wait(retry.delay());
                 continue;
@@ -798,7 +871,7 @@ fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) {
                 }
             },
         );
-        let exited = owned.shutdown();
+        let exited = owned.shutdown() && owned.job_drained();
         {
             let mut snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
             snapshot.ready = false;
@@ -809,7 +882,7 @@ fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) {
         }
         if !exited {
             state.detail("Managed OpenRGB exit could not be confirmed; restart blocked");
-            return;
+            return false;
         }
         drop(owned);
         if !state.cancel.load(Ordering::SeqCst) {
@@ -817,6 +890,7 @@ fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) {
         }
     }
     state.detail("Managed OpenRGB stopped");
+    confirmed
 }
 
 // Kept injectable only inside this module so the late-detection regression can
@@ -969,7 +1043,9 @@ fn monitor_owned(
             }
             if Instant::now() >= inventory_at {
                 inventory_at = Instant::now() + timing.inventory_interval;
-                match scan_inventory(config.endpoint, &|| state.cancel.load(Ordering::SeqCst)) {
+                match scan_inventory(config.endpoint, owned.child.id(), &|| {
+                    state.cancel.load(Ordering::SeqCst)
+                }) {
                     Ok((count, fingerprint))
                         if !state.cancel.load(Ordering::SeqCst)
                             && listener_owned(config.endpoint, owned.child.id()) =>
@@ -1026,9 +1102,11 @@ fn monitor_owned(
 
 // Device identity/topology helpers intentionally exclude current colors and mode
 // values. SDKIDs remain part of routing; sort away response-list ordering only.
-fn fingerprint(controllers: &[crate::transport::openrgb::ControllerInfo]) -> [u8; 32] {
+fn fingerprint<'a>(
+    controllers: impl IntoIterator<Item = &'a crate::transport::openrgb::ControllerInfo>,
+) -> [u8; 32] {
     let mut entries = controllers
-        .iter()
+        .into_iter()
         .map(|c| {
             (
                 c.id,
@@ -1043,16 +1121,32 @@ fn fingerprint(controllers: &[crate::transport::openrgb::ControllerInfo]) -> [u8
 
 fn scan_inventory(
     endpoint: SocketAddr,
+    pid: u32,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(usize, [u8; 32]), String> {
     // One shared deadline bounds connect+scan. Session checks cancellation every
     //10ms, so a slow large inventory never delays owner shutdown to this limit.
     let deadline = Instant::now() + SDK_READ_LIMIT;
-    let mut session =
-        crate::transport::openrgb::OpenRgbSession::connect(endpoint, deadline, cancelled)?;
-    session
-        .scan(deadline, cancelled)
-        .map(|controllers| (controllers.len(), fingerprint(&controllers)))
+    let mut session = crate::transport::openrgb::OpenRgbSession::connect_checked(
+        endpoint,
+        deadline,
+        cancelled,
+        |local, peer| check_connected_sdk_owner(endpoint, local, peer, pid),
+    )?;
+    let inventory = session.scan_inventory(deadline, cancelled)?;
+    let controllers = inventory
+        .iter()
+        .filter_map(|entry| entry.description.as_ref().ok());
+    let count = controllers.clone().count();
+    // A change in write eligibility must wake exhausted recovery even if
+    // all successfully decoded controller descriptions stayed the same.
+    let eligible = controllers.filter(|controller| {
+        !crate::transport::openrgb::inventory_identity_is_ambiguous(
+            &inventory,
+            controller.physical_identity(),
+        )
+    });
+    Ok((count, fingerprint(eligible)))
 }
 
 struct InventoryWatch {
@@ -1121,7 +1215,14 @@ fn probe_owned_sdk(
         return Err(ProbeFailure::Unknown("SDK probe cancelled".into()));
     }
     check_owned_listener(endpoint, pid, "ownership before SDK probe")?;
-    let result = probe_sdk(endpoint, cancelled);
+    let result = probe_sdk(endpoint, cancelled, |stream| {
+        let owned = || {
+            let local = stream.local_addr().map_err(|error| error.to_string())?;
+            let peer = stream.peer_addr().map_err(|error| error.to_string())?;
+            check_connected_sdk_owner(endpoint, local, peer, pid)
+        };
+        owned().map_err(|error| ProbeFailure::Unknown(format!("ownership of SDK probe: {error}")))
+    });
     if cancelled() {
         return Err(ProbeFailure::Unknown("SDK probe cancelled".into()));
     }
@@ -1132,9 +1233,17 @@ fn probe_owned_sdk(
 // Same protocol6 negotiation as vendor/openrgb2/src/protocol/{mod,stream}.rs.
 // Its internal framing helpers are private; this probe sends only packet40 and
 // accepts exactly20bytes, without enumeration, client flags or device writes.
-fn probe_sdk(endpoint: SocketAddr, cancelled: &impl Fn() -> bool) -> Result<(), ProbeFailure> {
+fn probe_sdk(
+    endpoint: SocketAddr,
+    cancelled: &impl Fn() -> bool,
+    check: impl FnOnce(&TcpStream) -> Result<(), ProbeFailure>,
+) -> Result<(), ProbeFailure> {
     let mut stream = TcpStream::connect_timeout(&endpoint, IO_LIMIT)
         .map_err(|_| ProbeFailure::sdk("connect"))?;
+    check(&stream)?;
+    if cancelled() {
+        return Err(ProbeFailure::Unknown("SDK probe cancelled".into()));
+    }
     if stream.set_write_timeout(Some(IO_LIMIT)).is_err() {
         return Err(ProbeFailure::sdk("configure timeouts"));
     }
@@ -1178,6 +1287,33 @@ fn probe_sdk(endpoint: SocketAddr, cancelled: &impl Fn() -> bool) -> Result<(), 
     Ok(())
 }
 
+pub(super) fn sdk_endpoint_owner(
+    endpoint: SocketAddr,
+    socket: Option<(SocketAddr, SocketAddr)>,
+) -> Result<Option<u32>, String> {
+    let Some((local, peer)) = socket else {
+        return listener_owner(endpoint);
+    };
+    // Like the listener check, select the configured loopback IP and port.
+    // The TCP row below compares the actual socket's IPv6 scope IDs as well.
+    if peer.ip() != endpoint.ip() || peer.port() != endpoint.port() {
+        return Err("Managed OpenRGB connected to an unexpected endpoint".into());
+    }
+    connected_peer_owner(local, peer)
+}
+
+fn check_connected_sdk_owner(
+    endpoint: SocketAddr,
+    local: SocketAddr,
+    peer: SocketAddr,
+    pid: u32,
+) -> Result<(), String> {
+    if sdk_endpoint_owner(endpoint, Some((local, peer)))? != Some(pid) {
+        return Err("OpenRGB connection is not owned by the expected backend child".into());
+    }
+    Ok(())
+}
+
 // Ownership must be established independently of the SDK response. This also
 // closes the bind-to-spawn race: a foreign listener can never make us ready.
 #[cfg(windows)]
@@ -1214,6 +1350,33 @@ pub(super) fn reserve_listener_conflict(_: SocketAddr) -> Result<Option<u32>, St
 
 #[cfg(windows)]
 fn query_listener(endpoint: SocketAddr, accept_wildcard: bool) -> Result<Option<u32>, String> {
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    read_listener_owner(endpoint, accept_wildcard, |buffer, size| {
+        query_tcp_owner_table(endpoint, TCP_TABLE_OWNER_PID_LISTENER, buffer, size)
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn connected_peer_owner(
+    local: SocketAddr,
+    peer: SocketAddr,
+) -> Result<Option<u32>, String> {
+    const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+    validate_connected_endpoints(local, peer)?;
+    read_tcp_owner_table(
+        "connected TCP",
+        |buffer, size| query_tcp_owner_table(peer, TCP_TABLE_OWNER_PID_CONNECTIONS, buffer, size),
+        |bytes| parse_connected_peer_owner(local, peer, bytes),
+    )
+}
+
+#[cfg(windows)]
+fn query_tcp_owner_table(
+    endpoint: SocketAddr,
+    class: u32,
+    buffer: &mut [u32],
+    size: &mut u32,
+) -> u32 {
     #[link(name = "iphlpapi")]
     unsafe extern "system" {
         fn GetExtendedTcpTable(
@@ -1226,22 +1389,31 @@ fn query_listener(endpoint: SocketAddr, accept_wildcard: bool) -> Result<Option<
         ) -> u32;
     }
     let family = if endpoint.is_ipv4() { 2 } else { 23 };
-    read_listener_owner(endpoint, accept_wildcard, |buffer, size| {
-        let table = if buffer.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            buffer.as_mut_ptr().cast()
-        };
-        // TCP_TABLE_OWNER_PID_LISTENER=3. Only local read-only socket metadata.
-        unsafe { GetExtendedTcpTable(table, size, 0, family, 3, 0) }
-    })
+    let table = if buffer.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        buffer.as_mut_ptr().cast()
+    };
+    // The caller provides aligned storage and initializes size to its available byte length.
+    unsafe { GetExtendedTcpTable(table, size, 0, family, class, 0) }
 }
 
 #[cfg(windows)]
 fn read_listener_owner(
     endpoint: SocketAddr,
     accept_wildcard: bool,
+    read_table: impl FnMut(&mut [u32], &mut u32) -> u32,
+) -> Result<Option<u32>, String> {
+    read_tcp_owner_table("listener", read_table, |bytes| {
+        parse_listener_owner(endpoint, accept_wildcard, bytes)
+    })
+}
+
+#[cfg(windows)]
+fn read_tcp_owner_table(
+    description: &str,
     mut read_table: impl FnMut(&mut [u32], &mut u32) -> u32,
+    parse_table: impl FnOnce(&[u8]) -> Result<Option<u32>, String>,
 ) -> Result<Option<u32>, String> {
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 
@@ -1251,13 +1423,13 @@ fn read_listener_owner(
     let status = read_table(&mut [], &mut size);
     if status != ERROR_INSUFFICIENT_BUFFER {
         return Err(format!(
-            "OpenRGB listener table sizing failed (Win32 {status})"
+            "OpenRGB {description} table sizing failed (Win32 {status})"
         ));
     }
     for _ in 0..MAX_READS {
         if !(4..=MAX_TABLE_SIZE).contains(&size) {
             return Err(format!(
-                "Invalid OpenRGB listener table size ({size} bytes)"
+                "Invalid OpenRGB {description} table size ({size} bytes)"
             ));
         }
         let capacity = size;
@@ -1266,29 +1438,103 @@ fn read_listener_owner(
             NO_ERROR => {
                 if !(4..=capacity).contains(&size) {
                     return Err(format!(
-                        "Invalid OpenRGB listener table result size ({size} bytes)"
+                        "Invalid OpenRGB {description} table result size ({size} bytes)"
                     ));
                 }
                 // Every byte is initialized and the returned length fits the allocation.
                 let bytes = unsafe {
                     std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), size as usize)
                 };
-                return parse_listener_owner(endpoint, accept_wildcard, bytes);
+                return parse_table(bytes);
             }
             ERROR_INSUFFICIENT_BUFFER if size > capacity && size <= MAX_TABLE_SIZE => {}
             ERROR_INSUFFICIENT_BUFFER => {
                 return Err(format!(
-                    "Invalid OpenRGB listener table resize ({capacity} to {size} bytes)"
+                    "Invalid OpenRGB {description} table resize ({capacity} to {size} bytes)"
                 ));
             }
             status => {
                 return Err(format!(
-                    "OpenRGB listener table read failed (Win32 {status})"
+                    "OpenRGB {description} table read failed (Win32 {status})"
                 ));
             }
         }
     }
-    Err("OpenRGB listener table kept growing during reads".into())
+    Err(format!(
+        "OpenRGB {description} table kept growing during reads"
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn validate_connected_endpoints(local: SocketAddr, peer: SocketAddr) -> Result<(), String> {
+    let is_native_loopback =
+        |address: SocketAddr| address.ip().is_loopback() && address.port() != 0;
+    if local == peer
+        || local.is_ipv4() != peer.is_ipv4()
+        || !is_native_loopback(local)
+        || !is_native_loopback(peer)
+    {
+        return Err(
+            "OpenRGB connected ownership requires distinct native loopback endpoints".into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn parse_connected_peer_owner(
+    local: SocketAddr,
+    peer: SocketAddr,
+    bytes: &[u8],
+) -> Result<Option<u32>, String> {
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
+    let Some(count) = bytes.get(..4) else {
+        return Err("Invalid OpenRGB connected TCP ownership table".into());
+    };
+    let count = u32::from_ne_bytes(count.try_into().unwrap()) as usize;
+    // MIB_TCPROW_OWNER_PID and MIB_TCP6ROW_OWNER_PID use distinct layouts.
+    let (stride, state_offset, pid_offset) = if peer.is_ipv4() {
+        (24, 0, 20)
+    } else {
+        (56, 48, 52)
+    };
+    if count > (bytes.len() - 4) / stride {
+        return Err("Truncated OpenRGB connected TCP ownership table".into());
+    }
+
+    let mut owner = None;
+    for row in bytes[4..].chunks_exact(stride).take(count) {
+        let state = u32::from_ne_bytes(row[state_offset..state_offset + 4].try_into().unwrap());
+        if state != MIB_TCP_STATE_ESTAB {
+            continue;
+        }
+
+        // Match the server's row, whose local and remote addresses are reversed from our socket.
+        let matches = match (peer, local) {
+            (SocketAddr::V4(server), SocketAddr::V4(client)) => {
+                row[4..8] == server.ip().octets()
+                    && row[8..10] == server.port().to_be_bytes()
+                    && row[12..16] == client.ip().octets()
+                    && row[16..18] == client.port().to_be_bytes()
+            }
+            (SocketAddr::V6(server), SocketAddr::V6(client)) => {
+                row[..16] == server.ip().octets()
+                    && row[16..20] == server.scope_id().to_be_bytes()
+                    && row[20..22] == server.port().to_be_bytes()
+                    && row[24..40] == client.ip().octets()
+                    && row[40..44] == client.scope_id().to_be_bytes()
+                    && row[44..46] == client.port().to_be_bytes()
+            }
+            _ => return Err("Mismatched OpenRGB connected TCP address families".into()),
+        };
+        if matches {
+            let pid = u32::from_ne_bytes(row[pid_offset..pid_offset + 4].try_into().unwrap());
+            if pid == 0 || owner.replace(pid).is_some() {
+                return Err("Ambiguous OpenRGB connected TCP owner".into());
+            }
+        }
+    }
+    Ok(owner)
 }
 
 #[cfg(windows)]
@@ -1462,16 +1708,16 @@ mod tests {
             _ownership_lock: None,
         };
         let guard = manager.guard();
-        assert!(guard().is_ok());
+        assert!(guard(None).is_ok());
         state.snapshot.lock().unwrap().backend_pid = Some(std::process::id().wrapping_add(1));
-        assert!(guard().is_err());
+        assert!(guard(None).is_err());
         state.snapshot.lock().unwrap().backend_pid = Some(std::process::id());
         state.snapshot.lock().unwrap().ready = false;
-        assert!(guard().is_err());
+        assert!(guard(None).is_err());
         state.snapshot.lock().unwrap().ready = true;
-        assert!(guard().is_ok());
+        assert!(guard(None).is_ok());
         drop(manager);
-        assert!(guard().is_err());
+        assert!(guard(None).is_err());
     }
 
     fn fixture() -> Config {
@@ -1538,6 +1784,32 @@ mod tests {
     }
 
     #[test]
+    fn loopback_probe_checks_the_connected_socket_before_writing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let result = probe_sdk(endpoint, &|| false, |stream| {
+            assert_eq!(stream.peer_addr().unwrap(), endpoint);
+            Err(ProbeFailure::Unknown(
+                "Fixture refused the connected socket".into(),
+            ))
+        });
+        assert_eq!(
+            result,
+            Err(ProbeFailure::Unknown(
+                "Fixture refused the connected socket".into()
+            ))
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn loopback_probe_requires_exact_sdk_header_and_protocol() {
         for valid in [true, false] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1557,7 +1829,7 @@ mod tests {
                 stream.write_all(&request).unwrap();
             });
             assert_eq!(
-                probe_sdk(address, &|| false),
+                probe_sdk(address, &|| false, |_| Ok(())),
                 if valid {
                     Ok(())
                 } else {
@@ -1599,11 +1871,14 @@ mod tests {
                 match attempt {
                     0 => {
                         stream.write_all(&request).unwrap();
-                        // The first ready poll also opens an inventory connection.
-                        // This fixture does not enumerate controllers.
+                        // Health checks use this fixture's listener PID. Inventory
+                        // still verifies the separate managed child PID and closes
+                        // the connection before sending any SDK bytes.
                         let (mut inventory, _) = server_listener.accept().unwrap();
-                        inventory.read_exact(&mut request).unwrap();
-                        inventory.write_all(&request).unwrap();
+                        inventory
+                            .set_read_timeout(Some(SDK_READ_LIMIT + IO_LIMIT))
+                            .unwrap();
+                        assert_eq!(inventory.read(&mut [0]).unwrap(), 0);
                     }
                     1..=3 => {
                         thread::sleep(IO_LIMIT + Duration::from_millis(50));
@@ -1761,6 +2036,106 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn connected_peer_owner_matches_only_the_established_server_tuple() {
+        fn row(local: SocketAddr, remote: SocketAddr, state: u32, pid: u32) -> Vec<u8> {
+            let mut row = Vec::new();
+            let endpoint = |row: &mut Vec<u8>, address: SocketAddr| {
+                match address {
+                    SocketAddr::V4(address) => row.extend(address.ip().octets()),
+                    SocketAddr::V6(address) => {
+                        row.extend(address.ip().octets());
+                        row.extend(address.scope_id().to_be_bytes());
+                    }
+                }
+                row.extend(address.port().to_be_bytes());
+                // Windows does not define the high 16 bits of its port DWORDs.
+                row.extend([0x12, 0x34]);
+            };
+            if local.is_ipv4() {
+                row.extend(state.to_ne_bytes());
+            }
+            endpoint(&mut row, local);
+            endpoint(&mut row, remote);
+            if local.is_ipv6() {
+                row.extend(state.to_ne_bytes());
+            }
+            row.extend(pid.to_ne_bytes());
+            row
+        }
+
+        fn table(rows: &[Vec<u8>]) -> Vec<u8> {
+            let mut bytes = (rows.len() as u32).to_ne_bytes().to_vec();
+            bytes.extend(rows.iter().flatten());
+            bytes
+        }
+
+        for (local, peer, wrong_address) in [
+            ("127.0.0.2:50123", "127.0.0.1:6742", "127.0.0.1:50123"),
+            ("[::1]:50123", "[::1]:6742", "[::1%2]:50123"),
+            ("[::1%2]:50123", "[::1%2]:6742", "[::1]:50123"),
+        ] {
+            let local: SocketAddr = local.parse().unwrap();
+            let peer: SocketAddr = peer.parse().unwrap();
+            validate_connected_endpoints(local, peer).unwrap();
+            let mut wrong_port = local;
+            wrong_port.set_port(local.port() + 1);
+            let mut rows = vec![
+                row(local, peer, 5, 1),
+                row(peer, wrong_port, 5, 2),
+                row(peer, wrong_address.parse().unwrap(), 5, 3),
+                row(peer, local, 8, 4),
+            ];
+            assert_eq!(
+                parse_connected_peer_owner(local, peer, &table(&rows)),
+                Ok(None)
+            );
+
+            rows.push(row(peer, local, 5, 42));
+            let bytes = table(&rows);
+            assert_eq!(
+                parse_connected_peer_owner(local, peer, &bytes),
+                Ok(Some(42))
+            );
+            assert!(parse_connected_peer_owner(local, peer, &bytes[..bytes.len() - 1]).is_err());
+
+            rows.push(row(peer, local, 5, 42));
+            assert!(parse_connected_peer_owner(local, peer, &table(&rows)).is_err());
+            assert!(
+                parse_connected_peer_owner(local, peer, &table(&[row(peer, local, 5, 0)])).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn connected_peer_owner_rejects_unrepresentable_endpoints() {
+        for (local, peer) in [
+            ("127.0.0.1:6742", "127.0.0.1:6742"),
+            ("127.0.0.1:50123", "[::1]:6742"),
+            ("127.0.0.1:50123", "127.0.0.1:0"),
+            ("127.0.0.1:50123", "192.0.2.1:6742"),
+            ("[::ffff:127.0.0.1]:50123", "[::ffff:127.0.0.1]:6742"),
+        ] {
+            assert!(
+                validate_connected_endpoints(local.parse().unwrap(), peer.parse().unwrap())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn connected_peer_owner_observes_an_accepted_loopback_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert_eq!(
+            connected_peer_owner(client.local_addr().unwrap(), client.peer_addr().unwrap()),
+            Ok(Some(std::process::id()))
+        );
+        drop(server);
     }
 
     #[test]

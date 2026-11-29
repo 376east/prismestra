@@ -7,11 +7,12 @@ mod tests;
 
 use super::{
     BackendControl, FRESH_MS, HelperChannels, Identity, InstalledStateHistory, Request, Snapshot,
-    Status, clock, identity_from_handle, ipc_offer::Offer, parse_control_record, retry,
+    Status, clock, identity_from_handle, ipc_offer::Offer, parse_control_record, retry, write_json,
     write_live_record,
 };
 use pipe::{AttestedPeer, PeerIdentity, Pipe, PipeError, Side, active_ms};
 use protocol::{Backend, Command, Control, Frame, Phase};
+use serde::{Deserialize, Serialize};
 use std::{
     io,
     net::SocketAddr,
@@ -20,6 +21,7 @@ use std::{
     ptr::{null, null_mut},
     sync::Mutex,
     thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -47,6 +49,111 @@ use windows_sys::Win32::{
 };
 
 pub(super) const OFFER_FILE: &str = "helper-ipc-offer.json";
+const RETIREMENT_FILE: &str = "helper-ipc-retirement.json";
+const RETIREMENT_WAIT: Duration = Duration::from_secs(35);
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExitCommand {
+    sequence: u64,
+    sent_at: u64,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CloseTicket {
+    pub(super) nonce: String,
+    pub(super) owner: Identity,
+    pub(super) helper: Identity,
+    command: ExitCommand,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalRetirement {
+    exit: CloseTicket,
+    finished_at: u64,
+}
+
+impl TerminalRetirement {
+    fn confirms(&self, ticket: &CloseTicket, now: u64) -> bool {
+        self.exit.nonce == ticket.nonce
+            && self.exit.owner == ticket.owner
+            && self.exit.helper == ticket.helper
+            && self.exit.command == ticket.command
+            && (ticket.command.sent_at..=now).contains(&self.finished_at)
+    }
+}
+
+impl CloseTicket {
+    pub(super) fn matches_request(&self, request: &Request) -> bool {
+        request.version == clock::PROTOCOL
+            && request.clock_domain == clock::DOMAIN
+            && request.nonce == self.nonce
+            && request.parent == self.owner
+            && request.timestamp_ms <= self.command.sent_at
+            && self.owner.pid != self.helper.pid
+            && self.owner.executable == self.helper.executable
+            && self.command.sequence != 0
+    }
+
+    fn matches_offer(&self, offer: &Offer) -> bool {
+        offer.nonce == self.nonce
+            && offer.owner == self.owner
+            && offer.helper == self.helper
+            && offer.epoch == self.helper.created
+            && offer.owner_tick <= self.command.sent_at
+    }
+}
+
+pub(super) fn publish_retirement(
+    outbox: &Path,
+    request: &Request,
+    helper: &Identity,
+    command: ExitCommand,
+) -> Result<(), String> {
+    write_json(
+        &outbox.join(RETIREMENT_FILE),
+        &TerminalRetirement {
+            exit: CloseTicket {
+                nonce: request.nonce.clone(),
+                owner: request.parent.clone(),
+                helper: helper.clone(),
+                command,
+            },
+            finished_at: active_ms().map_err(|error| error.to_string())?,
+        },
+    )
+}
+
+pub(super) fn retirement_observed(outbox: &Path, ticket: &CloseTicket) -> bool {
+    let record = super::super::installed_policy::open_ipc_offer(&outbox.join(RETIREMENT_FILE))
+        .ok()
+        .flatten()
+        .and_then(|file| parse_control_record::<TerminalRetirement>(file).ok());
+    record.is_some_and(|record| active_ms().is_ok_and(|now| record.confirms(ticket, now)))
+}
+
+pub(super) fn prior_retirement_observed(outbox: &Path, ticket: &CloseTicket) -> bool {
+    read_offer(&outbox.join(OFFER_FILE))
+        .is_ok_and(|offer| offer.is_some_and(|offer| ticket.matches_offer(&offer)))
+        && retirement_observed(outbox, ticket)
+        && retry::old_processes_absent([ticket.owner.pid, ticket.helper.pid])
+}
+
+pub(super) fn confirms_retirement(outbox: &Path, ticket: &CloseTicket) -> bool {
+    let deadline = Instant::now() + RETIREMENT_WAIT;
+    while Instant::now() < deadline {
+        if retirement_observed(outbox, ticket)
+            && retry::old_processes_absent([ticket.helper.pid; 2])
+        {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 const CLIENT_RIGHTS: u32 = 0x0010_0183;
 const EXCHANGE_MS: u64 = 600;
 const REPLY_BUDGET_MS: u64 = 1_600;
@@ -238,7 +345,7 @@ pub(super) fn supervise(
     start: impl FnOnce(&dyn Fn() -> Result<(), String>) -> Result<(), String>,
     snapshot: impl Fn() -> super::super::managed_backend::Snapshot,
     backend_control: impl Fn(BackendControl),
-) -> Result<(), String> {
+) -> Result<ExitCommand, String> {
     let authority = channels
         .authority
         .ok_or("Installed helper authority unavailable")?;
@@ -299,7 +406,7 @@ fn serve(
     start: impl FnOnce(&dyn Fn() -> Result<(), String>) -> Result<(), String>,
     snapshot: impl Fn() -> super::super::managed_backend::Snapshot,
     backend_control: impl Fn(BackendControl),
-) -> io::Result<()> {
+) -> io::Result<ExitCommand> {
     let stop = || backend_control(BackendControl::Stop);
     let mut control = Control::new(offer.epoch, offer.owner_tick, active_ms()?)
         .ok_or_else(|| io::Error::other("Installed IPC bootstrap expired"))?;
@@ -378,20 +485,23 @@ fn serve(
             }
         }
         pipe.offer(reply).map_err(pipe_error)?;
-        if matches!(
-            reply,
-            Frame::Ack {
-                phase: Phase::Closed,
-                ..
-            }
-        ) {
+        if let Frame::Command {
+            command: Command::Exit,
+            seq,
+            tick,
+            ..
+        } = frame
+        {
             // Stop was requested before even attempting to publish the ACK.
             let _ = pipe.flush(
                 control
                     .deadline()
                     .min(active_ms()?.saturating_add(EXCHANGE_MS)),
             );
-            return Ok(());
+            return Ok(ExitCommand {
+                sequence: seq,
+                sent_at: tick,
+            });
         }
     }
 }
@@ -415,7 +525,14 @@ impl Drain {
 pub(super) struct Resident<'a> {
     pub(super) retired: Option<Drain>,
     pub(super) highest_epoch: u64,
+    retirement_ambiguous: bool,
     pub(super) session: Option<Session<'a>>,
+}
+
+pub(super) enum Retirement {
+    Unused,
+    Acknowledged(CloseTicket),
+    Unconfirmed,
 }
 
 pub(super) struct Session<'a> {
@@ -425,6 +542,7 @@ pub(super) struct Session<'a> {
     expected: Option<(u64, Command)>,
     deadline: u64,
     next_heartbeat: u64,
+    heartbeat_attempted: bool,
     paused: bool,
     helper: Identity,
     receipt: receipt::Receipt,
@@ -435,6 +553,7 @@ impl<'a> Resident<'a> {
         Self {
             retired: None,
             highest_epoch: 0,
+            retirement_ambiguous: false,
             session: None,
         }
     }
@@ -460,6 +579,7 @@ impl<'a> Resident<'a> {
             .ok_or_else(|| {
                 io::Error::other("Installed IPC offer does not match the live helper")
             })?;
+        // Retire this offer epoch even if connecting to its pipe fails.
         self.highest_epoch = offer.epoch;
         self.retired = Some(Drain {
             helper: helper_identity.pid,
@@ -488,6 +608,7 @@ impl<'a> Resident<'a> {
             expected: None,
             deadline,
             next_heartbeat: now,
+            heartbeat_attempted: false,
             paused: false,
             helper: offer.helper,
             receipt: receipt::Receipt::default(),
@@ -537,8 +658,18 @@ impl<'a> Resident<'a> {
         }
     }
 
-    pub(super) fn exit(&mut self) {
-        let mut confirmed = false;
+    pub(super) fn exit(
+        &mut self,
+        request: &Request,
+        persist: impl FnOnce(&CloseTicket),
+    ) -> Retirement {
+        let mut confirmed = None;
+        let mut acknowledged = false;
+        let heartbeat_attempted = self.retirement_ambiguous
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.heartbeat_attempted);
         if let Some(session) = self.session.as_mut()
             && let Ok(now) = active_ms()
         {
@@ -551,7 +682,20 @@ impl<'a> Resident<'a> {
                     if active_ms().is_ok_and(|at| {
                         frame.ack_for(session.epoch, session.sequence, at) == Some(Phase::Closed)
                     }) {
-                        confirmed = true;
+                        acknowledged = true;
+                        if session.heartbeat_attempted && !self.retirement_ambiguous {
+                            let ticket = CloseTicket {
+                                nonce: request.nonce.clone(),
+                                owner: request.parent.clone(),
+                                helper: session.helper.clone(),
+                                command: ExitCommand {
+                                    sequence: session.sequence,
+                                    sent_at: now,
+                                },
+                            };
+                            persist(&ticket);
+                            confirmed = Some(ticket);
+                        }
                         break;
                     }
                 }
@@ -564,13 +708,25 @@ impl<'a> Resident<'a> {
                 "ipc_exit",
                 session.epoch,
                 session.helper.pid,
-                format_args!("seq={} ack={confirmed}", session.sequence),
+                format_args!(
+                    "seq={} ack={acknowledged} retirement_candidate={}",
+                    session.sequence,
+                    confirmed.is_some()
+                ),
             );
+        }
+        match confirmed {
+            Some(ticket) => Retirement::Acknowledged(ticket),
+            None if !heartbeat_attempted => Retirement::Unused,
+            None => Retirement::Unconfirmed,
         }
     }
 
     pub(super) fn lost(&mut self) {
         if let Some(mut session) = self.session.take() {
+            // A later helper's Exit cannot prove retirement of a manager that
+            // could have started on this connection.
+            self.retirement_ambiguous |= session.heartbeat_attempted;
             session.pipe.close();
             session.receipt.finish(session.epoch, session.helper.pid);
             receipt::event(
@@ -592,6 +748,8 @@ fn invalidate(output: &Mutex<Snapshot>) {
 
 impl Session<'_> {
     fn send(&mut self, command: Command, now: u64) -> Result<(), PipeError> {
+        // Even a failed attempt may have put the first Heartbeat in flight.
+        self.heartbeat_attempted |= command == Command::Heartbeat;
         let sequence = self
             .sequence
             .checked_add(1)

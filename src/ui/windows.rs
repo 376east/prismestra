@@ -151,6 +151,7 @@ struct Options {
     allow_sensor_discovery: bool,
     source_discovery_page: bool,
     selftest: bool,
+    no_snapshot: bool,
     classic_editor: bool,
 }
 fn options(args: Vec<OsString>) -> Result<Options, String> {
@@ -171,6 +172,10 @@ fn options(args: Vec<OsString>) -> Result<Options, String> {
         }
         if key == "--selftest" {
             o.selftest = true;
+            continue;
+        }
+        if key == "--no-snapshot" {
+            o.no_snapshot = true;
             continue;
         }
 
@@ -244,6 +249,9 @@ fn options(args: Vec<OsString>) -> Result<Options, String> {
                 return Err(format!("Unknown option{key}"));
             }
         }
+    }
+    if o.no_snapshot && (!o.selftest || o.snapshot.is_some()) {
+        return Err("Use --no-snapshot only with --selftest and without --snapshot".into());
     }
     if o.project.is_some() && (o.setup.is_some() || o.scene.is_some()) {
         return Err("Useproject ORsetup+scene".into());
@@ -339,10 +347,7 @@ fn load_project(path: &Path) -> Result<(Project, Option<Document>), String> {
             }),
     }
 }
-fn load_profile(
-    path: &Path,
-    asset_root: &Path,
-) -> Result<(crate::app::bundle::Profile, bool), String> {
+fn load_profile(path: &Path, asset_root: &Path) -> Result<crate::app::bundle::Profile, String> {
     let mut prefix = Vec::new();
     File::open(path)
         .map_err(|e| e.to_string())?
@@ -356,14 +361,14 @@ fn load_profile(
     {
         let loaded = crate::app::bundle::load(path)?;
         let store = crate::app::assets::Store::new(asset_root.to_owned())?;
-        Ok((loaded.install(&store)?, true))
+        loaded.install(&store)
     } else {
         let (p, document) = load_project(path)?;
         let document = match document {
             Some(document) => document,
             None => Document::from_lighting(p)?,
         };
-        Ok((crate::app::bundle::Profile { document }, false))
+        Ok(crate::app::bundle::Profile { document })
     }
 }
 #[cfg(test)]
@@ -521,6 +526,8 @@ impl Drop for Bitmap {
 }
 struct App {
     installed_profile_root: Option<PathBuf>,
+    saved_pair: Option<SavedPair>,
+    imported_profile: bool,
     language: Language,
     web_mode: bool,
     first_run: first_run::Startup,
@@ -545,6 +552,7 @@ struct App {
     ambient_frame: (u64, u64),
     last_status: Instant,
     pending_open: Option<PendingOpen>,
+    preview_owner: Option<PreviewOwner>,
     shutdown: crate::app::shutdown::Shutdown,
     painter: Painter,
     widgets: BTreeMap<i32, HWND>,
@@ -560,13 +568,83 @@ struct App {
     portable_openrgb_setup: bool,
     groups: [bool; 2],
 }
+struct SavedPair {
+    baseline: crate::app::first_run::Baseline,
+    document: Document,
+    local: Option<crate::app::lighting_outputs::Local>,
+}
+
+impl SavedPair {
+    fn read(state: &Path, profile: &Path, document: &Document) -> Result<Self, String> {
+        let local = crate::app::lighting_outputs::Local::read_draft(
+            &state.join("lighting-local.json"),
+            document,
+        )
+        .ok();
+        let baseline = if let Some(local) = &local {
+            crate::app::first_run::baseline(state, profile, document, local)?
+        } else {
+            crate::app::first_run::baseline_for_repair(state, profile, document)?
+        };
+        Ok(Self {
+            baseline,
+            document: document.clone(),
+            local,
+        })
+    }
+}
+
 struct PendingOpen {
     runtime: Runtime,
     path: PathBuf,
-    portable: bool,
+    keep_outputs: bool,
+}
+
+#[derive(Clone)]
+struct ProfileLocation {
+    path: Option<PathBuf>,
+    imported: bool,
+    dirty: bool,
+    saved_baseline: Option<crate::app::first_run::Baseline>,
+}
+
+struct PreviewOwner {
+    runtime: Client,
+    local: Option<crate::app::lighting_outputs::Local>,
+    stopped: Option<crate::app::lighting_outputs::Local>,
+    location: ProfileLocation,
 }
 
 impl App {
+    fn output_runtime(&self) -> &Client {
+        self.preview_owner
+            .as_ref()
+            .map_or(&self.runtime, |owner| &owner.runtime)
+    }
+
+    fn output_runtime_mut(&mut self) -> &mut Client {
+        match &mut self.preview_owner {
+            Some(owner) => &mut owner.runtime,
+            None => &mut self.runtime,
+        }
+    }
+
+    fn take_preview_owner(&mut self) -> Option<ProfileLocation> {
+        let owner = self.preview_owner.take()?;
+        self.runtime = owner.runtime;
+        self.native_lighting = owner.local;
+        self.stopped_lighting = owner.stopped;
+        Some(owner.location)
+    }
+
+    fn restore_profile_location(&mut self, location: ProfileLocation) {
+        self.path = location.path;
+        self.imported_profile = location.imported;
+        self.dirty = location.dirty;
+        self.profile_revision = self.profile_revision.wrapping_add(1);
+        self.context_revision = self.context_revision.wrapping_add(1);
+    }
+
     fn set_lighting_group(&mut self, target: Target, on: bool) -> Result<(), String> {
         if on && let Some(local) = &self.stopped_lighting {
             if self.runtime.pending_configuration() || self.connection_switching() {
@@ -575,13 +653,17 @@ impl App {
             self.runtime.with(|runtime, _| {
                 let document = runtime.document().clone();
                 let journal = journal_path(&self.state_dir, self.path.as_deref(), &document);
+                let outputs = local.prepare(&document, &self.asset_root)?;
                 let mut candidate = Runtime::new(document, Some(journal))?;
-                candidate.enable_autonomous_rgb()?;
+                candidate.inherit_managed_ownership(runtime);
                 // Stage under the existing coordinator so only one runtime can tick the journal.
-                local.validate(candidate.document())?;
-                candidate.configure_managed_backend(&self.state_dir, local)?;
-                local.attach_missing(&mut candidate, &self.asset_root)?;
-                candidate.set_group(target, on)?;
+                candidate.resume_startup_outputs(
+                    &self.state_dir,
+                    local,
+                    outputs,
+                    target,
+                    runtime.autonomous_rgb(),
+                )?;
                 *runtime = candidate;
                 Ok(())
             })?;
@@ -607,11 +689,13 @@ impl App {
             project: self.runtime.project(),
             colors: self.runtime.colors(),
             page: self.page,
-            status: &self.status,
+            status: self.native_startup_status().unwrap_or(&self.status),
             dirty: self.dirty,
             pc_on: self.runtime.group_on(Target::Pc),
             door_on: self.runtime.group_on(Target::Door),
-            detail: if self.page == Page::Connections {
+            detail: if self.page == Page::Connections && self.saved_pair.is_some() {
+                "Сохраните черновик, примените подключения и сохраните профиль для следующего запуска."
+            } else if self.page == Page::Connections {
                 "Локальные привязки хранятся отдельно от профиля. Сохранение не включает устройства."
             } else if self.page == Page::Sources {
                 "Локальные датчики · сохранение настроек не запускает оборудование"
@@ -1170,7 +1254,7 @@ impl App {
                         E_NEW_LABEL => matches!(self.page, Page::Devices | Page::Ambient),
                         E_ROUTE_DEVICE | E_ROUTE_SOURCE => self.page == Page::Ambient,
                         E_PRESET | E_LED_COUNT | E_LED_LABEL => self.page == Page::Devices,
-                        E_TEST => matches!(self.page, Page::Ambient | Page::Temperatures),
+                        E_TEST => self.editor_test_available(),
                         _ => true,
                     }
             } else if (FIRST_LABEL..FIRST_LABEL + 9).contains(id) {
@@ -1222,22 +1306,27 @@ impl App {
         self.first_run
             .cancel(first_run::CancellationReason::Shutdown);
         self.sources.release_lighting();
-        self.connections.scan.cancel();
+        self.connections.cancel_find();
         self.sources.scan.cancel();
         if let Some(pending) = &mut self.pending_open {
             pending.runtime.stop();
         }
-        if let Err(error) = self.runtime.request_shutdown(&mut self.shutdown) {
+        let output = self
+            .preview_owner
+            .as_mut()
+            .map_or(&mut self.runtime, |owner| &mut owner.runtime);
+        if let Err(error) = output.request_shutdown(&mut self.shutdown) {
             self.status = error;
             return;
         }
+        self.keep_committed_connections_on_stop();
         self.status = self.shutdown.message();
         self.show_page();
     }
     fn close_ready(&mut self) -> bool {
         self.shutdown.phase() == crate::app::shutdown::Phase::Ready
             && self.first_run.drained()
-            && self.runtime.drained()
+            && self.output_runtime_mut().drained()
             && self.sources.scan.is_idle()
             && self.connections.scan.is_idle()
             && self.sources.drained()
@@ -1495,8 +1584,20 @@ impl App {
         }
         result
     }
+    fn editor_test_available(&self) -> bool {
+        match self.page {
+            Page::Ambient => self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.can_test_ambient_capture(self.runtime.document())),
+            Page::Temperatures => true,
+            _ => false,
+        }
+    }
     fn editor_buttons(&self) {
-        let pending = self.runtime.pending_configuration() || self.pending_open.is_some();
+        let pending = self.runtime.pending_configuration()
+            || self.connection_switching()
+            || self.pending_open.is_some();
         let field = self.selected_field();
         for (id, enabled) in [
             (E_SET, field.as_ref().is_some_and(|f| !f.file) && !pending),
@@ -1515,6 +1616,7 @@ impl App {
             (E_VALUE, !pending),
             (E_CHOICE, !pending),
             (E_LIST, !pending),
+            (E_TEST, !pending && self.editor_test_available()),
             (
                 E_ADD,
                 !pending
@@ -1679,18 +1781,31 @@ impl App {
                     .as_ref()
                     .ok_or("Нет параметров")?
                     .merged(self.runtime.document())?;
-                if let Some(local) = &self.native_lighting {
-                    local.validate(&next)?;
-                }
                 let journal = journal_path(&self.state_dir, self.path.as_deref(), &next);
-                self.runtime.request_document_at(next, journal)?;
-                self.was_pending = self.runtime.pending_configuration();
+                self.apply_editor_document(next, journal)?;
+                self.was_pending =
+                    self.runtime.pending_configuration() && !self.connection_switching();
                 self.editor_dirty = false;
                 self.dirty = true;
-                self.status = "Проверка и применение параметров…".into();
+                if self.was_pending || self.connection_switching() {
+                    self.status = "Проверка и применение параметров…".into();
+                } else {
+                    let index = self.editor.as_ref().map_or(0, |editor| editor.index);
+                    self.context_revision = self.context_revision.wrapping_add(1);
+                    self.reset_editor_preserving_device(index);
+                    self.sync();
+                    self.status = self
+                        .language
+                        .text("Параметры обновлены.", "Settings updated.")
+                        .into();
+                }
                 self.editor_buttons();
             }
             E_RESET => {
+                if self.connection_switching() && !self.runtime.pending_configuration() {
+                    self.poll_connection_switch();
+                    return Ok(true);
+                }
                 if self.runtime.pending_configuration() {
                     self.runtime.cancel_configuration()?;
                 } else {
@@ -1827,6 +1942,9 @@ impl App {
                 self.refresh_editor(true);
             }
             E_TEST => {
+                if !self.editor_test_available() {
+                    return Err("Действие недоступно на этой странице".into());
+                }
                 if self.page == Page::Ambient {
                     self.feed.enable();
                     self.attach_outputs()?;
@@ -1878,12 +1996,18 @@ impl App {
                 .ok_or("Нет черновика")?
                 .merged(self.runtime.document())?;
             document.save(path)?;
+            if self.preview_owner.is_some() {
+                return Ok(());
+            }
             self.runtime.export_journal_for(
                 &document,
                 journal_path(&self.state_dir, Some(path), &document),
             )
         } else {
             self.runtime.save(path)?;
+            if self.preview_owner.is_some() {
+                return Ok(());
+            }
             self.runtime.relocate_journal(journal_path(
                 &self.state_dir,
                 Some(path),
@@ -1892,7 +2016,8 @@ impl App {
         }
     }
     fn ready_to_save_installed_profile(&self) -> Result<(), String> {
-        if self.editor_dirty
+        if self.shutdown.active()
+            || self.editor_dirty
             || self.runtime.pending_configuration()
             || self.pending_open.is_some()
             || self.connection_switching()
@@ -1906,6 +2031,133 @@ impl App {
                 )
                 .into());
         }
+        Ok(())
+    }
+
+    fn apply_editor_document(
+        &mut self,
+        document: Document,
+        journal: PathBuf,
+    ) -> Result<(), String> {
+        if self.connection_switching() {
+            return Err("Дождитесь применения подключений или отмените его.".into());
+        }
+        if let Some(local) = &self.native_lighting {
+            let current = self.runtime.document();
+            if self.page == Page::Devices
+                && self.installed_profile_root.is_some()
+                && let Some(candidate) =
+                    connections::editor_device_removal_bindings(current, &document, local)?
+            {
+                return self.apply_editor_device_removal(document, candidate, journal);
+            }
+            local.validate(&document)?;
+            let opens_output = document.lighting.setup.devices.iter().any(|device| {
+                device.enabled
+                    && !current.lighting.setup.devices.iter().any(|old| {
+                        old.enabled
+                            && old.id == device.id
+                            && old.driver == device.driver
+                            && old.role == device.role
+                            && old.leds == device.leds
+                    })
+            });
+            if opens_output {
+                let plan = local.prepare(&document, &self.asset_root)?;
+                return self.runtime.with(|runtime, _| {
+                    runtime.request_native_outputs_at(
+                        &self.state_dir,
+                        Some(local),
+                        local,
+                        document,
+                        plan,
+                        Some(journal),
+                    )?;
+                    Ok(())
+                });
+            }
+        }
+        if self.preview_owner.is_some() {
+            self.runtime
+                .with(|runtime, _| runtime.request_document(document))
+        } else {
+            self.runtime.request_document_at(document, journal)
+        }
+    }
+
+    fn installed_local_to_save(&self) -> Result<&crate::app::lighting_outputs::Local, String> {
+        let applied = self
+            .native_lighting
+            .as_ref()
+            .or(self.stopped_lighting.as_ref());
+        // Return to preview clears the applied Local but keeps the import origin.
+        if self.imported_profile && applied.is_none() {
+            return Err(self.language.text(
+                "Примените подключения импортированного профиля перед сохранением для следующего запуска.",
+                "Apply the imported profile’s connections before saving it for the next launch.",
+            ).into());
+        }
+        let saved = self
+            .saved_pair
+            .as_ref()
+            .ok_or("Не удалось сверить стартовый профиль и привязки. Перезапустите Prismestra.")?;
+        let local = applied
+            .or(saved.local.as_ref())
+            .ok_or("Исправьте и примените привязки перед сохранением профиля.")?;
+        local.validate(self.runtime.document())?;
+        Ok(local)
+    }
+
+    fn save_installed_profile(
+        &mut self,
+        path: &Path,
+        offline_approval: Option<(&Document, u64)>,
+    ) -> Result<(), String> {
+        self.ready_to_save_installed_profile()?;
+        let local = self.installed_local_to_save()?.clone();
+        let saved = self.saved_pair.as_ref().expect("installed pair checked");
+        let connections = &self.connections;
+        let language = self.language;
+        let (baseline, document) = self.runtime.with(|runtime, _| {
+            if let Some((approved, outputs)) = offline_approval
+                && (runtime.document() != approved || runtime.output_revision() != outputs)
+            {
+                return Err("Подключения изменились. Повторите сохранение.".into());
+            }
+            if !Self::connection_candidate_ready_for(runtime, &local, Some(saved), connections)?
+                && offline_approval.is_none()
+            {
+                return Err(language
+                    .text(
+                        "Новые подключения больше не готовы. Повторите сохранение.",
+                        "The new connections are no longer ready. Save again to review.",
+                    )
+                    .into());
+            }
+            let journal = journal_path(&self.state_dir, Some(path), runtime.document());
+            let prepared = Cell::new(false);
+            runtime.save_with_journal_at(
+                journal,
+                |document| {
+                    let baseline = crate::app::first_run::persist_pair_with(
+                        &self.state_dir,
+                        path,
+                        &saved.baseline,
+                        document,
+                        &local,
+                        || prepared.set(true),
+                    )?;
+                    Ok((baseline, document.clone()))
+                },
+                || prepared.get(),
+            )
+        })?;
+        self.saved_pair = Some(SavedPair {
+            baseline,
+            document,
+            local: Some(local),
+        });
+        self.accept_connection_switch();
         Ok(())
     }
     fn export_profile(&self, path: &Path) -> Result<usize, String> {
@@ -1923,33 +2175,45 @@ impl App {
         let store = crate::app::assets::Store::new(self.asset_root.clone())?;
         crate::app::bundle::export(path, &document, &store)
     }
-    fn open_profile(&mut self, path: &Path) -> Result<(), String> {
-        if self.pending_open.is_some()
+    fn ready_to_open_profile(&self) -> Result<(), String> {
+        self.guard_connections_exit()?;
+        self.guard_sources_exit()?;
+        if self.shutdown.active()
+            || !self.connections.scan.is_idle()
+            || self.pending_open.is_some()
             || self.runtime.pending_configuration()
             || self.connection_switching()
             || self.first_run.configuring()
         {
             return Err("Дождитесь применения или открытия профиля.".into());
         }
-        let (imported, portable) = load_profile(path, &self.asset_root)?;
+        Ok(())
+    }
+
+    fn open_profile(&mut self, path: &Path) -> Result<(), String> {
+        self.ready_to_open_profile()?;
+        let imported = load_profile(path, &self.asset_root)?;
         let document = imported.document;
-        if !portable && let Some(local) = &self.native_lighting {
-            local.validate(&document)?;
-        }
-        let journal = journal_path(&self.state_dir, Some(path), &document);
-        let mut candidate = Runtime::new(document, Some(journal))?;
+        let keep_outputs = self.preview_owner.is_some()
+            || self.installed_profile_root.is_some()
+            || self.native_lighting.is_some()
+            || self.stopped_lighting.is_some();
+        let journal = (!keep_outputs).then(|| journal_path(&self.state_dir, Some(path), &document));
+        let mut candidate = Runtime::new(document, journal)?;
         if self.runtime.autonomous_rgb() {
             candidate.enable_autonomous_rgb()?;
         }
-        self.first_run.profile_open_requested(portable);
-        self.sources.release_lighting();
-        self.runtime.stop();
+        self.first_run.profile_open_requested(true);
+        if !keep_outputs {
+            self.sources.release_lighting();
+            self.runtime.stop();
+        }
         self.pending_open = Some(PendingOpen {
             runtime: candidate,
             path: path.to_owned(),
-            portable,
+            keep_outputs,
         });
-        self.status = "Открытие профиля: ожидаю завершения текущих операций…".into();
+        self.status = "Открываю профиль в предпросмотре…".into();
         Ok(())
     }
     fn refresh_devices(&mut self) {
@@ -2148,7 +2412,23 @@ impl App {
     fn tick(&mut self) -> Result<bool, String> {
         self.runtime.refresh();
         let startup_changed = self.poll_first_run();
-        self.runtime.maintenance(|r, _| self.sources.poll(r))?;
+        let mut output_status_changed = false;
+        if let Some(owner) = &mut self.preview_owner {
+            if let Err(error) = owner
+                .runtime
+                .tick(crate::clock::monotonic_us(), wall())
+                .and(owner.runtime.maintenance(|r, _| self.sources.poll(r)))
+            {
+                let status = format!(
+                    "{}: {error}",
+                    self.language.text("Активный профиль", "Active profile")
+                );
+                output_status_changed = self.status != status;
+                self.status = status;
+            }
+        } else {
+            self.runtime.maintenance(|r, _| self.sources.poll(r))?;
+        }
         if self.sources.last_status.elapsed() >= std::time::Duration::from_millis(500) {
             self.refresh_source_status();
             self.sources.last_status = Instant::now();
@@ -2156,10 +2436,15 @@ impl App {
         let scan_changed = self.poll_source_discovery()
             | self.poll_connections()
             | self.poll_connection_switch()
-            | startup_changed;
+            | startup_changed
+            | output_status_changed;
         if self.shutdown.active() {
             let previous = self.status.clone();
-            self.runtime.poll_shutdown(&mut self.shutdown)?;
+            let output = self
+                .preview_owner
+                .as_mut()
+                .map_or(&mut self.runtime, |owner| &mut owner.runtime);
+            output.poll_shutdown(&mut self.shutdown)?;
             self.status = self.shutdown.message();
             if self.shutdown.phase() == crate::app::shutdown::Phase::Ready
                 && (!self.sources.scan.is_idle() || !self.connections.scan.is_idle())
@@ -2169,43 +2454,74 @@ impl App {
             self.show_page();
             return Ok(previous != self.status || scan_changed);
         }
-        if self.pending_open.is_some() {
-            if !self.runtime.drained() {
-                return Ok(scan_changed);
+        if let Some(next) = self.pending_open.as_mut() {
+            if !next.keep_outputs {
+                if !self.runtime.drained() {
+                    return Ok(scan_changed);
+                }
+                self.runtime.maintenance(|previous, _| {
+                    previous.release_managed_backend();
+                    next.runtime.inherit_managed_ownership(previous);
+                    Ok(())
+                })?;
             }
             let PendingOpen {
                 runtime,
                 path,
-                portable,
+                keep_outputs,
             } = self.pending_open.take().unwrap();
-            self.sources.release_lighting();
-            self.runtime = Client::new(runtime, self.runtime.background())?;
+            let mut preview = Client::new(runtime, self.runtime.background())?;
+            preview.with(|runtime, _| {
+                super::stand::attach_missing(runtime, &self.asset_root, &self.feed)
+            })?;
+            let previous = std::mem::replace(&mut self.runtime, preview);
+            if keep_outputs && self.preview_owner.is_none() {
+                self.preview_owner = Some(PreviewOwner {
+                    runtime: previous,
+                    local: self.native_lighting.take(),
+                    stopped: self.stopped_lighting.take(),
+                    location: ProfileLocation {
+                        path: self.path.take(),
+                        imported: self.imported_profile,
+                        dirty: self.dirty,
+                        saved_baseline: self
+                            .saved_pair
+                            .as_ref()
+                            .map(|saved| saved.baseline.clone()),
+                    },
+                });
+            }
+            self.imported_profile = self.installed_profile_root.is_some();
             self.stopped_lighting = None;
             self.context_revision = self.context_revision.wrapping_add(1);
             self.profile_revision = self.profile_revision.wrapping_add(1);
-            if portable {
-                // Keep the local binding file for explicit Apply, but never
-                // attach its outputs to a document opened from an archive.
-                self.native_lighting = None;
-                self.connections.stopped();
-                self.set_text(PC_ON, "ПК в предпросмотре");
-                self.set_text(DOOR_ON, "Лента в предпросмотре");
-                self.set_text(SCHED_ON, "Включить расписание предпросмотра");
-                self.set_text(APPLY_SCHED, "Применить к предпросмотру");
-            }
-            self.attach_outputs()?;
+            self.native_lighting = None;
+            self.connections.stopped();
+            self.set_text(PC_ON, "ПК в предпросмотре");
+            self.set_text(DOOR_ON, "Лента в предпросмотре");
+            self.set_text(SCHED_ON, "Включить расписание предпросмотра");
+            self.set_text(APPLY_SCHED, "Применить к предпросмотру");
             self.path = Some(path);
             self.dirty = false;
             self.was_pending = false;
             self.reset_editor(0);
             self.sync();
-            self.status = if self.native_lighting.is_some() {
-                "Профиль открыт с локальными подключениями.".into()
+            self.status = if keep_outputs {
+                self.language.text(
+                    "Предыдущий профиль продолжает работу. Примените подключения, чтобы переключить вывод.",
+                    "The previous profile is still active. Apply Connections to switch the outputs.",
+                )
             } else {
-                "Профиль открыт. Управление оборудованием выключено.".into()
-            };
+                self.language.text(
+                    "Профиль открыт в предпросмотре. Для вывода примените подключения.",
+                    "Profile opened in preview. Apply Connections to activate its outputs.",
+                )
+            }.into();
             if self.page == Page::Sources {
                 self.refresh_sources();
+            }
+            if self.page == Page::Connections {
+                self.open_connections()?;
             }
         }
         let previous = self.runtime.view_revision();
@@ -2226,7 +2542,9 @@ impl App {
             };
             changed = true;
         }
-        self.was_pending = self.runtime.pending_configuration() && !self.first_run.configuring();
+        self.was_pending = self.runtime.pending_configuration()
+            && !self.first_run.configuring()
+            && !self.connection_switching();
         if let Some(error) = self.runtime.configuration_error() {
             self.status = format!("Не удалось применить: {error}");
             self.editor_buttons();
@@ -2497,14 +2815,47 @@ fn file_dialog_named(
     )))
 }
 fn save_dialog(hwnd: HWND, state: &State) -> Result<bool, String> {
-    let root = state
-        .app
-        .try_borrow()
-        .map_err(|_| "UI занято")?
-        .as_ref()
-        .ok_or("UI не создан")?
-        .installed_profile_root
-        .clone();
+    let (root, offline) = {
+        let slot = state.app.try_borrow().map_err(|_| "UI занято")?;
+        let app = slot.as_ref().ok_or("UI не создан")?;
+        let root = app.installed_profile_root.clone();
+        let offline = if root.is_some() {
+            app.ready_to_save_installed_profile()?;
+            let local = app.installed_local_to_save()?;
+            if app.connection_candidate_ready(local)? {
+                None
+            } else {
+                Some((
+                    app.runtime.document().clone(),
+                    local.clone(),
+                    app.context_revision,
+                    app.runtime.output_revision(),
+                    state.final_stop_render.get().epoch,
+                ))
+            }
+        } else {
+            None
+        };
+        (root, offline)
+    };
+    if offline.is_some() {
+        let language = state.language;
+        let confirmed = unsafe {
+            MessageBoxW(
+                hwnd,
+                wide(language.text(
+                    "Новые подключения ещё не открылись. Сделать их стартовыми без проверки?",
+                    "The new connections haven’t opened yet. Use them at startup without verification?",
+                ))
+                .as_ptr(),
+                wide(language.text("Сохранение подключений", "Save connections")).as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            )
+        };
+        if confirmed != IDYES {
+            return Ok(false);
+        }
+    }
     let standalone_path = if root.is_none() {
         let Some(path) = dialog(hwnd, true)? else {
             return Ok(false);
@@ -2516,12 +2867,20 @@ fn save_dialog(hwnd: HWND, state: &State) -> Result<bool, String> {
     let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
     let app = slot.as_mut().ok_or("UI не создан")?;
     let path = if let Some(root) = &root {
-        app.ready_to_save_installed_profile()?;
         let path = crate::app::installed::startup_profile_destination(root)?;
-        app.runtime.with(|runtime, _| {
-            let journal = journal_path(&app.state_dir, Some(&path), runtime.document());
-            runtime.save_profile_with_journal_at(&path, journal)
-        })?;
+        if let Some((document, local, context, outputs, stop_epoch)) = &offline
+            && (app.runtime.document() != document
+                || app.installed_local_to_save()? != local
+                || app.context_revision != *context
+                || app.runtime.output_revision() != *outputs
+                || state.final_stop_render.get().epoch != *stop_epoch)
+        {
+            return Err("Подключения изменились. Повторите сохранение.".into());
+        }
+        let approval = offline
+            .as_ref()
+            .map(|(document, _, _, outputs, _)| (document, *outputs));
+        app.save_installed_profile(&path, approval)?;
         path
     } else {
         let path = standalone_path.expect("standalone save dialog returned a path");
@@ -2632,6 +2991,9 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
     {
         let slot = state.app.try_borrow().map_err(|_| "UI занято")?;
         let a = slot.as_ref().ok_or("UI не создан")?;
+        if id == OPEN {
+            a.ready_to_open_profile()?;
+        }
         if a.pending_open.is_some() || (id != SAVE && a.runtime.pending_configuration()) {
             return Err("Дождитесь применения параметров".into());
         }
@@ -2719,7 +3081,15 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
         if !confirm_discard(hwnd, state)? {
             return Ok(());
         }
-        let Some(path) = dialog(hwnd, false)? else {
+        #[cfg(test)]
+        let fixture = webview_recovery_stand::take_profile_import_path();
+        #[cfg(not(test))]
+        let fixture: Option<PathBuf> = None;
+        let selected = match fixture {
+            Some(path) => Some(path),
+            None => dialog(hwnd, false)?,
+        };
+        let Some(path) = selected else {
             return Ok(());
         };
         let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
@@ -3046,7 +3416,7 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     && !a.shutdown.active()
                     && (w as u32 == PBT_APMSUSPEND || w as u32 == PBT_APMRESUMEAUTOMATIC)
                 {
-                    a.runtime
+                    a.output_runtime_mut()
                         .notify_power(w as u32 == PBT_APMSUSPEND, crate::clock::monotonic_us())
                 } else {
                     Ok(())
@@ -3247,9 +3617,10 @@ fn run_inner_with_language(
         (args, None)
     };
     let mut o = options(args)?;
+    let diagnostic = o.snapshot.is_some() || o.selftest;
     let state_dir = if let Some(path) = &o.state_dir {
         path.clone()
-    } else if o.selftest || o.snapshot.is_some() {
+    } else if diagnostic {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
@@ -3275,10 +3646,10 @@ fn run_inner_with_language(
     if o.start_connected {
         o.native_lighting = Some(state_dir.join("lighting-local.json"));
     }
-    if o.selftest && o.snapshot.is_none() {
+    if o.selftest && o.snapshot.is_none() && !o.no_snapshot {
         o.snapshot = Some(state_dir.join("diagnostics/selftest.png"));
     }
-    let resident_mode = o.snapshot.is_none() && !o.selftest;
+    let resident_mode = !diagnostic;
     let portable_openrgb_setup = portable_exe
         .as_deref()
         .is_some_and(|exe| portable::supports_openrgb_setup(exe).unwrap_or(false));
@@ -3315,7 +3686,7 @@ fn run_inner_with_language(
         .map_err(|e| e.to_string())?
         .join("assets");
     let imported = if let Some(path) = &o.project {
-        load_profile(path, &asset_root)?.0
+        load_profile(path, &asset_root)?
     } else {
         let (project, document) = project(&o)?;
         crate::app::bundle::Profile {
@@ -3323,6 +3694,21 @@ fn run_inner_with_language(
         }
     };
     let document = imported.document;
+    let saved_pair = installed.as_ref().and_then(|(_, root)| {
+        let profile = crate::app::installed::startup_profile_path(root);
+        if o.project.as_deref() != Some(profile.as_path())
+            || crate::app::first_run::recovery_is_pending(&state_dir)
+        {
+            return None;
+        }
+        match SavedPair::read(&state_dir, &profile, &document) {
+            Ok(saved) => Some(saved),
+            Err(error) => {
+                eprintln!("Prismestra saved profile baseline: {error}");
+                None
+            }
+        }
+    });
     let native_lighting = o
         .native_lighting
         .as_ref()
@@ -3348,8 +3734,10 @@ fn run_inner_with_language(
         runtime.enable_autonomous_rgb()?;
     }
     if let Some(local) = &native_lighting {
-        runtime.configure_managed_backend(&state_dir, local)?;
-        local.attach_missing(&mut runtime, &asset_root)?;
+        let document = runtime.document().clone();
+        let outputs = local.prepare(&document, &asset_root)?;
+        runtime.request_startup_outputs_for(&state_dir, None, local, document, outputs)?;
+        runtime.enable_native_scene_inputs();
     } else {
         #[cfg(test)]
         webview_recovery_stand::attach_retry_lcd(&mut runtime, &asset_root, &feed)?;
@@ -3378,7 +3766,7 @@ fn run_inner_with_language(
         webview: RefCell::new(None),
         modern_session: RefCell::new(None),
         app: RefCell::new(None),
-        snapshot: o.snapshot.is_some(),
+        snapshot: diagnostic,
         resident: Cell::new(resident_mode),
         editor_window: Rc::new(Cell::new(null_mut())),
         tray_scene_ready: Cell::new(false),
@@ -3388,7 +3776,7 @@ fn run_inner_with_language(
         session_action: Cell::new(resident::Action::None),
         tray_enabled: Cell::new(false),
         tray_registration: Cell::new(resident::TrayRegistration::default()),
-        update_schedule: RefCell::new(if resident_mode && o.snapshot.is_none() && !o.selftest {
+        update_schedule: RefCell::new(if resident_mode {
             crate::app::installed::release_version()
                 .map(|version| update_schedule::Schedule::load(&state_dir, version))
         } else {
@@ -3414,15 +3802,14 @@ fn run_inner_with_language(
         return Err(last("Register preview window"));
     }
     let (w, h) = o.size.unwrap_or((1120, 760));
-    // Snapshot images contain client content only. A borderless owned window
-    // keeps an explicitly requested test DPI independent of host frame metrics;
-    // the actual controls, layout, renderer and event path remain the same.
-    let style = if o.snapshot.is_some() {
+    // A borderless diagnostic window keeps test DPI independent of the host
+    // frame metrics while exercising the real controls, layout and event path.
+    let style = if diagnostic {
         WS_POPUP
     } else {
         WS_OVERLAPPEDWINDOW
     } | WS_CLIPCHILDREN;
-    let ex_style = editor_ex_style(o.snapshot.is_some());
+    let ex_style = editor_ex_style(diagnostic);
     let mut rect = RECT {
         left: 0,
         top: 0,
@@ -3455,15 +3842,21 @@ fn run_inner_with_language(
     let window = Window(state.editor_window.clone());
     let mut app = App {
         installed_profile_root: installed.as_ref().map(|(_, root)| root.clone()),
+        saved_pair,
+        imported_profile: false,
         language: state.language,
         web_mode: false,
         first_run: first_run::Startup::new(
             resident_mode && crate::app::installed::session().is_some(),
         ),
         connections: connections::Editor::new(
-            o.native_lighting
-                .clone()
-                .unwrap_or_else(|| state_dir.join("lighting-local.json")),
+            if installed.is_some() {
+                state_dir.join("lighting-draft.json")
+            } else {
+                o.native_lighting
+                    .clone()
+                    .unwrap_or_else(|| state_dir.join("lighting-local.json"))
+            },
             if o.selftest {
                 Some(connections::stand_factory())
             } else if o.snapshot.is_some() {
@@ -3493,6 +3886,7 @@ fn run_inner_with_language(
         ambient_frame: (0, 0),
         last_status: Instant::now(),
         pending_open: None,
+        preview_owner: None,
         shutdown: crate::app::shutdown::Shutdown::default(),
         painter,
         widgets: BTreeMap::new(),
@@ -3558,9 +3952,9 @@ fn run_inner_with_language(
         .as_mut()
         .unwrap()
         .layout(client.right, client.bottom);
-    if let Some(path) = &o.snapshot {
-        // EDIT/COMBOBOX skip portions of WM_PRINT while an ancestor is hidden.
-        // Realize only this owned test window off-screen, without activation.
+    if diagnostic {
+        // Some native controls need a realized ancestor. Keep the owned test
+        // window off-screen and inactive for both assertions and captures.
         if unsafe {
             SetWindowPos(
                 raw,
@@ -3573,18 +3967,19 @@ fn run_inner_with_language(
             )
         } == 0
         {
-            return Err(last("Realize isolated snapshot window"));
+            return Err(last("Realize isolated diagnostic window"));
         }
         unsafe {
             UpdateWindow(raw);
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         if o.selftest {
             #[cfg(test)]
             if resident::session_fixture_enabled() {
-                return resident::exercise(&state);
+                return resident::exercise(&state, o.snapshot.is_some());
+            }
+            #[cfg(test)]
+            if webview_recovery_stand::profile_import_enabled() {
+                return webview_recovery_stand::exercise_profile_import(&state);
             }
             #[cfg(test)]
             if webview_recovery_stand::enabled() {
@@ -3593,9 +3988,28 @@ fn run_inner_with_language(
                 }
                 return webview_recovery_stand::exercise(&state);
             }
-            selftest(raw, &state)?;
+            selftest(raw, &state, o.snapshot.is_some())?;
+            let slot = state.app.borrow();
+            let runtime = &slot.as_ref().unwrap().runtime;
+            if !runtime.background() {
+                return Err("GUI transitions lost the background Runtime".into());
+            }
+            if !runtime.autonomous_rgb() {
+                return Err("GUI transitions lost the autonomous RGB engine".into());
+            }
         }
         let raw = state.editor_window.get();
+        let Some(path) = &o.snapshot else {
+            unsafe {
+                DestroyWindow(raw);
+            }
+            drop(window);
+            println!("Native editor software stand PASS");
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         {
             let mut slot = state.app.borrow_mut();
             let app = slot.as_mut().unwrap();
@@ -3695,21 +4109,6 @@ fn run_inner_with_language(
             .unwrap()
             .runtime
             .autonomous_rgb();
-        if o.selftest {
-            if !background_runtime {
-                return Err("GUI transitions lost the background Runtime".into());
-            }
-            if !state
-                .app
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .runtime
-                .autonomous_rgb()
-            {
-                return Err("GUI transitions lost the autonomous RGB engine".into());
-            }
-        }
         println!(
             "{}",
             serde_json::json!({"snapshot":path,"width":client.right,"height":client.bottom,"dpi":dpi,"mode":"software_stand","native_output_factories":0,"autonomous_rgb":autonomous_rgb,"background_runtime":background_runtime,"selftest":o.selftest})
@@ -3797,7 +4196,7 @@ fn run_inner_with_language(
     drop(window);
     Ok(())
 }
-fn selftest(hwnd: HWND, state: &State) -> Result<(), String> {
+fn selftest(hwnd: HWND, state: &State, save_snapshot: bool) -> Result<(), String> {
     {
         let slot = state.app.borrow();
         let app = slot.as_ref().unwrap();
@@ -3907,7 +4306,7 @@ fn selftest(hwnd: HWND, state: &State) -> Result<(), String> {
             return Err("Native checkbox rollback self-test failed".into());
         }
     }
-    let has_ambient = !state
+    let has_monitor_ambient = state
         .app
         .borrow()
         .as_ref()
@@ -3916,11 +4315,13 @@ fn selftest(hwnd: HWND, state: &State) -> Result<(), String> {
         .document()
         .ambient
         .routes
-        .is_empty();
-    if has_ambient {
+        .first()
+        .is_some_and(|route| !route.scene_edges);
+    if has_monitor_ambient {
         native_edit(hwnd, state, NAV_AMBIENT, "gamma", "1.8")?;
         let slot = state.app.borrow();
-        if slot.as_ref().unwrap().runtime.document().ambient.routes[0]
+        let app = slot.as_ref().unwrap();
+        if app.runtime.document().ambient.routes[0]
             .processing
             .correction
             .gamma
@@ -3928,9 +4329,12 @@ fn selftest(hwnd: HWND, state: &State) -> Result<(), String> {
         {
             return Err("Native ambient apply self-test failed".into());
         }
+        let can_test = app.editor_test_available();
         drop(slot);
-        unsafe {
-            SendMessageW(hwnd, WM_COMMAND, E_TEST as usize, 0);
+        if can_test {
+            unsafe {
+                SendMessageW(hwnd, WM_COMMAND, E_TEST as usize, 0);
+            }
         }
     }
     let has_lcd = !state
@@ -3989,7 +4393,7 @@ fn selftest(hwnd: HWND, state: &State) -> Result<(), String> {
     if original_page == Page::Connections {
         connections::snapshot_scan(state)?;
     }
-    resident::exercise(state)?;
+    resident::exercise(state, save_snapshot)?;
     Ok(())
 }
 
@@ -4131,8 +4535,8 @@ fn native_ambient_and_lcd_setup(hwnd: HWND, state: &State) -> Result<(), String>
     }
     native_wait_configuration(state)?;
     let source = {
-        let slot = state.app.borrow();
-        let a = slot.as_ref().unwrap();
+        let mut slot = state.app.borrow_mut();
+        let a = slot.as_mut().unwrap();
         let route = a
             .runtime
             .document()
@@ -4144,7 +4548,11 @@ fn native_ambient_and_lcd_setup(hwnd: HWND, state: &State) -> Result<(), String>
         if route.enabled || route.zone.leds != 150 {
             return Err("New ambient route was enabled or had incorrect geometry".into());
         }
-        route.source.clone()
+        let source = route.source.clone();
+        if a.editor_test_available() || a.command(E_TEST, BN_CLICKED as u16).is_ok() {
+            return Err("Disabled monitor route accepted a capture test action".into());
+        }
+        source
     };
     native_edit_current(hwnd, state, "enabled", "true")?;
     {
@@ -4216,6 +4624,44 @@ fn native_ambient_and_lcd_setup(hwnd: HWND, state: &State) -> Result<(), String>
             return Err("Created ambient route produced no synthetic frame".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let has_web_capture_test = |app: &App| {
+        native_forms::aux_snapshot(app, Language::En).is_some_and(|aux| {
+            aux["actions"].as_array().is_some_and(|actions| {
+                actions
+                    .iter()
+                    .any(|action| action["id"].as_i64() == Some(i64::from(E_TEST)))
+            })
+        })
+    };
+    {
+        let slot = state.app.borrow();
+        let app = slot.as_ref().unwrap();
+        let button = app.h(E_TEST);
+        if unsafe { GetWindowLongPtrW(button, GWL_STYLE) } & WS_VISIBLE as isize == 0
+            || unsafe { IsWindowEnabled(button) } == 0
+            || !has_web_capture_test(app)
+        {
+            return Err("Monitor route lost its capture test action".into());
+        }
+    }
+    native_edit_current(hwnd, state, "source", "@scene_edges")?;
+    {
+        let mut slot = state.app.borrow_mut();
+        let app = slot.as_mut().unwrap();
+        let button = app.h(E_TEST);
+        let status = app.status.clone();
+        if unsafe { GetWindowLongPtrW(button, GWL_STYLE) } & WS_VISIBLE as isize != 0
+            || unsafe { IsWindowEnabled(button) } != 0
+            || has_web_capture_test(app)
+            || app.command(E_TEST, BN_CLICKED as u16).is_ok()
+            || app.status != status
+        {
+            return Err("Scene edges offered or accepted a stale capture test action".into());
+        }
+    }
+    if native_forms::action(state, E_TEST).is_ok() {
+        return Err("Scene edges accepted a stale WebView2 capture command".into());
     }
     unsafe {
         SendMessageW(hwnd, WM_COMMAND, E_REMOVE as usize, 0);
@@ -4355,7 +4801,7 @@ fn native_portable_profile(hwnd: HWND, state: &State) -> Result<(), String> {
     let fresh_assets = root.join("portable-fresh-assets");
     let alias = root.join("portable-renamed.json");
     std::fs::copy(&archive, &alias).map_err(|e| e.to_string())?;
-    {
+    let previous_native_lighting = {
         let mut slot = state.app.borrow_mut();
         let a = slot.as_mut().unwrap();
         let bad = root.join("portable-invalid.zip");
@@ -4369,14 +4815,17 @@ fn native_portable_profile(hwnd: HWND, state: &State) -> Result<(), String> {
         a.asset_root = fresh_assets.clone();
         // A ZIP must open in preview even when the prior profile has bindings
         // that cannot be used by this document.
-        a.native_lighting = Some(crate::app::lighting_outputs::Local {
-            version: 1,
-            devices: Default::default(),
-            monitors: Default::default(),
-            door_brightness: 60,
-        });
+        let previous = a
+            .native_lighting
+            .replace(crate::app::lighting_outputs::Local {
+                version: 1,
+                devices: Default::default(),
+                monitors: Default::default(),
+                door_brightness: 60,
+            });
         a.open_profile(&alias)?; // Recognize content even after a filename change.
-    }
+        previous
+    };
     native_wait_configuration(state)?;
     let until = Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -4423,10 +4872,12 @@ fn native_portable_profile(hwnd: HWND, state: &State) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    native_import_preview_save(state, &root, &expected, &archive)?;
     {
         let mut slot = state.app.borrow_mut();
         let a = slot.as_mut().unwrap();
         a.asset_root = old_assets;
+        a.native_lighting = previous_native_lighting;
         let journal = journal_path(&a.state_dir, a.path.as_deref(), &original);
         a.runtime.request_document_at(original.clone(), journal)?;
         a.was_pending = a.runtime.pending_configuration();
@@ -4440,6 +4891,100 @@ fn native_portable_profile(hwnd: HWND, state: &State) -> Result<(), String> {
     a.reset_editor(0);
     Ok(())
 }
+
+fn native_import_preview_save(
+    state: &State,
+    root: &Path,
+    imported: &Document,
+    archive: &Path,
+) -> Result<(), String> {
+    let installed_root = root.join("installed-import");
+    let state_dir = installed_root.join("state");
+    std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+    let profile = installed_root.join("profile.json");
+    let bindings = state_dir.join("lighting-local.json");
+    let mut saved = imported.clone();
+    saved.lighting.scene.brightness = if imported.lighting.scene.brightness == 43 {
+        44
+    } else {
+        43
+    };
+    saved.save(&profile)?;
+    let local = crate::app::lighting_outputs::Local {
+        version: 1,
+        devices: [(
+            imported.lcd[0].device.clone(),
+            crate::devices::Binding::Hid {
+                path: r"\\?\hid#vid_264a&pid_233c&mi_01#stand#{synthetic-interface}".into(),
+            },
+        )]
+        .into(),
+        monitors: Default::default(),
+        door_brightness: 60,
+    };
+    local.validate(imported)?;
+    let binding_bytes = serde_json::to_vec(&local).map_err(|e| e.to_string())?;
+    std::fs::write(&bindings, &binding_bytes).map_err(|e| e.to_string())?;
+    let profile_bytes = std::fs::read(&profile).map_err(|e| e.to_string())?;
+    let pair = SavedPair::read(&state_dir, &profile, &saved)?;
+    let json = root.join("imported-preview.json");
+    imported.save(&json)?;
+    let (old_root, old_pair, old_state, old_import) = {
+        let mut slot = state.app.borrow_mut();
+        let app = slot.as_mut().unwrap();
+        (
+            app.installed_profile_root.replace(installed_root.clone()),
+            app.saved_pair.replace(pair),
+            std::mem::replace(&mut app.state_dir, state_dir),
+            app.imported_profile,
+        )
+    };
+    for (format, path) in [("JSON", json.as_path()), ("ZIP", archive)] {
+        state
+            .app
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .open_profile(path)?;
+        native_wait_configuration(state)?;
+        let mut slot = state.app.borrow_mut();
+        let app = slot.as_mut().unwrap();
+        if app.runtime.document() != imported || !app.connection_candidate_ready(&local)? {
+            return Err(format!(
+                "{format} preview did not retain the test’s saved route identity"
+            ));
+        }
+        if app.save_installed_profile(&profile, None).is_ok() {
+            return Err(format!(
+                "{format} preview could replace the startup profile before Apply"
+            ));
+        }
+        app.ready_to_save_installed_profile()?;
+        let copy = root.join(format!("imported-{format}-copy.json"));
+        crate::app::installed::save_profile_copy(&installed_root, &copy, app.runtime.document())?;
+        let exported = root.join(format!("imported-{format}-export.zip"));
+        if app.export_profile(&exported)? != 2
+            || Document::load(&copy)? != *imported
+            || std::fs::read(&profile).map_err(|e| e.to_string())? != profile_bytes
+            || std::fs::read(&bindings).map_err(|e| e.to_string())? != binding_bytes
+        {
+            return Err(format!(
+                "{format} preview changed the installed profile or its bindings"
+            ));
+        }
+    }
+    let mut slot = state.app.borrow_mut();
+    let app = slot.as_mut().unwrap();
+    if let Some(location) = app.take_preview_owner() {
+        app.restore_profile_location(location);
+    }
+    app.installed_profile_root = old_root;
+    app.saved_pair = old_pair;
+    app.state_dir = old_state;
+    app.imported_profile = old_import;
+    Ok(())
+}
+
 fn native_device_setup(hwnd: HWND, state: &State) -> Result<(), String> {
     unsafe {
         SendMessageW(hwnd, WM_COMMAND, NAV_DEVICES as usize, 0);
@@ -4571,6 +5116,26 @@ mod tests {
             device_activity_detail(&Driver::TtLcd, OutputActivity::Sent(3)),
             "Отправлено обновлений: 3"
         );
+    }
+
+    #[test]
+    fn no_snapshot_only_selects_the_image_free_software_stand() {
+        let args = |flags: &[&str]| options(flags.iter().copied().map(OsString::from).collect());
+        let stand = args(&["--selftest", "--no-snapshot"]).unwrap();
+        assert!(stand.selftest && stand.no_snapshot && stand.snapshot.is_none());
+        assert!(!args(&["--selftest"]).unwrap().no_snapshot);
+        assert!(args(&["--no-snapshot"]).is_err());
+        assert!(args(&["--selftest", "--no-snapshot", "--snapshot", "screen.png"]).is_err());
+        assert!(
+            args(&[
+                "--selftest",
+                "--no-snapshot",
+                "--native-lighting",
+                "local.json"
+            ])
+            .is_err()
+        );
+        assert!(args(&["--selftest", "--no-snapshot", "--allow-sensor-discovery"]).is_err());
     }
 
     #[test]

@@ -236,6 +236,7 @@ pub(in super::super) fn maintain(state: &State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn binding() -> Binding {
         Binding::OpenRgb {

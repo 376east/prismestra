@@ -13,7 +13,7 @@ use crate::{
 #[cfg(test)]
 use std::time::Instant;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     thread::JoinHandle,
     time::Duration,
@@ -39,9 +39,49 @@ pub struct Snapshot {
     pub error: Option<String>,
     pub replaced: u64,
 }
+pub(crate) struct Graph {
+    routes: BTreeMap<String, frame_feed::Route>,
+    controller: ambient::Controller,
+}
+
+impl Graph {
+    pub(crate) fn new(config: ambient::Config, setup: &Setup) -> Result<Self, String> {
+        let controller = ambient::Controller::new(config, setup)?;
+        let config = controller.config();
+        let routes = config
+            .routes
+            .iter()
+            .filter(|route| !route.scene_edges)
+            .map(|route| {
+                let source = config
+                    .sources
+                    .iter()
+                    .find(|s| s.key == route.source)
+                    .unwrap();
+                (
+                    route.device.clone(),
+                    frame_feed::Route {
+                        leds: route.zone.leds,
+                        stale_after_ms: source.stale_after_ms,
+                    },
+                )
+            })
+            .collect();
+        frame_feed::validate_routes(&routes)?;
+        Ok(Self { routes, controller })
+    }
+}
+
+struct GraphUpdate {
+    controller: ambient::Controller,
+    retained: BTreeSet<String>,
+}
+
 struct State {
     latest: Option<Intent>,
     suspension: u64,
+    graph_revision: u64,
+    graph_update: Option<GraphUpdate>,
     snapshot: Snapshot,
 }
 struct Shared {
@@ -72,26 +112,12 @@ impl Worker {
         if generation == 0 {
             return Err("Capture generation must be nonzero".into());
         }
-        config.validate(&setup)?;
-        let statuses: BTreeMap<String, ambient::SourceStatus> = config
+        let Graph { routes, controller } = Graph::new(config, &setup)?;
+        let statuses = controller
+            .config()
             .sources
             .iter()
             .map(|source| (source.key.clone(), ambient::SourceStatus::default()))
-            .collect();
-        let routes = config
-            .routes
-            .iter()
-            .filter(|r| !r.scene_edges)
-            .map(|r| {
-                let source = config.sources.iter().find(|s| s.key == r.source).unwrap();
-                (
-                    r.device.clone(),
-                    frame_feed::Route {
-                        leds: r.zone.leds,
-                        stale_after_ms: source.stale_after_ms,
-                    },
-                )
-            })
             .collect();
         let (feed, reader) = frame_feed::channel(generation, routes)?;
         let timer = Timer::new()?;
@@ -100,6 +126,8 @@ impl Worker {
             state: Mutex::new(State {
                 latest: None,
                 suspension: 0,
+                graph_revision: 0,
+                graph_update: None,
                 snapshot: Snapshot {
                     high_resolution_timer,
                     phase: Phase::Connecting,
@@ -123,10 +151,11 @@ impl Worker {
             .name("ambient-capture".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(&owner, config, setup, factory, timer)
+                    run(&owner, controller, factory, timer)
                 }));
                 let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.latest = None;
+                state.graph_update = None;
                 match result {
                     Ok(Ok(())) => state.snapshot.phase = Phase::Stopped,
                     Ok(Err(error)) => {
@@ -181,6 +210,59 @@ impl Worker {
         self.shared.wake.notify();
         Ok(true)
     }
+    /// Install metadata and fence outstanding polls before changed RGB owners can reopen.
+    pub(crate) fn reconfigure(
+        &self,
+        revision: u64,
+        graph: Graph,
+        mut retained: BTreeSet<String>,
+    ) -> bool {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shared.cancel.cancelled()
+            || !matches!(state.snapshot.phase, Phase::Connecting | Phase::Ready)
+        {
+            return false;
+        }
+        debug_assert!(revision > state.graph_revision);
+        if let Some(pending) = &state.graph_update {
+            retained.retain(|id| pending.retained.contains(id));
+        }
+        if !self.shared.feed.replace_routes(graph.routes, &retained) {
+            return false;
+        }
+        state.graph_revision = revision;
+        let frame_count = state.snapshot.frames.len();
+        state.snapshot.frames.retain(|id, _| retained.contains(id));
+        if frame_count != state.snapshot.frames.len() {
+            state.snapshot.frame_revision = state.snapshot.frame_revision.saturating_add(1);
+        }
+        let config = graph.controller.config();
+        let mut statuses = std::mem::take(&mut state.snapshot.source_status);
+        for source in &config.sources {
+            let stable = config.routes.iter().any(|route| {
+                route.enabled
+                    && !route.scene_edges
+                    && route.source == source.key
+                    && retained.contains(&route.device)
+            });
+            let status = if stable {
+                statuses.remove(&source.key)
+            } else {
+                None
+            };
+            state
+                .snapshot
+                .source_status
+                .insert(source.key.clone(), status.unwrap_or_default());
+        }
+        state.graph_update = Some(GraphUpdate {
+            controller: graph.controller,
+            retained,
+        });
+        self.shared.wake.notify();
+        true
+    }
+
     pub fn frame_reader(&self) -> frame_feed::Reader {
         self.shared.reader.clone()
     }
@@ -196,6 +278,7 @@ impl Worker {
         self.shared.cancel.cancel();
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.latest = None;
+        state.graph_update = None;
         clear_frames(&mut state.snapshot);
         self.shared.feed.close();
         if matches!(state.snapshot.phase, Phase::Connecting | Phase::Ready) {
@@ -238,6 +321,7 @@ struct Cancellable<'a, P> {
     shared: &'a Shared,
     intent: Intent,
     suspension: u64,
+    graph_revision: u64,
 }
 impl<P: ambient::Provider> ambient::Provider for Cancellable<'_, P> {
     fn poll(
@@ -251,6 +335,9 @@ impl<P: ambient::Provider> ambient::Provider for Cancellable<'_, P> {
         }
         {
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.graph_revision != self.graph_revision {
+                return Ok(None);
+            }
             if state.suspension != self.suspension
                 || state.latest != Some(self.intent)
                 || !self.intent.active
@@ -264,8 +351,7 @@ impl<P: ambient::Provider> ambient::Provider for Cancellable<'_, P> {
 }
 fn run<F, P>(
     shared: &Shared,
-    config: ambient::Config,
-    setup: Setup,
+    mut controller: ambient::Controller,
     factory: F,
     timer: Timer,
 ) -> Result<(), String>
@@ -276,7 +362,6 @@ where
     if shared.cancel.cancelled() {
         return Ok(());
     }
-    let mut controller = ambient::Controller::new(config.clone(), &setup)?;
     let mut provider = factory(shared.cancel.clone())?;
     {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,21 +376,29 @@ where
     let mut previous_us = 0;
     let mut seen = 0;
     loop {
-        let (intent, barrier, previous_frames) = loop {
+        let (intent, barrier, graph_revision, update, previous_frames) = loop {
             let (ready, duration) = {
-                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 if shared.cancel.cancelled() {
                     return Ok(());
                 }
                 if let Some(intent) = state.latest {
-                    let changed = intent.revision != handled || state.suspension != suspension;
+                    let changed = intent.revision != handled
+                        || state.suspension != suspension
+                        || state.graph_update.is_some();
                     let ticking = intent.active && !intent.suspended && due_us.is_some();
                     if changed
                         || (ticking
                             && due_us.is_some_and(|due| crate::clock::monotonic_us() >= due))
                     {
                         (
-                            Some((intent, state.suspension, state.snapshot.frames.clone())),
+                            Some((
+                                intent,
+                                state.suspension,
+                                state.graph_revision,
+                                state.graph_update.take(),
+                                state.snapshot.frames.clone(),
+                            )),
                             None,
                         )
                     } else {
@@ -331,6 +424,14 @@ where
             }
             timer.wait(&shared.wake, &mut seen, duration)?;
         };
+        if let Some(GraphUpdate {
+            controller: mut next,
+            retained,
+        }) = update
+        {
+            next.retain_history_from(controller, &retained);
+            controller = next;
+        }
         if barrier != suspension {
             controller.reset();
             suspension = barrier;
@@ -340,6 +441,7 @@ where
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.latest == Some(intent)
                 && state.suspension == barrier
+                && state.graph_revision == graph_revision
                 && !shared.cancel.cancelled()
             {
                 state.snapshot.processed_revision = intent.revision;
@@ -351,7 +453,7 @@ where
             return Err("Capture monotonic clock is invalid".into());
         }
         previous_us = now;
-        controller.prepare(
+        controller.prepare_while(
             now,
             intent.active,
             &mut Cancellable {
@@ -359,6 +461,15 @@ where
                 shared,
                 intent,
                 suspension: barrier,
+                graph_revision,
+            },
+            || {
+                shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .graph_revision
+                    == graph_revision
             },
         )?;
         if shared.cancel.cancelled() {
@@ -375,6 +486,7 @@ where
             })
             .map(|(id, colors)| (id.to_owned(), Arc::from(colors)))
             .collect();
+        let config = controller.config();
         let statuses: BTreeMap<String, ambient::SourceStatus> = config
             .sources
             .iter()
@@ -411,6 +523,7 @@ where
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.latest == Some(intent)
                 && state.suspension == barrier
+                && state.graph_revision == graph_revision
                 && !shared.cancel.cancelled()
             {
                 shared.feed.publish(batch, crate::clock::monotonic_ms())?;
@@ -652,6 +765,77 @@ mod tests {
         finish(&mut worker);
         assert!(worker.snapshot().frames.is_empty());
         drops.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+    #[test]
+    fn superseded_poll_keeps_the_retained_source_due_on_the_new_graph() {
+        struct PollOrder {
+            polls: mpsc::Sender<String>,
+            release_old: mpsc::Receiver<()>,
+        }
+        impl ambient::Provider for PollOrder {
+            fn poll(
+                &mut self,
+                source: &str,
+                _: Option<Rect>,
+                _: u64,
+            ) -> Result<Option<Frame>, String> {
+                self.polls.send(source.into()).unwrap();
+                if source == "monitor" {
+                    self.release_old
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                }
+                Ok(None)
+            }
+        }
+
+        let (mut config, mut setup) = fixture();
+        let mut neighbor = setup.devices[0].clone();
+        neighbor.id = "neighbor".into();
+        setup.devices.push(neighbor);
+        let mut neighbor_source = config.sources[0].clone();
+        neighbor_source.key = "neighbor-source".into();
+        neighbor_source.rate_hz = 1;
+        config.sources.push(neighbor_source);
+        let mut neighbor_route = config.routes[0].clone();
+        neighbor_route.device = "neighbor".into();
+        neighbor_route.source = "neighbor-source".into();
+        config.routes.push(neighbor_route);
+        let mut next = config.clone();
+        let mut replacement = config.sources[0].clone();
+        replacement.key = "replacement".into();
+        next.routes[0].source.clone_from(&replacement.key);
+        next.sources.push(replacement);
+        let graph = Graph::new(next, &setup).unwrap();
+
+        let (poll_tx, polls) = mpsc::channel();
+        let (release_tx, release_old) = mpsc::channel();
+        let mut worker = Worker::start(1, config, setup, move |_| {
+            Ok(PollOrder {
+                polls: poll_tx,
+                release_old,
+            })
+        })
+        .unwrap();
+        let active = Intent {
+            revision: 1,
+            active: true,
+            suspended: false,
+        };
+        worker.submit(active).unwrap();
+        let poll = || polls.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(poll(), "monitor");
+        assert!(worker.reconfigure(2, graph, BTreeSet::from(["neighbor".into()])));
+        worker
+            .submit(Intent {
+                revision: 2,
+                ..active
+            })
+            .unwrap();
+        release_tx.send(()).unwrap();
+        assert_eq!(poll(), "neighbor-source");
+        assert_eq!(poll(), "replacement");
+        finish(&mut worker);
     }
     #[test]
     fn pause_overwritten_during_blocked_poll_discards_that_capture_and_forces_fresh_poll() {

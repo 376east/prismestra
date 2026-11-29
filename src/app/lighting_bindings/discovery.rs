@@ -5,6 +5,7 @@ use crate::{
     runtime::output::Cancellation,
 };
 use std::{sync::Arc, thread::JoinHandle};
+const MAX_CANDIDATE_LABEL: usize = 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Device(Device),
@@ -71,7 +72,7 @@ impl Inventory {
                 crate::devices::openrgb::positions(controller)?;
             }
             if c.label.is_empty()
-                || c.label.len() > 1024
+                || c.label.len() > MAX_CANDIDATE_LABEL
                 || c.label.chars().any(char::is_control)
                 || [&c.draft.endpoint, &c.draft.identity, &c.draft.serial]
                     .iter()
@@ -258,8 +259,19 @@ pub fn home_assistant_factory(endpoint: String, token: String) -> Result<Factory
 }
 /// Explicit SDK metadata only. The server address is local preferences, never portable geometry.
 pub fn openrgb_factory(endpoint: std::net::SocketAddr) -> Factory {
+    openrgb_inventory_factory(endpoint, true)
+}
+
+pub(crate) fn openrgb_autodiscovery_factory(endpoint: std::net::SocketAddr) -> Factory {
+    openrgb_inventory_factory(endpoint, false)
+}
+
+fn openrgb_inventory_factory(endpoint: std::net::SocketAddr, allow_partial: bool) -> Factory {
     Arc::new(move |target, cancel| {
-        use crate::{devices::openrgb as metadata, transport::openrgb::OpenRgbSession};
+        use crate::{
+            devices::openrgb as metadata,
+            transport::openrgb::{OpenRgbSession, inventory_identity_is_ambiguous},
+        };
         let Target::Device(device) = &target else {
             return Err("OpenRGB discovery needs a controller device".into());
         };
@@ -268,25 +280,14 @@ pub fn openrgb_factory(endpoint: std::net::SocketAddr) -> Factory {
         }
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(3);
         let cancelled = || cancel.cancelled();
-        let mut session = OpenRgbSession::connect(endpoint, deadline(), &cancelled)?;
+        let mut session =
+            OpenRgbSession::connect_checked(endpoint, deadline(), &cancelled, |local, peer| {
+                cancel.check_socket(local, peer)
+            })?;
         let controllers = session.scan_inventory(deadline(), &cancelled)?;
-        let mut counts = std::collections::BTreeMap::new();
-        for entry in &controllers {
-            *counts.entry(&entry.identity_fields).or_insert(0usize) += 1;
-        }
         let mut inventory = Inventory::empty(target.clone());
         for entry in &controllers {
-            let name = entry.identity_fields[0]
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(80)
-                .collect::<String>();
-            if counts[&entry.identity_fields] != 1 {
-                inventory.issues.push(format!(
-                    "{name}: неоднозначная идентичность; вывод запрещён."
-                ));
-                continue;
-            }
+            let name = entry.diagnostic_name();
             let controller = match &entry.description {
                 Ok(info) => info,
                 Err(error) => {
@@ -294,6 +295,25 @@ pub fn openrgb_factory(endpoint: std::net::SocketAddr) -> Factory {
                     continue;
                 }
             };
+            if inventory_identity_is_ambiguous(&controllers, controller.physical_identity()) {
+                inventory.issues.push(format!(
+                    "{name}: неоднозначная идентичность; вывод запрещён."
+                ));
+                continue;
+            }
+            if !allow_partial
+                && let Some(route) = metadata::native_route(&controller.location)
+                && controllers.iter().any(|other| {
+                    other.description.is_err()
+                        && other.location().and_then(metadata::native_route).as_ref()
+                            == Some(&route)
+                })
+            {
+                inventory.issues.push(format!(
+                    "{name}: другое описание того же HID/COM-подключения недоступно."
+                ));
+                continue;
+            }
             if controller.kind.eq_ignore_ascii_case("virtual") {
                 inventory.issues.push(format!("{name}: виртуальный контроллер исключён, чтобы не дублировать физические выходы."));
                 continue;
@@ -303,7 +323,9 @@ pub fn openrgb_factory(endpoint: std::net::SocketAddr) -> Factory {
                 inventory
                     .issues
                     .push(format!("{name}: в ручных каналах ARGB ещё нет LED."));
-                continue;
+                if controller.leds == 0 || !allow_partial {
+                    continue;
+                }
             }
             if controller.leds == 0 || !controller.supports_direct {
                 inventory
@@ -311,11 +333,41 @@ pub fn openrgb_factory(endpoint: std::net::SocketAddr) -> Factory {
                     .push(format!("{name}: нет полного Direct-вывода."));
                 continue;
             }
-            metadata::positions(controller)?;
+            if let Err(error) = metadata::positions(controller) {
+                inventory.issues.push(format!("{name}: {error}"));
+                continue;
+            }
+            let mut label = format!("{name} · {} LED · {endpoint}", controller.leds);
+            if let Some(preview) = &entry.unconfigured_argb {
+                // Put usable channels first, before any empty headers and the address.
+                let channels = [false, true]
+                    .into_iter()
+                    .flat_map(|empty| {
+                        preview
+                            .channels
+                            .iter()
+                            .filter(move |zone| (zone.leds == 0) == empty)
+                    })
+                    .map(|zone| {
+                        let label = zone.label.trim();
+                        if label.is_empty() {
+                            format!("#{}: {} LED", zone.id, zone.leds)
+                        } else {
+                            format!("{label}: {} LED", zone.leds)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                label = format!("{} · {channels} · {endpoint}", preview.label);
+                if label.len() > MAX_CANDIDATE_LABEL {
+                    label.truncate(label.floor_char_boundary(MAX_CANDIDATE_LABEL - '…'.len_utf8()));
+                    label.push('…');
+                }
+            }
             inventory.candidates.push(Candidate {
                 wled: None,
                 controller: Some(controller.clone()),
-                label: format!("{name} · {} LED · {endpoint}", controller.leds),
+                label,
                 draft: Draft {
                     endpoint: endpoint.to_string(),
                     identity: metadata::identity(controller),

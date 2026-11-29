@@ -99,7 +99,7 @@ fn fixture_manager(
             },
             ready_changed,
         );
-        drop(owned);
+        owned.shutdown() && owned.job_drained()
     });
     let endpoint = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
     (
@@ -159,7 +159,7 @@ fn late_inventory_after_startup_budget_advances_generation_without_restarting_ch
     let control = directory.0.join("control");
     fs::write(&control, "0").unwrap();
     let (events, received) = std::sync::mpsc::channel();
-    let (manager, endpoint) = fixture_manager(&directory.0, move |cause, pid, generation| {
+    let (mut manager, endpoint) = fixture_manager(&directory.0, move |cause, pid, generation| {
         events.send((cause, pid, generation)).unwrap();
     });
     until(|| manager.snapshot().ready && manager.snapshot().detail.contains("0 controllers"));
@@ -252,7 +252,8 @@ fn late_inventory_after_startup_budget_advances_generation_without_restarting_ch
     let target = scans(&directory.0) + 1;
     until(|| scans(&directory.0) >= target);
     let began = Instant::now();
-    drop(manager); // Cancellation interrupts the bounded scan; job reaps fixture.
+    // Cancellation interrupts the bounded scan and confirms that the owned job emptied.
+    assert!(manager.stop_and_confirm());
     assert!(began.elapsed() < Duration::from_secs(1));
     let listener = TcpListener::bind(endpoint).expect("owned fake SDK survived shutdown");
     drop(listener);

@@ -1,17 +1,21 @@
-//! First launch discovery produces a proposal. Only the caller can apply or save it.
+//! First launch discovery and journaled persistence for installed profiles.
 pub(crate) mod startup;
 
+#[cfg(test)]
+use super::lighting_bindings::discovery::openrgb_factory;
 use super::{
     assets::{AssetId, Store},
     device_setup,
     document::{Document, Lcd},
     lcd,
-    lighting_bindings::discovery::{Inventory, Target, native_factory, openrgb_factory},
+    lighting_bindings::discovery::{
+        Inventory, Target, native_factory, openrgb_autodiscovery_factory,
+    },
     lighting_outputs::Local,
 };
 use crate::{
     devices::{self, Binding, Canvas, Device, MAX_DEVICES, MAX_POINTS, Point},
-    runtime::output::Cancellation,
+    runtime::output::{Cancellation, SocketGuard},
     transport::openrgb::ControllerInfo,
 };
 use sha2::{Digest, Sha256};
@@ -33,8 +37,6 @@ use std::{
 const BACKEND_WAIT: Duration = Duration::from_secs(35);
 const DISCOVERY_LIMIT: Duration = Duration::from_secs(42);
 const INVENTORY_WAIT: Duration = Duration::from_secs(6);
-
-pub(crate) type Guard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 pub(crate) struct Plan {
     pub(crate) document: Document,
@@ -126,7 +128,7 @@ impl Worker {
     pub(crate) fn start(
         &mut self,
         endpoint: SocketAddr,
-        guard: Result<Option<Guard>, String>,
+        guard: Result<Option<SocketGuard>, String>,
         local: &Local,
         progressive: bool,
     ) -> Result<(), String> {
@@ -253,7 +255,7 @@ impl Discovery {
 
 fn discover(
     endpoint: SocketAddr,
-    guard: Result<Option<Guard>, String>,
+    guard: Result<Option<SocketGuard>, String>,
     local: &Local,
     progressive: bool,
 ) -> Scan {
@@ -326,7 +328,7 @@ fn discover(
 
 fn discover_rgb(
     endpoint: SocketAddr,
-    guard: Result<Option<Guard>, String>,
+    guard: Result<Option<SocketGuard>, String>,
     deadline: Cancellation,
     started: Instant,
     observe_empty: impl FnOnce(),
@@ -339,7 +341,7 @@ fn discover_rgb(
         if deadline.cancelled() {
             return Err(cancelled());
         }
-        match guard() {
+        match guard(None) {
             Ok(()) => break,
             Err(error) if started.elapsed() >= BACKEND_WAIT => return Err(error),
             Err(_) => thread::sleep(Duration::from_millis(100)),
@@ -361,14 +363,14 @@ fn discover_rgb(
 
 fn discover_openrgb_inventory(
     endpoint: SocketAddr,
-    guard: Guard,
+    guard: SocketGuard,
     deadline: Cancellation,
     until: Instant,
     observe_empty: impl FnOnce(),
 ) -> Result<Inventory, String> {
     let target = Target::Device(device_setup::preset("openrgb-controller")?.device("rgb-search")?);
-    let factory = openrgb_factory(endpoint);
-    let scan_cancel = deadline.with_guard(guard.clone());
+    let factory = openrgb_autodiscovery_factory(endpoint);
+    let scan_cancel = deadline.with_socket_guard(guard.clone());
     let poll_delay = Duration::from_millis(250);
     let mut retried = false;
     let mut observe_empty = Some(observe_empty);
@@ -382,7 +384,7 @@ fn discover_openrgb_inventory(
                     return Err(first);
                 }
                 // The original session was discarded. Verify ownership again before reconnecting.
-                guard().map_err(|reason| {
+                guard(None).map_err(|reason| {
                     format!("Чтение списка устройств SDK прервано ({first}). Повтор пропущен ({reason}).")
                 })?;
                 retried = true;
@@ -434,27 +436,8 @@ fn controller_label(controller: &ControllerInfo) -> String {
     }
 }
 
-// These location prefixes are emitted by the bundled HID/serial detectors.
-// A matching local transport owns the same endpoint even if the SDK identity differs.
 fn native_route(controller: &ControllerInfo) -> Option<String> {
-    let (kind, target) = controller.location.split_once(':')?;
-    let target = target.trim();
-    if kind.eq_ignore_ascii_case("hid") {
-        let path = target.to_ascii_lowercase();
-        if path.starts_with(r"\\?\hid#") {
-            return Some(format!("hid:{path}"));
-        }
-    }
-    if kind.eq_ignore_ascii_case("serial") {
-        let port = target
-            .strip_prefix(r"\\.\")
-            .unwrap_or(target)
-            .to_ascii_uppercase();
-        if crate::transport::serial::port_path(&port).is_ok() {
-            return Some(format!("serial:{port}"));
-        }
-    }
-    None
+    devices::openrgb::native_route(&controller.location)
 }
 
 struct Mapped {
@@ -791,7 +774,7 @@ pub(crate) fn recovery_is_pending(state_dir: &Path) -> bool {
     state_dir.join(JOURNAL_NAME).symlink_metadata().is_ok()
 }
 
-#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Baseline {
     document: String,
@@ -945,25 +928,55 @@ fn decode_local(bytes: &[u8]) -> Result<Local, String> {
     .map_err(|e| e.to_string())
 }
 
-fn conflict() -> String {
-    "Профиль или локальные привязки изменились. Первичная настройка оставила текущие файлы.".into()
+fn decode_installed_document(bytes: &[u8]) -> Result<Document, String> {
+    Document::decode(bytes)
+        .or_else(|_| super::config::Project::decode(bytes).and_then(Document::from_lighting))
 }
 
-/// Capture exact preimages before starting discovery, including user formatting.
+fn conflict() -> String {
+    "Профиль или локальные привязки изменились. Проверьте текущие файлы.".into()
+}
+
+const PENDING: &str =
+    "Предыдущее сохранение не завершено. Перезапустите Prismestra для восстановления.";
+
+/// Capture exact preimages of the installed pair, including user formatting.
 pub(crate) fn baseline(
     state_dir: &Path,
     profile_path: &Path,
     document: &Document,
     local: &Local,
 ) -> Result<Baseline, String> {
+    capture_baseline(state_dir, profile_path, document, Some(local))
+}
+
+/// Capture unreadable bindings as an exact preimage for explicit repair.
+pub(crate) fn baseline_for_repair(
+    state_dir: &Path,
+    profile_path: &Path,
+    document: &Document,
+) -> Result<Baseline, String> {
+    capture_baseline(state_dir, profile_path, document, None)
+}
+
+fn capture_baseline(
+    state_dir: &Path,
+    profile_path: &Path,
+    document: &Document,
+    local: Option<&Local>,
+) -> Result<Baseline, String> {
     let paths = Paths::checked(state_dir, profile_path)?;
+    let _lock = paths.lock()?;
+    if paths.has_journal()? {
+        return Err(PENDING.into());
+    }
     let (document_bytes, local_bytes) = paths.snapshot()?;
-    let saved = Document::decode(&document_bytes).or_else(|_| {
-        super::config::Project::decode(&document_bytes).and_then(Document::from_lighting)
-    })?;
-    let saved_local = decode_local(&local_bytes)?;
-    if &saved != document
-        || serde_json::to_value(&saved_local).map_err(|e| e.to_string())?
+    let saved = decode_installed_document(&document_bytes)?;
+    if &saved != document {
+        return Err(conflict());
+    }
+    if let Some(local) = local
+        && serde_json::to_value(decode_local(&local_bytes)?).map_err(|e| e.to_string())?
             != serde_json::to_value(local).map_err(|e| e.to_string())?
     {
         return Err(conflict());
@@ -1190,41 +1203,121 @@ fn complete(writes: &[Publication<'_>; 2], journal: &File) -> Result<(), String>
     Ok(())
 }
 
-/// Publish a private recovery record before changing either participating file.
-pub(crate) fn persist(state_dir: &Path, profile_path: &Path, plan: &Plan) -> Result<(), String> {
-    if !plan.changed {
+fn compatible_pair([local, profile]: [&[u8]; 2]) -> bool {
+    decode_installed_document(profile)
+        .and_then(|document| decode_local(local)?.validate(&document))
+        .is_ok()
+}
+
+fn restore_published(writes: &[Publication<'_>; 2]) -> Result<(), String> {
+    let [local, profile] = writes;
+    let (Some(active_local), Some(active_profile)) = (
+        open_transaction_file(local.path, true)?,
+        open_transaction_file(profile.path, true)?,
+    ) else {
+        return Ok(());
+    };
+    // Keep both names stable from validation through the rollback.
+    let active = [active_local, active_profile];
+    let local_bytes = read_bounded(&active[0], local.limit)?;
+    let profile_bytes = read_bounded(&active[1], profile.limit)?;
+    let current = [local_bytes.as_slice(), profile_bytes.as_slice()];
+    if compatible_pair(current) {
         return Ok(());
     }
-    let paths = Paths::checked(state_dir, profile_path)?;
-    let _lock = paths.lock()?;
+
+    for (index, write) in writes.iter().enumerate() {
+        if write.before == write.after || hash(current[index]) != write.after {
+            continue;
+        }
+        let Some(previous) = open_transaction_file(&write.previous, true)? else {
+            continue;
+        };
+        let previous_bytes = read_bounded(&previous, write.limit)?;
+        let mut pair = current;
+        pair[index] = &previous_bytes;
+        if hash(&previous_bytes) != write.before || !compatible_pair(pair) {
+            continue;
+        }
+        // A rollback interrupted between these renames leaves the same exact
+        // sidecars and vacancy as an interrupted forward publication.
+        rename_new(&active[index], &write.staged)?;
+        return rename_new(&previous, write.path);
+    }
+    Ok(())
+}
+
+pub(crate) fn persist(
+    state_dir: &Path,
+    profile_path: &Path,
+    plan: &Plan,
+) -> Result<Option<Baseline>, String> {
+    if !plan.changed {
+        return Ok(None);
+    }
     let before = plan
         .baseline
-        .clone()
+        .as_ref()
         .ok_or("Отсутствует исходный снимок первичной настройки.")?;
-    if paths.has_journal()? || paths.hashes()? != before {
+    persist_pair(state_dir, profile_path, before, &plan.document, &plan.local).map(Some)
+}
+
+/// Publish the validated installed pair through the shared recovery journal.
+/// Return the exact postimage to use as the baseline for the next save.
+pub(crate) fn persist_pair(
+    state_dir: &Path,
+    profile_path: &Path,
+    before: &Baseline,
+    document: &Document,
+    local: &Local,
+) -> Result<Baseline, String> {
+    persist_pair_with(state_dir, profile_path, before, document, local, || {})
+}
+
+/// Notify the caller once this attempt's recovery journal is published, even
+/// if opening the record or publishing the pair subsequently fails.
+pub(crate) fn persist_pair_with(
+    state_dir: &Path,
+    profile_path: &Path,
+    before: &Baseline,
+    document: &Document,
+    local: &Local,
+    on_prepared: impl FnOnce(),
+) -> Result<Baseline, String> {
+    let paths = Paths::checked(state_dir, profile_path)?;
+    let _lock = paths.lock()?;
+    if paths.has_journal()? {
+        return Err(PENDING.into());
+    }
+    if &paths.hashes()? != before {
         return Err(conflict());
     }
-    plan.local.validate(&plan.document)?;
-    let document = String::from_utf8(plan.document.encode()?).map_err(|e| e.to_string())?;
-    let local = serde_json::to_string_pretty(&plan.local).map_err(|e| e.to_string())?;
+    local.validate(document)?;
+    let document = String::from_utf8(document.encode()?).map_err(|e| e.to_string())?;
+    let local = serde_json::to_string_pretty(local).map_err(|e| e.to_string())?;
+    if local.len() > devices::MAX_JSON_BYTES {
+        return Err("Файл локальных привязок превышает допустимый размер.".into());
+    }
     let after = hashes(document.as_bytes(), local.as_bytes());
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|error| error.to_string())?;
     let transaction = Transaction {
         version: 2,
         nonce: Some(nonce),
-        before,
+        before: before.clone(),
         after,
         document,
         local,
     };
     let journal = serde_json::to_vec(&transaction).map_err(|e| e.to_string())?;
     crate::storage::atomic_create(&paths.journal, &journal, JOURNAL_LIMIT).map_err(io_error)?;
+    on_prepared();
     let record = open_transaction_file(&paths.journal, true)?.ok_or_else(conflict)?;
     if read_bounded(&record, JOURNAL_LIMIT)? != journal {
         return Err(conflict());
     }
-    complete(&publications(&paths, &transaction, &journal), &record)
+    complete(&publications(&paths, &transaction, &journal), &record)?;
+    Ok(transaction.after)
 }
 
 fn parse_transaction(journal: &[u8]) -> Result<Transaction, String> {
@@ -1270,8 +1363,8 @@ fn quarantine(paths: &Paths, journal: &File, reason: &str) -> Result<(), String>
     Err("Не удалось сохранить конфликтную запись первичной настройки.".into())
 }
 
-/// Finish only an exact interrupted before/after pair. Keep a conflicting
-/// record separately, so a user edit does not prevent the editor from opening.
+/// Finish an exact interrupted pair, or restore a proven preimage that fits a
+/// conflicting user edit. Keep conflicting records available for repair.
 pub(crate) fn recover(state_dir: &Path, profile_path: &Path) -> Result<(), String> {
     let paths = Paths::checked(state_dir, profile_path)?;
     if !paths.has_journal()? {
@@ -1309,6 +1402,10 @@ fn recover_pending(paths: &Paths) -> Result<(), String> {
         Err(error) if error == conflict() => {
             for write in &writes {
                 write.restore_vacant()?;
+            }
+            match restore_published(&writes) {
+                Err(error) if error == conflict() => {}
+                result => result?,
             }
             quarantine(paths, &record, &error)
         }
@@ -1438,7 +1535,7 @@ mod tests {
         scan.spawn("OpenRGB", move || {
             discover_rgb(
                 endpoint,
-                Ok(Some(Arc::new(|| Ok(())))),
+                Ok(Some(Arc::new(|_| Ok(())))),
                 cancel,
                 Instant::now(),
                 || {
@@ -1474,7 +1571,7 @@ mod tests {
         let peer = openrgb_peer::Peer::disconnect_inventory(1);
         let inventory = discover_openrgb_inventory(
             peer.endpoint,
-            Arc::new(|| Ok(())),
+            Arc::new(|_| Ok(())),
             Cancellation::default(),
             Instant::now() + INVENTORY_WAIT,
             || panic!("a failed read or a nonempty inventory is not an empty observation"),
@@ -1491,7 +1588,7 @@ mod tests {
         let peer = openrgb_peer::Peer::disconnect_inventory(3);
         let Err(error) = discover_openrgb_inventory(
             peer.endpoint,
-            Arc::new(|| Ok(())),
+            Arc::new(|_| Ok(())),
             Cancellation::default(),
             Instant::now() + INVENTORY_WAIT,
             || panic!("a failed read or a nonempty inventory is not an empty observation"),
@@ -1506,10 +1603,38 @@ mod tests {
     }
 
     #[test]
+    fn sdk_inventory_checks_the_connected_socket_before_protocol_requests() {
+        let receiver = openrgb_peer::Peer::disconnect_inventory(0);
+        let endpoint = receiver.endpoint;
+        let calls = receiver.calls.clone();
+        let sockets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = sockets.clone();
+        let inventory = discover_openrgb_inventory(
+            endpoint,
+            Arc::new(move |socket| {
+                if let Some((local, peer)) = socket {
+                    assert!(calls.lock().unwrap().is_empty());
+                    assert!(local.ip().is_loopback());
+                    assert_ne!(local.port(), 0);
+                    assert_eq!(peer, endpoint);
+                    observed.lock().unwrap().push((local, peer));
+                }
+                Ok(())
+            }),
+            Cancellation::default(),
+            Instant::now() + INVENTORY_WAIT,
+            || panic!("nonempty SDK inventory"),
+        )
+        .unwrap();
+        assert_eq!(inventory.candidates.len(), 1);
+        assert_eq!(sockets.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn sdk_inventory_does_not_reconnect_after_ownership_loss() {
         let peer = openrgb_peer::Peer::disconnect_inventory(1);
         let calls = peer.calls.clone();
-        let guard = Arc::new(move || {
+        let guard = Arc::new(move |_| {
             if calls.lock().unwrap().iter().any(|call| call.1 == 0) {
                 return Err("Порт больше не принадлежит приложению".into());
             }
@@ -2245,6 +2370,8 @@ mod tests {
         for change_profile in [false, true] {
             let (fixture, plan) = SavedFixture::new();
             let before = fs::read(&fixture.profile).unwrap();
+            let local_path = fixture.state.join(LOCAL_NAME);
+            let original_local = fs::read(&local_path).unwrap();
             // A real Windows reader denies replacement while allowing the
             // preimage check. This interrupts the second atomic write.
             fixture.interrupt_before_profile(&plan);
@@ -2252,18 +2379,22 @@ mod tests {
             assert!(journal.is_file());
             let journal_bytes = fs::read(&journal).unwrap();
             assert_eq!(fs::read(&fixture.profile).unwrap(), before);
-            let written_local = fs::read(fixture.state.join(LOCAL_NAME)).unwrap();
+            let written_local = fs::read(&local_path).unwrap();
             assert_eq!(
                 written_local,
                 serde_json::to_vec_pretty(&plan.local).unwrap()
             );
 
             if change_profile {
-                let mut user_edit = before;
-                user_edit.push(b'\n');
+                let mut edited = Document::load(&fixture.profile).unwrap();
+                edited.lighting.scene.brightness = 84;
+                let user_edit = edited.encode().unwrap();
                 fs::write(&fixture.profile, &user_edit).unwrap();
+                assert!(Local::read(&local_path, &edited).is_err());
                 recover(&fixture.state, &fixture.profile).unwrap();
                 assert_eq!(fs::read(&fixture.profile).unwrap(), user_edit);
+                assert_eq!(fs::read(&local_path).unwrap(), original_local);
+                Local::read(&local_path, &edited).unwrap();
                 assert!(!journal.exists());
                 let record = fs::read_dir(&fixture.state)
                     .unwrap()
@@ -2277,15 +2408,13 @@ mod tests {
                     .unwrap();
                 assert_eq!(fs::read(record.path()).unwrap(), journal_bytes);
                 recover(&fixture.state, &fixture.profile).unwrap();
+                assert_eq!(fs::read(&local_path).unwrap(), original_local);
             } else {
                 recover(&fixture.state, &fixture.profile).unwrap();
                 assert_eq!(Document::load(&fixture.profile).unwrap(), plan.document);
+                assert_eq!(fs::read(&local_path).unwrap(), written_local);
                 assert!(!journal.exists());
             }
-            assert_eq!(
-                fs::read(fixture.state.join(LOCAL_NAME)).unwrap(),
-                written_local
-            );
         }
     }
 
@@ -2322,10 +2451,10 @@ mod tests {
         assert_eq!(fs::read(&paths.profile).unwrap(), user_edit);
         assert_eq!(fs::read(&writes[1].previous).unwrap(), original);
         assert_eq!(fs::read(&writes[1].staged).unwrap(), writes[1].bytes);
+        assert_eq!(fs::read(&writes[0].staged).unwrap(), writes[0].bytes);
         assert!(!paths.journal.exists());
         let current = Document::load(&paths.profile).unwrap();
-        assert!(Local::read(&paths.local, &current).is_err());
-        assert!(Local::read_draft(&paths.local, &current).is_ok());
+        Local::read(&paths.local, &current).unwrap();
     }
 
     #[test]
@@ -2377,6 +2506,15 @@ mod tests {
         assert!(recovery_is_pending(&state));
         assert_eq!(fs::read(&profile).unwrap(), original);
         drop(reader);
+        // The prior bindings can no longer be identified by their exact
+        // transaction hash. Leave both active files available for repair.
+        let paths = Paths::checked(&state, &profile).unwrap();
+        let record = fs::read(&journal).unwrap();
+        let transaction = parse_transaction(&record).unwrap();
+        let writes = publications(&paths, &transaction, &record);
+        let mut ambiguous = fs::read(&writes[0].previous).unwrap();
+        ambiguous.push(b'\n');
+        fs::write(&writes[0].previous, &ambiguous).unwrap();
         let mut external = Document::load(&profile).unwrap();
         external.lighting.scene.brightness = 84;
         external.save(&profile).unwrap();
@@ -2386,6 +2524,7 @@ mod tests {
         assert!(!recovery_is_pending(&state));
         assert_eq!(Document::load(&profile).unwrap(), external);
         assert_eq!(fs::read(&local).unwrap(), tentative);
+        assert_eq!(fs::read(&writes[0].previous).unwrap(), ambiguous);
         assert!(Local::read(&local, &external).is_err());
         assert!(Local::read_draft(&local, &external).is_ok());
     }
@@ -2475,6 +2614,133 @@ mod tests {
         assert_eq!(fs::read(&fixture.profile).unwrap(), profile);
         assert_eq!(fs::read(&local).unwrap(), user_edit);
         assert!(!fixture.state.join(JOURNAL_NAME).exists());
+    }
+
+    #[test]
+    fn installed_save_validates_the_pair_and_advances_its_baseline() {
+        let (fixture, plan) = SavedFixture::new();
+        let paths = Paths::checked(&fixture.state, &fixture.profile).unwrap();
+        let before = plan.baseline.as_ref().unwrap();
+        let original = Document::load(&paths.profile).unwrap();
+        let save = |before, document, local| {
+            persist_pair(&paths.state, &paths.profile, before, document, local)
+        };
+        assert!(save(before, &original, &plan.local).is_err());
+        assert_eq!(&paths.hashes().unwrap(), before);
+        assert!(!paths.has_journal().unwrap());
+
+        let saved = save(before, &plan.document, &plan.local).unwrap();
+        assert_eq!(paths.hashes().unwrap(), saved);
+        assert_ne!(&saved, before);
+
+        let mut edited_local = plan.local.clone();
+        edited_local.door_brightness = 42;
+        assert_eq!(
+            save(before, &plan.document, &edited_local).unwrap_err(),
+            conflict()
+        );
+        assert_eq!(paths.hashes().unwrap(), saved);
+        assert!(!paths.has_journal().unwrap());
+
+        let saved_again = save(&saved, &plan.document, &edited_local).unwrap();
+        assert_ne!(saved_again, saved);
+        assert_eq!(paths.hashes().unwrap(), saved_again);
+        let document = Document::load(&paths.profile).unwrap();
+        let local = Local::read(&paths.local, &document).unwrap();
+        assert_eq!(document, plan.document);
+        assert_eq!(local.door_brightness, edited_local.door_brightness);
+    }
+
+    #[test]
+    fn repair_requires_an_exact_snapshot_of_the_invalid_bindings() {
+        let (fixture, plan) = SavedFixture::new();
+        let paths = Paths::checked(&fixture.state, &fixture.profile).unwrap();
+        let (document, local) = empty();
+        fs::write(&paths.local, b"{").unwrap();
+        assert!(baseline(&paths.state, &paths.profile, &document, &local).is_err());
+        assert!(baseline_for_repair(&paths.state, &paths.profile, &plan.document).is_err());
+        let before = baseline_for_repair(&paths.state, &paths.profile, &document).unwrap();
+        assert_eq!(fs::read(&paths.local).unwrap(), b"{");
+        assert!(!paths.has_journal().unwrap());
+
+        fs::write(&paths.local, b"[").unwrap();
+        let save = |before| {
+            persist_pair(
+                &paths.state,
+                &paths.profile,
+                before,
+                &plan.document,
+                &plan.local,
+            )
+        };
+        assert_eq!(save(&before).unwrap_err(), conflict());
+        assert_eq!(fs::read(&paths.local).unwrap(), b"[");
+        assert!(!paths.has_journal().unwrap());
+
+        let before = baseline_for_repair(&paths.state, &paths.profile, &document).unwrap();
+        save(&before).unwrap();
+        let document = Document::load(&paths.profile).unwrap();
+        Local::read(&paths.local, &document).unwrap();
+        assert_eq!(document, plan.document);
+    }
+
+    #[test]
+    fn installed_save_blocks_while_its_recovery_record_is_pending() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        for interrupt_local in [true, false] {
+            let (fixture, plan) = SavedFixture::new();
+            let paths = Paths::checked(&fixture.state, &fixture.profile).unwrap();
+            let before = plan.baseline.as_ref().unwrap();
+            let reader = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(if interrupt_local {
+                    &paths.local
+                } else {
+                    &paths.profile
+                })
+                .unwrap();
+            assert_eq!(
+                persist_pair(
+                    &paths.state,
+                    &paths.profile,
+                    before,
+                    &plan.document,
+                    &plan.local
+                )
+                .unwrap_err(),
+                BUSY
+            );
+            drop(reader);
+            let interrupted = paths.hashes().unwrap();
+            assert_eq!(&interrupted.document, &before.document);
+            assert_eq!(interrupted.local == before.local, interrupt_local);
+
+            let record = fs::read(&paths.journal).unwrap();
+            let mut other_local = plan.local.clone();
+            other_local.door_brightness = 42;
+            assert_eq!(
+                persist_pair(
+                    &paths.state,
+                    &paths.profile,
+                    before,
+                    &plan.document,
+                    &other_local
+                )
+                .unwrap_err(),
+                PENDING
+            );
+            assert_eq!(fs::read(&paths.journal).unwrap(), record);
+            assert_eq!(paths.hashes().unwrap(), interrupted);
+
+            recover(&fixture.state, &fixture.profile).unwrap();
+            assert!(!paths.has_journal().unwrap());
+            let document = Document::load(&paths.profile).unwrap();
+            let local = Local::read(&paths.local, &document).unwrap();
+            assert_eq!(document, plan.document);
+            assert_eq!(local.door_brightness, plan.local.door_brightness);
+        }
     }
 
     #[test]

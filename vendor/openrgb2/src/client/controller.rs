@@ -203,7 +203,19 @@ impl Controller {
         zone_id: usize,
         colors: impl IntoIterator<Item = C>,
     ) -> OpenRgbResult<()> {
-        let color_v = colors.into_iter().map(Into::into).collect::<Vec<_>>();
+        let zone = self.get_zone(zone_id)?;
+        let leds = zone.num_output_leds();
+        let color_v = colors
+            .into_iter()
+            .take(leds + 1)
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        if color_v.len() > leds || zone.offset() + color_v.len() > self.colors().len() {
+            return Err(OpenRgbError::CommandError(format!(
+                "Colors exceed the output bounds for zone {}",
+                zone.name()
+            )));
+        }
         self.proto
             .update_zone_leds(self.id as u32, zone_id as u32, &color_v)
             .await
@@ -305,13 +317,11 @@ impl Controller {
             )));
         }
 
-        let offset = self
-            .zones()
-            .iter()
-            .filter(|z| z.id < zone_id)
-            .map(|z| z.leds_count as usize)
-            .sum::<usize>();
-        Ok(offset)
+        Ok(self
+            .get_all_zones()
+            .take(zone_id)
+            .map(|zone| zone.num_output_leds())
+            .sum())
     }
 
     /// Fetches controller data again. This updates the state of the controller data, such as the current colors of the leds.

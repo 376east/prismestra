@@ -154,6 +154,24 @@ impl Editor {
     }
 
     #[cfg(any(windows, test))]
+    pub(super) fn can_test_ambient_capture(&self, applied: &Document) -> bool {
+        self.page == Page::Ambient
+            && self.selected_output_id().is_some_and(|id| {
+                applied
+                    .ambient
+                    .routes
+                    .iter()
+                    .any(|route| route.device == id && route.enabled && !route.scene_edges)
+                    && applied
+                        .lighting
+                        .setup
+                        .devices
+                        .iter()
+                        .any(|device| device.id == id && device.enabled)
+            })
+    }
+
+    #[cfg(any(windows, test))]
     pub(super) fn device_index_in(&self, document: &Document) -> usize {
         self.selected_device_id()
             .and_then(|id| Self::device_index(document, id))
@@ -870,7 +888,11 @@ impl Editor {
                 "reverse",
                 "Развернуть направление",
                 r.zone.reverse,
-                "Зеркально разворачивает горизонтальную карту светодиодов.",
+                if r.scene_edges {
+                    "Разворачивает обход всего периметра сцены."
+                } else {
+                    "Зеркально разворачивает горизонтальную карту светодиодов."
+                },
             ),
             field(
                 "gamma",
@@ -1804,6 +1826,68 @@ mod tests {
         assert_eq!(next.ambient.routes[0].zone, current.ambient.routes[0].zone);
         assert_eq!(next.ambient.sources[0].crop.unwrap().x, 2);
         assert_eq!(next.ambient.routes[0].output.brightness, 0.425);
+    }
+    #[test]
+    fn capture_test_uses_the_selected_applied_ambient_route() {
+        let mut applied = document();
+        applied.lighting.setup.devices[0].driver = Driver::WledDdp;
+        applied.lighting.setup.devices[0].enabled = true;
+        applied.validate().unwrap();
+        let mut editor = Editor {
+            document: applied.clone(),
+            page: Page::Ambient,
+            index: 0,
+        };
+        assert!(editor.can_test_ambient_capture(&applied));
+        let reverse_hint = |editor: &Editor| {
+            editor
+                .fields()
+                .into_iter()
+                .find(|f| f.key == "reverse")
+                .unwrap()
+                .hint
+        };
+        assert_eq!(
+            reverse_hint(&editor),
+            "Зеркально разворачивает горизонтальную карту светодиодов."
+        );
+        editor.set("source", SCENE_EDGES).unwrap();
+        assert_eq!(
+            reverse_hint(&editor),
+            "Разворачивает обход всего периметра сцены."
+        );
+        assert!(editor.can_test_ambient_capture(&applied));
+
+        applied = editor.merged(&applied).unwrap();
+        assert!(!editor.can_test_ambient_capture(&applied));
+        editor.set("source", "main").unwrap();
+        assert!(!editor.can_test_ambient_capture(&applied));
+
+        applied.ambient.routes[0].scene_edges = false;
+        let mut unrelated = applied.ambient.routes[0].clone();
+        unrelated.device = "different-output".into();
+        unrelated.scene_edges = true;
+        let mut device = applied.lighting.setup.devices[0].clone();
+        device.id.clone_from(&unrelated.device);
+        applied.lighting.groups.pc.push(device.id.clone());
+        applied.lighting.setup.devices.push(device);
+        applied.ambient.routes.insert(0, unrelated);
+        applied.validate().unwrap();
+        assert!(editor.can_test_ambient_capture(&applied));
+        // The other route still renders scene edges. Turning off this monitor
+        // must withdraw its action, including legacy split enable gates.
+        applied.lighting.setup.devices[0].enabled = false;
+        applied.ambient.routes[1].enabled = false;
+        applied.validate().unwrap();
+        assert!(!editor.can_test_ambient_capture(&applied));
+        applied.ambient.routes[1].enabled = true;
+        applied.validate().unwrap();
+        assert!(!editor.can_test_ambient_capture(&applied));
+        applied.ambient.routes.pop();
+        applied.validate().unwrap();
+        assert!(!editor.can_test_ambient_capture(&applied));
+        editor.index = 1;
+        assert!(!editor.can_test_ambient_capture(&document()));
     }
     #[test]
     fn invalid_drafts_never_become_an_applied_document() {

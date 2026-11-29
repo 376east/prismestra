@@ -1,6 +1,9 @@
 //! Bounded latest-frame slot. Readers cannot invoke a provider or touch native I/O.
 use super::{cadence_wait::Signal, *};
-use std::sync::{Arc, Mutex, Weak};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, Weak},
+};
 #[derive(Clone, Debug)]
 pub struct Route {
     pub leds: usize,
@@ -16,6 +19,7 @@ pub struct Snapshot {
     pub generation: u64,
     pub revision: u64,
     pub closed: bool,
+    pub(crate) routes: Arc<BTreeMap<String, Route>>,
     pub frames: BTreeMap<String, Frame>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,15 +29,11 @@ pub(crate) enum Unavailable {
     Expired,
 }
 impl Snapshot {
-    pub(crate) fn fresh_frame(
-        &self,
-        id: &str,
-        route: &Route,
-        now: u64,
-    ) -> Result<&Frame, Unavailable> {
+    pub(crate) fn fresh_frame(&self, id: &str, now: u64) -> Result<&Frame, Unavailable> {
         if self.closed {
             return Err(Unavailable::Disconnected);
         }
+        let route = self.routes.get(id).ok_or(Unavailable::Disconnected)?;
         let frame = self.frames.get(id).ok_or(Unavailable::NoFrame)?;
         let age = frame
             .observed_ms
@@ -52,18 +52,13 @@ struct State {
     wakes: Vec<Weak<Signal>>,
 }
 struct Shared {
-    routes: BTreeMap<String, Route>,
     state: Mutex<State>,
 }
 pub struct Publisher(Arc<Shared>);
 #[derive(Clone)]
 pub struct Reader(Arc<Shared>);
-pub fn channel(
-    generation: u64,
-    routes: BTreeMap<String, Route>,
-) -> Result<(Publisher, Reader), String> {
-    if generation == 0
-        || routes.len() > crate::devices::MAX_DEVICES
+pub(crate) fn validate_routes(routes: &BTreeMap<String, Route>) -> Result<(), String> {
+    if routes.len() > crate::devices::MAX_DEVICES
         || routes.iter().any(|(id, r)| {
             id.is_empty()
                 || id.len() > 64
@@ -77,13 +72,24 @@ pub fn channel(
     {
         return Err("Invalid external frame feed routes/generation".into());
     }
+    Ok(())
+}
+
+pub fn channel(
+    generation: u64,
+    routes: BTreeMap<String, Route>,
+) -> Result<(Publisher, Reader), String> {
+    if generation == 0 {
+        return Err("Invalid external frame feed routes/generation".into());
+    }
+    validate_routes(&routes)?;
     let shared = Arc::new(Shared {
-        routes,
         state: Mutex::new(State {
             latest: Arc::new(Snapshot {
                 generation,
                 revision: 0,
                 closed: false,
+                routes: Arc::new(routes),
                 frames: BTreeMap::new(),
             }),
             high_water: BTreeMap::new(),
@@ -105,18 +111,19 @@ fn notify(state: &mut State) {
 }
 impl Publisher {
     pub fn publish(&self, frames: BTreeMap<String, Frame>, at_ms: u64) -> Result<(), String> {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.latest.closed {
+            return Err("External frame feed is closed".into());
+        }
         if frames.iter().any(|(id, f)| {
-            self.0
+            state
+                .latest
                 .routes
                 .get(id)
                 .is_none_or(|r| f.colors.len() != r.leds)
                 || f.observed_ms.is_some_and(|at| at > at_ms)
         }) {
             return Err("External frame feed dimensions/age rejected".into());
-        }
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.latest.closed {
-            return Err("External frame feed is closed".into());
         }
         if state.published_ms.is_some_and(|old| at_ms < old)
             || frames.iter().any(|(id, f)| {
@@ -148,6 +155,7 @@ impl Publisher {
             generation: state.latest.generation,
             revision,
             closed: false,
+            routes: state.latest.routes.clone(),
             frames,
         });
         // Heartbeats extend freshness without waking the RGB clock for identical pixels.
@@ -156,6 +164,45 @@ impl Publisher {
         }
         Ok(())
     }
+
+    /// The capture owner validates routes before committing its graph and
+    /// serializes the replacement with publication from that graph.
+    pub(crate) fn replace_routes(
+        &self,
+        routes: BTreeMap<String, Route>,
+        retained: &BTreeSet<String>,
+    ) -> bool {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.latest.closed {
+            return false;
+        }
+        debug_assert!(validate_routes(&routes).is_ok());
+        state
+            .high_water
+            .retain(|id, _| retained.contains(id) && routes.contains_key(id));
+        let frames = state
+            .latest
+            .frames
+            .iter()
+            .filter(|(id, frame)| {
+                retained.contains(*id)
+                    && routes
+                        .get(*id)
+                        .is_some_and(|route| route.leds == frame.colors.len())
+            })
+            .map(|(id, frame)| (id.clone(), frame.clone()))
+            .collect();
+        state.latest = Arc::new(Snapshot {
+            generation: state.latest.generation,
+            revision: state.latest.revision.saturating_add(1),
+            closed: false,
+            routes: Arc::new(routes),
+            frames,
+        });
+        notify(&mut state);
+        true
+    }
+
     pub fn clear(&self) {
         self.invalidate(false);
     }
@@ -171,6 +218,7 @@ impl Publisher {
             generation: state.latest.generation,
             revision: state.latest.revision.saturating_add(1),
             closed,
+            routes: state.latest.routes.clone(),
             frames: BTreeMap::new(),
         });
         notify(&mut state);
@@ -189,9 +237,6 @@ impl Reader {
             .unwrap_or_else(|e| e.into_inner())
             .latest
             .clone()
-    }
-    pub fn routes(&self) -> &BTreeMap<String, Route> {
-        &self.0.routes
     }
     pub(crate) fn subscribe(&self, wake: &Arc<Signal>) -> Result<(), String> {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
