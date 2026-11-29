@@ -7,13 +7,14 @@ use std::{
     fs::OpenOptions,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        fs::OpenOptionsExt,
+        fs::{MetadataExt, OpenOptionsExt},
     },
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 use windows_sys::Win32::{
     Security::*,
+    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
     System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
@@ -453,11 +454,11 @@ fn flush_power(state: &State) -> Result<(), String> {
     };
     if !app.shutdown.active() {
         if pending.saw_suspend {
-            app.runtime
+            app.output_runtime_mut()
                 .notify_power(true, crate::clock::monotonic_us())?;
         }
         if !latest {
-            app.runtime
+            app.output_runtime_mut()
                 .notify_power(false, crate::clock::monotonic_us())?;
         }
     }
@@ -467,7 +468,7 @@ fn flush_power(state: &State) -> Result<(), String> {
 }
 /// The OS file handle supplies exclusion even after a crash; a stale filename does not lock.
 pub(crate) struct Instance {
-    _lock: File,
+    _locks: [File; 2],
     scope: InstanceScope,
 }
 
@@ -543,19 +544,40 @@ impl InstanceScope {
         ))))
     }
 
-    fn try_lock(&self) -> Result<Option<File>, String> {
+    fn open_lock(path: &Path) -> Result<Option<File>, String> {
         match OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .share_mode(0)
-            .open(&self.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
         {
-            Ok(file) => Ok(Some(file)),
+            Ok(file) => {
+                let metadata = file
+                    .metadata()
+                    .map_err(|error| format!("Session lock: {error}"))?;
+                if !metadata.is_file()
+                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                {
+                    return Err("Unsafe Prismestra session lock.".into());
+                }
+                Ok(Some(file))
+            }
             Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(None),
             Err(error) => Err(format!("Session lock: {error}")),
         }
+    }
+
+    fn try_lock(&self) -> Result<Option<[File; 2]>, String> {
+        // Different Windows logons share the saved profile and its hardware
+        // reservation. Keep a per-profile handle as well as the session handle.
+        let Some(profile) = Self::open_lock(&self.0.with_file_name(".prismestra-profile.lock"))?
+        else {
+            return Ok(None);
+        };
+        Ok(Self::open_lock(&self.0)?.map(|session| [profile, session]))
     }
 
     fn activation_message(&self) -> Result<u32, String> {
@@ -580,7 +602,10 @@ impl Instance {
     pub(super) fn acquire(state_dir: &Path) -> Result<Self, String> {
         let scope = InstanceScope::new(state_dir)?;
         let lock = scope.try_lock()?.ok_or(INSTANCE_BUSY)?;
-        Ok(Self { _lock: lock, scope })
+        Ok(Self {
+            _locks: lock,
+            scope,
+        })
     }
 
     pub(crate) fn start_installed(
@@ -590,7 +615,10 @@ impl Instance {
     ) -> Result<Option<Self>, String> {
         let scope = InstanceScope::new(state_dir)?;
         if let Some(lock) = scope.try_lock()? {
-            return Ok(Some(Self { _lock: lock, scope }));
+            return Ok(Some(Self {
+                _locks: lock,
+                scope,
+            }));
         }
         if mode == installed::Session::Autostart {
             return Ok(None);
@@ -604,7 +632,10 @@ impl Instance {
             // If the prior owner exited during startup or shutdown, this
             // launch may become the owner. Never bypass the exclusive lock.
             if let Some(lock) = scope.try_lock()? {
-                return Ok(Some(Self { _lock: lock, scope }));
+                return Ok(Some(Self {
+                    _locks: lock,
+                    scope,
+                }));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -763,7 +794,9 @@ pub(super) fn close_editor(state: &State, interactive: bool) -> Result<(), Strin
     // Native teardown can reenter the window procedure; do not retain a RefCell borrow.
     let mut app = state.app.borrow_mut().take().ok_or("Нет сессии")?;
     // Applying a tray scene could overwrite an edited active scene in an unsaved profile.
-    let scene_ready = !app.dirty && super::modern::clean_draft_before_tray_close(state);
+    let scene_ready = app.preview_owner.is_none()
+        && !app.dirty
+        && super::modern::clean_draft_before_tray_close(state);
     super::modern::close(state);
     let destroyed = unsafe { DestroyWindow(hwnd) };
     if destroyed != 0 {
@@ -1016,15 +1049,28 @@ pub(super) fn request(state: &State, action: Action, confirm: bool) -> Result<()
     Ok(())
 }
 fn finish_stop(app: &mut App) -> Result<(), String> {
-    let document = app.runtime.document().clone();
-    let journal = journal_path(&app.state_dir, app.path.as_deref(), &document);
+    let output_path = match &app.preview_owner {
+        Some(owner) => owner.location.path.as_deref(),
+        None => app.path.as_deref(),
+    };
+    let document = app.output_runtime().document().clone();
+    let journal = journal_path(&app.state_dir, output_path, &document);
     let mut runtime = Runtime::new(document, Some(journal))?;
+    app.output_runtime_mut().maintenance(|previous, _| {
+        previous.release_managed_backend();
+        runtime.inherit_managed_ownership(previous);
+        Ok(())
+    })?;
     runtime.enable_autonomous_rgb()?;
     runtime.mute_for_tray_stop()?;
-    app.runtime = Client::new(runtime, true)?;
+    *app.output_runtime_mut() = Client::new(runtime, true)?;
     app.pending_open = None;
     app.was_pending = false;
-    if let Some(local) = app.native_lighting.take() {
+    if let Some(owner) = &mut app.preview_owner {
+        if let Some(local) = owner.local.take() {
+            owner.stopped = Some(local);
+        }
+    } else if let Some(local) = app.native_lighting.take() {
         app.stopped_lighting = Some(local);
     }
     app.connections.stopped();
@@ -1034,16 +1080,17 @@ fn finish_stop(app: &mut App) -> Result<(), String> {
     app.ambient_image = vec![];
     app.lcd_frame = (0, 0);
     app.ambient_frame = (0, 0);
-    let next = if app.stopped_lighting.is_some() {
-        ShellText::ResumeStoppedOutputs
+    let next = if app.preview_owner.is_some() {
+        app.language.text(
+            "Текущий предпросмотр открыт. Примените подключения, чтобы снова запустить вывод.",
+            "The profile preview is still open. Apply Connections to start output again.",
+        )
+    } else if app.stopped_lighting.is_some() {
+        ShellText::ResumeStoppedOutputs.get(app.language)
     } else {
-        ShellText::ConfigureStoppedOutputs
+        ShellText::ConfigureStoppedOutputs.get(app.language)
     };
-    app.status = format!(
-        "{} {}",
-        ShellText::OutputsStopped.get(app.language),
-        next.get(app.language)
-    );
+    app.status = format!("{} {}", ShellText::OutputsStopped.get(app.language), next);
     app.set_check(PC_ON, false);
     app.set_check(DOOR_ON, false);
     // Undo the shutdown-wide disable, then reapply each control's normal policy.
@@ -1548,7 +1595,7 @@ fn exercise_tray_retry() -> Result<(), String> {
     }
     Ok(())
 }
-pub(super) fn exercise(state: &State) -> Result<(), String> {
+pub(super) fn exercise(state: &State, save_snapshot: bool) -> Result<(), String> {
     use crate::app::{
         sensor_bindings::{Resolved, Scope, Target as SensorTarget},
         sensor_sessions::Resolver,
@@ -2083,7 +2130,9 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
             "Stop final off-screen editor render failed: before={print_before:?}, after={printed:?}"
         ));
     }
-    bitmap.save(&capture.2)?;
+    if save_snapshot {
+        bitmap.save(&capture.2)?;
+    }
     let idle_until = Instant::now() + std::time::Duration::from_millis(100);
     while Instant::now() < idle_until {
         maintain(state)?;
@@ -2710,6 +2759,20 @@ mod tests {
         assert!(Instance::acquire(&dir).is_ok());
         // The filename may remain; only the OS handle determines ownership.
         assert!(Instance::acquire(&dir).is_ok());
+    }
+
+    #[test]
+    fn two_logon_sessions_cannot_own_the_same_profile() {
+        let dir =
+            std::env::temp_dir().join(format!("prismestra-logon-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let console = InstanceScope(dir.join(".session-console.lock"));
+        let remote = InstanceScope(dir.join(".session-remote.lock"));
+        let owner = console.try_lock().unwrap().unwrap();
+        assert!(remote.try_lock().unwrap().is_none());
+        drop(owner);
+        assert!(remote.try_lock().unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     // The test child has no app state, tray, or installer profile.
     #[test]

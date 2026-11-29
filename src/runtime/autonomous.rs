@@ -118,6 +118,49 @@ pub struct Host {
     clock: Option<Clock>,
     autonomous: bool,
 }
+impl Core {
+    fn set_scene_canvas(
+        &mut self,
+        canvas: Option<crate::devices::Canvas>,
+        fallback_routes: BTreeMap<String, (bool, crate::capture::ambient::OutputSettings)>,
+    ) {
+        self.perimeter_start = None;
+        self.perimeter_slots.clear();
+        self.scene_canvas = if fallback_routes.is_empty() {
+            canvas
+        } else {
+            let mut canvas = canvas.unwrap_or_else(|| self.setup.canvas.clone());
+            let span = canvas.perimeter_len();
+            let mut needed = vec![false; span];
+            for device in &self.setup.devices {
+                if let Some((reverse, _)) = fallback_routes.get(&device.id) {
+                    for index in crate::devices::perimeter_indices(span, device.leds, *reverse) {
+                        needed[index] = true;
+                    }
+                }
+            }
+            self.perimeter_start = Some(canvas.points.len());
+            self.perimeter_slots = vec![0; span];
+            for (slot, (index, _)) in needed
+                .into_iter()
+                .enumerate()
+                .filter(|(_, needed)| *needed)
+                .enumerate()
+            {
+                let (x, y) = canvas.perimeter_point(index);
+                canvas.points.push(crate::devices::Point {
+                    device: String::new(),
+                    led: 0,
+                    x,
+                    y,
+                });
+                self.perimeter_slots[index] = slot;
+            }
+            Some(canvas)
+        };
+        self.fallback_routes = fallback_routes;
+    }
+}
 impl Host {
     pub(crate) fn output_reaped(&self, id: &str) -> bool {
         self.core
@@ -144,41 +187,7 @@ impl Host {
         fallback_routes: BTreeMap<String, (bool, crate::capture::ambient::OutputSettings)>,
     ) {
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-        core.perimeter_start = None;
-        core.perimeter_slots.clear();
-        core.scene_canvas = if fallback_routes.is_empty() {
-            canvas
-        } else {
-            let mut canvas = canvas.unwrap_or_else(|| core.setup.canvas.clone());
-            let span = canvas.perimeter_len();
-            let mut needed = vec![false; span];
-            for device in &core.setup.devices {
-                if let Some((reverse, _)) = fallback_routes.get(&device.id) {
-                    for index in crate::devices::perimeter_indices(span, device.leds, *reverse) {
-                        needed[index] = true;
-                    }
-                }
-            }
-            core.perimeter_start = Some(canvas.points.len());
-            core.perimeter_slots = vec![0; span];
-            for (slot, (index, _)) in needed
-                .into_iter()
-                .enumerate()
-                .filter(|(_, needed)| *needed)
-                .enumerate()
-            {
-                let (x, y) = canvas.perimeter_point(index);
-                canvas.points.push(crate::devices::Point {
-                    device: String::new(),
-                    led: 0,
-                    x,
-                    y,
-                });
-                core.perimeter_slots[index] = slot;
-            }
-            Some(canvas)
-        };
-        core.fallback_routes = fallback_routes;
+        core.set_scene_canvas(canvas, fallback_routes);
     }
 
     #[cfg(windows)]
@@ -336,14 +345,19 @@ impl Host {
             .all(|id| core.outputs.get(id).is_none_or(|output| output.is_reaped()))
     }
 
-    /// The runtime validates the setup and drains the changed owners before committing.
+    /// The runtime validates the setup, verifies ambient route compatibility
+    /// and drains the changed owners before committing.
     pub(crate) fn install_rgb_setup(
         &mut self,
         setup: Setup,
         retired: &std::collections::BTreeSet<String>,
         muted: BTreeMap<String, bool>,
+        canvas: Option<crate::devices::Canvas>,
+        fallback_routes: BTreeMap<String, (bool, crate::capture::ambient::OutputSettings)>,
     ) {
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        let same_canvas_size = core.setup.canvas.width == setup.canvas.width
+            && core.setup.canvas.height == setup.canvas.height;
         for id in retired {
             debug_assert!(core.outputs.get(id).is_none_or(|output| output.is_reaped()));
             core.outputs.remove(id);
@@ -363,7 +377,14 @@ impl Host {
             .frame
             .frames
             .iter()
-            .filter(|(id, _)| core.outputs.contains_key(*id))
+            .filter(|(id, _)| {
+                core.outputs.contains_key(*id)
+                    && (same_canvas_size
+                        || setup
+                            .devices
+                            .iter()
+                            .any(|d| d.id == **id && d.role == Role::Canvas))
+            })
             .map(|(id, colors)| (id.clone(), colors.clone()))
             .collect();
         let preview = setup
@@ -379,11 +400,30 @@ impl Host {
                     .unwrap_or_default()
             })
             .collect();
+        let previous_canvas = core.scene_canvas.take();
+        let previous_start = core.perimeter_start;
         core.setup = Arc::new(setup);
+        core.set_scene_canvas(canvas, fallback_routes);
+        // The new slot map can index the cached colors only when both layouts
+        // sampled the same ordered points on the same render geometry.
+        let same_samples = same_canvas_size
+            && previous_canvas
+                .zip(previous_start)
+                .zip(core.scene_canvas.as_ref().zip(core.perimeter_start))
+                .is_some_and(|((previous, previous_start), (current, current_start))| {
+                    previous.width == current.width
+                        && previous.height == current.height
+                        && previous.points[previous_start..] == current.points[current_start..]
+                });
+        let perimeter = if same_samples {
+            core.frame.perimeter.clone()
+        } else {
+            Vec::new()
+        };
         core.frame = Arc::new(FrameView {
             preview,
             frames,
-            perimeter: Vec::new(),
+            perimeter,
         });
         self.setup = core.setup.clone();
         self.frame = core.frame.clone();

@@ -81,6 +81,67 @@ fn latest_slot_rejects_bad_frames_and_replay_without_mutating_last_good_snapshot
     drop(writer);
     assert!(reader.snapshot().closed);
 }
+
+#[test]
+fn replacing_routes_updates_one_snapshot_and_only_retains_selected_observations() {
+    let (writer, reader) = channel(7, routes()).unwrap();
+    let red = Rgb::new(100, 0, 0);
+    let green = Rgb::new(0, 100, 0);
+    writer
+        .publish(
+            BTreeMap::from([
+                ("a".into(), frame(red, 1000)),
+                ("b".into(), frame(green, 1000)),
+            ]),
+            1000,
+        )
+        .unwrap();
+    let old = reader.snapshot();
+    let mut next_routes = routes();
+    next_routes.get_mut("a").unwrap().stale_after_ms = 1000;
+    assert!(writer.replace_routes(next_routes, &BTreeSet::from(["a".into()])));
+    let replaced = reader.snapshot();
+    assert_eq!(replaced.generation, old.generation);
+    assert_eq!(replaced.revision, old.revision + 1);
+    assert!(matches!(
+        old.fresh_frame("a", 1101),
+        Err(Unavailable::Expired)
+    ));
+    assert!(Arc::ptr_eq(
+        &replaced.fresh_frame("a", 1101).unwrap().colors,
+        &old.frames["a"].colors,
+    ));
+    assert!(matches!(
+        replaced.fresh_frame("b", 1101),
+        Err(Unavailable::NoFrame)
+    ));
+    assert!(
+        writer
+            .publish(BTreeMap::from([("a".into(), frame(red, 999))]), 1101)
+            .is_err()
+    );
+    writer
+        .publish(BTreeMap::from([("b".into(), frame(green, 999))]), 1101)
+        .unwrap();
+
+    let mut remaining = routes();
+    remaining.remove("b");
+    assert!(writer.replace_routes(remaining, &BTreeSet::from(["b".into()])));
+    assert!(matches!(
+        reader.snapshot().fresh_frame("b", 1101),
+        Err(Unavailable::Disconnected)
+    ));
+    assert!(
+        writer
+            .publish(BTreeMap::from([("b".into(), frame(green, 1101))]), 1101)
+            .is_err()
+    );
+    writer.close();
+    let closed = reader.snapshot();
+    assert!(!writer.replace_routes(routes(), &BTreeSet::new()));
+    assert!(Arc::ptr_eq(&closed, &reader.snapshot()));
+}
+
 struct Sink(mpsc::Sender<Vec<Rgb>>);
 impl RgbDriver for Sink {
     fn protocol(&self) -> Driver {
@@ -120,6 +181,30 @@ fn setup() -> Setup {
             .collect(),
     }
 }
+
+#[test]
+fn deleting_a_route_clears_its_cached_external_frame() {
+    let mut core = Core::new(setup(), scene::example()).unwrap();
+    let mut current = routes();
+    current.remove("b");
+    let (writer, reader) = channel(1, current).unwrap();
+    core.bind_feed(reader).unwrap();
+    let green = Rgb::new(0, 100, 0);
+    core.set_external("b", vec![green; 150]).unwrap();
+    writer
+        .publish(
+            BTreeMap::from([("a".into(), frame(Rgb::new(100, 0, 0), 1000))]),
+            1000,
+        )
+        .unwrap();
+    core.tick(1_000_000).unwrap();
+    assert!(core.external.contains_key("a"));
+    assert!(writer.replace_routes(BTreeMap::new(), &BTreeSet::new()));
+    core.tick(1_001_000).unwrap();
+    assert!(!core.external.contains_key("a"));
+    assert_eq!(core.external["b"][0], green);
+}
+
 #[test]
 fn host_checks_per_route_age_and_old_publishers_cannot_cross_generation_replacement() {
     let mut host = Host::new(setup(), scene::example()).unwrap();

@@ -72,7 +72,7 @@ pub fn bound_factory(
                 topology,
             },
         ) => Arc::new(move |cancel| {
-            Ok(Box::new(super::network::OpenRgb::connect(
+            Ok(Box::new(super::network::OpenRgb::connect_bound(
                 endpoint,
                 &identity,
                 &topology,
@@ -91,12 +91,9 @@ pub fn bound_factory(
                 return Err("RGB output stopping".into());
             }
             let output = match &controller {
-                Some(controller) => super::network::Wled::connect_verified(
-                    endpoint,
-                    device.leds,
-                    controller,
-                    &cancel,
-                ),
+                Some(controller) => {
+                    super::network::Wled::connect_verified(endpoint, device.leds, controller)
+                }
                 None => super::network::Wled::connect(endpoint, device.leds),
             }?;
             Ok(Box::new(output))

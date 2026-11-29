@@ -1,11 +1,104 @@
 //! Editable private bindings. Saving never opens an output or changes the running Runtime.
 use super::{document::Document, lighting_outputs::Local};
-use crate::devices::{Binding, Device, Driver};
+use crate::devices::{Binding, Device, Driver, Role};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 pub mod discovery;
+
+pub(crate) struct VerificationTargets {
+    pub outputs: BTreeSet<String>,
+    pub sources: BTreeSet<String>,
+    pub unverified_address: bool,
+}
+
+/// Previously accepted bindings may be offline. Newly opened routes need
+/// evidence from their own output or capture worker in the current plan.
+pub(crate) fn verification_targets(
+    document: &Document,
+    local: &Local,
+    known: &[Option<(&Document, &Local)>],
+) -> VerificationTargets {
+    let mut outputs = BTreeSet::new();
+    let mut unverified_address = false;
+    for device in &document.lighting.setup.devices {
+        let id = &device.id;
+        let Some(binding) = local.devices.get(id) else {
+            continue;
+        };
+        if known.iter().copied().flatten().any(|(previous, local)| {
+            local.devices.get(id) == Some(binding)
+                && route_already_accepted(document, device, previous)
+        }) {
+            continue;
+        }
+        // A successful UDP bind says nothing about the WLED peer.
+        if matches!(
+            binding,
+            Binding::WledDdp {
+                controller: None,
+                ..
+            }
+        ) {
+            unverified_address = true;
+            continue;
+        }
+        outputs.insert(id.clone());
+    }
+    let sources = local
+        .monitors
+        .monitors
+        .iter()
+        .filter(|binding| {
+            actively_captures(document, &binding.source)
+                && !known.iter().copied().flatten().any(|(document, local)| {
+                    actively_captures(document, &binding.source)
+                        && local.monitors.monitors.contains(binding)
+                })
+        })
+        .map(|binding| binding.source.clone())
+        .collect();
+    VerificationTargets {
+        outputs,
+        sources,
+        unverified_address,
+    }
+}
+
+fn route_already_accepted(document: &Document, device: &Device, previous: &Document) -> bool {
+    previous.lighting.setup.devices.iter().any(|old| {
+        old.id == device.id
+            && old.driver == device.driver
+            && old.leds == device.leds
+            && old.role == device.role
+            && (!device.enabled || old.enabled)
+            && (device.role != Role::Lcd
+                || !lcd_enabled(document, &device.id)
+                || lcd_enabled(previous, &device.id))
+    })
+}
+
+fn lcd_enabled(document: &Document, id: &str) -> bool {
+    document
+        .lcd
+        .iter()
+        .any(|entry| entry.device == id && entry.config.enabled)
+}
+
+fn actively_captures(document: &Document, source: &str) -> bool {
+    document.ambient.routes.iter().any(|route| {
+        route.enabled
+            && !route.scene_edges
+            && route.source == source
+            && document
+                .lighting
+                .setup
+                .devices
+                .iter()
+                .any(|device| device.id == route.device && device.enabled)
+    })
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Draft {
@@ -161,6 +254,14 @@ pub struct Workspace {
 }
 impl Workspace {
     pub fn open(path: &Path, document: &Document) -> Result<Self, String> {
+        Self::open_seeded(path, document, None)
+    }
+
+    pub(crate) fn open_seeded(
+        path: &Path,
+        document: &Document,
+        saved: Option<&Local>,
+    ) -> Result<Self, String> {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         use std::path::{Component, Prefix};
         if !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))
@@ -173,12 +274,12 @@ impl Workspace {
                 (local, Some(bytes))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                Local {
+                saved.cloned().unwrap_or_else(|| Local {
                     version: 1,
                     devices: BTreeMap::new(),
                     monitors: Default::default(),
                     door_brightness: 15,
-                },
+                }),
                 None,
             ),
             Err(e) => return Err(e.to_string()),
@@ -277,14 +378,7 @@ impl Workspace {
     }
     pub fn save(&mut self, document: &Document) -> Result<(), String> {
         self.local.validate_draft(document)?;
-        let current = match std::fs::symlink_metadata(&self.path) {
-            Ok(_) => Some(Local::read_draft_bytes(&self.path, document)?.1),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
-        };
-        if current != self.expected {
-            return Err("Файл привязок изменён другой программой. Перечитайте его; правки сохранены в форме.".into());
-        }
+        self.check_unchanged(document)?;
         let bytes = serde_json::to_vec_pretty(&self.local).map_err(|e| e.to_string())?;
         crate::storage::atomic_write(&self.path, &bytes, crate::devices::MAX_JSON_BYTES)
             .map_err(|e| e.to_string())?;
@@ -293,6 +387,18 @@ impl Workspace {
         }
         self.expected = Some(bytes);
         self.dirty = false;
+        Ok(())
+    }
+
+    pub(crate) fn check_unchanged(&self, document: &Document) -> Result<(), String> {
+        let current = match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => Some(Local::read_draft_bytes(&self.path, document)?.1),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        if current != self.expected {
+            return Err("Файл привязок изменён другой программой. Перечитайте его; правки сохранены в форме.".into());
+        }
         Ok(())
     }
 }

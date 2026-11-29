@@ -223,10 +223,10 @@ fn changes_generation_only_for_new_readiness_or_backend() {
 
 #[cfg(windows)]
 #[test]
-fn ipc_snapshot_uses_the_existing_exact_sdk_listener_guard() {
+fn ipc_snapshot_checks_the_listener_and_connected_socket_owner() {
     use super::{now_ms, task_guard};
     use std::{
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         sync::{Arc, Mutex, atomic::AtomicBool},
     };
 
@@ -242,12 +242,18 @@ fn ipc_snapshot_uses_the_existing_exact_sdk_listener_guard() {
     let stop = Arc::new(AtomicBool::new(false));
     let sdk_guard = task_guard(endpoint, snapshot.clone(), stop.clone());
     let other_guard = task_guard(other_endpoint, snapshot.clone(), stop);
-    sdk_guard().unwrap();
-    other_guard().unwrap();
+    sdk_guard(None).unwrap();
+    other_guard(None).unwrap();
+    let client = TcpStream::connect(endpoint).unwrap();
+    let (_accepted, _) = sdk.accept().unwrap();
+    let socket = Some((client.local_addr().unwrap(), client.peer_addr().unwrap()));
+    sdk_guard(socket).unwrap();
+    assert!(other_guard(socket).is_err());
     drop(other);
-    assert!(other_guard().unwrap_err().contains("not owned"));
-    sdk_guard().unwrap();
+    assert!(other_guard(None).unwrap_err().contains("not owned"));
+    sdk_guard(None).unwrap();
     adapter.disconnect(&peer);
     *snapshot.lock().unwrap() = adapter.snapshot;
-    assert!(sdk_guard().is_err());
+    assert!(sdk_guard(None).is_err());
+    assert!(sdk_guard(socket).is_err());
 }

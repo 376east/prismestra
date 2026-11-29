@@ -1,9 +1,11 @@
+use std::collections::HashSet;
+
 use crate::{FlagSet, sdk_flags as flags};
 
-use crate::OpenRgbResult;
 use crate::data::ProtocolOption;
 use crate::protocol::data::{Color, DeviceType, LedData, ModeData, ZoneData};
 use crate::protocol::{DeserFromBuf, ReceivedMessage};
+use crate::{OpenRgbError, OpenRgbResult};
 
 flags! {
     /// RGB Controller flags.
@@ -40,6 +42,14 @@ impl DeserFromBuf for ControllerIds {
             ));
         }
         let ids = buf.read_n_values(count as usize)?;
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in &ids {
+            if !seen.insert(id) {
+                return Err(crate::OpenRgbError::ProtocolError(format!(
+                    "OpenRGB duplicate controller ID {id}"
+                )));
+            }
+        }
         Ok(Self { ids })
     }
 }
@@ -192,14 +202,84 @@ impl ControllerData {
 
 impl DeserFromBuf for ControllerData {
     fn deserialize(buf: &mut ReceivedMessage<'_>) -> OpenRgbResult<Self> {
+        let metadata = ControllerMetadata::read(buf)?;
+        Self::read_body(buf, &metadata)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ControllerDescriptor(pub Result<ControllerData, ControllerDescriptorError>);
+
+#[derive(Debug)]
+pub(crate) struct ControllerDescriptorError {
+    pub identity: Option<[String; 4]>,
+    pub error: OpenRgbError,
+}
+
+impl DeserFromBuf for ControllerDescriptor {
+    fn deserialize(buf: &mut ReceivedMessage<'_>) -> OpenRgbResult<Self> {
+        // The stream has already checked the packet envelope. A body error
+        // belongs to this descriptor, and the request must still read its ACK.
+        let data = buf.available_buf();
+        if !data
+            .first_chunk::<4>()
+            .is_some_and(|size| u32::from_le_bytes(*size) as usize == data.len())
+        {
+            return Ok(Self(Err(ControllerDescriptorError {
+                identity: None,
+                error: OpenRgbError::ProtocolError("OpenRGB descriptor length mismatch".into()),
+            })));
+        }
+        let descriptor = match ControllerMetadata::read(buf) {
+            Ok(metadata) => ControllerData::read_body(buf, &metadata).map_err(|error| {
+                ControllerDescriptorError {
+                    identity: Some(metadata.identity()),
+                    error,
+                }
+            }),
+            Err(error) => Err(ControllerDescriptorError {
+                identity: None,
+                error,
+            }),
+        };
+        Ok(Self(descriptor))
+    }
+}
+
+struct ControllerMetadata<'a> {
+    device_type: DeviceType,
+    name: &'a str,
+    vendor: &'a str,
+    description: &'a str,
+    version: &'a str,
+    serial: &'a str,
+    location: &'a str,
+}
+
+impl<'a> ControllerMetadata<'a> {
+    fn read(buf: &mut ReceivedMessage<'a>) -> OpenRgbResult<Self> {
         let _data_size = buf.read_value::<u32>()?;
-        let device_type = buf.read_value()?;
-        let name = buf.read_value()?;
-        let vendor = buf.read_value()?;
-        let description = buf.read_value()?;
-        let version = buf.read_value()?;
-        let serial = buf.read_value()?;
-        let location = buf.read_value()?;
+        Ok(Self {
+            device_type: buf.read_value()?,
+            name: buf.read_borrowed()?,
+            vendor: buf.read_borrowed()?,
+            description: buf.read_borrowed()?,
+            version: buf.read_borrowed()?,
+            serial: buf.read_borrowed()?,
+            location: buf.read_borrowed()?,
+        })
+    }
+
+    fn identity(&self) -> [String; 4] {
+        [self.name, self.vendor, self.serial, self.location].map(str::to_owned)
+    }
+}
+
+impl ControllerData {
+    fn read_body(
+        buf: &mut ReceivedMessage<'_>,
+        metadata: &ControllerMetadata<'_>,
+    ) -> OpenRgbResult<Self> {
         let num_modes = buf.read_value::<u16>()?;
         if num_modes > 256 {
             return Err(crate::OpenRgbError::ProtocolError(
@@ -243,13 +323,13 @@ impl DeserFromBuf for ControllerData {
         }
 
         Ok(Self {
-            device_type,
-            name,
-            vendor,
-            description,
-            version,
-            serial,
-            location,
+            device_type: metadata.device_type,
+            name: metadata.name.to_owned(),
+            vendor: metadata.vendor.to_owned(),
+            description: metadata.description.to_owned(),
+            version: metadata.version.to_owned(),
+            serial: metadata.serial.to_owned(),
+            location: metadata.location.to_owned(),
             active_mode,
             modes,
             zones,

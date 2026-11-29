@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
     devices::Binding,
+    runtime::output::SocketGuard,
     transport::openrgb::{ChannelInventory, OpenRgbSession},
 };
-use std::{sync::Arc, thread::JoinHandle};
+use std::thread::JoinHandle;
 
 pub(super) mod save;
 
@@ -86,13 +87,16 @@ fn start(state: &State, device: &str, request: u32) -> Result<(), String> {
 fn inventory(
     endpoint: std::net::SocketAddr,
     identity: &str,
-    guard: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    guard: SocketGuard,
 ) -> Result<ChannelInventory, String> {
-    guard()?;
+    guard(None)?;
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut session = OpenRgbSession::connect(endpoint, deadline, &|| false)?;
+    let mut session =
+        OpenRgbSession::connect_checked(endpoint, deadline, &|| false, |local, peer| {
+            guard(Some((local, peer)))
+        })?;
     let channels = session.read_channels(identity, deadline, &|| false)?;
-    guard()?;
+    guard(None)?;
     Ok(channels)
 }
 

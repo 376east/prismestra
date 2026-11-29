@@ -107,7 +107,7 @@ impl<'c> Zone<'c> {
         self.controller
             .led_iter()
             .skip(self.offset())
-            .take(self.num_leds())
+            .take(self.num_output_leds())
     }
 
     /// Creates a new [`Command`] for the controller of this zone.
@@ -152,21 +152,27 @@ impl<'c> Zone<'c> {
     ///
     /// Returns an error if the index is out of bounds for this zone.
     pub async fn set_led<C: Into<Color>>(&self, idx: usize, color: C) -> OpenRgbResult<()> {
-        if idx >= self.num_leds() {
-            return Err(OpenRgbError::CommandError(format!(
-                "Index {idx} out of bounds for zone {} with {} LEDs",
-                self.name(),
-                self.num_leds()
-            )));
-        }
-        let idx = self.offset() + idx;
-        self.controller.set_led(idx, color).await
+        self.controller
+            .set_led(self.output_led_index(idx)?, color)
+            .await
+    }
+
+    pub(crate) fn output_led_index(&self, idx: usize) -> OpenRgbResult<usize> {
+        self.offset()
+            .checked_add(idx)
+            .filter(|&index| idx < self.num_output_leds() && index < self.controller.colors().len())
+            .ok_or_else(|| {
+                OpenRgbError::CommandError(format!(
+                    "Index {idx} exceeds the output bounds for zone {}",
+                    self.name()
+                ))
+            })
     }
 
     /// Sets all LEDs in this zone to the given `color`.
     pub async fn set_all_leds<C: Into<Color>>(&self, color: C) -> OpenRgbResult<()> {
         let color = color.into();
-        let colors = (0..self.num_leds()).map(|_| color);
+        let colors = (0..self.num_output_leds()).map(|_| color);
         self.set_leds(colors).await
     }
 
@@ -175,20 +181,16 @@ impl<'c> Zone<'c> {
         &self,
         colors: impl IntoIterator<Item = C>,
     ) -> OpenRgbResult<()> {
-        let mut color_v = colors.into_iter().map(Into::into).collect::<Vec<_>>();
-        if color_v.len() >= self.num_leds() {
-            tracing::warn!(
-                "Zone {} for controller {} was given {} colors, while its length is {}. This might become a hard error in the future.",
-                self.name(),
-                self.controller.name(),
-                color_v.len(),
-                self.num_leds()
-            );
-        } else if color_v.len() < self.num_leds() {
-            color_v.extend((color_v.len()..self.num_leds()).map(|_| Color::default()))
+        let leds = self.num_output_leds();
+        let mut colors = colors
+            .into_iter()
+            .take(leds + 1)
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        if colors.len() < leds {
+            colors.resize(leds, Color::default());
         }
-
-        self.controller.set_zone_leds(self.zone_id(), color_v).await
+        self.controller.set_zone_leds(self.zone_id(), colors).await
     }
 
     /// Adds a segment to this zone.

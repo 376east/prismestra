@@ -704,12 +704,13 @@ const sourceChoicePlaceholder=new Map([
  ['Все источники добавлены','All sources added'],
  ['Выберите источник…','Choose a source…'],
 ]);
-function outputField(page,field) {
+function outputField(page,field,sceneEdges) {
  const strings=english&&outputFieldText[page]?.[field.key];
  if(!strings)return field;
  const [label,defaultHint]=strings;
  const example=page==='lcd'&&field.key==='sources'&&field.hint?.match(/«([^»]+)»\.$/)?.[1];
- const hint=example?`Enter the source key, then its LCD label. Separate readings with semicolons. Example for this profile: “${example}”.`:defaultHint;
+ const hint=example?`Enter the source key, then its LCD label. Separate readings with semicolons. Example for this profile: “${example}”.`:
+  sceneEdges&&field.key==='reverse'?'Reverses the direction along the entire perimeter.':defaultHint;
  let value=field.value;
  if(page==='lcd'&&field.file&&(field.key==='media'||field.key==='font')){
   value=value==='Встроенный'?'Built-in':value?.replace(/^Выбран · (?=[0-9a-f]{8}$)/,'Selected · ');
@@ -903,6 +904,7 @@ function renderDevices(candidates) {
 function renderNativeForm(form=nativeFormForView()) {
  if(!form||form.page!==view)return `<div class="native-wait" role="status">${ui('Загрузка настроек…','Loading settings…')}</div>`;
  const notice=form.notice?`<p class="parameter-note" role="status">${esc(form.notice)}</p>`:'';
+ const installedConnections=form.page==='connections'&&state.installedProfile;
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note" id="connection-save-help">${ui('Сначала сохраните привязку, затем нажмите «Применить», чтобы переключить подключения.','Save the binding first, then select Apply to switch connections.')}</p>`
   : '';
@@ -912,7 +914,7 @@ function renderNativeForm(form=nativeFormForView()) {
   const control=field.kind==='select'?`<select ${common}>${!field.choices.some(choice=>String(choice.value)===String(field.value))?`<option value="" disabled selected>${ui('Выберите…','Choose…')}</option>`:''}${field.choices.map(choice=>`<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(choice.label)}</option>`).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
   return `<div class="native-field"><label for="${id}">${esc(field.label)}</label>${control}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.map(item=>{
-  const label=form.page==='connections'&&item.id===saveConnectionBinding?ui('Сохранить привязку','Save binding'):item.label;
+  const label=form.page==='connections'&&item.id===saveConnectionBinding?(installedConnections?ui('Сохранить черновик','Save draft'):ui('Сохранить привязку','Save binding')):item.label;
   const help=bindingHelp&&[saveConnectionBinding,applySavedConnections].includes(item.id)?' aria-describedby="connection-save-help"':'';
   return `<button class="button" data-native-action="${esc(item.id)}" data-native-control${help} ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(label)}</button>`;
  }).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${form.notes.map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('')}</div></section>`;
@@ -1331,7 +1333,8 @@ window.prismestraReceive = message => {
    state=message.state;
    if(english&&state.editor&&outputPage(state.editor.page)){
     const editor=state.editor;
-    state={...state,editor:{...editor,fields:editor.fields.map(field=>outputField(editor.page,field))}};
+    const sceneEdges=editor.page==='ambient'&&editor.fields.some(field=>field.key==='source'&&field.value==='@scene_edges');
+    state={...state,editor:{...editor,fields:editor.fields.map(field=>outputField(editor.page,field,sceneEdges))}};
    }
    reconcileSceneLamp();
    reconcileAcceptedOutputScene();

@@ -1,8 +1,10 @@
 //! Network outputs use the same endpoint lease, latest-frame queue and stop/drain as USB.
-#[cfg(windows)]
-use super::output::PrepareError;
-use super::output::{Cancellation, RgbDriver, WriteResult};
-use crate::{devices::Driver, lighting::color::Rgb, transport::wled};
+use super::output::{Cancellation, PrepareError, RgbDriver, WriteResult};
+use crate::{
+    devices::Driver,
+    lighting::color::Rgb,
+    transport::{openrgb, wled},
+};
 use std::{
     net::SocketAddr,
     time::{Duration, Instant},
@@ -164,14 +166,30 @@ struct WledIdentity {
 
 #[cfg(windows)]
 impl WledIdentity {
-    fn revalidate(&mut self, leds: usize, cancel: &Cancellation) -> Result<(), String> {
+    fn revalidate(&mut self, leds: usize, cancel: &Cancellation) -> Result<(), PrepareError> {
+        use crate::transport::wled_info::Error;
+        use windows_sys::Win32::Networking::WinHttp::{
+            ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR,
+            ERROR_WINHTTP_NAME_NOT_RESOLVED, ERROR_WINHTTP_TIMEOUT,
+        };
         let info = self
             .endpoint
             .query(Instant::now() + Duration::from_secs(3), || {
                 cancel.cancelled()
             })
-            .map_err(|e| e.to_string())?;
-        self.controller.verify(&info, leds)?;
+            .map_err(|error| match error {
+                Error::Deadline
+                | Error::WinHttp(
+                    ERROR_WINHTTP_CANNOT_CONNECT
+                    | ERROR_WINHTTP_CONNECTION_ERROR
+                    | ERROR_WINHTTP_NAME_NOT_RESOLVED
+                    | ERROR_WINHTTP_TIMEOUT,
+                ) => PrepareError::Unavailable(error.to_string()),
+                _ => PrepareError::Failed(error.to_string()),
+            })?;
+        self.controller
+            .verify(&info, leds)
+            .map_err(PrepareError::RequiresAction)?;
         // UDP does not report a changed peer. Renew only against the bound HTTP origin.
         self.valid_until = Instant::now() + Duration::from_secs(2);
         Ok(())
@@ -179,7 +197,7 @@ impl WledIdentity {
 }
 
 pub struct OpenRgb {
-    session: crate::transport::openrgb::OpenRgbSession,
+    session: Result<openrgb::OpenRgbSession, String>,
     leds: usize,
     rgb: Vec<[u8; 3]>,
     next: Option<Instant>,
@@ -192,25 +210,65 @@ impl OpenRgb {
         leds: usize,
         cancel: &Cancellation,
     ) -> Result<Self, String> {
-        use crate::{devices::openrgb as metadata, transport::openrgb::OpenRgbSession};
+        let session = Self::open_session(endpoint, identity, topology, leds, cancel)?;
+        Ok(Self::new(Ok(session), leds))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn connect_bound(
+        endpoint: SocketAddr,
+        identity: &str,
+        topology: &str,
+        leds: usize,
+        cancel: &Cancellation,
+    ) -> Result<Self, String> {
+        let session = match Self::open_session(endpoint, identity, topology, leds, cancel) {
+            Ok(session) => Ok(session),
+            // Keep the shared factory signature. The worker publishes temporary
+            // unavailability through the same readiness path as WLED.
+            Err(error) if error.is_unavailable() && !cancel.cancelled() => Err(error.into()),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self::new(session, leds))
+    }
+
+    fn new(session: Result<openrgb::OpenRgbSession, String>, leds: usize) -> Self {
+        Self {
+            session,
+            leds,
+            rgb: vec![[0; 3]; leds],
+            next: None,
+        }
+    }
+
+    fn open_session(
+        endpoint: SocketAddr,
+        identity: &str,
+        topology: &str,
+        leds: usize,
+        cancel: &Cancellation,
+    ) -> Result<openrgb::OpenRgbSession, openrgb::Error> {
+        use crate::devices::openrgb as metadata;
+        use openrgb::{OpenRgbSession, inventory_identity_is_ambiguous};
         let deadline = || Instant::now() + Duration::from_secs(3);
         let cancelled = || cancel.cancelled();
-        let mut session = OpenRgbSession::connect(endpoint, deadline(), &cancelled)?;
+        let mut session =
+            OpenRgbSession::connect_checked(endpoint, deadline(), &cancelled, |local, peer| {
+                cancel.check_socket(local, peer)
+            })?;
         let inventory = session.scan_inventory(deadline(), &cancelled)?;
-        let mut matching = inventory.iter().filter(|entry| {
-            metadata::identity_from_fields(entry.identity_fields.each_ref().map(String::as_str))
-                == identity
-        });
-        let controller = matching
-            .next()
+        let (controller, fields) = inventory
+            .iter()
+            .filter_map(|entry| entry.identity_fields().map(|fields| (entry, fields)))
+            .find(|(_, fields)| metadata::identity_from_fields(*fields) == identity)
             .ok_or("OpenRGB controller identity is no longer available; rediscover before Apply")?;
-        if matching.next().is_some() {
+        if inventory_identity_is_ambiguous(&inventory, fields) {
             return Err("OpenRGB controller identity is ambiguous; no output activated".into());
         }
         let controller = controller
             .description
             .as_ref()
-            .map_err(|error| format!("OpenRGB: {error}"))?;
+            .map_err(|error| openrgb::Error::Failed(format!("OpenRGB: {error}")))?;
         if controller.kind.eq_ignore_ascii_case("virtual") {
             return Err("OpenRGB virtual controllers cannot own physical lighting outputs".into());
         }
@@ -250,18 +308,13 @@ impl OpenRgb {
             } else {
                 format!(" Zones: {}.", zones.join(", "))
             };
-            return Err(format!(
+            return Err(openrgb::Error::Failed(format!(
                 "OpenRGB topology changed. The saved binding expects {leds} LEDs; the controller reports {}.{geometry} Restore the saved OpenRGB zone layout, then retry this output.",
                 controller.leds,
-            ));
+            )));
         }
-        session.open_output(controller, deadline(), &cancelled)?;
-        Ok(Self {
-            session,
-            leds,
-            rgb: vec![[0; 3]; leds],
-            next: None,
-        })
+        session.open_output_checked(controller, deadline(), &cancelled)?;
+        Ok(session)
     }
 }
 impl RgbDriver for OpenRgb {
@@ -270,6 +323,12 @@ impl RgbDriver for OpenRgb {
     }
     fn leds(&self) -> usize {
         self.leds
+    }
+    fn prepare(&mut self, _: &Cancellation) -> Result<(), PrepareError> {
+        self.session
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| PrepareError::Unavailable(error.clone()))
     }
     fn write(&mut self, colors: &[Rgb], cancel: &Cancellation) -> Result<WriteResult, String> {
         if cancel.cancelled() {
@@ -288,6 +347,8 @@ impl RgbDriver for OpenRgb {
             *rgb = [color.r, color.g, color.b];
         }
         self.session
+            .as_mut()
+            .map_err(|error| error.clone())?
             .submit(&self.rgb, now + Duration::from_secs(3), &|| {
                 cancel.cancelled()
             })?;
@@ -321,22 +382,27 @@ impl Wled {
         endpoint: SocketAddr,
         leds: usize,
         controller: &crate::devices::wled::Controller,
-        cancel: &Cancellation,
     ) -> Result<Self, String> {
         controller.validate_target(endpoint)?;
         let mut output = Self::connect(endpoint, leds)?;
-        let mut identity = WledIdentity {
+        output.identity = Some(WledIdentity {
             controller: controller.clone(),
             endpoint: crate::transport::wled_info::Endpoint::parse(&controller.http_endpoint)
                 .map_err(|e| e.to_string())?,
             valid_until: Instant::now(),
-        };
-        identity.revalidate(leds, cancel)?;
-        output.identity = Some(identity);
+        });
         Ok(output)
     }
 }
 impl RgbDriver for Wled {
+    #[cfg(windows)]
+    fn prepare(&mut self, cancel: &Cancellation) -> Result<(), PrepareError> {
+        if let Some(identity) = &mut self.identity {
+            identity.revalidate(self.leds, cancel)?;
+        }
+        Ok(())
+    }
+
     fn protocol(&self) -> Driver {
         Driver::WledDdp
     }
@@ -360,7 +426,16 @@ impl RgbDriver for Wled {
         if let Some(identity) = &mut self.identity
             && now >= identity.valid_until
         {
-            identity.revalidate(self.leds, cancel)?;
+            match identity.revalidate(self.leds, cancel) {
+                Ok(()) => {}
+                Err(PrepareError::Unavailable(error)) => {
+                    return Ok(WriteResult::Retrying(Duration::from_secs(1), error));
+                }
+                Err(PrepareError::RequiresAction(error)) => {
+                    return Ok(WriteResult::RequiresAction(error));
+                }
+                Err(PrepareError::Failed(error)) => return Err(error),
+            }
             // A frame submitted during HTTP validation supersedes this one.
             return Ok(WriteResult::Deferred(Duration::from_millis(1)));
         }
@@ -386,7 +461,9 @@ mod tests {
     #[test]
     fn cadence_invalid_frame_and_cancellation_do_not_send_extra_packets() {
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver.set_nonblocking(true).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
         let mut driver = Wled::connect(receiver.local_addr().unwrap(), 1).unwrap();
         let cancel = Cancellation::default();
         assert!(driver.write(&[], &cancel).is_err());
@@ -404,6 +481,9 @@ mod tests {
         ));
         cancel.cancel_for_test();
         assert!(driver.write(&pixel, &cancel).is_err());
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
         assert!(receiver.recv(&mut packet).is_err());
     }
 }

@@ -27,6 +27,8 @@ const OTHER_LCD: &str = "neighbor-lcd";
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static LCD_RETRY: RefCell<Option<Arc<LcdRetryFixture>>> = const { RefCell::new(None) };
+    static PROFILE_IMPORT: Cell<bool> = const { Cell::new(false) };
+    static PROFILE_IMPORT_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -143,6 +145,7 @@ fn selected_lcd_retry_posts_one_command_and_preserves_neighbors() {
     let result = run_inner(
         vec![
             "--selftest".into(),
+            "--no-snapshot".into(),
             "--project".into(),
             profile.into_os_string(),
             "--state-dir".into(),
@@ -157,6 +160,67 @@ fn selected_lcd_retry_posts_one_command_and_preserves_neighbors() {
 
 pub(super) fn enabled() -> bool {
     ENABLED.get()
+}
+
+pub(super) fn profile_import_enabled() -> bool {
+    PROFILE_IMPORT.get()
+}
+
+pub(super) fn take_profile_import_path() -> Option<PathBuf> {
+    PROFILE_IMPORT_PATH.with(|path| path.borrow_mut().take())
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop and a local WebView2 runtime"]
+fn profile_import_keeps_rgb_live_until_explicit_apply_in_both_editors() {
+    let root = std::env::temp_dir().join(format!(
+        "prismestra-profile-import-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let profile = root.join("incumbent.json");
+    let mut document = Document::from_lighting(project(&Options::default()).unwrap().0).unwrap();
+    document.lighting.setup.devices.push(Device {
+        id: RGB.into(),
+        label: "Import fixture RGB".into(),
+        role: Role::Canvas,
+        driver: Driver::OpenRgb,
+        leds: 1,
+        rate_hz: 25,
+        enabled: true,
+    });
+    document.lighting.groups.pc.push(RGB.into());
+    document.lighting.setup.canvas.points.push(Point {
+        device: RGB.into(),
+        led: 0,
+        x: 0,
+        y: 0,
+    });
+    document.save(&profile).unwrap();
+    ENABLED.set(true);
+    PROFILE_IMPORT.set(true);
+    let result = run_inner(
+        vec![
+            "--selftest".into(),
+            "--no-snapshot".into(),
+            "--project".into(),
+            profile.into_os_string(),
+            "--state-dir".into(),
+            root.join("state").into_os_string(),
+        ],
+        None,
+    );
+    let _ = take_profile_import_path();
+    PROFILE_IMPORT.set(false);
+    ENABLED.set(false);
+    result.unwrap();
+    if let Err(error) = std::fs::remove_dir_all(root) {
+        eprintln!("Could not remove the isolated import fixture: {error}");
+    }
 }
 
 #[test]
@@ -200,6 +264,7 @@ fn browser_process_crash_preserves_resident_rgb_and_committed_draft() {
     let result = run_inner(
         vec![
             "--selftest".into(),
+            "--no-snapshot".into(),
             "--state-dir".into(),
             root.join("state").into_os_string(),
             "--setup".into(),
@@ -297,7 +362,11 @@ fn eval(core: &ICoreWebView2, script: &str) -> Result<String, String> {
 
 fn rgb(state: &State) -> Option<(usize, Snapshot, Scene)> {
     let slot = state.app.borrow();
-    slot.as_ref()?.runtime.read(|runtime| {
+    runtime_rgb(&slot.as_ref()?.runtime)
+}
+
+fn runtime_rgb(client: &Client) -> Option<(usize, Snapshot, Scene)> {
+    client.read(|runtime| {
         Some((
             std::ptr::from_ref(runtime) as usize,
             runtime.host().status(RGB)?,
@@ -325,7 +394,7 @@ fn wait_until(
                 DispatchMessageW(&message);
             }
         }
-        if lcd_retry_enabled() {
+        if lcd_retry_enabled() || profile_import_enabled() {
             state
                 .app
                 .borrow_mut()
@@ -342,6 +411,342 @@ fn wait_until(
             return Err(format!("Timed out waiting for {label}"));
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(super) fn exercise_profile_import(state: &State) -> Result<(), String> {
+    let (original, source, state_dir) = {
+        let slot = state.app.borrow();
+        let app = slot.as_ref().ok_or("No import fixture editor")?;
+        (
+            app.runtime.document().clone(),
+            app.path.clone().ok_or("No import fixture source")?,
+            app.state_dir.clone(),
+        )
+    };
+    let source_bytes = std::fs::read(&source).map_err(|error| error.to_string())?;
+    let local = crate::app::lighting_outputs::Local {
+        version: 1,
+        devices: [(
+            RGB.to_owned(),
+            crate::devices::Binding::OpenRgb {
+                endpoint: "127.0.0.1:6742".parse().unwrap(),
+                identity: "a".repeat(64),
+                topology: "b".repeat(64),
+            },
+        )]
+        .into(),
+        monitors: Default::default(),
+        door_brightness: 60,
+    };
+    local.validate(&original)?;
+    let bindings = state_dir.join("lighting-local.json");
+    let binding_bytes = serde_json::to_vec(&local).map_err(|error| error.to_string())?;
+    std::fs::write(&bindings, &binding_bytes).map_err(|error| error.to_string())?;
+    let assets = crate::app::assets::Store::new(state_dir.join("assets"))?;
+    let hwnd = state.editor_window.get();
+    let active_rgb = || {
+        let slot = state.app.borrow();
+        runtime_rgb(slot.as_ref()?.output_runtime())
+    };
+    let saved_files_intact = || {
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        assert_eq!(std::fs::read(&bindings).unwrap(), binding_bytes);
+    };
+    wait(state, "incumbent RGB software writes", || {
+        active_rgb().is_some_and(|(_, status, _)| status.submitted >= 3)
+    })?;
+
+    let mut view = None;
+    for (shell, extension, brightness) in [
+        ("Win32", "json", 31),
+        ("Win32", "zip", 42),
+        ("WebView2", "json", 53),
+        ("WebView2", "zip", 64),
+    ] {
+        let case = format!("{shell}/{extension}");
+        let mut imported = original.clone();
+        imported.lighting.scene.brightness = brightness;
+        let path = state_dir.join(format!("import-{shell}.{extension}"));
+        if extension == "zip" {
+            crate::app::bundle::export(&path, &imported, &assets)?;
+        } else {
+            imported.save(&path)?;
+        }
+        let revision = {
+            let mut slot = state.app.borrow_mut();
+            let app = slot.as_mut().unwrap();
+            // Treat the running software sink as bound for the import
+            // handoff. Selftest still supplies only software factories.
+            app.native_lighting = Some(local.clone());
+            app.dirty = false;
+            app.output_runtime().output_revision()
+        };
+        if shell == "WebView2" && view.is_none() {
+            modern::open(state)?;
+            view = Some(core(state).ok_or("No import fixture WebView2 controller")?);
+        }
+        let diagnostics = |error| {
+            let slot = state.app.borrow();
+            let app = slot.as_ref().unwrap();
+            let active = app.output_runtime();
+            format!(
+                "{error}; case={case}; status={:?}; path={:?}; editor brightness={}; output revision={}; active RGB={:?}",
+                app.status,
+                app.path,
+                app.runtime.project().scene.brightness,
+                active.output_revision(),
+                runtime_rgb(active).map(|(_, rgb, scene)| (rgb, scene.brightness))
+            )
+        };
+        let before = active_rgb().ok_or("Missing incumbent RGB")?;
+        PROFILE_IMPORT_PATH.with(|slot| slot.replace(Some(path.clone())));
+        if let Some(view) = &view {
+            wait(state, &format!("{case} WebView2 Open enabled"), || {
+                eval(
+                    view,
+                    "!!state&&!state.pending&&!busy()&&!!document.querySelector('.native-project-actions [data-action=open]:enabled')",
+                )
+                .as_deref()
+                    == Ok("true")
+            })
+            .map_err(diagnostics)?;
+            click_import_control(view, ".native-project-actions [data-action=open]")?;
+        } else {
+            unsafe { SendMessageW(hwnd, WM_COMMAND, OPEN as usize, 0) };
+        }
+        wait(state, &format!("{case} editor preview"), || {
+            let slot = state.app.borrow();
+            let app = slot.as_ref().unwrap();
+            app.path.as_deref() == Some(&path)
+                && app.runtime.document() == &imported
+                && app.native_lighting.is_none()
+                && app.pending_open.is_none()
+        })
+        .map_err(diagnostics)?;
+        assert!(take_profile_import_path().is_none(), "{case} bypassed OPEN");
+        let preview = active_rgb().ok_or("Incumbent RGB disappeared after Open")?;
+        wait(state, &format!("{case} writes after Open"), || {
+            active_rgb().is_some_and(|(_, status, _)| status.submitted > preview.1.submitted)
+        })
+        .map_err(diagnostics)?;
+        let during = active_rgb().ok_or("Incumbent RGB disappeared during preview")?;
+        assert_same_rgb(&before, &during);
+        assert_eq!(
+            state
+                .app
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .output_runtime()
+                .output_revision(),
+            revision
+        );
+        saved_files_intact();
+
+        if let Some(view) = &view {
+            wait(state, &format!("{case} WebView2 preview snapshot"), || {
+                eval(
+                    view,
+                    &format!(
+                        "state?.scene.brightness==={brightness}&&!state.native&&!state.pending"
+                    ),
+                )
+                .as_deref()
+                    == Ok("true")
+            })
+            .map_err(diagnostics)?;
+            click_import_control(view, "nav [data-view=settings]")?;
+            wait(state, &format!("{case} Settings"), || {
+                eval(
+                    view,
+                    "!!document.querySelector('#main [data-view=connections]')",
+                )
+                .as_deref()
+                    == Ok("true")
+            })
+            .map_err(diagnostics)?;
+            click_import_control(view, "#main [data-view=connections]")?;
+            wait(state, &format!("{case} Connections Apply enabled"), || {
+                eval(
+                    view,
+                    "!!document.querySelector('[data-native-action=\"1818\"]:enabled')",
+                )
+                .as_deref()
+                    == Ok("true")
+            })
+            .map_err(diagnostics)?;
+            click_import_control(view, "[data-native-action=\"1818\"]")?;
+        } else {
+            unsafe {
+                SendMessageW(hwnd, WM_COMMAND, NAV_CONNECTIONS as usize, 0);
+                SendMessageW(hwnd, WM_COMMAND, connections::APPLY_OUTPUTS as usize, 0);
+            }
+        }
+        wait(
+            state,
+            &format!("{case} committed Apply and RGB write"),
+            || {
+                let slot = state.app.borrow();
+                let app = slot.as_ref().unwrap();
+                let active = app.output_runtime();
+                active.output_revision() == revision + 1
+                    && active.document() == &imported
+                    && std::ptr::eq(active, &app.runtime)
+                    && !app.connection_switching()
+                    && runtime_rgb(active).is_some_and(|(_, rgb, scene)| {
+                        rgb.submitted > 0 && scene.brightness == brightness
+                    })
+            },
+        )
+        .map_err(diagnostics)?;
+        let committed = active_rgb().ok_or("Missing applied RGB")?;
+        wait(
+            state,
+            &format!("{case} continued writes after Apply"),
+            || active_rgb().is_some_and(|(_, status, _)| status.submitted > committed.1.submitted),
+        )
+        .map_err(diagnostics)?;
+        let after = active_rgb().ok_or("Applied RGB stopped")?;
+        assert_same_rgb(&committed, &after);
+        assert_eq!(after.0, before.0, "{case} replaced the output runtime");
+        saved_files_intact();
+        println!(
+            "Profile import {case} PASS: preview kept generation {} and RGB submissions {} -> {}; Apply revision {} -> {} with RGB submissions {} -> {}",
+            before.1.generation,
+            before.1.submitted,
+            during.1.submitted,
+            revision,
+            revision + 1,
+            committed.1.submitted,
+            after.1.submitted
+        );
+
+        if shell == "Win32" && extension == "json" {
+            unsafe { SendMessageW(hwnd, WM_COMMAND, connections::REVERT_OUTPUTS as usize, 0) };
+            wait(state, "Win32 Return restored the prior profile", || {
+                let slot = state.app.borrow();
+                let app = slot.as_ref().unwrap();
+                let active = app.output_runtime();
+                app.path.as_deref() == Some(&source)
+                    && app.native_lighting.as_ref() == Some(&local)
+                    && active.document() == &original
+                    && active.output_revision() == revision + 2
+                    && std::ptr::eq(active, &app.runtime)
+                    && !app.connection_switching()
+                    && runtime_rgb(active).is_some_and(|(identity, rgb, scene)| {
+                        identity == before.0 && rgb.submitted > 0 && scene == before.2
+                    })
+            })
+            .map_err(diagnostics)?;
+            let restored = active_rgb().ok_or("Missing RGB after Return")?;
+            wait(state, "Win32 Return continued RGB writes", || {
+                active_rgb().is_some_and(|(_, status, _)| status.submitted > restored.1.submitted)
+            })
+            .map_err(diagnostics)?;
+            let resumed = active_rgb().ok_or("Restored RGB stopped")?;
+            assert_same_rgb(&restored, &resumed);
+            saved_files_intact();
+            println!(
+                "Profile import {case} Return PASS: restored the prior profile and local binding at revision {}, RGB submissions {} -> {}",
+                revision + 2,
+                restored.1.submitted,
+                resumed.1.submitted
+            );
+        }
+    }
+
+    let mut at_stop = original;
+    at_stop.lighting.scene.brightness = 75;
+    let stop_path = state_dir.join("import-before-tray-stop.json");
+    at_stop.save(&stop_path)?;
+    let revision = {
+        let mut slot = state.app.borrow_mut();
+        let app = slot.as_mut().unwrap();
+        app.native_lighting = Some(local.clone());
+        app.dirty = false;
+        app.output_runtime().output_revision()
+    };
+    PROFILE_IMPORT_PATH.with(|slot| slot.replace(Some(stop_path.clone())));
+    unsafe { SendMessageW(hwnd, WM_COMMAND, OPEN as usize, 0) };
+    wait(state, "import preview before Tray Stop", || {
+        let slot = state.app.borrow();
+        let app = slot.as_ref().unwrap();
+        app.path.as_deref() == Some(&stop_path)
+            && app.runtime.document() == &at_stop
+            && app
+                .preview_owner
+                .as_ref()
+                .is_some_and(|owner| owner.local.as_ref() == Some(&local))
+    })?;
+    unsafe { SendMessageW(hwnd, WM_COMMAND, connections::APPLY_OUTPUTS as usize, 0) };
+    {
+        // Let only the output runtime observe the commit. The next App event
+        // must be Stop, before its normal connection-switch reconciliation.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut slot = state.app.borrow_mut();
+        let app = slot.as_mut().unwrap();
+        assert!(
+            app.connection_switching(),
+            "Apply was not queued before Stop"
+        );
+        let output = app.output_runtime_mut();
+        loop {
+            output.tick(crate::clock::monotonic_us(), wall())?;
+            if output.output_revision() == revision + 1 {
+                assert_eq!(output.document(), &at_stop);
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Apply did not commit before Stop: {:?}",
+                    output.configuration_error()
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.preview_owner.is_some() && app.connection_switching());
+    }
+    let stop_epoch = state.final_stop_render.get().epoch;
+    resident::request(state, resident::Action::Stop, false)?;
+    assert_eq!(state.session_action.get(), resident::Action::Stop);
+    let _shell = resident::Shell::create(state, false)?;
+    wait(
+        state,
+        "Tray Stop finished after the unobserved Apply",
+        || {
+            state.session_action.get() == resident::Action::None
+                && state.final_stop_render.get().epoch != stop_epoch
+        },
+    )?;
+    let slot = state.app.borrow();
+    let app = slot.as_ref().unwrap();
+    assert_eq!(app.path.as_deref(), Some(stop_path.as_path()));
+    assert_eq!(app.output_runtime().document(), &at_stop);
+    assert!(app.preview_owner.is_none());
+    assert!(app.native_lighting.is_none() && app.stopped_lighting.is_none());
+    assert!(!app.connection_switching());
+    saved_files_intact();
+    println!(
+        "Profile import Tray Stop PASS: retained committed document and path with no old local binding"
+    );
+    Ok(())
+}
+
+fn click_import_control(view: &ICoreWebView2, selector: &str) -> Result<(), String> {
+    let result = eval(
+        view,
+        &format!(
+            "(()=>{{const button=document.querySelector({});if(!button||button.disabled)return false;button.click();return true}})()",
+            serde_json::json!(selector),
+        ),
+    )?;
+    if result == "true" {
+        Ok(())
+    } else {
+        Err(format!(
+            "WebView2 import control unavailable: {selector} ({result})"
+        ))
     }
 }
 
@@ -413,30 +818,53 @@ pub(super) fn exercise_lcd_retry(state: &State) -> Result<(), String> {
     let rgb_before = rgb(state).ok_or("Missing neighbor RGB")?;
     assert!(lcd_before.frames_sent > 0 && rgb_before.1.submitted > 0);
 
+    let manual_failure = "LCD fixture first manual failure";
+    let pending = serde_json::json!(state.language.text("Подключаемся…", "Connecting…"));
+    let failed = serde_json::json!(state.language.text(manual_failure, "Connection failed"));
+    let submitted = serde_json::json!(
+        state
+            .language
+            .text("Отправлено на устройство", "Sent to device")
+    );
+    let retry_diagnostics = |error| {
+        let web = eval(
+            &view,
+            "({language:uiLanguage,requests:retryRequest,retry:outputRetries.get('retry-lcd'),focus:document.activeElement?.id,feedback:document.querySelector('#device-status-retry-lcd-retry-status')?.textContent,outputStatus:document.querySelector('[data-output-status=retry-lcd]')?.textContent})",
+        );
+        format!(
+            "{error}; factory opens={}; WebView={web:?}",
+            fixture.opens.load(Ordering::SeqCst)
+        )
+    };
     let click = "(()=>{const b=document.querySelector('[data-output-retry=retry-lcd]');b.focus();b.click();b.click()})()";
     eval(&view, click)?;
     wait(state, "one manual attempt and pending feedback", || {
         fixture.opens.load(Ordering::SeqCst) == 5
-            && check(
-                "document.querySelector('#device-status-retry-lcd-retry-status').textContent==='Подключаемся…' && retryRequest===1 && document.activeElement?.dataset.outputRetry==='retry-lcd'",
-            )
-    })?;
+            && check(&format!(
+                "document.querySelector('#device-status-retry-lcd-retry-status').textContent==={pending} && retryRequest===1 && document.activeElement?.dataset.outputRetry==='retry-lcd'",
+            ))
+    })
+    .map_err(retry_diagnostics)?;
     fixture.released.store(5, Ordering::SeqCst);
     wait(state, "failed retry feedback and new ticket", || {
-        check(
-            "document.querySelector('#device-status-retry-lcd-retry-status').textContent==='LCD fixture first manual failure' && outputRetryTicket('retry-lcd')!==null && document.activeElement?.dataset.outputRetry==='retry-lcd'",
-        )
-    })?;
+        check(&format!(
+            "document.querySelector('#device-status-retry-lcd-retry-status').textContent==={failed} && outputRetryTicket('retry-lcd')!==null && document.activeElement?.dataset.outputRetry==='retry-lcd'",
+        ))
+    })
+    .map_err(retry_diagnostics)?;
+    assert_eq!(status(FAILED_LCD).error.as_deref(), Some(manual_failure));
     eval(&view, click)?;
     wait(state, "second manual attempt", || {
         fixture.opens.load(Ordering::SeqCst) == 6
-    })?;
+    })
+    .map_err(retry_diagnostics)?;
     fixture.released.store(6, Ordering::SeqCst);
     wait(state, "submitted frame feedback and focus", || {
-        check(
-            "document.querySelector('#device-status-retry-lcd-retry-status').textContent==='Отправлено на устройство' && retryRequest===2 && document.activeElement?.dataset.outputRetry==='retry-lcd' && document.querySelector('[data-output-status=retry-lcd]').textContent==='Отправлено на устройство'",
-        )
-    })?;
+        check(&format!(
+            "document.querySelector('#device-status-retry-lcd-retry-status').textContent==={submitted} && retryRequest===2 && document.activeElement?.dataset.outputRetry==='retry-lcd' && document.querySelector('[data-output-status=retry-lcd]').textContent==={submitted}",
+        ))
+    })
+    .map_err(retry_diagnostics)?;
     assert!(status(FAILED_LCD).frames_sent > 0);
     let lcd_after = status(OTHER_LCD);
     assert_eq!(lcd_before.generation, lcd_after.generation);

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! OpenRGB SDK adapter. Construct and use on the existing output worker.
 //! Inventory never initializes devices; only explicit `open_output` changes mode.
-use openrgb2::{Color, Controller, OpenRgbClient, OpenRgbResult};
+use openrgb2::{
+    Color, Controller, ControllerInventoryEntry, OpenRgbClient, OpenRgbError, OpenRgbResult,
+};
 use std::{
     future::Future,
     net::SocketAddr,
@@ -12,12 +14,12 @@ pub const MAX_CONTROLLERS: usize = 128;
 pub const MAX_LEDS: usize = 8192;
 const OPERATION_LIMIT: Duration = Duration::from_secs(3);
 
-#[cfg(any(windows, test))]
 mod channels;
-#[cfg(any(windows, test))]
-pub(crate) use channels::{ChannelInventory, UnconfiguredArgb};
+pub(crate) use channels::UnconfiguredArgb;
 #[cfg(windows)]
-pub(crate) use channels::{ConfirmedZoneSize, ZoneChannel, ZoneSizeRequest, ZoneSizeWriter};
+pub(crate) use channels::{
+    ChannelInventory, ConfirmedZoneSize, ZoneChannel, ZoneSizeRequest, ZoneSizeWriter,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneInfo {
@@ -78,9 +80,94 @@ impl ControllerInfo {
 }
 
 pub(crate) struct InventoryEntry {
-    pub(crate) identity_fields: [String; 5],
+    id: usize,
+    identity: InventoryIdentity,
     pub(crate) description: OpenRgbResult<ControllerInfo>,
     pub(crate) unconfigured_argb: Option<UnconfiguredArgb>,
+}
+
+impl InventoryEntry {
+    pub(crate) fn identity_fields(&self) -> Option<[&str; 5]> {
+        self.identity.complete()
+    }
+
+    pub(crate) fn location(&self) -> Option<&str> {
+        match &self.identity {
+            InventoryIdentity::Complete(fields) => Some(&fields[3]),
+            InventoryIdentity::Prefix(fields) => Some(&fields[3]),
+            InventoryIdentity::Unknown => None,
+        }
+    }
+
+    pub(crate) fn diagnostic_name(&self) -> String {
+        let name = match &self.identity {
+            InventoryIdentity::Complete(fields) => fields[0].as_str(),
+            InventoryIdentity::Prefix(fields) => fields[0].as_str(),
+            InventoryIdentity::Unknown => "",
+        };
+        let label: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+        if label.trim().is_empty() {
+            format!("OpenRGB #{}", self.id)
+        } else {
+            label
+        }
+    }
+}
+
+enum InventoryIdentity {
+    Complete([String; 5]),
+    Prefix([String; 4]),
+    Unknown,
+}
+
+impl From<&ControllerInventoryEntry> for InventoryIdentity {
+    fn from(entry: &ControllerInventoryEntry) -> Self {
+        match entry {
+            ControllerInventoryEntry::Ready(controller) => {
+                Self::Complete(identity_fields(controller, &kind(controller)).map(str::to_owned))
+            }
+            ControllerInventoryEntry::Unavailable {
+                identity: Some(fields),
+                ..
+            } => Self::Prefix(fields.clone()),
+            ControllerInventoryEntry::Unavailable { identity: None, .. } => Self::Unknown,
+        }
+    }
+}
+
+impl InventoryIdentity {
+    fn complete(&self) -> Option<[&str; 5]> {
+        match self {
+            Self::Complete(fields) => Some(fields.each_ref().map(String::as_str)),
+            Self::Prefix(_) | Self::Unknown => None,
+        }
+    }
+
+    fn could_match(&self, fields: [&str; 5]) -> bool {
+        match self {
+            Self::Complete(candidate) => candidate.each_ref().map(String::as_str) == fields,
+            // The virtual flag that determines kind is in the unreadable body.
+            Self::Prefix(candidate) => candidate.each_ref().map(String::as_str) == fields[..4],
+            Self::Unknown => true,
+        }
+    }
+}
+
+fn ambiguous_identity<'a>(
+    identities: impl Iterator<Item = &'a InventoryIdentity>,
+    fields: [&str; 5],
+) -> bool {
+    identities
+        .filter(|identity| identity.could_match(fields))
+        .nth(1)
+        .is_some()
+}
+
+pub(crate) fn inventory_identity_is_ambiguous(
+    entries: &[InventoryEntry],
+    fields: [&str; 5],
+) -> bool {
+    ambiguous_identity(entries.iter().map(|entry| &entry.identity), fields)
 }
 
 fn kind(controller: &Controller) -> String {
@@ -193,24 +280,73 @@ fn geometry_error(message: &str) -> openrgb2::OpenRgbError {
     openrgb2::OpenRgbError::ProtocolError(format!("OpenRGB invalid geometry: {message}"))
 }
 
+#[derive(Debug)]
+pub(crate) enum Error {
+    Cancelled,
+    Deadline,
+    Sdk(OpenRgbError),
+    Failed(String),
+}
+
+impl Error {
+    #[cfg(any(windows, test))]
+    pub(crate) fn is_unavailable(&self) -> bool {
+        use std::io::ErrorKind;
+        match self {
+            Self::Deadline | Self::Sdk(OpenRgbError::Timeout(_)) => true,
+            Self::Sdk(OpenRgbError::ConnectionError { source, .. })
+            | Self::Sdk(OpenRgbError::CommunicationError { source }) => matches!(
+                source.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::TimedOut
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            ),
+            _ => false,
+        }
+    }
+}
+
+impl From<&str> for Error {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+impl From<Error> for String {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Cancelled => "OpenRGB operation cancelled; connection discarded".into(),
+            Error::Deadline => "OpenRGB operation timed out; connection discarded".into(),
+            Error::Sdk(error) => format!("OpenRGB: {error}"),
+            Error::Failed(message) => message,
+        }
+    }
+}
+
 async fn bounded<T>(
     future: impl Future<Output = OpenRgbResult<T>>,
     deadline: Instant,
     cancelled: &impl Fn() -> bool,
-) -> Result<T, String> {
+) -> Result<T, Error> {
     let deadline = deadline.min(Instant::now() + OPERATION_LIMIT);
     let mut future = std::pin::pin!(future);
     loop {
         if cancelled() {
-            return Err("OpenRGB operation cancelled; connection discarded".into());
+            return Err(Error::Cancelled);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("OpenRGB operation timed out; connection discarded".into());
+            return Err(Error::Deadline);
         }
         match tokio::time::timeout(remaining.min(Duration::from_millis(10)), future.as_mut()).await
         {
-            Ok(result) => return result.map_err(|e| format!("OpenRGB: {e}")),
+            Ok(result) => return result.map_err(Error::Sdk),
             Err(_) => continue,
         }
     }
@@ -230,12 +366,36 @@ impl OpenRgbSession {
         deadline: Instant,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self, String> {
+        Self::connect_checked(endpoint, deadline, cancelled, |_, _| Ok(())).map_err(Into::into)
+    }
+
+    pub(crate) fn connect_checked(
+        endpoint: SocketAddr,
+        deadline: Instant,
+        cancelled: &impl Fn() -> bool,
+        check: impl FnOnce(SocketAddr, SocketAddr) -> Result<(), String>,
+    ) -> Result<Self, Error> {
+        let deadline = deadline.min(Instant::now() + OPERATION_LIMIT);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|e| format!("OpenRGB runtime: {e}"))?;
+            .map_err(|e| Error::Failed(format!("OpenRGB runtime: {e}")))?;
         let mut client = runtime.block_on(bounded(
-            OpenRgbClient::connect_to(endpoint, 6),
+            OpenRgbClient::connect_to_checked(endpoint, 6, |local, peer| {
+                check(local, peer).map_err(OpenRgbError::ProtocolError)?;
+                // Ownership lookup can block while Stop or the deadline expires.
+                if cancelled() {
+                    return Err(OpenRgbError::ProtocolError(
+                        "OpenRGB connect cancelled before SDK negotiation".into(),
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(OpenRgbError::ProtocolError(
+                        "OpenRGB connect deadline expired before SDK negotiation".into(),
+                    ));
+                }
+                Ok(())
+            }),
             deadline,
             cancelled,
         ))?;
@@ -254,39 +414,61 @@ impl OpenRgbSession {
         deadline: Instant,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Vec<ControllerInfo>, String> {
-        let entries = self.scan_inventory(deadline, cancelled)?;
-        let result = entries
-            .into_iter()
-            .map(|entry| entry.description)
-            .collect::<OpenRgbResult<_>>();
-        self.finish(result.map_err(|error| format!("OpenRGB: {error}")))
-    }
-
-    /// A decoded controller can have invalid geometry. Retain its ownership
-    /// fields for ambiguity checks, and surface its description error separately.
-    pub(crate) fn scan_inventory(
-        &mut self,
-        deadline: Instant,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Vec<InventoryEntry>, String> {
         let result = {
             let client = self.client.as_ref().ok_or("OpenRGB connection discarded")?;
             self.runtime.block_on(bounded(
                 async {
-                    let group = client.get_all_controllers().await?;
-                    Ok(group
+                    client
+                        .get_all_controllers()
+                        .await?
                         .iter()
-                        .map(|controller| {
-                            let description = describe(controller);
-                            let unconfigured_argb = description
-                                .as_ref()
-                                .ok()
-                                .and_then(|info| channels::unconfigured_argb(controller, info));
-                            InventoryEntry {
-                                identity_fields: identity_fields(controller, &kind(controller))
-                                    .map(str::to_owned),
-                                description,
-                                unconfigured_argb,
+                        .map(describe)
+                        .collect()
+                },
+                deadline,
+                cancelled,
+            ))
+        };
+        self.finish(result).map_err(Into::into)
+    }
+
+    /// Retain all readable ownership fields when a description is unavailable.
+    pub(crate) fn scan_inventory(
+        &mut self,
+        deadline: Instant,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Vec<InventoryEntry>, Error> {
+        let result = {
+            let client = self.client.as_ref().ok_or("OpenRGB connection discarded")?;
+            self.runtime.block_on(bounded(
+                async {
+                    let entries = client.get_controller_inventory().await?;
+                    Ok(entries
+                        .into_iter()
+                        .map(|entry| {
+                            let identity = InventoryIdentity::from(&entry);
+                            match entry {
+                                ControllerInventoryEntry::Ready(controller) => {
+                                    let description = describe(&controller);
+                                    let unconfigured_argb =
+                                        description.as_ref().ok().and_then(|info| {
+                                            channels::unconfigured_argb(&controller, info)
+                                        });
+                                    InventoryEntry {
+                                        id: controller.id(),
+                                        identity,
+                                        description,
+                                        unconfigured_argb,
+                                    }
+                                }
+                                ControllerInventoryEntry::Unavailable { id, error, .. } => {
+                                    InventoryEntry {
+                                        id,
+                                        identity,
+                                        description: Err(error),
+                                        unconfigured_argb: None,
+                                    }
+                                }
                             }
                         })
                         .collect())
@@ -306,6 +488,16 @@ impl OpenRgbSession {
         deadline: Instant,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(), String> {
+        self.open_output_checked(expected, deadline, cancelled)
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn open_output_checked(
+        &mut self,
+        expected: &ControllerInfo,
+        deadline: Instant,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
         if expected.leds == 0 || expected.leds > MAX_LEDS || !expected.supports_direct {
             return Err(
                 "OpenRGB controller has no supported whole-controller direct output".into(),
@@ -315,18 +507,28 @@ impl OpenRgbSession {
             let client = self.client.as_ref().ok_or("OpenRGB connection discarded")?;
             self.runtime.block_on(bounded(
                 async {
-                    let group = client.get_all_controllers().await?;
-                    let c = exact_controller(&group, expected)?;
+                    let mut entries = client.get_controller_inventory().await?;
+                    if let Some(index) = entries.iter().position(|entry| {
+                        matches!(entry, ControllerInventoryEntry::Unavailable { id, .. } if *id == expected.id)
+                    }) && let ControllerInventoryEntry::Unavailable { error, .. } = entries.swap_remove(index) {
+                        return Err(error);
+                    }
+                    let controller = select_controller(entries, |fields| {
+                        fields == expected.physical_identity()
+                    })?;
+                    let Some(controller) = controller else {
+                        return Err(binding_changed());
+                    };
+                    if describe(&controller)? != *expected {
+                        return Err(binding_changed());
+                    }
                     if cancelled() {
                         return Err(openrgb2::OpenRgbError::ProtocolError(
                             "OpenRGB activation cancelled before changing device mode".into(),
                         ));
                     }
-                    c.set_controllable_mode().await?;
-                    Ok(group
-                        .into_iter()
-                        .find(|c| c.id() == expected.id)
-                        .expect("validated ID"))
+                    controller.set_controllable_mode().await?;
+                    Ok(controller)
                 },
                 deadline,
                 cancelled,
@@ -355,10 +557,10 @@ impl OpenRgbSession {
                 cancelled,
             ))
         };
-        self.finish(result)
+        self.finish(result).map_err(Into::into)
     }
 
-    fn finish<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
+    fn finish<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         if result.is_err() {
             self.output = None;
             self.client = None;
@@ -367,29 +569,34 @@ impl OpenRgbSession {
     }
 }
 
-fn exact_controller<'a>(
-    group: &'a openrgb2::ControllerGroup,
-    expected: &ControllerInfo,
-) -> OpenRgbResult<&'a Controller> {
-    let mut candidate = None;
-    for controller in group.iter() {
-        if identity_fields(controller, &kind(controller)) == expected.physical_identity() {
-            if candidate.is_some() {
-                return Err(openrgb2::OpenRgbError::ProtocolError(
-                    "OpenRGB controller identity is ambiguous; no output activated".into(),
-                ));
-            }
-            candidate = Some(controller);
-        }
-    }
-    if let Some(controller) = candidate
-        && describe(controller)? == *expected
-    {
-        return Ok(controller);
-    }
-    Err(openrgb2::OpenRgbError::ProtocolError(
+fn binding_changed() -> openrgb2::OpenRgbError {
+    openrgb2::OpenRgbError::ProtocolError(
         "OpenRGB controller identity or topology changed; rescan and bind again".into(),
-    ))
+    )
+}
+
+fn select_controller(
+    mut entries: Vec<ControllerInventoryEntry>,
+    matches: impl Fn([&str; 5]) -> bool,
+) -> OpenRgbResult<Option<Controller>> {
+    let identities: Vec<_> = entries.iter().map(InventoryIdentity::from).collect();
+    let Some((index, fields)) = identities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, identity)| identity.complete().map(|fields| (index, fields)))
+        .find(|(_, fields)| matches(*fields))
+    else {
+        return Ok(None);
+    };
+    if ambiguous_identity(identities.iter(), fields) {
+        return Err(openrgb2::OpenRgbError::ProtocolError(
+            "OpenRGB controller identity is ambiguous; no output activated".into(),
+        ));
+    }
+    let ControllerInventoryEntry::Ready(controller) = entries.swap_remove(index) else {
+        unreachable!("only decoded controllers have a complete identity");
+    };
+    Ok(Some(controller))
 }
 
 #[cfg(test)]

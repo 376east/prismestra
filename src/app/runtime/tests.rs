@@ -2979,6 +2979,94 @@ fn explicit_configuration_can_recover_prior_power_error_after_drain() {
 }
 
 #[test]
+fn device_label_apply_keeps_the_live_worker_and_preserves_startup_intent() {
+    let stand = Stand::new();
+    let mut runtime = stand.runtime(true);
+    let calls = Arc::new(AtomicUsize::new(0));
+    runtime
+        .attach_rgb(
+            "body",
+            vec![],
+            rgb_factory(
+                &stand.document,
+                "body",
+                Arc::new(Record::default()),
+                calls.clone(),
+            ),
+        )
+        .unwrap();
+    runtime
+        .configure_schedule(schedule::Config {
+            enabled: true,
+            paused: true,
+            ..Default::default()
+        })
+        .unwrap();
+    runtime.set_group(Target::Door, false).unwrap();
+    wait(|| {
+        runtime.tick(now(), wall()).unwrap();
+        runtime
+            .host
+            .status("body")
+            .is_some_and(|status| status.submitted > 0)
+    });
+
+    let active = runtime.host.status("body").unwrap();
+    let original = runtime.document().clone();
+    let startup_journal = runtime.store.path.clone().unwrap();
+    let startup_bytes = fs::read(&startup_journal).unwrap();
+    let ledger = runtime.schedule.encoded().unwrap();
+    let mut renamed = original.clone();
+    renamed.lighting.setup.devices[0].label = "Renamed body".into();
+    let blocked = stand.root.join("blocked-rename-journal");
+    fs::create_dir(&blocked).unwrap();
+
+    assert!(
+        runtime
+            .request_document_at(renamed.clone(), blocked)
+            .is_err()
+    );
+    assert_eq!(runtime.document(), &original);
+    assert_eq!(runtime.store.path.as_ref(), Some(&startup_journal));
+    assert!(!runtime.pending_configuration());
+    assert_eq!(runtime.host.status("body").unwrap().phase, Phase::Ready);
+
+    let renamed_journal = stand.root.join("renamed-journal.json");
+    runtime
+        .request_document_at(renamed.clone(), renamed_journal.clone())
+        .unwrap();
+    assert!(!runtime.pending_configuration());
+    assert_eq!(runtime.document(), &renamed);
+    assert_eq!(runtime.store.path.as_ref(), Some(&renamed_journal));
+    assert_eq!(runtime.schedule.encoded().unwrap(), ledger);
+    assert_eq!(fs::read(&startup_journal).unwrap(), startup_bytes);
+    wait(|| {
+        runtime.tick(now(), wall()).unwrap();
+        let status = runtime.host.status("body").unwrap();
+        assert_eq!(status.generation, active.generation);
+        status.submitted > active.submitted
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let saved_profile = stand.root.join("renamed-profile.json");
+    runtime.save(&saved_profile).unwrap();
+    let reopened = Runtime::new(
+        Document::load(&saved_profile).unwrap(),
+        Some(renamed_journal),
+    )
+    .unwrap();
+    assert_eq!(reopened.document(), &renamed);
+    assert!(reopened.group_on(Target::Pc));
+    assert!(!reopened.group_on(Target::Door));
+    assert_eq!(reopened.schedule.encoded().unwrap(), ledger);
+    assert!(
+        !Runtime::new(original, Some(startup_journal))
+            .unwrap()
+            .group_on(Target::Door)
+    );
+}
+
+#[test]
 fn topology_commit_uses_candidate_journal_and_leaves_old_profile_reopenable() {
     let stand = Stand::new();
     let a = stand.root.join("journal.json");
@@ -2989,6 +3077,7 @@ fn topology_commit_uses_candidate_journal_and_leaves_old_profile_reopenable() {
     let original = runtime.document().clone();
     let a_bytes = fs::read(&a).unwrap();
     let mut candidate = original.clone();
+    candidate.lighting.setup.devices[0].label = "Renamed and retimed".into();
     candidate.lighting.setup.devices[0].rate_hz = 25;
     runtime
         .request_document_at(candidate.clone(), b.clone())
@@ -3064,6 +3153,43 @@ fn pending_save_as_writes_only_candidate_intent_and_can_be_reopened_before_appli
     assert_eq!(runtime.store.path, Some(saved));
     assert_eq!(runtime.document(), &candidate);
     assert_eq!(fs::read(&a).unwrap(), a_bytes);
+}
+
+#[test]
+fn session_output_apply_and_return_preserve_the_saved_topology_journal() {
+    let stand = Stand::new();
+    let mut runtime = stand.runtime(true);
+    runtime.set_group(Target::Pc, false).unwrap();
+    let saved = runtime.document().clone();
+    let saved_journal = runtime.store.path.clone().unwrap();
+    let before = fs::read(&saved_journal).unwrap();
+    let candidate_journal = stand.root.join("candidate.json");
+    let mut candidate = saved.clone();
+    candidate.lighting.setup.devices[0].enabled = false;
+
+    runtime
+        .request_outputs_for_at(
+            candidate.clone(),
+            OutputPlan::default(),
+            candidate_journal.clone(),
+        )
+        .unwrap();
+    runtime.tick(now(), wall()).unwrap();
+    assert_eq!(runtime.document(), &candidate);
+    assert_eq!(runtime.store.path.as_ref(), Some(&candidate_journal));
+    assert_eq!(fs::read(&saved_journal).unwrap(), before);
+    let reopened = Runtime::new(saved.clone(), Some(saved_journal.clone())).unwrap();
+    assert_eq!(reopened.document(), &saved);
+    assert!(!reopened.group_on(Target::Pc));
+
+    runtime
+        .request_outputs_for_at(saved.clone(), OutputPlan::default(), saved_journal.clone())
+        .unwrap();
+    runtime.tick(now(), wall()).unwrap();
+    assert_eq!(runtime.document(), &saved);
+    assert_eq!(runtime.store.path.as_ref(), Some(&saved_journal));
+    Runtime::new(saved, Some(saved_journal)).unwrap();
+    Runtime::new(candidate, Some(candidate_journal)).unwrap();
 }
 
 #[test]

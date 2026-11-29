@@ -517,6 +517,16 @@ pub(super) fn verify_status(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn update_pending() -> Result<bool, String> {
+    let root = known_folder(&FOLDERID_ProgramData)?;
+    let marker = root.join("Prismestra/update-pending.json");
+    match fs::symlink_metadata(&marker) {
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(failure) => Err(error(failure)),
+        Ok(_) => protected_chain(&marker, &root, false),
+    }
+}
+
 pub(super) fn open_ipc_offer(path: &Path) -> Result<Option<File>, String> {
     let parent = path.parent().ok_or("Missing protected IPC outbox")?;
     let root = known_folder(&FOLDERID_ProgramData)?;

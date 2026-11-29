@@ -59,7 +59,13 @@ impl App {
         }
         let active = self.sources.lighting_active.as_ref();
         let running = self.sources.lighting.is_some();
-        let mut text = if let Some(active) = active {
+        let previewing = self.preview_owner.is_some();
+        let mut text = if previewing {
+            self.language.text(
+                "Предыдущий профиль продолжает работу. Примените подключения, чтобы управлять чтением для нового профиля.",
+                "The previous profile is still active. Apply Connections to control sensor readings for the new profile.",
+            ).into()
+        } else if let Some(active) = active {
             let same = self.source_scope_inputs().is_ok_and(|(scope, inputs)| {
                 active.matches(&self.sources.catalog, &scope, &inputs)
             });
@@ -77,7 +83,8 @@ impl App {
         } else {
             "Чтение не запущено. Будут использованы только явные привязки текущего профиля; недостающие показания не подставляются.".into()
         };
-        if active.is_some_and(|a| {
+        let visible_active = active.filter(|_| !previewing);
+        if visible_active.is_some_and(|a| {
             a.routes.iter().any(|r| {
                 matches!(
                     r.target,
@@ -87,7 +94,7 @@ impl App {
         }) {
             text.push_str("\r\nFanControl возвращает кэш; возраст ответа не подтверждает время физического замера.");
         }
-        if let Some(active) = active {
+        if let Some(active) = visible_active {
             let selected =
                 usize::try_from(unsafe { SendMessageW(self.h(LIST), LB_GETCURSEL, 0, 0) })
                     .ok()
@@ -181,17 +188,22 @@ impl App {
                 self.h(START),
                 i32::from(
                     !running
+                        && !previewing
                         && (self.sources.resolver.is_some() || self.sources.native_allowed)
                         && !self.shutdown.active()
                         && self.runtime.temperature_input_ready(),
                 ),
             );
-            EnableWindow(self.h(STOP), i32::from(running && !self.shutdown.active()));
+            EnableWindow(
+                self.h(STOP),
+                i32::from(running && !previewing && !self.shutdown.active()),
+            );
         }
     }
     pub(in crate::ui::windows) fn start_bound_sources(&mut self) -> Result<(), String> {
         if self.shutdown.active()
             || self.pending_open.is_some()
+            || self.preview_owner.is_some()
             || !self.runtime.temperature_input_ready()
         {
             return Err("Дождитесь завершения перехода профиля или обновления устройств.".into());
@@ -244,6 +256,15 @@ impl App {
         }
         if !self.source_routes_mode() || notice != BN_CLICKED as u16 {
             return Ok(true);
+        }
+        if self.preview_owner.is_some() {
+            return Err(self
+                .language
+                .text(
+                    "Примените подключения, чтобы управлять чтением для нового профиля.",
+                    "Apply Connections to control sensor readings for the new profile.",
+                )
+                .into());
         }
         match id {
             START => self.start_bound_sources()?,

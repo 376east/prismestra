@@ -1,19 +1,32 @@
 //! Backend lifecycle is a local capability; portable documents never grant it.
 use super::*;
-use crate::{app::lighting_outputs::Local, devices::Binding};
+use crate::devices::canonical_endpoint;
+use crate::{
+    app::{
+        backend_helper::{Backend, RetirementCompletion},
+        installed,
+        lighting_outputs::Local,
+        managed_backend::Config,
+    },
+    devices::Binding,
+    runtime::output::SocketGuard,
+};
 use std::{
     net::SocketAddr,
     sync::{Mutex, Weak},
 };
-type BackendGuard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+const DIRECT_RGB_RESERVED: &str = "Managed OpenRGB could probe resources reserved for direct local RGB. Remove those live bindings and apply before starting managed OpenRGB";
+const MIXED_LOCAL_RGB: &str = "Managed OpenRGB and direct local RGB cannot use the same output plan while backend probe scope is unknown";
+pub(super) const MANAGED_RGB_RESERVED: &str = "Direct local RGB is unavailable because managed OpenRGB owns or may still be releasing local resources";
 
 pub(super) struct StartupGuard {
     endpoint: SocketAddr,
-    current: Arc<Mutex<BackendGuard>>,
+    current: Arc<Mutex<SocketGuard>>,
 }
 
 impl StartupGuard {
-    fn update(&self, guard: BackendGuard) {
+    fn update(&self, guard: SocketGuard) {
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = guard;
     }
 
@@ -22,8 +35,8 @@ impl StartupGuard {
         Arc::new(move |cancel| {
             // Pin this owner's guard for the whole worker lifetime.
             let guard = current.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            guard()?;
-            factory(cancel.with_guard(guard))
+            guard(None)?;
+            factory(cancel.with_socket_guard(guard))
         })
     }
 }
@@ -31,6 +44,11 @@ impl StartupGuard {
 enum OpenRgbPolicy {
     External,
     Managed(Arc<()>),
+}
+
+pub(super) struct ScopedOwner {
+    owner: Arc<()>,
+    discovery: Weak<()>,
 }
 
 // Policy follows the factory through commits and cancellation. Remembering it
@@ -53,6 +71,13 @@ impl OpenRgbPolicies {
             .find_map(|(known, policy)| known.ptr_eq(&target).then_some(policy))
     }
 
+    fn owned_by(&self, factory: &RgbFactory, owner: &Arc<()>) -> bool {
+        matches!(
+            self.policy(factory),
+            Some(OpenRgbPolicy::Managed(known)) if Arc::ptr_eq(known, owner)
+        )
+    }
+
     fn matches(&self, previous: &RgbFactory, proposed: &RgbFactory) -> bool {
         match (self.policy(previous), self.policy(proposed)) {
             (Some(OpenRgbPolicy::External), Some(OpenRgbPolicy::External)) => true,
@@ -71,10 +96,11 @@ impl Runtime {
         &self,
         id: &str,
         endpoint: SocketAddr,
-    ) -> Option<BackendGuard> {
+    ) -> Option<SocketGuard> {
         let backend = self.managed_backend.as_ref()?;
-        (self.managed_backend_ids.contains(id) && backend.endpoint() == endpoint)
-            .then(|| backend.guard())
+        (self.managed_backend_ids.contains(id)
+            && canonical_endpoint(backend.endpoint()) == canonical_endpoint(endpoint))
+        .then(|| backend.guard())
     }
 
     pub(super) fn managed_openrgb_retry_available(&self, id: &str) -> bool {
@@ -83,36 +109,217 @@ impl Runtime {
             return false;
         };
         backend.snapshot().ready
-            && matches!(
-                self.openrgb_policies.policy(&spec.factory),
-                Some(OpenRgbPolicy::Managed(owner)) if Arc::ptr_eq(owner, &backend.ownership())
-            )
+            && self
+                .openrgb_policies
+                .owned_by(&spec.factory, &backend.ownership())
+    }
+
+    pub(crate) fn managed_discovery_endpoint(
+        state_dir: &Path,
+    ) -> Result<Option<SocketAddr>, String> {
+        Ok(managed_selection(state_dir)?.map(|policy| policy.endpoint))
     }
 
     /// Explicit read-only discovery can start the configured backend before binding IDs exist.
     pub fn managed_discovery_guard(
         &mut self,
         state_dir: &Path,
-        endpoint: std::net::SocketAddr,
-    ) -> Result<Option<BackendGuard>, String> {
-        let Some(config) = crate::app::managed_backend::Config::read_optional(state_dir)? else {
+        endpoint: SocketAddr,
+    ) -> Result<Option<SocketGuard>, String> {
+        let guard = self.selected_managed_guard(state_dir, endpoint)?;
+        if guard.is_some() {
+            self.scoped_managed_owner = None;
+        }
+        Ok(guard)
+    }
+
+    /// Manual Find holds a temporary permit for its exact backend owner.
+    pub(crate) fn managed_connection_discovery_guard(
+        &mut self,
+        state_dir: &Path,
+        endpoint: SocketAddr,
+    ) -> Result<Option<SocketGuard>, String> {
+        let created = self.managed_backend.is_none();
+        let Some(guard) = self.selected_managed_guard(state_dir, endpoint)? else {
             return Ok(None);
         };
-        if config.endpoint() != endpoint {
+        if created {
+            self.scope_managed_backend();
+        }
+        let owner = self.managed_backend.as_ref().unwrap().ownership();
+        let Some(scope) = self
+            .scoped_managed_owner
+            .as_mut()
+            .filter(|scope| Arc::ptr_eq(&scope.owner, &owner))
+        else {
+            return Ok(Some(guard));
+        };
+        let permit = scope.discovery.upgrade().unwrap_or_else(|| {
+            let permit = Arc::new(());
+            scope.discovery = Arc::downgrade(&permit);
+            permit
+        });
+        Ok(Some(Arc::new(move |addresses| {
+            let _permit = &permit;
+            guard(addresses)
+        })))
+    }
+
+    fn selected_managed_guard(
+        &mut self,
+        state_dir: &Path,
+        endpoint: SocketAddr,
+    ) -> Result<Option<SocketGuard>, String> {
+        let Some(selection) = managed_selection(state_dir)?
+            .filter(|policy| canonical_endpoint(policy.endpoint) == canonical_endpoint(endpoint))
+        else {
             return Ok(None);
+        };
+        if let Some(error) = selection.repair {
+            return Err(error);
         }
         self.managed_guard_for(state_dir, endpoint).map(Some)
+    }
+
+    pub(super) fn scope_managed_backend(&mut self) {
+        self.scoped_managed_owner = self.managed_backend.as_ref().map(|backend| ScopedOwner {
+            owner: backend.ownership(),
+            discovery: Weak::new(),
+        });
+    }
+
+    pub(super) fn retire_idle_managed_backend(&mut self) {
+        let Some((scope, backend)) = self
+            .scoped_managed_owner
+            .as_ref()
+            .zip(self.managed_backend.as_ref())
+        else {
+            return;
+        };
+        let owner = backend.ownership();
+        if !Arc::ptr_eq(&scope.owner, &owner)
+            || scope.discovery.strong_count() != 0
+            || self
+                .rgb_specs
+                .values()
+                .any(|spec| self.openrgb_policies.owned_by(&spec.factory, &owner))
+            || self
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.outputs.as_ref())
+                .is_some_and(|outputs| {
+                    outputs
+                        .rgb
+                        .iter()
+                        .any(|(_, _, factory)| self.openrgb_policies.owned_by(factory, &owner))
+                })
+        {
+            return;
+        }
+        let backend = self.take_managed_backend().unwrap();
+        // Keep admission closed until the exact owner confirms exit.
+        self.track_managed_retirement(backend.retirement_completion());
+        if let Ok(worker) = std::thread::Builder::new()
+            .name("managed-openrgb-retirement".into())
+            .spawn(move || {
+                backend.retire();
+            })
+        {
+            self.managed_retirement_workers.push(worker);
+        }
+        self.bump_view();
+    }
+
+    pub(super) fn reap_managed_retirement_workers(&mut self) {
+        for worker in self
+            .managed_retirement_workers
+            .extract_if(.., |worker| worker.is_finished())
+        {
+            let _ = worker.join();
+        }
+    }
+
+    fn has_reserved_direct_rgb(&self) -> bool {
+        // A registered output can reopen through recovery or cancellation even
+        // after its current worker has drained. A queued plan can also claim it.
+        self.rgb_specs
+            .values()
+            .any(|spec| direct_rgb_keys(&spec.keys))
+            || self.pending.as_ref().is_some_and(|pending| {
+                pending
+                    .outputs
+                    .as_ref()
+                    .is_some_and(|outputs| direct_rgb_plan(&pending.document, outputs))
+            })
+    }
+
+    fn managed_rgb_reserved(&self) -> bool {
+        self.managed_backend.is_some()
+            || self
+                .managed_retirements
+                .iter()
+                .any(|owner| !owner.confirmed())
+    }
+
+    fn track_managed_retirement(&mut self, completion: RetirementCompletion) {
+        self.managed_retirements.retain(|owner| !owner.confirmed());
+        if !completion.confirmed()
+            && !self
+                .managed_retirements
+                .iter()
+                .any(|owner| owner.same_owner(&completion))
+        {
+            self.managed_retirements.push(completion);
+        }
+    }
+
+    /// Preserve the admission result when the resident replaces its runtime.
+    pub(crate) fn inherit_managed_ownership(&mut self, previous: &Self) {
+        for completion in &previous.managed_retirements {
+            self.track_managed_retirement(completion.clone());
+        }
+        if let Some(backend) = &previous.managed_backend {
+            self.track_managed_retirement(backend.retirement_completion());
+        }
+    }
+
+    fn check_direct_rgb_admission(&self, direct: bool) -> Result<(), String> {
+        if direct && self.managed_rgb_reserved() {
+            return Err(MANAGED_RGB_RESERVED.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_rgb_attachment(&self, keys: &[String]) -> Result<(), String> {
+        let direct = direct_rgb_keys(keys);
+        self.check_direct_rgb_admission(direct)?;
+        if direct && installed::session_state_dir().is_some_and(Backend::blocks_direct_rgb) {
+            return Err(MANAGED_RGB_RESERVED.into());
+        }
+        Ok(())
+    }
+
+    fn check_native_direct_rgb(&self, state_dir: &Path, direct: bool) -> Result<(), String> {
+        self.check_direct_rgb_admission(direct)?;
+        if direct && Backend::blocks_direct_rgb(state_dir) {
+            return Err(MANAGED_RGB_RESERVED.into());
+        }
+        Ok(())
     }
 
     fn managed_guard_for(
         &mut self,
         state_dir: &Path,
         endpoint: std::net::SocketAddr,
-    ) -> Result<BackendGuard, String> {
+    ) -> Result<SocketGuard, String> {
         if self.managed_backend.is_none() {
-            let backend = crate::app::backend_helper::Backend::start(state_dir)?
+            if self.has_reserved_direct_rgb() {
+                return Err(DIRECT_RGB_RESERVED.into());
+            }
+            let backend = Backend::start(state_dir)?
                 .ok_or("Managed OpenRGB configuration changed during startup")?;
             if backend.endpoint() != endpoint {
+                self.track_managed_retirement(backend.retire());
                 return Err("Managed OpenRGB endpoint changed during startup".into());
             }
             self.managed_backend = Some(backend);
@@ -134,24 +341,57 @@ impl Runtime {
         document: &Document,
         outputs: &mut OutputPlan,
     ) -> Result<bool, String> {
+        let direct = direct_rgb_bindings(local, document) || direct_rgb_plan(document, outputs);
+        self.check_native_direct_rgb(state_dir, direct)?;
         let mut ids = BTreeSet::new();
         let mut owner = None;
         let mut created = false;
-        if let Some(config) = crate::app::managed_backend::Config::read_optional(state_dir)? {
-            ids = matching_ids(local, document, config.endpoint());
+        if let Some(selection) = managed_selection(state_dir)? {
+            ids = matching_ids(local, document, selection.endpoint);
             if !ids.is_empty() {
-                created = self.managed_backend.is_none();
-                let guard = self.managed_guard_for(state_dir, config.endpoint())?;
-                owner = self
-                    .managed_backend
-                    .as_ref()
-                    .map(|backend| backend.ownership());
+                if direct {
+                    return Err(MIXED_LOCAL_RGB.into());
+                }
+                let guard = if let Some(error) = selection.repair {
+                    unavailable_guard(error)
+                } else {
+                    created = self.managed_backend.is_none();
+                    let guard = self.managed_guard_for(state_dir, selection.endpoint)?;
+                    owner = self
+                        .managed_backend
+                        .as_ref()
+                        .map(|backend| backend.ownership());
+                    guard
+                };
                 guard_outputs(outputs, &ids, &guard);
             }
         }
         self.record_openrgb_policies(local, outputs, &ids, owner);
         self.reuse_unchanged_native_outputs(previous, local, document, outputs, false);
         Ok(created)
+    }
+
+    pub(crate) fn request_native_outputs_at(
+        &mut self,
+        state_dir: &Path,
+        previous: Option<&Local>,
+        local: &Local,
+        document: Document,
+        mut outputs: OutputPlan,
+        journal: Option<PathBuf>,
+    ) -> Result<u64, String> {
+        outputs.validate(&document)?;
+        let created =
+            self.prepare_managed_outputs(state_dir, previous, local, &document, &mut outputs)?;
+        let requested = self.request_output_plan(document, outputs, None, journal);
+        if created {
+            if requested.is_ok() {
+                self.scope_managed_backend();
+            } else {
+                self.release_managed_backend();
+            }
+        }
+        requested
     }
 
     /// Queue installed startup with its recovery policy, committed only after
@@ -163,15 +403,62 @@ impl Runtime {
         previous: Option<&Local>,
         local: &Local,
         document: Document,
-        mut outputs: OutputPlan,
+        outputs: OutputPlan,
     ) -> Result<u64, String> {
-        let ids = match crate::app::managed_backend::Config::read_optional(state_dir) {
-            Ok(Some(config)) => {
-                let endpoint = config.endpoint();
+        self.request_startup_outputs_at(state_dir, previous, local, document, outputs, None)
+    }
+
+    /// Commit the saved output plan on a fresh runtime before the tray replaces
+    /// its stopped runtime. The old intent is preserved if that commit fails.
+    pub(crate) fn resume_startup_outputs(
+        &mut self,
+        state_dir: &Path,
+        local: &Local,
+        outputs: OutputPlan,
+        target: Target,
+        autonomous_rgb: bool,
+    ) -> Result<(), String> {
+        self.request_startup_outputs_for(state_dir, None, local, self.document.clone(), outputs)?;
+        // Start the clock on the replacement host during commit. Starting it
+        // on this empty host first would give the same commit a clock to drain.
+        self.autonomous_rgb = autonomous_rgb;
+        if !self.configuration_tick(true)? {
+            return Err("Stopped outputs could not be restored".into());
+        }
+        self.enable_native_scene_inputs();
+        self.set_group(target, true)
+    }
+
+    pub(crate) fn request_startup_outputs_at(
+        &mut self,
+        state_dir: &Path,
+        previous: Option<&Local>,
+        local: &Local,
+        document: Document,
+        mut outputs: OutputPlan,
+        journal: Option<PathBuf>,
+    ) -> Result<u64, String> {
+        let direct = direct_rgb_bindings(local, &document) || direct_rgb_plan(&document, &outputs);
+        if direct && self.managed_backend.is_some() {
+            return Err(MANAGED_RGB_RESERVED.into());
+        }
+        let reserved =
+            direct && (self.managed_rgb_reserved() || Backend::blocks_direct_rgb(state_dir));
+        let ids = match managed_selection(state_dir) {
+            Ok(Some(selection)) => {
+                let endpoint = selection.endpoint;
                 let ids = matching_ids(local, &document, endpoint);
                 let mut owner = None;
-                if !ids.is_empty() {
-                    let guard = match self.managed_guard_for(state_dir, endpoint) {
+                if let Some(error) = selection.repair {
+                    self.managed_backend_detail = Some(error.clone());
+                    guard_outputs(&mut outputs, &ids, &unavailable_guard(error));
+                } else if !ids.is_empty() {
+                    let guard = if direct {
+                        Err(MIXED_LOCAL_RGB.into())
+                    } else {
+                        self.managed_guard_for(state_dir, endpoint)
+                    };
+                    let guard = match guard {
                         Ok(guard) => {
                             owner = self
                                 .managed_backend
@@ -179,7 +466,10 @@ impl Runtime {
                                 .map(|backend| backend.ownership());
                             guard
                         }
-                        Err(error) => unavailable_guard(error),
+                        Err(error) => {
+                            self.managed_backend_detail = Some(error.clone());
+                            unavailable_guard(error)
+                        }
                     };
                     if let Some(startup) = self
                         .managed_startup_guard
@@ -211,20 +501,33 @@ impl Runtime {
             Err(error) => {
                 // Without a readable policy we cannot distinguish managed
                 // and external SDK routes. Keep them closed until repaired.
-                let ids = local
-                    .devices
-                    .iter()
-                    .filter_map(|(id, binding)| {
-                        matches!(binding, crate::devices::Binding::OpenRgb { .. })
-                            .then_some(id.clone())
-                    })
-                    .collect();
+                let ids = openrgb_ids(local);
+                self.managed_backend_detail = Some(error.clone());
                 guard_outputs(&mut outputs, &ids, &unavailable_guard(error));
-                BTreeSet::new()
+                ids
             }
         };
         self.reuse_unchanged_native_outputs(previous, local, &document, &mut outputs, true);
-        self.request_output_plan(document, outputs, Some(ids))
+        if reserved {
+            // The previous owner's authenticated retirement can arrive after startup.
+            // Each bounded reopen must recheck that same profile before touching hardware.
+            let state_dir = state_dir.to_owned();
+            let retirements = self.managed_retirements.clone();
+            let guard: SocketGuard = Arc::new(move |_| {
+                if retirements.iter().any(|owner| !owner.confirmed())
+                    || Backend::blocks_direct_rgb(&state_dir)
+                {
+                    return Err(MANAGED_RGB_RESERVED.into());
+                }
+                Ok(())
+            });
+            for (id, keys, factory) in &mut outputs.rgb {
+                if direct_rgb_keys(keys) || direct_rgb_binding(local.devices.get(id)) {
+                    *factory = guarded(factory.clone(), guard.clone());
+                }
+            }
+        }
+        self.request_output_plan(document, outputs, Some(ids), journal)
     }
 
     fn record_openrgb_policies(
@@ -259,15 +562,24 @@ impl Runtime {
         let Some(previous) = previous else {
             return;
         };
+        let ambient_route_edit = previous == local && self.can_live_edit_ambient_routes(document);
+        if previous.monitors == local.monitors
+            && (ambient_route_edit || self.document.ambient == document.ambient)
+            && let (Some(next), Some(current)) = (&mut outputs.capture, &self.capture_factory)
+        {
+            *next = current.clone();
+        }
         for (id, keys, factory) in &mut outputs.lcd {
             if let Some(binding) = local.devices.get(id)
                 && previous.devices.get(id) == Some(binding)
                 && self.device_unchanged(document, id)
-                && (self.lcd.get(id).is_some_and(|worker| {
-                    let phase = worker.snapshot().phase;
-                    phase == lcd_worker::Phase::Ready
-                        || (startup && phase == lcd_worker::Phase::Connecting)
-                }) || (startup && self.output_recovery.contains_key(id)))
+                && (ambient_route_edit
+                    || self.lcd.get(id).is_some_and(|worker| {
+                        let phase = worker.snapshot().phase;
+                        phase == lcd_worker::Phase::Ready
+                            || (startup && phase == lcd_worker::Phase::Connecting)
+                    })
+                    || (startup && self.output_recovery.contains_key(id)))
                 && let Some(spec) = self.lcd_specs.get(id).filter(|spec| spec.keys == *keys)
             {
                 *factory = spec.factory.clone();
@@ -281,14 +593,15 @@ impl Runtime {
                 continue;
             };
             // Manual Apply can reload HA credentials under the same binding ID.
-            if !startup && matches!(binding, Binding::HomeAssistant { .. }) {
+            if !startup && !ambient_route_edit && matches!(binding, Binding::HomeAssistant { .. }) {
                 continue;
             }
             if self.device_unchanged(document, id)
                 && previous.devices.get(id) == Some(binding)
                 && {
                     let phase = self.host.status(id).map(|snapshot| snapshot.phase);
-                    phase == Some(Phase::Ready)
+                    ambient_route_edit
+                        || phase == Some(Phase::Ready)
                         || (startup
                             && (phase == Some(Phase::Connecting)
                                 || self.can_keep_rgb_failure(id, phase)))
@@ -307,40 +620,72 @@ impl Runtime {
         state_dir: &Path,
         local: &crate::app::lighting_outputs::Local,
     ) -> Result<(), String> {
-        let Some(config) = crate::app::managed_backend::Config::read_optional(state_dir)? else {
-            self.release_managed_backend();
-            return Ok(());
+        let direct = direct_rgb_bindings(local, &self.document);
+        self.check_native_direct_rgb(state_dir, direct)?;
+        let selection = match managed_selection(state_dir) {
+            Ok(Some(selection)) => selection,
+            Ok(None) => {
+                self.release_managed_backend();
+                return Ok(());
+            }
+            Err(error) => {
+                self.release_managed_backend();
+                self.managed_backend_ids = openrgb_ids(local);
+                self.managed_backend_detail = Some(error);
+                return Ok(());
+            }
         };
-        let ids = matching_ids(local, &self.document, config.endpoint());
+        let ids = matching_ids(local, &self.document, selection.endpoint);
         if ids.is_empty() {
             self.release_managed_backend();
             return Ok(());
         }
+        if let Some(error) = selection.repair {
+            self.release_managed_backend();
+            self.managed_backend_ids = ids;
+            self.managed_backend_detail = Some(error);
+            return Ok(());
+        }
         if let Some(backend) = &self.managed_backend {
-            if backend.endpoint() != config.endpoint() {
+            if backend.endpoint() != selection.endpoint {
                 return Err(
                     "Changing the managed backend endpoint requires a session restart".into(),
                 );
             }
+            self.scoped_managed_owner = None;
             self.managed_backend_ids = ids;
             for id in self.managed_backend_ids.clone() {
                 self.reset_output_recovery(&id);
             }
             return Ok(());
         }
-        self.managed_backend = crate::app::backend_helper::Backend::start(state_dir)?;
-        self.managed_backend_generation = 0;
+        if direct {
+            self.managed_backend_ids = ids;
+            self.managed_backend_detail = Some(MIXED_LOCAL_RGB.into());
+            return Ok(());
+        }
         self.managed_backend_ids = ids;
+        if let Err(error) = self.managed_guard_for(state_dir, selection.endpoint) {
+            self.managed_backend_detail = Some(error);
+        }
         self.poll_managed_backend();
         Ok(())
     }
 
     pub fn managed_backend_detail(&self) -> Option<&str> {
-        self.managed_backend_detail.as_deref()
+        self.managed_backend_detail
+            .as_deref()
+            .or(installed::bundled_backend_detail())
     }
 
     pub fn release_managed_backend(&mut self) {
-        self.managed_backend.take();
+        if let Some(backend) = self.take_managed_backend() {
+            self.track_managed_retirement(backend.retire());
+        }
+    }
+
+    fn take_managed_backend(&mut self) -> Option<Backend> {
+        self.scoped_managed_owner = None;
         if let Some(startup) = self.managed_startup_guard.take() {
             startup.update(unavailable_guard(
                 "Managed OpenRGB backend was released".into(),
@@ -349,6 +694,7 @@ impl Runtime {
         self.managed_backend_ids.clear();
         self.managed_backend_detail = None;
         self.managed_backend_generation = 0;
+        self.managed_backend.take()
     }
 
     pub(super) fn guard_managed_rgb(&mut self, id: &str, factory: RgbFactory) -> RgbFactory {
@@ -367,7 +713,11 @@ impl Runtime {
             return factory;
         }
         let Some(backend) = &self.managed_backend else {
-            return factory;
+            let error = self
+                .managed_backend_detail
+                .clone()
+                .unwrap_or_else(|| "Managed OpenRGB is unavailable".into());
+            return guarded(factory, unavailable_guard(error));
         };
         let factory = guarded(factory, backend.guard());
         self.openrgb_policies
@@ -408,6 +758,70 @@ impl Runtime {
     }
 }
 
+struct ManagedSelection {
+    endpoint: SocketAddr,
+    repair: Option<String>,
+}
+
+fn managed_selection(state_dir: &Path) -> Result<Option<ManagedSelection>, String> {
+    let config = Config::read_for_admission(state_dir)?;
+    if let Some((endpoint, repair)) = installed::managed_bundle_repair(state_dir, config.as_ref())?
+    {
+        return Ok(Some(ManagedSelection {
+            endpoint,
+            repair: Some(repair),
+        }));
+    }
+    Ok(config
+        .filter(Config::enabled)
+        .map(|config| ManagedSelection {
+            endpoint: config.endpoint(),
+            repair: None,
+        }))
+}
+
+fn openrgb_ids(local: &Local) -> BTreeSet<String> {
+    local
+        .devices
+        .iter()
+        .filter(|(_, binding)| matches!(binding, Binding::OpenRgb { .. }))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+fn direct_rgb_bindings(local: &Local, document: &Document) -> bool {
+    document.lighting.setup.devices.iter().any(|device| {
+        device.enabled
+            && device.role != Role::Lcd
+            && direct_rgb_binding(local.devices.get(&device.id))
+    })
+}
+
+fn direct_rgb_binding(binding: Option<&Binding>) -> bool {
+    matches!(
+        binding,
+        Some(Binding::Hid { .. } | Binding::Serial { .. } | Binding::EnePiix4 { .. })
+    )
+}
+
+fn direct_rgb_plan(document: &Document, outputs: &OutputPlan) -> bool {
+    outputs.rgb.iter().any(|(id, keys, _)| {
+        direct_rgb_keys(keys)
+            && document
+                .lighting
+                .setup
+                .devices
+                .iter()
+                .any(|device| &device.id == id && device.enabled && device.role != Role::Lcd)
+    })
+}
+
+fn direct_rgb_keys(keys: &[String]) -> bool {
+    keys.iter().any(|key| {
+        key.starts_with("hid:") || key.starts_with("serial:") || key.starts_with("ene-piix4:")
+    })
+}
+
 fn matching_ids(
     local: &crate::app::lighting_outputs::Local,
     document: &Document,
@@ -420,7 +834,7 @@ fn matching_ids(
             let crate::devices::Binding::OpenRgb { endpoint, .. } = binding else {
                 return None;
             };
-            (*endpoint == managed
+            (canonical_endpoint(*endpoint) == canonical_endpoint(managed)
                 && document.lighting.setup.devices.iter().any(|device| {
                     device.id == *id
                         && device.enabled
@@ -431,11 +845,11 @@ fn matching_ids(
         .collect()
 }
 
-fn unavailable_guard(error: String) -> BackendGuard {
-    Arc::new(move || Err(error.clone()))
+fn unavailable_guard(error: String) -> SocketGuard {
+    Arc::new(move |_| Err(error.clone()))
 }
 
-fn guard_outputs(outputs: &mut OutputPlan, ids: &BTreeSet<String>, guard: &BackendGuard) {
+fn guard_outputs(outputs: &mut OutputPlan, ids: &BTreeSet<String>, guard: &SocketGuard) {
     for (id, _, factory) in &mut outputs.rgb {
         if ids.contains(id) {
             *factory = guarded(factory.clone(), guard.clone());
@@ -443,13 +857,10 @@ fn guard_outputs(outputs: &mut OutputPlan, ids: &BTreeSet<String>, guard: &Backe
     }
 }
 
-fn guarded(
-    factory: RgbFactory,
-    guard: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-) -> RgbFactory {
+fn guarded(factory: RgbFactory, guard: SocketGuard) -> RgbFactory {
     Arc::new(move |cancel| {
-        guard()?;
-        factory(cancel.with_guard(guard.clone()))
+        guard(None)?;
+        factory(cancel.with_socket_guard(guard.clone()))
     })
 }
 

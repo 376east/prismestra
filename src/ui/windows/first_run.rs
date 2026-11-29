@@ -7,7 +7,6 @@ use crate::app::{
             CancellationChecks, Coordinator, EmptySearchResult, Phase, progressive_discovery,
         },
     },
-    lighting_outputs::Local,
     runtime::IntentReceipt,
 };
 use crate::devices::{Device, Role};
@@ -48,6 +47,7 @@ struct Applying {
     previous_document: Document,
     path: PathBuf,
     context: u64,
+    started: Instant,
 }
 
 pub(super) struct Startup {
@@ -151,6 +151,33 @@ impl App {
             .as_ref()
             .filter(|(_, message)| message == &self.status)
             .map(|(label, _)| *label)
+    }
+
+    pub(super) fn native_startup_status(&self) -> Option<&'static str> {
+        if !matches!(
+            self.first_run_status_label(),
+            Some("unconfiguredArgb" | "noNewDevices" | "complete")
+        ) {
+            return None;
+        }
+        let reports = self.startup_unconfigured_argb();
+        if reports.is_empty() {
+            return None;
+        }
+        let has_output = reports
+            .iter()
+            .any(|report| report.channels.iter().any(|zone| zone.leds > 0));
+        Some(if has_output {
+            self.language.text(
+                "ARGB: добавьте OpenRGB в «Устройствах», затем найдите выход с LED в «Подключениях».",
+                "ARGB: Add OpenRGB in Devices, then find the output with LEDs in Connections.",
+            )
+        } else {
+            self.language.text(
+                "ARGB: эти контроллеры пока не имеют выхода с настроенными LED.",
+                "ARGB: These controllers have no output with configured LEDs yet.",
+            )
+        })
     }
 
     pub(super) fn startup_empty_search_result(&self) -> Option<EmptySearchResult> {
@@ -372,11 +399,30 @@ impl App {
                     );
                     return Ok(self.show_profile_repair(tip));
                 }
-                let local = match Local::read(
-                    &self.state_dir.join("lighting-local.json"),
-                    self.runtime.document(),
-                ) {
-                    Ok(local) => local,
+                let restored = self
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| "Не найден путь стартового профиля".to_owned())
+                    .and_then(|path| {
+                        SavedPair::read(&self.state_dir, path, self.runtime.document())
+                    })
+                    .and_then(|saved| {
+                        if self
+                            .saved_pair
+                            .as_ref()
+                            .is_some_and(|initial| initial.baseline != saved.baseline)
+                        {
+                            return Err("Стартовые файлы изменились после загрузки профиля".into());
+                        }
+                        saved
+                            .local
+                            .as_ref()
+                            .ok_or("Сохранённый файл привязок требует исправления")?
+                            .validate(self.runtime.document())?;
+                        Ok(saved)
+                    });
+                let saved = match restored {
+                    Ok(saved) => saved,
                     Err(error) => {
                         eprintln!("Prismestra saved output restore: {error}");
                         let tip = self.language.text(
@@ -386,6 +432,8 @@ impl App {
                         return Ok(self.show_profile_repair(tip));
                     }
                 };
+                let local = saved.local.clone().expect("pair validated");
+                self.saved_pair = Some(saved);
                 let document = self.runtime.document().clone();
                 let outputs = local.prepare(&document, &self.asset_root)?;
                 self.first_run.restoring = Some(self.runtime.with(|runtime, _| {
@@ -448,6 +496,12 @@ impl App {
                 return Ok(true);
             }
             if self.runtime.pending_configuration() {
+                if let Some(error) = self.runtime.configuration_error() {
+                    let error = error.to_owned();
+                    self.runtime.cancel_configuration()?;
+                    self.first_run.applying = None;
+                    return Err(error);
+                }
                 return Ok(false);
             }
             if self.runtime.output_revision() != pending.revision {
@@ -457,23 +511,30 @@ impl App {
                     .unwrap_or("Подключения не применились")
                     .to_owned());
             }
+            let opened = match self.connection_candidate_ready(&pending.plan.local) {
+                Ok(true) => Ok(()),
+                Ok(false) if pending.started.elapsed() < std::time::Duration::from_secs(45) => {
+                    return Ok(false);
+                }
+                Ok(false) => Err("Новые устройства не открылись за время проверки.".into()),
+                Err(error) => Err(error),
+            };
             let applied = self.first_run.applying.take().unwrap();
-            if let Err(error) = first_run::persist(&self.state_dir, &applied.path, &applied.plan) {
-                let local = self
-                    .native_lighting
-                    .as_ref()
-                    .ok_or("Не загружены прежние подключения")?;
-                let outputs = local.prepare(&applied.previous_document, &self.asset_root)?;
-                self.runtime.with(|runtime, _| {
-                    runtime.request_startup_outputs_for(
-                        &self.state_dir,
-                        Some(&applied.plan.local),
-                        local,
-                        applied.previous_document,
-                        outputs,
-                    )
-                })?;
-                return Err(error);
+            let baseline = opened
+                .and_then(|()| first_run::persist(&self.state_dir, &applied.path, &applied.plan));
+            let baseline = match baseline {
+                Ok(baseline) => baseline,
+                Err(error) => {
+                    self.restore_before_first_run_apply(applied)?;
+                    return Err(error);
+                }
+            };
+            if let Some(baseline) = baseline {
+                self.saved_pair = Some(SavedPair {
+                    baseline,
+                    document: applied.plan.document.clone(),
+                    local: Some(applied.plan.local.clone()),
+                });
             }
             self.native_lighting = Some(applied.plan.local);
             let scan_idle = self.first_run.worker.is_idle();
@@ -547,21 +608,25 @@ impl App {
             }
             let outputs = plan.local.prepare(&plan.document, &self.asset_root)?;
             let previous_document = self.runtime.document().clone();
+            let path = self.path.clone().ok_or("Нет пути профиля")?;
+            let journal = journal_path(&self.state_dir, Some(&path), &plan.document);
             let revision = self.runtime.with(|runtime, _| {
-                runtime.request_startup_outputs_for(
+                runtime.request_startup_outputs_at(
                     &self.state_dir,
                     self.native_lighting.as_ref(),
                     &plan.local,
                     plan.document.clone(),
                     outputs,
+                    Some(journal),
                 )
             })?;
             self.first_run.applying = Some(Applying {
                 revision,
                 plan,
                 previous_document,
-                path: self.path.clone().ok_or("Нет пути профиля")?,
+                path,
                 context: self.context_revision,
+                started: Instant::now(),
             });
             self.first_run.coordinator.begin_apply();
             self.set_first_run_status("applying", "Устройства найдены. Подключаю к общей сцене…");
@@ -627,6 +692,30 @@ impl App {
             "Ищу поддерживаемые устройства. Сцена включится автоматически…",
         );
         Ok(true)
+    }
+
+    fn restore_before_first_run_apply(&mut self, applied: Applying) -> Result<(), String> {
+        let local = self
+            .native_lighting
+            .as_ref()
+            .ok_or("Не загружены прежние подключения")?;
+        let outputs = local.prepare(&applied.previous_document, &self.asset_root)?;
+        let journal = journal_path(
+            &self.state_dir,
+            Some(&applied.path),
+            &applied.previous_document,
+        );
+        self.runtime.with(|runtime, _| {
+            runtime.request_startup_outputs_at(
+                &self.state_dir,
+                Some(&applied.plan.local),
+                local,
+                applied.previous_document,
+                outputs,
+                Some(journal),
+            )?;
+            Ok(())
+        })
     }
 }
 

@@ -21,6 +21,7 @@ fn allowed(app: &App, id: i32) -> bool {
         Page::Connections => connections::is_control(id) && app.connection_visible(id),
         Page::Sources => (1100..=1153).contains(&id) && app.source_visible(id),
         Page::Schedule => (401..=407).contains(&id),
+        _ if id == E_TEST => app.editor_test_available(),
         _ => aux_allowed(app.page, id),
     }
 }
@@ -32,7 +33,6 @@ fn aux_allowed(page: Page, id: i32) -> bool {
             Page::Devices | Page::Ambient | Page::Lcd | Page::Temperatures
         ),
         E_REMOVE => matches!(page, Page::Devices | Page::Ambient | Page::Temperatures),
-        E_TEST => matches!(page, Page::Ambient | Page::Temperatures),
         E_PRESET | E_LED_COUNT => page == Page::Devices,
         E_ROUTE_DEVICE | E_ROUTE_SOURCE => page == Page::Ambient,
         _ => false,
@@ -606,17 +606,21 @@ mod tests {
         for page in [Page::Devices, Page::Ambient, Page::Lcd, Page::Temperatures] {
             assert!(aux_allowed(page, E_ADD));
             assert_eq!(aux_allowed(page, E_REMOVE), page != Page::Lcd);
-            assert_eq!(
-                aux_allowed(page, E_TEST),
-                matches!(page, Page::Ambient | Page::Temperatures)
-            );
             for id in [E_PRESET, E_LED_COUNT] {
                 assert_eq!(aux_allowed(page, id), page == Page::Devices);
             }
             for id in [E_ROUTE_DEVICE, E_ROUTE_SOURCE] {
                 assert_eq!(aux_allowed(page, id), page == Page::Ambient);
             }
-            for id in [E_LIST, E_VALUE, E_CHOICE, E_SET, E_FILE, E_NEW_LABEL] {
+            for id in [
+                E_LIST,
+                E_VALUE,
+                E_CHOICE,
+                E_SET,
+                E_FILE,
+                E_NEW_LABEL,
+                E_TEST,
+            ] {
                 assert!(!aux_allowed(page, id));
             }
         }

@@ -124,11 +124,13 @@ impl Runtime {
             return OutputActivity::Off;
         }
         let pending_output = self.pending.as_ref().is_some_and(|pending| {
-            // A live RGB plan leaves every applied LCD worker running.
-            pending
-                .live_rgb
-                .as_ref()
-                .is_none_or(|live| !is_lcd && !live.retained.contains(id))
+            pending.live_rgb.as_ref().is_none_or(|live| {
+                if is_lcd {
+                    live.retiring_lcd.contains(id)
+                } else {
+                    !live.retained.contains(id)
+                }
+            })
         });
         if self.suspended || pending_output || self.power.pending() {
             return OutputActivity::Connecting;
@@ -258,6 +260,47 @@ impl Runtime {
     pub fn outputs_ready(&self) -> Result<bool, String> {
         self.ready(|_| false, true)
     }
+
+    #[cfg(windows)]
+    pub(crate) fn candidate_outputs_ready(
+        &self,
+        ids: &BTreeSet<String>,
+        sources: &BTreeSet<String>,
+    ) -> Result<bool, String> {
+        let temporarily_unavailable = |id: &str| {
+            self.host
+                .status(id)
+                .is_some_and(|status| status.temporarily_unavailable)
+                || self.lcd_status(id).is_some_and(|status| {
+                    status.error.as_deref() == Some(crate::lcd::hid_policy::TARGET_UNAVAILABLE)
+                })
+        };
+        let ready = self.ready_for(
+            |id| ids.contains(id) && !temporarily_unavailable(id),
+            |_| false,
+            !sources.is_empty(),
+        )?;
+        let devices = ready
+            && ids.iter().all(|id| {
+                !temporarily_unavailable(id)
+                    && (self.rgb_specs.contains_key(id)
+                        || self
+                            .lcd_status(id)
+                            .is_some_and(|status| status.last_ack.is_some()))
+            });
+        if sources.is_empty() {
+            return Ok(devices);
+        }
+        let captures = self.capture_status().is_some_and(|status| {
+            sources.iter().all(|source| {
+                status
+                    .source_status
+                    .get(source)
+                    .is_some_and(|source| source.observed_ms.is_some() && source.error.is_none())
+            })
+        });
+        Ok(devices && captures)
+    }
     /// Reuse the configuration drain/persistence barrier.
     pub fn request_outputs(&mut self, outputs: OutputPlan) -> Result<u64, String> {
         self.request_outputs_for(self.document.clone(), outputs)
@@ -268,7 +311,17 @@ impl Runtime {
         document: Document,
         outputs: OutputPlan,
     ) -> Result<u64, String> {
-        self.request_output_plan(document, outputs, None)
+        self.request_output_plan(document, outputs, None, None)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn request_outputs_for_at(
+        &mut self,
+        document: Document,
+        outputs: OutputPlan,
+        journal: PathBuf,
+    ) -> Result<u64, String> {
+        self.request_output_plan(document, outputs, None, Some(journal))
     }
 
     pub(super) fn request_output_plan(
@@ -276,13 +329,23 @@ impl Runtime {
         document: Document,
         outputs: OutputPlan,
         startup_managed_ids: Option<BTreeSet<String>>,
+        journal: Option<PathBuf>,
     ) -> Result<u64, String> {
+        if let Some(path) = &journal {
+            Self::journal_path(path)?;
+        }
         outputs.validate(&document)?;
+        #[cfg(windows)]
+        if startup_managed_ids.is_none() {
+            for (_, keys, _) in &outputs.rgb {
+                self.check_rgb_attachment(keys)?;
+            }
+        }
         let revision = self
             .output_revision
             .checked_add(1)
             .ok_or("Output revision exhausted")?;
-        self.request_document_to(document, None, Some(outputs), startup_managed_ids)?;
+        self.request_document_to(document, journal, Some(outputs), startup_managed_ids)?;
         Ok(revision)
     }
 }

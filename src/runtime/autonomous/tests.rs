@@ -58,6 +58,54 @@ fn attach(host: &mut Host, frames: Arc<Frames>) {
     host.attach("door", move |_| Ok(Box::new(Sink(frames))))
         .unwrap();
 }
+
+#[test]
+fn live_setup_reuses_perimeter_only_when_the_sampled_points_match() {
+    let mut setup = setup();
+    for (id, leds) in [("one", 1), ("two", 2)] {
+        setup.devices.push(Device {
+            id: id.into(),
+            label: id.into(),
+            role: Role::Ambient,
+            driver: Driver::OpenRgb,
+            leds,
+            rate_hz: 30,
+            enabled: true,
+        });
+    }
+    let scene = scene::example();
+    let period = 1_000_000u64.div_ceil(u64::from(scene.fps));
+    let mut host = Host::new(setup.clone(), scene).unwrap();
+    attach(&mut host, Arc::new(Frames::default()));
+    let owner = host.status("door").unwrap().generation;
+    let mut routes = BTreeMap::from([("one".into(), (false, Default::default()))]);
+    host.set_scene_canvas(None, routes.clone());
+    host.tick(0).unwrap();
+    let perimeter = host.frame.perimeter.clone();
+    let preview = host.preview().to_vec();
+    assert_eq!(perimeter.len(), 1);
+
+    host.install_rgb_setup(
+        setup.clone(),
+        &Default::default(),
+        BTreeMap::new(),
+        None,
+        routes.clone(),
+    );
+    assert_eq!(host.frame.perimeter, perimeter);
+
+    routes.insert("two".into(), (false, Default::default()));
+    host.install_rgb_setup(setup, &Default::default(), BTreeMap::new(), None, routes);
+    assert!(host.frame.perimeter.is_empty());
+    assert_eq!(host.preview(), preview);
+    assert_eq!(host.status("door").unwrap().generation, owner);
+
+    host.tick(1).unwrap();
+    assert!(host.frame.perimeter.is_empty());
+    host.tick(period).unwrap();
+    assert_eq!(host.frame.perimeter.len(), 2);
+}
+
 #[cfg(windows)]
 #[test]
 fn host_uses_audio_only_while_the_sample_is_fresh() {

@@ -201,7 +201,7 @@ pub struct SourceStatus {
     pub error: Option<String>,
     pub polls: u64,
 }
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Cadence(Option<u64>);
 impl Cadence {
     fn due(&mut self, now: u64, hz: u32) -> bool {
@@ -266,6 +266,33 @@ impl Controller {
             active: false,
         })
     }
+    /// Carry forward processing only for routes that survived every queued edit.
+    pub(crate) fn retain_history_from(&mut self, mut previous: Self, retained: &BTreeSet<String>) {
+        self.last_us = previous.last_us;
+        self.active = previous.active;
+        for (route, output) in self.config.routes.iter().zip(&mut self.outputs) {
+            if !retained.contains(&route.device) {
+                continue;
+            }
+            if let Some(index) = previous.config.routes.iter().position(|old| old == route) {
+                std::mem::swap(output, &mut previous.outputs[index]);
+            }
+        }
+        for source in &self.config.sources {
+            if previous.config.sources.contains(source)
+                && self.config.routes.iter().any(|route| {
+                    route.enabled
+                        && !route.scene_edges
+                        && route.source == source.key
+                        && retained.contains(&route.device)
+                })
+                && let Some(old) = previous.sources.remove(&source.key)
+            {
+                self.sources.insert(source.key.clone(), old);
+            }
+        }
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -376,6 +403,16 @@ impl Controller {
         active: bool,
         provider: &mut impl Provider,
     ) -> Result<usize, String> {
+        self.prepare_while(now_us, active, provider, || true)
+    }
+
+    pub(crate) fn prepare_while(
+        &mut self,
+        now_us: u64,
+        active: bool,
+        provider: &mut impl Provider,
+        still_current: impl Fn() -> bool,
+    ) -> Result<usize, String> {
         if self.last_us.is_some_and(|last| now_us < last) {
             return Err("Ambient clock moved backwards".into());
         }
@@ -399,11 +436,19 @@ impl Controller {
                     continue;
                 }
                 let (status, cadence) = self.sources.get_mut(&s.key).unwrap();
-                if !cadence.due(now_us, s.rate_hz) {
+                let mut next = *cadence;
+                if !next.due(now_us, s.rate_hz) {
                     continue;
                 }
+                let observation = provider.poll(&s.key, s.crop, now_ms);
+                // A graph replacement can interrupt a poll. Keep this source
+                // due so a surviving route can poll it immediately.
+                if !still_current() {
+                    return Ok(0);
+                }
+                *cadence = next;
                 status.polls = status.polls.saturating_add(1);
-                match provider.poll(&s.key, s.crop, now_ms).and_then(|frame| {
+                match observation.and_then(|frame| {
                     if let Some(f) = &frame {
                         if f.observed_ms > now_ms
                             || now_ms - f.observed_ms > s.stale_after_ms

@@ -1,6 +1,8 @@
 //! Read-only ARGB capabilities of one bound controller.
 use super::*;
-use crate::devices::openrgb::{identity_from_fields, topology};
+#[cfg(any(windows, test))]
+use crate::devices::openrgb::identity_from_fields;
+use crate::devices::openrgb::topology;
 use serde::Serialize;
 
 /// One managed owner rechecks this complete physical identity and topology
@@ -53,6 +55,7 @@ pub(crate) struct ZoneChannel {
     pub empty_manual: bool,
 }
 
+#[cfg(any(windows, test))]
 impl OpenRgbSession {
     pub(crate) fn read_channels(
         &mut self,
@@ -64,24 +67,18 @@ impl OpenRgbSession {
             let client = self.client.as_ref().ok_or("OpenRGB connection discarded")?;
             self.runtime.block_on(bounded(
                 async {
-                    let group = client.get_all_controllers().await?;
-                    let mut matching = group.iter().filter(|controller| {
-                        identity_from_fields(identity_fields(controller, &kind(controller)))
-                            == identity
-                    });
-                    let controller = matching
-                        .next()
-                        .ok_or_else(|| geometry_error("bound controller is missing"))?;
-                    if matching.next().is_some() {
-                        return Err(geometry_error("bound controller identity is ambiguous"));
-                    }
-                    describe_channels(controller, &describe(controller)?)
+                    let entries = client.get_controller_inventory().await?;
+                    let controller = select_controller(entries, |fields| {
+                        identity_from_fields(fields) == identity
+                    })?
+                    .ok_or_else(|| geometry_error("bound controller is missing"))?;
+                    describe_channels(&controller, &describe(&controller)?)
                 },
                 deadline,
                 cancelled,
             ))
         };
-        self.finish(result)
+        self.finish(result).map_err(Into::into)
     }
 }
 
@@ -89,11 +86,14 @@ pub(super) fn unconfigured_argb(
     controller: &Controller,
     info: &ControllerInfo,
 ) -> Option<UnconfiguredArgb> {
-    if info.leds != 0 {
+    if !info.zones.iter().any(|zone| zone.leds == 0) {
         return None;
     }
     let channels = describe_channels(controller, info).ok()?.channels;
-    if !channels.iter().any(|zone| zone.mode == "manual") {
+    if !channels
+        .iter()
+        .any(|zone| zone.mode == "manual" && zone.leds == 0)
+    {
         return None;
     }
     let label: String = info

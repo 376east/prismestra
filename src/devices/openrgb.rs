@@ -17,6 +17,30 @@ pub fn identity(controller: &ControllerInfo) -> String {
 pub(crate) fn identity_from_fields(fields: [&str; 5]) -> String {
     digest(json!(fields))
 }
+
+// A matching bundled HID/serial detector can own the same endpoint even
+// when its SDK identity differs.
+pub(crate) fn native_route(location: &str) -> Option<String> {
+    let (kind, target) = location.split_once(':')?;
+    let target = target.trim();
+    if kind.eq_ignore_ascii_case("hid") {
+        let path = target.to_ascii_lowercase();
+        if path.starts_with(r"\\?\hid#") {
+            return Some(format!("hid:{path}"));
+        }
+    }
+    if kind.eq_ignore_ascii_case("serial") {
+        let port = target
+            .strip_prefix(r"\\.\")
+            .unwrap_or(target)
+            .to_ascii_uppercase();
+        if crate::transport::serial::port_path(&port).is_ok() {
+            return Some(format!("serial:{port}"));
+        }
+    }
+    None
+}
+
 pub fn topology(controller: &ControllerInfo) -> String {
     let zones = controller
         .zones

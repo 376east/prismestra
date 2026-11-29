@@ -1,4 +1,4 @@
-use std::{pin::Pin, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, pin::Pin, time::Duration};
 
 use crate::{Acknowledge, OpenRgbError::ProtocolError, protocol::PacketId};
 use crate::{DeserFromBuf, OpenRgbError, OpenRgbResult, ReceivedMessage, SerToBuf, WriteMessage};
@@ -138,6 +138,11 @@ impl OpenRgbMessageHeader {
 pub(crate) struct ProtocolStream {
     stream: TcpStream,
     protocol_version: u32,
+    // A snapshot may become stale while reading another controller's descriptor.
+    // Track only IDs already described or addressed for output. A change
+    // invalidates that ID until reconnect.
+    controller_snapshots: HashMap<u32, Option<&'static str>>,
+    check_inventory_before_mode: bool,
 }
 
 impl ProtocolStream {
@@ -149,7 +154,13 @@ impl ProtocolStream {
         Ok(Self {
             stream,
             protocol_version,
+            controller_snapshots: HashMap::new(),
+            check_inventory_before_mode: false,
         })
+    }
+
+    pub fn socket_addresses(&self) -> std::io::Result<(SocketAddr, SocketAddr)> {
+        Ok((self.stream.local_addr()?, self.stream.peer_addr()?))
     }
 
     pub fn protocol_version(&self) -> u32 {
@@ -197,6 +208,11 @@ impl ProtocolStream {
 
         while !ids.is_empty() {
             let packet = self.recv_packet().await?;
+            for &(device_id, request_id) in &ids {
+                if let Some(device_id) = self.output_device(device_id, request_id) {
+                    self.check_output_snapshot(device_id)?;
+                }
+            }
 
             if packet.header.packet_id.is_server_only() {
                 continue;
@@ -228,28 +244,38 @@ impl ProtocolStream {
             return Ok(()); // only applies to protocol version 6 and up
         }
 
+        // Drain this request's ACK even if a controller update invalidates it.
+        // The next write to an unaffected controller must see a clean stream.
         let ack = self
             .read_packet::<Acknowledge>(device_id, PacketId::Acknowledge)
             .await?;
-
-        if !ack.status_code.is_ok() {
-            return Err(OpenRgbError::ProtocolError(format!(
-                "Acknowledge returned error: {:?}",
-                ack
-            )));
-        }
-
         if ack.packet_id != packet_id {
             return Err(OpenRgbError::ProtocolError(format!(
                 "Received acknowledge contains unexpected packet id. Expected {}, got {}",
                 packet_id, ack.packet_id
             )));
         }
-        Ok(())
+        if let Some(device_id) = self.output_device(device_id, packet_id) {
+            self.check_output_snapshot(device_id)?;
+        }
+        if !ack.status_code.is_ok() {
+            return Err(OpenRgbError::ProtocolError(format!(
+                "Acknowledge returned error: {:?}",
+                ack
+            )));
+        }
+        self.check_mode_inventory(packet_id)
     }
 
     /// Returns received packet without validating the device or packet id.
     pub async fn recv_packet(&mut self) -> OpenRgbResult<RecvPacket> {
+        self.recv_packet_for_output(None).await
+    }
+
+    async fn recv_packet_for_output(
+        &mut self,
+        output_device: Option<u32>,
+    ) -> OpenRgbResult<RecvPacket> {
         // This reads directly from the stream as opposed to other deserialisation
         let packet = RecvPacket::read(&mut self.stream).await?;
         if packet.header.packet_id == PacketId::DeviceListUpdated {
@@ -257,7 +283,107 @@ impl ProtocolStream {
                 "OpenRGB inventory changed; discard session and rebind".into(),
             ));
         }
+        if self.protocol_version < 6
+            || packet.header.packet_id != PacketId::RGBControllerSignalUpdate
+        {
+            return Ok(packet);
+        }
+        if let Some(error) = Self::controller_update_error(&packet.data) {
+            let device_id = packet.header.device_id;
+            if let Some(status) = self.controller_snapshots.get_mut(&device_id) {
+                status.get_or_insert(error);
+            }
+            if output_device == Some(device_id) {
+                return Err(Self::output_invalidated(device_id, error));
+            }
+        }
         Ok(packet)
+    }
+
+    fn controller_update_error(data: &[u8]) -> Option<&'static str> {
+        const UPDATE_LEDS: u32 = 0;
+        const CONFIGURE_ZONE: u32 = 3;
+        const SET_DEVICE_SPECIFIC_CONFIGURATION: u32 = 8;
+        const SET_DEVICE_SPECIFIC_ZONE_CONFIGURATION: u32 = 9;
+        const CONFIGURE_DEVICE: u32 = 10;
+        const DEVICE_CHANGED: u32 = 11;
+        const MALFORMED: &str = "malformed controller update";
+        let Some((header, description)) = data.split_first_chunk::<8>() else {
+            return Some(MALFORMED);
+        };
+        let (size, reason) = header.split_at(4);
+        if u32::from_le_bytes(size.try_into().unwrap()) as usize != data.len() {
+            return Some(MALFORMED);
+        }
+        let reason = u32::from_le_bytes(reason.try_into().unwrap());
+        // SDK6 sends a color count for LED changes, and a device type for every
+        // other reason. Neither description is needed to decide whether to rebind.
+        if description.len() < if reason == UPDATE_LEDS { 2 } else { 4 } {
+            return Some(MALFORMED);
+        }
+        match reason {
+            CONFIGURE_ZONE
+            | SET_DEVICE_SPECIFIC_CONFIGURATION
+            | SET_DEVICE_SPECIFIC_ZONE_CONFIGURATION
+            | CONFIGURE_DEVICE
+            | DEVICE_CHANGED => Some("controller topology changed"),
+            _ => None,
+        }
+    }
+
+    fn output_device(&self, device_id: u32, request_id: PacketId) -> Option<u32> {
+        (self.protocol_version >= 6
+            && matches!(
+                request_id,
+                PacketId::RGBControllerUpdateLeds
+                    | PacketId::RGBControllerUpdateZoneLeds
+                    | PacketId::RGBControllerUpdateMode
+            ))
+        .then_some(device_id)
+    }
+
+    fn remember_controller(&mut self, device_id: u32) -> OpenRgbResult<()> {
+        if self.controller_snapshots.len() >= 128
+            && !self.controller_snapshots.contains_key(&device_id)
+        {
+            return Err(ProtocolError(
+                "OpenRGB observed controller count exceeds 128".into(),
+            ));
+        }
+        self.controller_snapshots.entry(device_id).or_insert(None);
+        Ok(())
+    }
+
+    pub(crate) fn check_output_snapshot(&self, device_id: u32) -> OpenRgbResult<()> {
+        if let Some(Some(error)) = self.controller_snapshots.get(&device_id) {
+            return Err(Self::output_invalidated(device_id, error));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_current_inventory_for_mode(&mut self) {
+        self.check_inventory_before_mode = true;
+    }
+
+    // An inventory-based mode change relies on peer descriptions to establish
+    // uniqueness. Check after draining pending notices and again after the ACK.
+    fn check_mode_inventory(&self, packet_id: PacketId) -> OpenRgbResult<()> {
+        if packet_id == PacketId::RGBControllerUpdateMode
+            && self.check_inventory_before_mode
+            && let Some((id, error)) = self
+                .controller_snapshots
+                .iter()
+                .find_map(|(&id, &error)| error.map(|error| (id, error)))
+        {
+            return Err(Self::output_invalidated(id, error));
+        }
+        Ok(())
+    }
+
+    fn output_invalidated(device_id: u32, error: &str) -> OpenRgbError {
+        ProtocolError(format!(
+            "OpenRGB {error} for ID {device_id}; discard session and rebind"
+        ))
     }
 
     async fn read_packet<T: DeserFromBuf>(
@@ -267,9 +393,7 @@ impl ProtocolStream {
     ) -> OpenRgbResult<T> {
         loop {
             // Keep receiving packets until we get one that we don't ignore. This is likely the response we're looking for
-            let packet =
-                tokio::time::timeout(Duration::from_secs(1), async { self.recv_packet().await })
-                    .await??;
+            let packet = tokio::time::timeout(Duration::from_secs(1), self.recv_packet()).await??;
 
             if packet.header.packet_id.is_server_only()
                 && packet.header.packet_id != packet_id.expected_response()
@@ -300,7 +424,11 @@ impl ProtocolStream {
                         )));
                     }
 
-                    return T::deserialize(&mut recv);
+                    let result = T::deserialize(&mut recv)?;
+                    if self.protocol_version >= 6 && packet_id == PacketId::RequestControllerData {
+                        self.remember_controller(device_id)?;
+                    }
+                    return Ok(result);
                 }
             }
         }
@@ -312,10 +440,17 @@ impl ProtocolStream {
         packet_id: PacketId,
         data: T,
     ) -> OpenRgbResult<()> {
-        if matches!(
-            packet_id,
-            PacketId::RGBControllerUpdateLeds | PacketId::RGBControllerUpdateMode
-        ) {
+        let output_device = self.output_device(device_id, packet_id);
+        if let Some(device_id) = output_device {
+            self.remember_controller(device_id)?;
+            self.check_output_snapshot(device_id)?;
+        }
+        if output_device.is_some()
+            || matches!(
+                packet_id,
+                PacketId::RGBControllerUpdateLeds | PacketId::RGBControllerUpdateMode
+            )
+        {
             // Peek never consumes a partial packet. A pending notification must be
             // handled before an output write, using the existing bounded parser.
             loop {
@@ -333,7 +468,7 @@ impl ProtocolStream {
                 if !ready {
                     break;
                 }
-                let packet = self.recv_packet().await?;
+                let packet = self.recv_packet_for_output(output_device).await?;
                 if !packet.header.packet_id.is_server_only() {
                     return Err(ProtocolError(
                         "Unexpected pending OpenRGB packet before output".into(),
@@ -341,6 +476,7 @@ impl ProtocolStream {
                 }
             }
         }
+        self.check_mode_inventory(packet_id)?;
         let mut buf = WriteMessage::new(self.protocol_version());
         data.serialize(&mut buf)?;
         let packet_size = buf.len() as u32;
@@ -392,5 +528,95 @@ impl AsyncWrite for ProtocolStream {
     ) -> std::task::Poll<Result<(), std::io::Error>> {
         let pin = Pin::new(&mut self.get_mut().stream);
         AsyncWrite::poll_shutdown(pin, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::OpenRgbClient;
+    use tokio::{net::TcpListener, time::timeout};
+
+    #[tokio::test]
+    async fn rejected_tcp_check_closes_without_sending_sdk_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let checked = Cell::new(None);
+        let connect = OpenRgbClient::connect_to_checked(endpoint, 6, |local, peer| {
+            checked.set(Some((local, peer)));
+            Err(ProtocolError("fixture refused the TCP peer".into()))
+        });
+        let server = async {
+            let (mut stream, remote) = listener.accept().await.unwrap();
+            let mut byte = [0];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+            (remote, stream.local_addr().unwrap())
+        };
+        let (result, addresses) = timeout(Duration::from_secs(3), async {
+            tokio::join!(connect, server)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError(message)) if message == "fixture refused the TCP peer")
+        );
+        assert_eq!(checked.get(), Some(addresses));
+    }
+
+    async fn send_words(stream: &mut TcpStream, packet_id: PacketId, words: &[u32]) {
+        OpenRgbMessageHeader {
+            packet_id,
+            device_id: 0,
+            packet_size: size_of_val(words) as u32,
+        }
+        .write(stream)
+        .await
+        .unwrap();
+        for &word in words {
+            stream.write_u32_le(word).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_tcp_check_precedes_normal_sdk6_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let checked = Cell::new(None);
+        let connect = OpenRgbClient::connect_to_checked(endpoint, 6, |local, peer| {
+            checked.set(Some((local, peer)));
+            Ok(())
+        });
+        let server = async {
+            let (mut stream, remote) = listener.accept().await.unwrap();
+            let version = RecvPacket::read(&mut stream).await.unwrap();
+            assert_eq!(checked.get(), Some((remote, stream.local_addr().unwrap())));
+            assert_eq!(version.header.packet_id, PacketId::RequestProtocolVersion);
+            assert_eq!(version.data, 6u32.to_le_bytes());
+            send_words(&mut stream, PacketId::RequestProtocolVersion, &[6]).await;
+            send_words(
+                &mut stream,
+                PacketId::Acknowledge,
+                &[PacketId::RequestProtocolVersion as u32, 0],
+            )
+            .await;
+
+            let flags = RecvPacket::read(&mut stream).await.unwrap();
+            assert_eq!(flags.header.packet_id, PacketId::SetClientFlags);
+            send_words(&mut stream, PacketId::SetServerFlags, &[1]).await;
+            send_words(
+                &mut stream,
+                PacketId::Acknowledge,
+                &[PacketId::SetClientFlags as u32, 0],
+            )
+            .await;
+        };
+        let (client, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(connect, server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.unwrap().get_protocol_version(), 6);
     }
 }

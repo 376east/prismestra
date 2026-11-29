@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::{fmt::Debug, time::Duration};
 
@@ -6,7 +6,10 @@ use crate::FlagSet;
 use tokio::net::ToSocketAddrs;
 use tokio::sync::Mutex;
 
-use super::data::{Color, ControllerData, ModeData, RawString, SegmentData};
+use super::data::{
+    Color, ControllerData, ControllerDescriptor, ControllerDescriptorError, ModeData, RawString,
+    SegmentData,
+};
 use crate::{
     AutoStartSettings, ClientFlags, ControllerIds, DetectionProgressChange, DetectorSettings,
     EffectsPluginPacket, HidDeviceList, I2cBusList, Json, LogEntry, LogManagerSettings,
@@ -51,14 +54,38 @@ impl OpenRgbProtocol {
         addr: impl ToSocketAddrs + Debug + Copy,
         protocol_version: u32,
     ) -> OpenRgbResult<Self> {
+        let stream = Self::connect_stream(addr, protocol_version).await?;
+        Self::new(stream).await
+    }
+
+    pub async fn connect_to_checked(
+        addr: impl ToSocketAddrs + Debug + Copy,
+        protocol_version: u32,
+        check: impl FnOnce(SocketAddr, SocketAddr) -> OpenRgbResult<()>,
+    ) -> OpenRgbResult<Self> {
+        let stream = Self::connect_stream(addr, protocol_version).await?;
+        let (local, peer) =
+            stream
+                .socket_addresses()
+                .map_err(|source| OpenRgbError::ConnectionError {
+                    addr: format!("{addr:?}"),
+                    source,
+                })?;
+        check(local, peer)?;
+        Self::new(stream).await
+    }
+
+    async fn connect_stream(
+        addr: impl ToSocketAddrs + Debug + Copy,
+        protocol_version: u32,
+    ) -> OpenRgbResult<ProtocolStream> {
         tracing::debug!("Connecting to OpenRGB server at {:?}...", addr);
-        let stream = ProtocolStream::connect(addr, protocol_version)
+        ProtocolStream::connect(addr, protocol_version)
             .await
             .map_err(|source| OpenRgbError::ConnectionError {
                 addr: format!("{addr:?}"),
                 source,
-            })?;
-        Self::new(stream).await
+            })
     }
 }
 
@@ -180,6 +207,36 @@ impl OpenRgbProtocol {
             .await?;
         c.set_id(controller_id);
         Ok(c)
+    }
+
+    pub(crate) async fn get_controller_descriptors(
+        &self,
+        ids: Vec<u32>,
+    ) -> OpenRgbResult<Vec<(u32, ControllerDescriptor)>> {
+        let mut stream = self.stream.lock().await;
+        let mut descriptors = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut descriptor: ControllerDescriptor = stream
+                .request(id, PacketId::RequestControllerData, &self.protocol_id)
+                .await?;
+            if let Ok(data) = &mut descriptor.0 {
+                data.set_id(id);
+            }
+            descriptors.push((id, descriptor));
+        }
+
+        // A later response or ACK can carry an SDK6 update for an earlier ID.
+        // Its previously read identity no longer proves uniqueness.
+        for (id, descriptor) in &mut descriptors {
+            if let Err(error) = stream.check_output_snapshot(*id) {
+                descriptor.0 = Err(ControllerDescriptorError {
+                    identity: None,
+                    error,
+                });
+            }
+        }
+        stream.require_current_inventory_for_mode();
+        Ok(descriptors)
     }
 
     /// Resize a controller zone.
@@ -826,8 +883,7 @@ mod tests {
 
     use std::time::Duration;
 
-    use crate::FlagSet;
-    use crate::{SegmentData, ZoneFlags};
+    use crate::{ClientFlags, SegmentData, ZoneFlags};
     use tracing_test::traced_test;
 
     use crate::{
@@ -855,7 +911,7 @@ mod tests {
     #[ignore = "can only test with openrgb running"]
     async fn test_set_client_flags() -> OpenRgbResult<()> {
         let client = OpenRgbProtocol::connect_to(DEFAULT_ADDR, DEFAULT_PROTOCOL).await?;
-        let flags = client.set_client_flags(FlagSet::full()).await?;
+        let flags = client.set_client_flags(ClientFlags::all()).await?;
         println!("flags: {0:?}", flags);
         Ok(())
     }

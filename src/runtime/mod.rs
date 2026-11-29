@@ -66,6 +66,7 @@ struct Core {
     frame: std::sync::Arc<FrameView>,
     external: BTreeMap<String, std::sync::Arc<[Rgb]>>,
     feed: Option<frame_feed::Reader>,
+    feed_routes: Option<std::sync::Arc<BTreeMap<String, frame_feed::Route>>>,
     generation: u64,
     sequence: u64,
     last_us: Option<u64>,
@@ -92,6 +93,7 @@ impl Core {
             frame: Default::default(),
             external: BTreeMap::new(),
             feed: None,
+            feed_routes: None,
             generation: 0,
             sequence: 0,
             last_us: None,
@@ -128,6 +130,7 @@ impl Core {
         self.frame = Default::default();
         self.external.clear();
         self.feed = None;
+        self.feed_routes = None;
         self.power_intents.clear();
         self.requested.clear();
 
@@ -238,7 +241,8 @@ impl Core {
         Ok(())
     }
     fn validate_feed(&self, feed: &frame_feed::Reader) -> Result<(), String> {
-        if feed.routes().iter().any(|(id, r)| {
+        let batch = feed.snapshot();
+        if batch.routes.iter().any(|(id, r)| {
             !self
                 .setup
                 .devices
@@ -257,7 +261,9 @@ impl Core {
     }
     fn clear_feed(&mut self) {
         if let Some(feed) = self.feed.take() {
-            for (id, r) in feed.routes() {
+            let batch = feed.snapshot();
+            self.sync_feed_routes(&batch.routes);
+            for (id, r) in batch.routes.iter() {
                 if !self.fallback_routes.contains_key(id) {
                     self.external
                         .insert(id.clone(), vec![Rgb::default(); r.leds].into());
@@ -265,6 +271,7 @@ impl Core {
                 self.cadences.remove(id);
             }
         }
+        self.feed_routes = None;
         // A later suspend can stage black after the original feed was detached.
         // On unbind, a route with scene fallback must stop using external colors.
         for id in self.fallback_routes.keys() {
@@ -277,8 +284,20 @@ impl Core {
     fn monitor_frame(&self, id: &str, now: u64) -> Result<(), frame_feed::Unavailable> {
         use frame_feed::Unavailable;
         let feed = self.feed.as_ref().ok_or(Unavailable::Disconnected)?;
-        let route = feed.routes().get(id).ok_or(Unavailable::Disconnected)?;
-        feed.snapshot().fresh_frame(id, route, now).map(|_| ())
+        feed.snapshot().fresh_frame(id, now).map(|_| ())
+    }
+
+    fn sync_feed_routes(&mut self, routes: &std::sync::Arc<BTreeMap<String, frame_feed::Route>>) {
+        if let Some(previous) = &self.feed_routes {
+            if std::sync::Arc::ptr_eq(previous, routes) {
+                return;
+            }
+            for id in previous.keys().filter(|id| !routes.contains_key(*id)) {
+                self.external.remove(id);
+                self.cadences.remove(id);
+            }
+        }
+        self.feed_routes = Some(routes.clone());
     }
 
     fn refresh_feed(&mut self, now_us: u64) -> Result<(), String> {
@@ -286,9 +305,10 @@ impl Core {
             return Ok(());
         };
         let batch = feed.snapshot();
+        self.sync_feed_routes(&batch.routes);
         let now = now_us / 1000;
-        for (id, route) in feed.routes() {
-            if let Ok(frame) = batch.fresh_frame(id, route, now) {
+        for (id, route) in batch.routes.iter() {
+            if let Ok(frame) = batch.fresh_frame(id, now) {
                 if self
                     .external
                     .insert(id.clone(), frame.colors.clone())
@@ -318,7 +338,8 @@ impl Core {
         if batch.closed {
             return None;
         }
-        feed.routes()
+        batch
+            .routes
             .iter()
             .filter_map(|(id, r)| {
                 batch

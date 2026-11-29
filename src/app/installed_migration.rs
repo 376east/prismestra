@@ -261,17 +261,18 @@ fn apply(
     checked_local_path(&local_path).map_err(err)?;
     let (mut local, local_bytes) = Local::read_draft_bytes(&local_path, &document)?;
     local.validate(&document)?;
-    let owned_endpoint = owned_backend_endpoint(&source);
+    let owned_endpoint = owned_backend_endpoint(&source).map(crate::devices::canonical_endpoint);
     let mut used_bundled_backend = false;
     let mut external_uses_bundled_endpoint = false;
     let mut rewritten = false;
     for binding in local.devices.values_mut() {
         if let Binding::OpenRgb { endpoint, .. } = binding {
-            if Some(*endpoint) == owned_endpoint {
+            let canonical = crate::devices::canonical_endpoint(*endpoint);
+            if Some(canonical) == owned_endpoint {
                 rewritten |= *endpoint != bundled;
                 *endpoint = bundled;
                 used_bundled_backend = true;
-            } else if *endpoint == bundled {
+            } else if canonical == crate::devices::canonical_endpoint(bundled) {
                 external_uses_bundled_endpoint = true;
             }
         }
