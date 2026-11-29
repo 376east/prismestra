@@ -6,7 +6,8 @@ components/openrgb/distribution-assets.json). Generate with:
     python scripts/build_device_model_catalog.py OPENRGB_SOURCE.zip
 
 Pass --check to verify that the checked-in JSON is current. No compilation,
-hardware access, or source extraction is required.
+hardware access, or source extraction is required for a standalone source ZIP.
+For Pages, pass --release-sources with the published corresponding sources ZIP.
 
 Coverage includes enabled detector registrations and the model tables handled
 in retail_models(). Some registrations identify a family or protocol.
@@ -24,9 +25,11 @@ from fnmatch import fnmatchcase
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from component_archive import file_pin, json_object
+from component_archive import MAX_COMPONENT_BYTES, extract_component, file_pin, json_object, safe_archive_name
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,9 +97,12 @@ def windows_controller(path, exclusions):
     )
 
 
-def patch_exclusions():
-    lock = json_object((COMPONENT / "source-lock.json").read_bytes())
-    patch = COMPONENT / lock["patch"]
+def patch_exclusions(lock_path):
+    lock = json_object(lock_path.read_bytes())
+    name = safe_archive_name(lock["patch"])
+    if len(name.parts) != 1:
+        raise ValueError("Expected an OpenRGB patch basename")
+    patch = lock_path.with_name(name.name)
     file_pin(patch, lock["patch_sha256"])
     changes = patch.read_text(encoding="utf-8")
     if "prismestra_pc_backend" not in lock["configuration"]:
@@ -327,14 +333,8 @@ def unique_models(rows):
         yield best
 
 
-def build_catalog(source_zip):
-    lock, exclusions = patch_exclusions()
+def build_catalog(source_zip, lock, exclusions):
     revision = lock["revision"]
-    asset = f"source/openrgb-headless-{revision}-source.zip"
-    assets = json_object((COMPONENT / "distribution-assets.json").read_bytes())
-    pin = next((entry["sha256"] for entry in assets["files"] if entry["path"] == asset), None)
-    file_pin(source_zip, pin)
-
     blob = f"{lock['repository']}/blob/{revision}"
     rows = []
     with ZipFile(source_zip) as archive:
@@ -364,6 +364,29 @@ def build_catalog(source_zip):
     }
 
 
+def catalog_from_release_sources(source_zip):
+    with TemporaryDirectory() as temporary, ZipFile(source_zip) as archive:
+        root = Path(temporary)
+        entry = json_object(archive.read("source-manifest.json"))["openrgb_component"]
+        name = safe_archive_name(entry["file"])
+        if len(name.parts) != 1 or name.suffix != ".zip":
+            raise ValueError("Expected a component ZIP basename in the release source manifest")
+        member = f"openrgb/{name}"
+        if archive.namelist().count(member) != 1 or archive.getinfo(member).file_size > MAX_COMPONENT_BYTES:
+            raise ValueError("Invalid component ZIP in the release sources")
+        bundle = root / name
+        with archive.open(member) as reader, bundle.open("xb") as writer:
+            shutil.copyfileobj(reader, writer)
+
+        component = root / "component"
+        backend = extract_component(bundle, component, entry["sha256"])
+        lock, exclusions = patch_exclusions(component / "build/source-lock.json")
+        if lock["revision"] != backend["revision"]:
+            raise ValueError("Component manifest and source lock have different OpenRGB revisions")
+        source = component / f"source/openrgb-headless-{backend['revision']}-source.zip"
+        return build_catalog(source, lock, exclusions)
+
+
 def render(catalog):
     # Keep one model per line so adding or changing a model is one diff line.
     models = ",\n".join(f"    {json.dumps(model, ensure_ascii=False)}" for model in catalog["devices"])
@@ -375,17 +398,27 @@ def render(catalog):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source_zip", type=Path, help="hash-pinned OpenRGB component source archive")
+    parser.add_argument("source_zip", type=Path, help="hash-pinned OpenRGB source archive or corresponding release sources")
+    parser.add_argument("--release-sources", action="store_true", help="read the component from the release source ZIP")
+    parser.add_argument("--output", type=Path, default=OUTPUT, help="destination catalog")
     parser.add_argument("--check", action="store_true", help="compare with the checked-in catalog")
     args = parser.parse_args()
-    catalog = build_catalog(args.source_zip)
+    if args.release_sources:
+        catalog = catalog_from_release_sources(args.source_zip)
+    else:
+        lock, exclusions = patch_exclusions(COMPONENT / "source-lock.json")
+        asset = f"source/openrgb-headless-{lock['revision']}-source.zip"
+        assets = json_object((COMPONENT / "distribution-assets.json").read_bytes())
+        pin = next((entry["sha256"] for entry in assets["files"] if entry["path"] == asset), None)
+        file_pin(args.source_zip, pin)
+        catalog = build_catalog(args.source_zip, lock, exclusions)
     data = render(catalog)
     if args.check:
-        if OUTPUT.read_bytes().replace(b"\r\n", b"\n") != data:
+        if args.output.read_bytes().replace(b"\r\n", b"\n") != data:
             parser.exit(1, "OpenRGB catalog does not match the pinned source\n")
     else:
-        OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-        OUTPUT.write_bytes(data)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_bytes(data)
     print(f"{len(catalog['devices'])} OpenRGB names from {catalog['revision']}")
 
 

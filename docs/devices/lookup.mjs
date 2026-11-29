@@ -200,10 +200,16 @@ async function start() {
   const selected = params.get('category') || (params.has('route') ? 'route:' + params.get('route') : '');
   filter.value = filters.includes(selected) ? selected : '';
 
+  const embeddedOpenRGB = el('openrgb-catalog');
   const loads = await Promise.allSettled(['openrgb.json', 'prismestra.json'].map(async (path) => {
-    const response = await fetch(path);
-    if (!response.ok) throw new Error('Catalog request failed: ' + response.status);
-    const catalog = await response.json();
+    let catalog;
+    if (path === 'openrgb.json' && embeddedOpenRGB) {
+      catalog = JSON.parse(embeddedOpenRGB.content.textContent);
+    } else {
+      const response = await fetch(path);
+      if (!response.ok) throw new Error('Catalog request failed: ' + response.status);
+      catalog = await response.json();
+    }
     if (!Array.isArray(catalog.devices)) throw new Error('Invalid catalog');
     return catalog;
   }));
