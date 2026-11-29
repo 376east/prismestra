@@ -1,0 +1,109 @@
+name: Promote Stable Setup
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      recover_from_reserve:
+        description: Recover a pending release from the protected exact ZIP reserve
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish-stable-release
+  queue: max
+
+jobs:
+  release-environment:
+    name: Verify the configured Stable release environment
+    if: >-
+      github.server_url == 'https://github.com' && github.repository_id == '1450402221' && github.ref_type == 'tag' &&
+      (github.event_name == 'workflow_dispatch' || github.event.created && !github.event.deleted)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Check the environment and its deployment tag policy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          route="repos/$GITHUB_REPOSITORY/environments/stable-release"
+          if ! gh api --hostname github.com --method GET "$route" |
+            jq -e '
+              .name == "stable-release" and
+              (.deployment_branch_policy | .custom_branch_policies == true and .protected_branches == false)
+            ' >/dev/null; then
+            echo "::error::Configure stable-release with an explicit deployment tag policy before promotion."
+            exit 1
+          fi
+          if ! gh api --hostname github.com --method GET --paginate "$route/deployment-branch-policies?per_page=100" |
+            jq -es '
+              all(.[]; (.branch_policies | type) == "array") and
+              ([.[].branch_policies[]] | length > 0 and
+                all(.[]; .type == "tag" and (.name | type == "string" and startswith("v"))))
+            ' >/dev/null; then
+            echo "::error::Allow only v-prefixed deployment tag policies in stable-release."
+            exit 1
+          fi
+
+  publish:
+    name: Promote the accepted candidate
+    needs: release-environment
+    environment: stable-release
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the protected record and promote its exact files
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTION_RECORD: ${{ secrets.STABLE_PROMOTION_RECORD }}
+          USE_RESERVE: ${{ inputs.recover_from_reserve == true }}
+          RESERVE_ARCHIVE_URL: ${{ inputs.recover_from_reserve == true && secrets.STABLE_RESERVE_ARCHIVE_URL || '' }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:PROMOTION_RECORD)) {
+            throw 'Missing the protected stable promotion record.'
+          }
+          $record = Join-Path $env:RUNNER_TEMP stable-promotion-record.json
+          $reserveUrl = $env:RESERVE_ARCHIVE_URL
+          Remove-Item Env:RESERVE_ARCHIVE_URL -ErrorAction SilentlyContinue
+          [IO.File]::WriteAllText($record, $env:PROMOTION_RECORD)
+          Remove-Item Env:PROMOTION_RECORD
+          try {
+            $tagObject = git rev-parse "refs/tags/$env:GITHUB_REF_NAME"
+            if ($LASTEXITCODE -ne 0) { throw 'The checked-out tag is missing.' }
+            $commit = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0) { throw 'The checked-out commit is missing.' }
+            $tagInputs = @{ Tag = $env:GITHUB_REF_NAME; Commit = $commit; TagObject = $tagObject }
+            $candidateInputs = @{}
+            if ($env:USE_RESERVE -ceq 'true') {
+              $candidateInputs.ReserveUrl = $reserveUrl
+            }
+            ./scripts/installer/publish_promoted_candidate.ps1 @tagInputs @candidateInputs `
+              -PromotionRecordPath $record -OutputDirectory (Join-Path $env:RUNNER_TEMP stable-candidate)
+          }
+          finally {
+            Remove-Item -LiteralPath $record -Force
+          }
+
+  refresh-site:
+    name: Refresh website downloads
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch Pages reconciliation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run device-lookup.yml --repo "github.com/$GITHUB_REPOSITORY" --ref master

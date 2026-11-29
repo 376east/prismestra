@@ -23,11 +23,12 @@ WEBVIEW_PROBE_IMPORTS = {
     "advapi32.dll", "api-ms-win-core-synch-l1-2-0.dll", "kernel32.dll", "ntdll.dll",
 }
 POLICY_TOOL = "Prismestra-Setup-Policy.exe"
+UPDATE_TARGET = "Prismestra-Update-Target.json"
 LEGACY_STARTUP_TOOL = "Prismestra-Legacy-Startup.exe"
 POLICY_TOOL_IMPORTS = WEBVIEW_PROBE_IMPORTS | {
-    "combase.dll", "ole32.dll", "oleaut32.dll", "shell32.dll",
+    "bcryptprimitives.dll", "combase.dll", "ole32.dll", "oleaut32.dll", "shell32.dll",
 }
-LEGACY_STARTUP_TOOL_IMPORTS = POLICY_TOOL_IMPORTS | {"bcryptprimitives.dll", "user32.dll"}
+LEGACY_STARTUP_TOOL_IMPORTS = POLICY_TOOL_IMPORTS | {"user32.dll"}
 PREREQUISITES = {
     "vc_redist_x64": ("vc_redist.x64.exe", 10 << 20, "Microsoft Corporation", {"aka.ms", "download.visualstudio.microsoft.com"}),
     "webview2_x64": ("MicrosoftEdgeWebView2RuntimeInstallerX64.exe", 30 << 20, "Microsoft Corporation", {"go.microsoft.com", "msedge.sf.dl.delivery.mp.microsoft.com", "msedge.api.cdp.microsoft.com"}),
@@ -138,9 +139,11 @@ def stage_app_notices(release_dir, payload, app_sha, commit):
 
 def stage_webview_probe(destination):
     probe = destination / WEBVIEW_PROBE
+    linker = os.environ.get("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER")
+    linker_args = ["-C", f"linker={linker}"] if linker else []
     subprocess.run([
         "rustc", "--edition", "2024", "--target", "x86_64-pc-windows-msvc",
-        "-C", "target-feature=+crt-static", "-C", "opt-level=s",
+        "-C", "target-feature=+crt-static", "-C", "opt-level=s", *linker_args,
         "--crate-name", "prismestra_setup_probe", "-o", str(probe),
         str(ROOT / "installer/webview-probe.rs"),
     ], check=True)
@@ -178,7 +181,8 @@ def stage_setup_tools(destination):
 
 
 def stage_inno_source(stage, version, stem, *, test_namespace, webview_probe_hash,
-                      setup_tool_hashes, include_pawnio, runtime_floor, light=False):
+                      setup_tool_hashes, include_pawnio, runtime_floor, light=False,
+                      update_target_hash=None):
     app_name = "Prismestra Lifecycle Test" if test_namespace else "Prismestra"
     app_dir = f"{app_name}\\{test_namespace}" if test_namespace else app_name
     compiler_defs = [
@@ -195,6 +199,7 @@ def stage_inno_source(stage, version, stem, *, test_namespace, webview_probe_has
         defs.append(f'#define WebViewProbeSha256 "{webview_probe_hash}"')
         defs.append(f'#define PolicyToolSha256 "{setup_tool_hashes[POLICY_TOOL]}"')
         defs.append(f'#define LegacyStartupToolSha256 "{setup_tool_hashes[LEGACY_STARTUP_TOOL]}"')
+        defs.append(f'#define UpdateTargetSha256 "{update_target_hash}"')
     if light:
         defs.append("#define DownloadWebView")
     if include_pawnio:
@@ -266,6 +271,23 @@ def package(args):
     if runtime_floor is not None:
         manifest["minimum_vc_runtime"] = ".".join(map(str, runtime_floor))
     write_json(payload / "install-manifest.json", manifest)
+    update_target_hash = None
+    if not test_mode:
+        component_manifest = payload / "components/openrgb/component-manifest.json"
+        runtime = json_object(component_manifest.read_bytes())["files"]
+        update_target = stage / "prerequisites" / UPDATE_TARGET
+        write_json(update_target, {
+            "install_manifest_sha256": sha256(payload / "install-manifest.json"),
+            "component_manifest_sha256": sha256(component_manifest),
+            "app_sha256": args.app_sha256,
+            "policy_tool_sha256": setup_tool_hashes[POLICY_TOOL],
+            "legacy_startup_sha256": setup_tool_hashes[LEGACY_STARTUP_TOOL],
+            "runtime_sha256": {
+                row["path"].removeprefix("runtime/"): row["sha256"]
+                for row in runtime if row["path"].startswith("runtime/")
+            },
+        })
+        update_target_hash = sha256(update_target)
     if test_mode:
         stem = f"Prismestra-{args.version}-{args.expected_commit[:12]}-x64-test-{args.test_namespace}"
     else:
@@ -273,7 +295,8 @@ def package(args):
         stem = f"Prismestra-Setup{variant}-{args.version}-x64"
     stage_inno_source(stage, args.version, stem, test_namespace=args.test_namespace,
                       webview_probe_hash=webview_probe_hash, setup_tool_hashes=setup_tool_hashes,
-                      include_pawnio="pawnio" in packages, runtime_floor=runtime_floor, light=light)
+                      include_pawnio="pawnio" in packages, runtime_floor=runtime_floor, light=light,
+                      update_target_hash=update_target_hash)
 
     receipt = {"scope": "staged_only", "manifest_sha256": sha256(payload / "install-manifest.json")}
     if webview_probe_hash is not None:

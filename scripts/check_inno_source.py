@@ -8,7 +8,7 @@ import time
 
 from build_windows_candidate import INNO_INPUT, INSTALLER, install_inno
 from package_installer import (
-    LEGACY_STARTUP_TOOL, POLICY_TOOL, WEBVIEW_PROBE, read_prerequisite_lock, stage_inno_source,
+    LEGACY_STARTUP_TOOL, POLICY_TOOL, UPDATE_TARGET, WEBVIEW_PROBE, read_prerequisite_lock, stage_inno_source,
 )
 from pinned_setup_download import fetch
 
@@ -32,16 +32,18 @@ def main():
         prereqs.mkdir(parents=True)
         packages, runtime_floor = read_prerequisite_lock(INSTALLER / "prerequisites.lock.json")
         # /O- still checks [Files] paths. Empty placeholders suffice for syntax checking.
-        for name in (WEBVIEW_PROBE, *(pin["file"] for pin in packages.values())):
+        for name in (WEBVIEW_PROBE, UPDATE_TARGET, *(pin["file"] for pin in packages.values())):
             (prereqs / name).touch()
         payload = stage / "payload"
         payload.mkdir()
         (payload / "placeholder.txt").touch()
+        (payload / POLICY_TOOL).touch()
         fake_hash = "0" * 64
         stage_inno_source(
             stage, "0.0.0.1", "SyntaxCheck", test_namespace=None, webview_probe_hash=fake_hash,
             setup_tool_hashes={POLICY_TOOL: fake_hash, LEGACY_STARTUP_TOOL: fake_hash},
             include_pawnio="pawnio" in packages, runtime_floor=runtime_floor,
+            update_target_hash=fake_hash,
         )
         started = time.monotonic()
         subprocess.run([iscc, "/O-", "/Qp", stage / "Prismestra.iss"], cwd=stage, check=True)

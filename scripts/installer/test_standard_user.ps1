@@ -8,6 +8,8 @@ param(
     [string]$WebViewProbe,
     [ValidatePattern('^[0-9a-f]{64}$')][string]$WebViewProbeSha256,
     [ValidateRange(0, 2)][int]$DdpDevices = 0,
+    [switch]$ManagedStartupTask,
+    [switch]$SignedOutUninstall,
     [switch]$DisposableRunner
 )
 
@@ -17,6 +19,12 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or -not $DisposableRunner) {
 }
 if ([Environment]::OSVersion.Platform -ne 'Win32NT' -or -not [Environment]::Is64BitProcess) {
     throw 'An x64 Windows PowerShell process is required.'
+}
+if (($ManagedStartupTask -or $SignedOutUninstall) -and ($DdpDevices -ne 0 -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted')) {
+    throw 'Run signed-out uninstall fixtures only on the hosted standard-user runner.'
+}
+if ($ManagedStartupTask -and ($SignedOutUninstall -or !$WebViewProbe -or !$WebViewProbeSha256)) {
+    throw 'Managed startup requires the pinned static probe and its own lifecycle run.'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($identity.IsSystem -or -not [Security.Principal.WindowsPrincipal]::new($identity).IsInRole(
@@ -32,10 +40,95 @@ function Run-Setup($Path, $Options, $Log) {
     Assert-Expected ($process.ExitCode -eq 0) ("Setup exited with code " + $process.ExitCode + ". See $Log")
 }
 
+function Invoke-StartupFixtureCommand([string]$Executable, [string]$Arguments, [int]$Expected = 0) {
+    $process = Start-Process -FilePath $Executable -ArgumentList $Arguments -PassThru -WindowStyle Hidden -WorkingDirectory ([Environment]::SystemDirectory)
+    $null = $process.Handle
+    try {
+        if (!$process.WaitForExit(20000)) { $process.Kill(); throw "Startup fixture command timed out: $Arguments" }
+        Assert-Expected ($process.ExitCode -eq $Expected) (
+            "Startup fixture command $Arguments exited with code $($process.ExitCode), expected $Expected.")
+    } finally { $process.Dispose() }
+}
+
+function Get-ManagedStartupTask([string]$Name) {
+    Get-ScheduledTask | Where-Object { $_.TaskPath -ceq '\' -and $_.TaskName -eq $Name }
+}
+
+function Resolve-TaskAccountSid([string]$Account) {
+    if ($Account -match '^S-') { return [Security.Principal.SecurityIdentifier]::new($Account).Value }
+    [Security.Principal.NTAccount]::new($Account).Translate([Security.Principal.SecurityIdentifier]).Value
+}
+
+function Assert-ManagedStartupTask([string]$Name, [string]$Sid, [string]$InstallPath) {
+    $tasks = @(Get-ManagedStartupTask $Name)
+    Assert-Expected ($tasks.Count -eq 1 -and $tasks[0].TaskName -ceq $Name -and $tasks[0].TaskPath -ceq '\' -and
+        $tasks[0].State -ceq 'Ready') 'The expected enabled startup task was not ready.'
+    # Exported XML can omit a setting at its default. Inspect the effective
+    # Task Scheduler definition for assertions and retain its XML for equality.
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $task = $scheduler.GetFolder('\').GetTask($Name)
+    $definition = $task.Definition
+    $principal = $definition.Principal
+    Assert-Expected ((Resolve-TaskAccountSid $principal.UserId) -ceq $Sid -and
+        $principal.LogonType -eq 3 -and $principal.RunLevel -eq 0) (
+        'Startup task must run under the target account with a limited interactive token.')
+    Assert-Expected ($definition.Triggers.Count -eq 1) 'Expected one startup logon trigger.'
+    $trigger = $definition.Triggers.Item(1)
+    Assert-Expected ($trigger.Type -eq 9 -and (Resolve-TaskAccountSid $trigger.UserId) -ceq $Sid -and
+        $trigger.Enabled) (
+        'Startup task must have exactly one enabled logon trigger for the target account.')
+    Assert-Expected ($definition.Actions.Count -eq 1) 'Expected one startup action.'
+    $action = $definition.Actions.Item(1)
+    Assert-Expected ($action.Type -eq 0 -and $action.Path -ceq (Join-Path $InstallPath 'Prismestra.exe') -and
+        $action.Arguments -ceq '--installed --autostart' -and $action.WorkingDirectory -ceq $InstallPath) (
+        'Startup task action did not point to the exact installed executable, arguments and directory.')
+    $task.Xml
+}
+
 $id = [guid]::NewGuid().ToString('D')
 $install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Prismestra'
 $probeDirectory = Join-Path (Split-Path -Parent $install) "Prismestra CI Probe-$id"
 $registry = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{9bb22971-3e88-434d-b212-ab8cf717799a}_is1'
+
+function Get-RegisteredUninstaller {
+    $command = (Get-ItemProperty -LiteralPath $registry).QuietUninstallString
+    Assert-Expected ($command -match '^"(.+\\unins\d{3}\.exe)"') 'Expected the production uninstaller.'
+    $path = [IO.Path]::GetFullPath($Matches[1])
+    Assert-Expected ([IO.Path]::GetDirectoryName($path) -ieq $install) 'Uninstaller escaped the production install directory.'
+    $file = Get-Item -LiteralPath $path -Force
+    Assert-Expected (-not $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) (
+        'Expected the installed uninstaller to be a regular file.')
+    $path
+}
+
+function Assert-ApplicationRemoved {
+    Assert-Expected (-not (Test-Path -LiteralPath (Join-Path $install 'Prismestra.exe'))) 'The production app was not removed.'
+}
+
+function Get-TargetProfileObservation([string]$Sid) {
+    $profiles = @(Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$Sid'")
+    if ($profiles.Count -ne 1 -or $profiles[0].SID -cne $Sid -or $profiles[0].Loaded -isnot [bool] -or
+        $profiles[0].Special -isnot [bool] -or $profiles[0].Special) { return }
+    $hives = [Microsoft.Win32.Registry]::Users.GetSubKeyNames()
+    [ordered]@{ sid = $profiles[0].SID; loaded = $profiles[0].Loaded;
+        hku_sid_present = $Sid -in $hives; hku_classes_present = "${Sid}_Classes" -in $hives }
+}
+
+function Test-UnloadedProfile($Observation) {
+    $null -ne $Observation -and !$Observation.loaded -and !$Observation.hku_sid_present -and !$Observation.hku_classes_present
+}
+
+function Wait-UnloadedProfile([string]$Sid) {
+    $until = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        $observation = Get-TargetProfileObservation $Sid
+        if (Test-UnloadedProfile $observation) { return $observation }
+        Start-Sleep -Milliseconds 500
+    } while ([DateTime]::UtcNow -lt $until)
+    throw 'The target profile did not unload from HKEY_USERS before uninstall.'
+}
+
 $setup = (Resolve-Path -LiteralPath $Installer).Path
 Assert-Expected ([IO.Path]::GetFileName($setup) -cmatch '^Prismestra-Setup-[0-9]+(?:\.[0-9]+){2,3}-x64\.exe$') 'Expected the production Setup.'
 $setupHash = Sha256 $setup
@@ -151,7 +244,7 @@ $result = [ordered]@{ sid = $identity.User.Value; standard_user = $true; startup
     empty_profile = $false; local_bindings = $false; backend_pin = $false; resident_shell = 'not_observed';
     automatic_setup = $false; first_run = $null; native_identity_probe = $false; native_profile_prepare = $false;
     native_current_sid = $false; native_startup = $false; native_webview_probe = $false;
-    native_bootstrap = $false; seeded_ddp_devices = $DdpDevices; first_scene = $null }
+    native_bootstrap = $false; native_startup_identification = $false; seeded_ddp_devices = $DdpDevices; first_scene = $null }
 $app = $null
 $stop = $null
 $receivers = @()
@@ -220,20 +313,37 @@ try {
             if (-not $helper.WaitForExit(20000)) { $helper.Kill(); throw 'Native startup operation timed out.' }
             if ($helper.ExitCode -ne $Expected) {
                 $diagnostic = ([string](Get-Content -LiteralPath $stderr -Raw)).Trim()
-                throw ('Native startup operation returned ' + $helper.ExitCode + ' instead of ' + $Expected + ': ' + $diagnostic)
+                throw ('Native startup operation ' + $Arg + ' returned ' + $helper.ExitCode + ' instead of ' + $Expected + ': ' + $diagnostic)
             }
         } finally {
             $helper.Dispose()
             Remove-Item -LiteralPath $stderr -ErrorAction SilentlyContinue
         }
     }
-    [void](New-Item -Path $runKey -Force)
+    function Assert-StartupValue([string]$Kind, [string]$Expected, [string]$Message) {
+        $key = Get-Item -LiteralPath $runKey
+        try {
+            if ($value -notin $key.GetValueNames() -or [string]$key.GetValueKind($value) -cne $Kind -or
+                $key.GetValue($value, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -cne $Expected) {
+                throw $Message
+            }
+        } finally { $key.Dispose() }
+    }
+    $hasRunKey = Test-Path -LiteralPath $runKey
+    if ($hasRunKey -and $value -in (Get-Item -LiteralPath $runKey).GetValueNames()) {
+        throw 'The disposable user already has a Prismestra Run value.'
+    }
+    Invoke-Startup '--setup-enable-startup' 2
+    if ((Test-Path -LiteralPath $runKey) -ne $hasRunKey -or
+        ($hasRunKey -and $value -in (Get-Item -LiteralPath $runKey).GetValueNames())) {
+        throw 'The production app created a legacy startup key or value.'
+    }
+    if (!$hasRunKey) { [void](New-Item -Path $runKey) }
     $foreign = '%TEMP%\disposable-fixture-only.exe'
-    [void](New-ItemProperty -Path $runKey -Name $value -Value $foreign -PropertyType ExpandString -Force)
+    [void](New-ItemProperty -Path $runKey -Name $value -Value $foreign -PropertyType ExpandString)
     Invoke-Startup '--setup-enable-startup' 2
     Invoke-Startup '--setup-disable-startup' 0
-    $raw = (Get-Item -LiteralPath $runKey).GetValue($value, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    if ($raw -cne $foreign) { throw 'Native startup did not preserve the foreign value.' }
+    Assert-StartupValue 'ExpandString' $foreign 'Native startup did not preserve the foreign value.'
     if ($result.native_webview_probe) {
         $sidProbe = Start-Process -FilePath $probePath -ArgumentList '--current-sid' -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $currentSidOutput
         try {
@@ -243,25 +353,45 @@ try {
         } finally { $sidProbe.Dispose() }
         Invoke-Startup ('--check-user ' + $ExpectedSid) 0 $probePath
         Invoke-Startup '--check-user S-1-5-18' 1 $probePath
-        Invoke-Startup ('--enable-startup "' + $image + '"') 2 $probePath
-        Invoke-Startup ('--disable-startup "' + $image + '"') 0 $probePath
-        if ((Get-Item -LiteralPath $runKey).GetValue($value, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -cne $foreign) {
-            throw 'Static bootstrap did not preserve the foreign startup value.'
-        }
+        Invoke-Startup ('--check-original-user ' + $ExpectedSid) 0 $probePath
+        Invoke-Startup '--check-original-user S-1-5-18' 1 $probePath
+        Invoke-Startup ('--check-original-user ' + $ExpectedSid.ToLowerInvariant()) 1 $probePath
+        Invoke-Startup '--check-original-user' 2 $probePath
+        $otherSid = 'S-1-5-21-1-2-3-1001'
+        Invoke-Startup ('--identify-startup-user "' + $ExpectedSid + '"') 10 $probePath
+        Invoke-Startup ('--identify-startup-user "' + $otherSid + ',' + $ExpectedSid + '"') 11 $probePath
+        Invoke-Startup ('--identify-startup-user "' + $otherSid + '"') 2 $probePath
+        Invoke-Startup ('--identify-startup-user "' + $ExpectedSid + ',' + $ExpectedSid + '"') 2 $probePath
+        Invoke-Startup ('--identify-startup-user "' + $ExpectedSid + ',broken"') 2 $probePath
+        $result.native_startup_identification = $true
+        $target = ' "' + $image + '"'
+        $retire = '--retire-startup ' + $ExpectedSid + $target
+        Invoke-Startup $retire 0 $probePath
+        Assert-StartupValue 'ExpandString' $foreign 'Static retirement did not preserve the foreign value.'
         Remove-ItemProperty -LiteralPath $runKey -Name $value
-        Invoke-Startup ('--enable-startup "' + $image + '"') 0 $probePath
-        if ((Get-ItemPropertyValue $runKey $value) -cne $command) { throw 'Static bootstrap wrote an unexpected startup command.' }
-        Invoke-Startup ('--disable-startup "' + $image + '"') 0 $probePath
-        if ($null -ne (Get-Item -LiteralPath $runKey).GetValue($value)) { throw 'Static bootstrap did not remove the owned startup value.' }
+        Invoke-Startup ('--enable-startup' + $target) 2 $probePath
+        if ($value -in (Get-Item -LiteralPath $runKey).GetValueNames()) {
+            throw 'The removed static enable command created a legacy startup value.'
+        }
+        [void](New-ItemProperty -Path $runKey -Name $value -Value $command -PropertyType String)
+        Invoke-Startup ('--disable-startup' + $target) 2 $probePath
+        Invoke-Startup ('--retire-startup ' + $otherSid + $target) 2 $probePath
+        Assert-StartupValue 'String' $command 'A refused static command changed the exact legacy value.'
+        Invoke-Startup $retire 0 $probePath
+        if ($value -in (Get-Item -LiteralPath $runKey).GetValueNames()) {
+            throw 'Static retirement for the exact SID did not remove the owned startup value.'
+        }
         $result.native_bootstrap = $true
     } else { Remove-ItemProperty -LiteralPath $runKey -Name $value }
-    Invoke-Startup '--setup-enable-startup' 0
+    [void](New-ItemProperty -Path $runKey -Name $value -Value $command -PropertyType String)
     Invoke-Startup '--setup-disable-startup' 0
-    if ($null -ne (Get-Item -LiteralPath $runKey).GetValue($value)) { throw 'Native startup did not remove the owned value.' }
-    Invoke-Startup '--setup-enable-startup' 0
-    $prior = Get-ItemPropertyValue $runKey $value
-    if ($prior -cne $command) { throw 'HKCU startup command did not match.' }
-    $result.startup_command = $prior
+    if ($value -in (Get-Item -LiteralPath $runKey).GetValueNames()) {
+        throw 'Native startup did not remove the owned value.'
+    }
+    # The uninstall diagnostics inspect this fixture-owned legacy value in the same profile.
+    [void](New-ItemProperty -Path $runKey -Name $value -Value $command -PropertyType String)
+    Assert-StartupValue 'String' $command 'The seeded HKCU startup command did not match.'
+    $result.startup_command = $command
     $result.native_startup = $true
     $manifest = Get-Content -LiteralPath (Join-Path $Install 'install-manifest.json') -Raw | ConvertFrom-Json
     if ($null -ne $manifest.data_namespace) { throw 'Expected the installed production manifest.' }
@@ -492,6 +622,110 @@ public static class PrismestraCiShell {
 }
 '@
 
+$signedOutWorker = @'
+param([string]$ExpectedSid, [string]$Id, [ValidateSet('before','migrated','after')][string]$Phase, [string]$Install)
+$ErrorActionPreference = 'Stop'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+$local = [Environment]::GetFolderPath('LocalApplicationData')
+if ($identity.User.Value -cne $ExpectedSid -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+    !$local -or $local -cne $env:LOCALAPPDATA) { throw 'The startup probe must run as the same standard user.' }
+
+if ($Phase -ceq 'migrated') {
+    $probeDirectory = Join-Path (Split-Path -Parent $Install) "Prismestra CI Probe-$Id"
+    $probe = Join-Path $probeDirectory 'Prismestra-Setup-Probe.exe'
+    $image = Join-Path $Install 'Prismestra.exe'
+    $arguments = '--retire-startup ' + $ExpectedSid + ' "' + $image + '"'
+    $child = Start-Process -FilePath $probe -ArgumentList $arguments -PassThru -WindowStyle Hidden
+    $null = $child.Handle
+    try {
+        if (!$child.WaitForExit(20000)) { $child.Kill(); throw 'Static startup migration probe timed out.' }
+        if ($child.ExitCode -ne 0) { throw "Static startup migration probe returned $($child.ExitCode)." }
+    } finally { $child.Dispose() }
+}
+
+$state = [ordered]@{ sid = $identity.User.Value; startup_name_present = $false; startup_kind = $null;
+    startup_command = $null; sentinel_kind = $null; sentinel_base64 = $null; profile_sha256 = $null; bindings_sha256 = $null }
+$sentinelName = "Prismestra-CI-SignedOut-$Id"
+$run = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', ($Phase -ceq 'before'))
+if ($run) {
+    try {
+        if ($Phase -ceq 'before') {
+            if ($sentinelName -in $run.GetValueNames()) { throw 'The independent startup sentinel already exists.' }
+            # Windows Run executes string commands. This separately named binary is inert.
+            $run.SetValue($sentinelName, [Text.Encoding]::ASCII.GetBytes($Id), [Microsoft.Win32.RegistryValueKind]::Binary)
+        }
+        $names = $run.GetValueNames()
+        if ('Prismestra' -in $names) {
+            $state.startup_name_present = $true
+            $state.startup_kind = [string]$run.GetValueKind('Prismestra')
+            $state.startup_command = $run.GetValue('Prismestra', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        }
+        if ($sentinelName -in $names) {
+            $state.sentinel_kind = [string]$run.GetValueKind($sentinelName)
+            $bytes = $run.GetValue($sentinelName)
+            if ($bytes -is [byte[]]) { $state.sentinel_base64 = [Convert]::ToBase64String($bytes) }
+        }
+    } finally { $run.Dispose() }
+}
+foreach ($file in @{ profile_sha256 = 'profile.json'; bindings_sha256 = 'state\lighting-local.json' }.GetEnumerator()) {
+    $path = Join-Path (Join-Path $local 'Prismestra') $file.Value
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        $state[$file.Key] = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+    }
+}
+$state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $PSScriptRoot "signed-out-$Phase.json") -Encoding UTF8
+'@
+
+function Assert-UserStatePreserved($Before, $After, [string]$Sid, [string]$Operation) {
+    Assert-Expected ($After.sid -ceq $Sid -and $After.sentinel_kind -ceq 'Binary' -and
+        $After.sentinel_base64 -ceq $Before.sentinel_base64 -and $After.profile_sha256 -ceq $Before.profile_sha256 -and
+        $After.bindings_sha256 -ceq $Before.bindings_sha256) "$Operation did not preserve the startup sentinel and saved profile bytes."
+}
+
+function Get-SignedOutDigest([string]$Text) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant()
+}
+
+function New-SignedOutUninstallObservations($Proof, [string]$TrialId) {
+    $accountHash = Get-SignedOutDigest "$TrialId|$($Proof.uninstaller_sid)"
+    $unloaded = foreach ($observation in @($Proof.unloaded, $Proof.unloaded_after)) {
+        [ordered]@{ account_sha256 = (Get-SignedOutDigest "$TrialId|$($observation.sid)"); loaded = $observation.loaded;
+            hku_sid_present = $observation.hku_sid_present; hku_classes_present = $observation.hku_classes_present }
+    }
+    [ordered]@{
+        before = [ordered]@{
+            account_sha256 = (Get-SignedOutDigest "$TrialId|$($Proof.before.sid)")
+            owned_startup_present = $Proof.before.startup_name_present
+            unrelated_startup_present = $null -ne $Proof.before.sentinel_kind
+            unrelated_startup_sha256 = (Get-SignedOutDigest "$($Proof.before.sentinel_kind):$($Proof.before.sentinel_base64)")
+            profile_sha256 = $Proof.before.profile_sha256; bindings_sha256 = $Proof.before.bindings_sha256
+        }
+        unloaded_before = $unloaded[0]
+        unloaded_after = $unloaded[1]
+        signed_out_window = [ordered]@{
+            account_sha256 = $unloaded[0].account_sha256
+            method = 'controlled-account'
+            started_at = $Proof.controlled_window.started_at; finished_at = $Proof.controlled_window.finished_at
+            target_logon_observed = $false
+            evidence_sha256 = (Get-SignedOutDigest ($Proof.controlled_window | ConvertTo-Json -Depth 4 -Compress))
+        }
+        uninstaller = [ordered]@{
+            initiating_account_sha256 = $accountHash; effective_account_sha256 = $accountHash
+            sha256 = $Proof.uninstaller_sha256; manifest_sha256 = $Proof.manifest_sha256; app_sha256 = $Proof.app_sha256
+            backend_sha256 = $Proof.backend_sha256; exit_code = $Proof.uninstall_exit_code
+        }
+        after = [ordered]@{
+            account_sha256 = (Get-SignedOutDigest "$TrialId|$($Proof.after.sid)")
+            startup_name_present = $Proof.after.startup_name_present
+            unrelated_startup_present = $null -ne $Proof.after.sentinel_kind
+            unrelated_startup_sha256 = (Get-SignedOutDigest "$($Proof.after.sentinel_kind):$($Proof.after.sentinel_base64)")
+            profile_sha256 = $Proof.after.profile_sha256; bindings_sha256 = $Proof.after.bindings_sha256
+            app_removed = $Proof.app_removed; registration_removed = $Proof.registration_removed
+        }
+    }
+}
+
 $account = $null
 $password = $null
 $setupAttempted = $false
@@ -528,6 +762,11 @@ try {
         if ((Get-FileHash -LiteralPath $stagedProbe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $WebViewProbeSha256) {
             throw 'WebView2 probe differs from the original installer input.'
         }
+        $probe = Start-Process -FilePath $stagedProbe -ArgumentList '--check-original-user', $identity.User.Value -Wait -PassThru -WindowStyle Hidden
+        try {
+            Assert-Expected ($probe.ExitCode -eq 1) 'The original-user check did not reject the elevated runner with its own SID.'
+        } finally { $probe.Dispose() }
+        Invoke-StartupFixtureCommand $stagedProbe ('--identify-startup-user "' + $identity.User.Value + '"') 2
     }
     $workerFile = Join-Path $scratch 'worker.ps1'
     if ($DdpDevices) {
@@ -602,44 +841,150 @@ try {
         $actual.resident_shell -eq 'process_drained_by_shutdown' -and -not $actual.startup_error_file) 'Standard-user verification failed. See standard-user.json.'
     Assert-Expected ($actual.startup_command -ceq ('"' + (Join-Path $install 'Prismestra.exe') + '" --installed --autostart')) 'Standard-user HKCU Run verification failed.'
     Assert-Expected (!$WebViewProbe -or $actual.native_webview_probe) 'Native original-user WebView2 probe was not verified.'
-    Assert-Expected (!$WebViewProbe -or $actual.native_bootstrap) 'Native pre-runtime SID and startup commands were not verified.'
+    Assert-Expected (!$WebViewProbe -or ($actual.native_bootstrap -and $actual.native_startup_identification)) (
+        'Native pre-runtime SID identification and startup commands were not verified.')
     Assert-Expected ($actual.seeded_ddp_devices -eq $DdpDevices -and (!$DdpDevices -or
         ($actual.first_scene.saved_map_stable -and $actual.first_scene.frames.Count -eq $DdpDevices))) 'Installed first-scene verification failed. See standard-user.json.'
+    if ($ManagedStartupTask -or $SignedOutUninstall) {
+        $reportName = if ($ManagedStartupTask) { 'managed-startup-uninstall.json' } else { 'signed-out-uninstall.json' }
+        $scope = if ($ManagedStartupTask) { 'hosted_managed_startup_task_uninstall' } else { 'hosted_signed_out_startup_uninstall' }
+        $proof = [ordered]@{ scope = $scope; result = 'incomplete'; commit = $Commit;
+            setup_sha256 = $setupHash; manifest_sha256 = $null; app_sha256 = $null; backend_sha256 = $null;
+            target_sid = $sid; uninstaller_sid = $identity.User.Value; uninstaller_sha256 = $null;
+            before = $null; unloaded = $null; unloaded_after = $null; controlled_window = $null; uninstall_exit_code = $null;
+            app_removed = $null; registration_removed = $null; uninstall_succeeded = $false;
+            after = $null; uninstall_observations = $null; error = $null }
+        try {
+            Assert-Expected ($proof.target_sid -cne $proof.uninstaller_sid) 'Uninstall must use a different administrator account.'
+            $signInProbe = Join-Path $scratch 'signed-out-worker.ps1'
+            [IO.File]::WriteAllText($signInProbe, $signedOutWorker, [Text.UTF8Encoding]::new($true))
+            $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $signInProbe + '" ' + $sid + ' ' + $id
+            Assert-Expected (($powershell.Length + $arguments.Length + 11) -lt 1024) 'Signed-out probe exceeds the logon command-line limit.'
+            $status = [PrismestraCiLogon]::Run($username, $password, $sid, $powershell, "$arguments before", $scratch)
+            Assert-Expected ($status -eq 0) "The signed-out fixture could not seed verification (exit $status)."
+            $proof.before = Get-Content -LiteralPath (Join-Path $scratch 'signed-out-before.json') -Raw | ConvertFrom-Json
+            $expectedSentinel = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($id))
+            Assert-Expected ($proof.before.sid -ceq $sid -and $proof.before.startup_name_present -is [bool] -and
+                $proof.before.startup_name_present -and
+                $proof.before.startup_kind -ceq 'String' -and $proof.before.startup_command -ceq $actual.startup_command -and
+                $proof.before.sentinel_kind -ceq 'Binary' -and $proof.before.sentinel_base64 -ceq $expectedSentinel -and
+                $proof.before.profile_sha256 -cmatch '\A[0-9a-f]{64}\z' -and $proof.before.bindings_sha256 -cmatch '\A[0-9a-f]{64}\z') (
+                'Expected the exact owned Run entry, an independent sentinel and both saved files before uninstall.')
+            if ($ManagedStartupTask) {
+                # The runner invokes the installed policy directly. The private desktop
+                # workers inspect HKCU and do not exercise a real Windows sign-in or UAC prompt.
+                $policy = Join-Path $install 'Prismestra-Setup-Policy.exe'
+                $taskName = "Prismestra-Startup-$sid"
+                $proof.managed_startup = [ordered]@{ invocation = 'elevated_installed_policy_exe';
+                    windows_sign_in_exercised = $false; uac_prompt_exercised = $false;
+                    policy_sha256 = (Sha256 $policy); task_name = $taskName; definition = $null;
+                    repeated_enable_same = $false; disable_removed_task = $false;
+                    legacy_run_after_static_probe = $null; removed_before_target_profile_reload = $false }
+                Assert-Expected (!(Get-ManagedStartupTask $taskName)) 'The disposable account already has a managed startup task.'
+                Invoke-StartupFixtureCommand $policy "--startup-enable $sid"
+                $proof.managed_startup.definition = Assert-ManagedStartupTask $taskName $sid $install
+                Invoke-StartupFixtureCommand $policy "--startup-enable $sid"
+                Assert-Expected ((Assert-ManagedStartupTask $taskName $sid $install) -ceq $proof.managed_startup.definition) (
+                    'Enabling the same startup preference changed the existing task definition.')
+                $proof.managed_startup.repeated_enable_same = $true
+                Invoke-StartupFixtureCommand $policy "--startup-disable $sid"
+                Assert-Expected (!(Get-ManagedStartupTask $taskName)) 'Disabling startup left the owned task registered.'
+                $proof.managed_startup.disable_removed_task = $true
+                # Exercise static exact-value removal in the target hive before re-enabling
+                # the task, so the verification logon cannot trigger it.
+                $migrationArguments = "$arguments migrated " + '"' + $install + '"'
+                Assert-Expected (($powershell.Length + $migrationArguments.Length + 4) -lt 1024) 'Migration probe exceeds the logon command-line limit.'
+                $status = [PrismestraCiLogon]::Run($username, $password, $sid, $powershell, $migrationArguments, $scratch)
+                Assert-Expected ($status -eq 0) "Could not migrate legacy Run under the target account (exit $status)."
+                $migrated = Get-Content -LiteralPath (Join-Path $scratch 'signed-out-migrated.json') -Raw | ConvertFrom-Json
+                $proof.managed_startup.legacy_run_after_static_probe = $migrated
+                Assert-UserStatePreserved $proof.before $migrated $sid 'Legacy Run cleanup'
+                Assert-Expected ($migrated.startup_name_present -is [bool] -and !$migrated.startup_name_present) (
+                    'The exact legacy Prismestra Run entry survived the static probe.')
+                Invoke-StartupFixtureCommand $policy "--startup-enable $sid"
+                $proof.managed_startup.definition = Assert-ManagedStartupTask $taskName $sid $install
+            }
+            $uninstaller = Get-RegisteredUninstaller
+            $proof.uninstaller_sha256 = Sha256 $uninstaller
+            $backendRelative = 'components/openrgb/runtime/OpenRGB.exe'
+            Assert-Expected ($manifest.backend.relative_executable -ceq $backendRelative) 'Unexpected installed backend executable path.'
+            $proof.manifest_sha256 = Sha256 $manifestPath
+            $proof.app_sha256 = Sha256 (Join-Path $install 'Prismestra.exe')
+            $proof.backend_sha256 = Sha256 (Join-Path $install $backendRelative)
+            Assert-Expected ((Sha256 $setup) -ceq $proof.setup_sha256 -and $proof.manifest_sha256 -ceq $ManifestSha256 -and
+                $proof.app_sha256 -ceq $manifest.app_sha256 -and $proof.backend_sha256 -ceq $manifest.backend.sha256) (
+                'The installed uninstaller must come from the verified candidate.')
+            $proof.unloaded = Wait-UnloadedProfile $sid
+            # The just-created account has a generated credential used only by this
+            # harness. No target logon is launched between these two observations.
+            $proof.controlled_window = [ordered]@{ target_sid = $sid; started_at = [DateTime]::UtcNow.ToString('o');
+                finished_at = $null; before = $proof.unloaded; after = $null }
+            Run-Setup $uninstaller '' (Join-Path $report 'uninstall.log')
+            $proof.uninstall_exit_code = 0
+            $proof.unloaded_after = Get-TargetProfileObservation $sid
+            $proof.controlled_window.finished_at = [DateTime]::UtcNow.ToString('o')
+            $proof.controlled_window.after = $proof.unloaded_after
+            $proof.app_removed = !(Test-Path -LiteralPath (Join-Path $install 'Prismestra.exe'))
+            $proof.registration_removed = !(Test-Path -LiteralPath $registry)
+            Assert-Expected (Test-UnloadedProfile $proof.unloaded_after) 'The target profile was not unloaded after uninstall.'
+            if ($ManagedStartupTask) {
+                Assert-Expected (!(Get-ManagedStartupTask $taskName)) 'The owned startup task survived uninstall while the target profile was unloaded.'
+                $proof.managed_startup.removed_before_target_profile_reload = $true
+            }
+            $status = [PrismestraCiLogon]::Run($username, $password, $sid, $powershell, "$arguments after", $scratch)
+            Assert-Expected ($status -eq 0) "Could not verify the same user after uninstall (exit $status)."
+            $proof.after = Get-Content -LiteralPath (Join-Path $scratch 'signed-out-after.json') -Raw | ConvertFrom-Json
+            if ($SignedOutUninstall) { $proof.uninstall_observations = New-SignedOutUninstallObservations $proof $id }
+            Assert-Expected ($proof.app_removed -and $proof.registration_removed) 'The app or registration survived the candidate uninstaller.'
+            $proof.uninstall_succeeded = $true
+            Assert-UserStatePreserved $proof.before $proof.after $sid 'Uninstall'
+            Assert-Expected ($proof.after.startup_name_present -is [bool] -and !$proof.after.startup_name_present) (
+                'The owned Prismestra Run entry was present after signed-out uninstall.')
+            $proof.result = 'passed'
+        } catch {
+            $proof.result = 'failed'
+            $proof.error = $_.Exception.Message
+            throw
+        } finally {
+            $proof | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $report $reportName) -Encoding UTF8
+        }
+    }
 } finally {
     try {
         if ($setupAttempted -and (Test-Path -LiteralPath $registry)) {
-            $command = (Get-ItemProperty -LiteralPath $registry).QuietUninstallString
-            Assert-Expected ($command -match '^"(.+\\unins\d{3}\.exe)"') 'Expected the production uninstaller.'
-            $uninstaller = [IO.Path]::GetFullPath($Matches[1])
-            Assert-Expected ([IO.Path]::GetDirectoryName($uninstaller) -ieq $install) 'Uninstaller escaped the production install directory.'
-            Run-Setup $uninstaller '' (Join-Path $report 'uninstall.log')
-            Assert-Expected (-not (Test-Path -LiteralPath (Join-Path $install 'Prismestra.exe'))) 'The production app was not removed.'
+            $cleanupLog = if ($ManagedStartupTask -or $SignedOutUninstall) { 'uninstall-cleanup.log' } else { 'uninstall.log' }
+            Run-Setup (Get-RegisteredUninstaller) '' (Join-Path $report $cleanupLog)
+            Assert-ApplicationRemoved
         }
     } finally {
-        if ($account) {
-            $sid = $account.SID.Value
-            try {
-                $until = [DateTime]::UtcNow.AddSeconds(15)
-                do {
-                    $profile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'"
-                    if (-not $profile -or -not $profile.Loaded) { break }
-                    Start-Sleep -Milliseconds 500
-                } while ([DateTime]::UtcNow -lt $until)
-                if ($profile -and -not $profile.Loaded -and -not $profile.Special) { Remove-CimInstance -InputObject $profile }
-                elseif ($profile) { Write-Warning 'The disposable fixture profile remains loaded.' }
-            } finally { Remove-LocalUser -SID $account.SID }
-        }
-        if ($password) { $password.Dispose() }
-        if (Test-Path -LiteralPath $probeDirectory) {
-            [IO.File]::Delete((Join-Path $probeDirectory 'Prismestra-Setup-Probe.exe'))
-            [IO.Directory]::Delete($probeDirectory)
-        }
-        if (Test-Path -LiteralPath $scratch) {
-            foreach ($name in @('worker.ps1', 'invoke-worker.ps1', 'startup-helper.stderr.log', 'startup-helper.stdout.log', 'worker-output.log', 'app.stderr.log', 'app.stdout.log', 'native-current-sid.log', 'first_scene_receiver.cs')) {
-                $file = Join-Path $scratch $name
-                if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+        try {
+            if ($account) {
+                $sid = $account.SID.Value
+                try {
+                    $until = [DateTime]::UtcNow.AddSeconds(15)
+                    do {
+                        $profile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'"
+                        if (-not $profile -or -not $profile.Loaded) { break }
+                        Start-Sleep -Milliseconds 500
+                    } while ([DateTime]::UtcNow -lt $until)
+                    if ($profile -and -not $profile.Loaded -and -not $profile.Special) { Remove-CimInstance -InputObject $profile }
+                    elseif ($profile) { Write-Warning 'The disposable fixture profile remains loaded.' }
+                } finally { Remove-LocalUser -SID $account.SID }
             }
-            [IO.Directory]::Delete($scratch)
+        } finally {
+            if ($password) { $password.Dispose() }
+            if (Test-Path -LiteralPath $probeDirectory) {
+                [IO.File]::Delete((Join-Path $probeDirectory 'Prismestra-Setup-Probe.exe'))
+                [IO.Directory]::Delete($probeDirectory)
+            }
+            if (Test-Path -LiteralPath $scratch) {
+                foreach ($name in @('worker.ps1', 'invoke-worker.ps1', 'startup-helper.stderr.log', 'startup-helper.stdout.log', 'worker-output.log', 'app.stderr.log', 'app.stdout.log', 'native-current-sid.log', 'first_scene_receiver.cs',
+                    'signed-out-worker.ps1', 'signed-out-before.json', 'signed-out-migrated.json', 'signed-out-after.json')) {
+                    $file = Join-Path $scratch $name
+                    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+                }
+                [IO.Directory]::Delete($scratch)
+            }
         }
     }
 }

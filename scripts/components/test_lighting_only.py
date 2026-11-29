@@ -41,6 +41,28 @@ def reply(sock, expected):
     raise AssertionError("response did not arrive")
 
 
+def negotiate_empty_lighting_inventory(sock):
+    packet(sock, 40, struct.pack("<I", 6))
+    assert reply(sock, 40) == (40, struct.pack("<I", 6))
+    assert reply(sock, 51)[0] == 51
+    packet(sock, 52, struct.pack("<I", 1))
+    response = reply(sock, 53)
+    assert response == (53, struct.pack("<I", 1)), response
+    packet(sock, 0)
+    response = reply(sock, 0)
+    assert response[0] == 0 and struct.unpack_from("<I", response[1])[0] == 0, response
+    # The final inventory ACK arrives after its data reply on the same socket.
+    assert reply(sock, 10) == (10, struct.pack("<II", 0, 0))
+
+
+def assert_refused(sock, command, size, data):
+    packet(sock, command, data, size=size)
+    try:
+        assert sock.recv(1) == b"", (command, "forbidden packet accepted")
+    except ConnectionResetError:
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
@@ -72,25 +94,22 @@ def main():
                     raise RuntimeError("owned server did not start")
                 time.sleep(.05)
             with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
-                packet(sock, 40, struct.pack("<I", 6))
-                assert reply(sock, 40)[0] == 40
-                assert reply(sock, 51)[0] == 51
-                packet(sock, 52, struct.pack("<I", 1))
-                response = reply(sock, 53)
-                assert response == (53, struct.pack("<I", 1)), response
-                packet(sock, 0)
-                response = reply(sock, 0)
-                assert response[0] == 0 and struct.unpack_from("<I", response[1])[0] == 0, response
+                negotiate_empty_lighting_inventory(sock)
             result["cases"].append("protocol6/RGB-only flags/empty inventory")
             cases = [(140, 0, b""), (150, 0, b""), (200, 0, b""), (250, 0, b""), (40000, 0, b""), (40001, 0, b""), (1100, 0, b""), (1050, 32775, b""), (1101, 32775, b""), (52, 4, struct.pack("<I", 65537)), (40, 4, struct.pack("<I", 5)), (1, 4, struct.pack("<I", 5))]
-            for cmd, size, data in cases:
+            restricted_commands = [
+                (1000, 8, struct.pack("<II", 0, 30)),
+                (1051, 14, struct.pack("<IIHI", 14, 0, 1, 0)),
+            ]
+            for cmd, size, data in cases + restricted_commands:
                 with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
-                    packet(sock, cmd, data, size=size)
-                    try:
-                        assert sock.recv(1) == b"", (cmd, "forbidden packet accepted")
-                    except ConnectionResetError:
-                        pass
+                    assert_refused(sock, cmd, size, data)
                 result["cases"].append(f"rejected {cmd}/{size}/{data.hex()}")
+            for cmd, size, data in restricted_commands:
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                    negotiate_empty_lighting_inventory(sock)
+                    assert_refused(sock, cmd, size, data)
+                result["cases"].append(f"rejected after SDK6 RGB-only negotiation {cmd}/{size}/{data.hex()}")
             assert process.poll() is None
             result["ok"] = True
     finally:
