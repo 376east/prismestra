@@ -19,13 +19,21 @@ type Handle = *mut c_void;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_DUPLICATE: u32 = 0x0002;
 const TOKEN_USER: i32 = 1;
+const TOKEN_SESSION_ID: i32 = 12;
 const TOKEN_ELEVATION_TYPE: i32 = 18;
 const TOKEN_LINKED_TOKEN: i32 = 19;
 const TOKEN_ELEVATION: i32 = 20;
+const TOKEN_INTEGRITY_LEVEL: i32 = 25;
+const ELEVATION_DEFAULT: u32 = 1;
 const ELEVATION_FULL: u32 = 2;
 const ELEVATION_LIMITED: u32 = 3;
 const SECURITY_IMPERSONATION: i32 = 2;
+const INTERACTIVE: i32 = 11;
+const SERVICE: i32 = 12;
 const BUILTIN_ADMINISTRATORS: i32 = 26;
+const STARTUP_ACCOUNT_LIMIT: usize = 64;
+const STARTUP_ACCOUNT_MATCH: u8 = 10;
+const MEDIUM_INTEGRITY_SID: &str = "S-1-16-8192";
 const HKEY_USERS: Handle = 0x80000003u32 as i32 as isize as Handle;
 const RRF_RT_REG_SZ: u32 = 2;
 const WEBVIEW_KEY: &str =
@@ -109,13 +117,18 @@ impl Token {
     }
 
     fn sid(&self) -> Option<Vec<u16>> {
-        // TOKEN_USER is a SID_AND_ATTRIBUTES followed by the SID. Align its pointer field.
+        self.sid_info(TOKEN_USER)
+    }
+
+    fn sid_info(&self, class: i32) -> Option<Vec<u16>> {
+        // TOKEN_USER and TOKEN_MANDATORY_LABEL both begin with SID_AND_ATTRIBUTES.
+        // The aligned buffer also has room for the SID that Windows writes after it.
         let mut storage = [0usize; 16];
         let mut bytes = 0;
         if unsafe {
             GetTokenInformation(
                 self.0,
-                TOKEN_USER,
+                class,
                 storage.as_mut_ptr().cast(),
                 size_of::<[usize; 16]>() as u32,
                 &mut bytes,
@@ -127,7 +140,8 @@ impl Token {
         }
         let sid = storage[0] as Handle;
         let mut text = null_mut();
-        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+        if sid.is_null() || unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null()
+        {
             return None;
         }
         // SID text is returned as a Windows-allocated NUL-terminated string.
@@ -148,19 +162,35 @@ impl Token {
     }
 
     fn is_admin(&self) -> Option<bool> {
-        let mut admin_sid = [0u32; 17];
+        self.member(BUILTIN_ADMINISTRATORS)
+    }
+
+    fn member(&self, kind: i32) -> Option<bool> {
+        let mut sid = [0u32; 17];
         let mut bytes = size_of::<[u32; 17]>() as u32;
         let mut member = 0;
         (unsafe {
-            CreateWellKnownSid(
-                BUILTIN_ADMINISTRATORS,
-                null_mut(),
-                admin_sid.as_mut_ptr().cast(),
-                &mut bytes,
-            ) != 0
-                && CheckTokenMembership(self.0, admin_sid.as_mut_ptr().cast(), &mut member) != 0
+            CreateWellKnownSid(kind, null_mut(), sid.as_mut_ptr().cast(), &mut bytes) != 0
+                && CheckTokenMembership(self.0, sid.as_mut_ptr().cast(), &mut member) != 0
         })
         .then_some(member != 0)
+    }
+
+    fn is_ordinary_interactive_user(&self) -> Option<bool> {
+        if self.info::<u32>(TOKEN_ELEVATION)? != 0
+            || !matches!(
+                self.info::<u32>(TOKEN_ELEVATION_TYPE)?,
+                ELEVATION_DEFAULT | ELEVATION_LIMITED
+            )
+            || self.info::<u32>(TOKEN_SESSION_ID)? == 0
+            || !MEDIUM_INTEGRITY_SID
+                .encode_utf16()
+                .eq(self.sid_info(TOKEN_INTEGRITY_LEVEL)?)
+        {
+            return Some(false);
+        }
+        let token = self.impersonation()?;
+        Some(token.member(INTERACTIVE)? && !token.member(SERVICE)? && !token.is_admin()?)
     }
 }
 
@@ -240,6 +270,47 @@ fn with_original_user<T>(action: impl FnOnce(Vec<u16>) -> T) -> Option<T> {
     Some(result)
 }
 
+fn startup_account_index(candidates: &str, sid: &[u16]) -> Option<u8> {
+    let mut matched = None;
+    for (index, candidate) in candidates.split(',').enumerate() {
+        if index >= STARTUP_ACCOUNT_LIMIT {
+            return None;
+        }
+        let tail = candidate
+            .strip_prefix("S-1-5-21-")
+            .or_else(|| candidate.strip_prefix("S-1-12-1-"))?;
+        let mut parts = tail.split('-');
+        for _ in 0..4 {
+            let part = parts.next()?;
+            if (part.len() > 1 && part.starts_with('0'))
+                || !part.bytes().all(|byte| byte.is_ascii_digit())
+                || part.parse::<u32>().is_err()
+            {
+                return None;
+            }
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        if candidate.encode_utf16().eq(sid.iter().copied()) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(STARTUP_ACCOUNT_MATCH + u8::try_from(index).ok()?);
+        }
+    }
+    matched
+}
+
+fn startup_command(target: &Path) -> Option<Vec<u16>> {
+    if !target.is_absolute() || target.file_name()? != "Prismestra.exe" || !target.is_file() {
+        return None;
+    }
+    Some(setup_run_key::command(
+        &target.as_os_str().encode_wide().collect::<Vec<_>>(),
+    ))
+}
+
 fn run() -> Option<u8> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
@@ -253,18 +324,31 @@ fn run() -> Option<u8> {
             let sid = Token::current()?.sid()?;
             Some(u8::from(!expected.encode_wide().eq(sid)))
         }
-        [flag, target] if flag == "--enable-startup" || flag == "--disable-startup" => {
-            let target = Path::new(target);
-            if !target.is_absolute() || !target.is_file() || target.file_name()? != "Prismestra.exe"
+        [flag, expected] if flag == "--check-original-user" => {
+            // Inspect the process token without falling back to a linked token.
+            let token = Token::current()?;
+            let accepted =
+                expected.encode_wide().eq(token.sid()?) && token.is_ordinary_interactive_user()?;
+            Some(u8::from(!accepted))
+        }
+        [flag, candidates] if flag == "--identify-startup-user" => {
+            // Inno's original-user launch must supply the actual ordinary token.
+            let token = Token::current()?;
+            if !token.is_ordinary_interactive_user()? {
+                return None;
+            }
+            startup_account_index(candidates.to_str()?, &token.sid()?)
+        }
+        [flag, expected, target] if flag == "--retire-startup" => {
+            let token = Token::current()?;
+            let sid = token.sid()?;
+            if !expected.encode_wide().eq(sid.iter().copied())
+                || !token.is_ordinary_interactive_user()?
             {
                 return None;
             }
-            let command =
-                setup_run_key::command(&target.as_os_str().encode_wide().collect::<Vec<_>>());
-            let result = with_original_user(|sid| {
-                setup_run_key::set(&sid, "Prismestra", &command, flag == "--enable-startup")
-            })?
-            .ok()?;
+            let command = startup_command(Path::new(target))?;
+            let result = setup_run_key::set(&sid, "Prismestra", &command, false).ok()?;
             u8::try_from(result).ok()
         }
         _ => None,
@@ -277,7 +361,42 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::supported_version;
+    use super::{STARTUP_ACCOUNT_LIMIT, startup_account_index, supported_version};
+
+    #[test]
+    fn matches_one_canonical_account_within_the_candidate_limit() {
+        let user = "S-1-5-21-12-34-56-1001";
+        let other = "S-1-12-1-12-34-56-4294967295";
+        let sid: Vec<_> = user.encode_utf16().collect();
+        let mut candidates: Vec<_> = (0..STARTUP_ACCOUNT_LIMIT - 1)
+            .map(|rid| format!("S-1-5-21-1-2-3-{rid}"))
+            .collect();
+        candidates.push(user.to_owned());
+        assert_eq!(startup_account_index(&candidates.join(","), &sid), Some(73));
+        candidates.push(other.to_owned());
+        assert_eq!(startup_account_index(&candidates.join(","), &sid), None);
+        assert_eq!(
+            startup_account_index(&format!("{other},{user}"), &sid),
+            Some(11)
+        );
+        assert_eq!(startup_account_index(other, &sid), None);
+        assert_eq!(startup_account_index(&format!("{user},{user}"), &sid), None);
+        for invalid in [
+            "",
+            "S-1-5-18",
+            "S-1-5-21-12-34-56",
+            "S-1-5-21-012-34-56-1001",
+            "S-1-5-21-12-34-56-4294967296",
+            "S-1-5-21-12-34-56-+1001",
+            "S-1-5-21-12-34-56-1001-1",
+            "S-1-5-21-12-34-56-1001_Classes",
+        ] {
+            assert_eq!(
+                startup_account_index(&format!("{user},{invalid}"), &sid),
+                None
+            );
+        }
+    }
 
     #[test]
     fn accepts_only_canonical_versions_at_or_above_the_floor() {

@@ -29,7 +29,13 @@ WizardStyle=modern
 SetupLogging=yes
 
 [Tasks]
+#ifdef LifecycleTest
 Name: "autostart"; Description: "Start Prismestra when I sign in"
+#else
+Name: "autostart"; Description: "Start Prismestra when I sign in"; Check: IsFreshStartupInstall
+Name: "autostart"; Description: "Turn on sign-in startup for this account"; GroupDescription: "Leave both startup options clear to keep the current setting"; Flags: unchecked checkedonce; Check: IsStartupUpdate
+Name: "disableautostart"; Description: "Turn off sign-in startup for this account"; GroupDescription: "Leave both startup options clear to keep the current setting"; Flags: unchecked checkedonce; Check: IsStartupUpdate
+#endif
 Name: "launch"; Description: "Open Prismestra after installation"
 #ifdef IncludePawnIO
 Name: "pawnio"; Description: "Install the shared PawnIO driver if missing (for supported PC lighting)"
@@ -38,6 +44,8 @@ Name: "pawnio"; Description: "Install the shared PawnIO driver if missing (for s
 [Files]
 #ifndef LifecycleTest
 Source: "prerequisites\Prismestra-Setup-Probe.exe"; Flags: dontcopy solidbreak
+Source: "payload\Prismestra-Setup-Policy.exe"; Flags: dontcopy solidbreak
+Source: "prerequisites\Prismestra-Update-Target.json"; Flags: dontcopy solidbreak
 #endif
 Source: "payload\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 #ifndef LifecycleTest
@@ -62,16 +70,28 @@ Type: dirifempty; Name: "{app}"
 
 [Code]
 const
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#InstallerAppId}' + '}_is1';
+#ifdef LifecycleTest
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+#else
   ProductKey = 'Software\Prismestra\Installer\{#InstallerAppId}';
   VcKey = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
+  MaxStartupCandidates = 64;
+  StartupMatchCode = 10;
+#endif
 
 var
   RebootRequired: Boolean;
-  VcRuntimeRestartRequired: Boolean;
 #ifndef LifecycleTest
   WebViewProbeExtracted: Boolean;
   LegacyStartupPermissionsDeferred: Boolean;
+  UpdateFilesExtracted: Boolean;
+  SourceSetupSha256: String;
+  UpdateOwner: String;
+  ManagedUpdate: Boolean;
+  UpdateFinalized: Boolean;
+  PawnIODeferred: Boolean;
+  StartupUpdate: Boolean;
 #endif
 
 function InstallPath: String;
@@ -85,6 +105,52 @@ begin
 end;
 
 #include "guard-native.iss"
+
+function SetupOperationMutex(Security: Cardinal; InitiallyOwned: Integer; Name: String): Cardinal;
+  external 'CreateMutexW@kernel32.dll stdcall';
+
+function AcquireSetupOperation: Boolean;
+var
+  Handle: Cardinal;
+  Code: Integer;
+begin
+  Handle := SetupOperationMutex(0, 0, 'Global\Prismestra-Setup-{#InstallerAppId}');
+  Code := DLLGetLastError;
+  Result := (Handle <> 0) and (Code <> GuardAlreadyExists);
+  if not Result then begin
+    if Handle <> 0 then GuardClose(Handle);
+    Log('Another Prismestra Setup or Uninstall is running, or its operation lock is unavailable.');
+  end;
+  { The process retains a successful handle until Setup or Uninstall exits. }
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := AcquireSetupOperation;
+#ifndef LifecycleTest
+  if Result then
+    StartupUpdate := RegKeyExists(HKLM64, UninstallKey) or
+      FileExists(ExpandConstant('{autopf}\{#ProductDirectory}\install-manifest.json')) or
+      FileExists(ExpandConstant('{commonappdata}\Prismestra\update-pending.json'));
+#endif
+end;
+
+#ifndef LifecycleTest
+function IsStartupUpdate: Boolean;
+begin
+  Result := StartupUpdate;
+end;
+
+function IsFreshStartupInstall: Boolean;
+begin
+  Result := not StartupUpdate;
+end;
+#endif
+
+function InitializeUninstall: Boolean;
+begin
+  Result := AcquireSetupOperation;
+end;
 
 function RunOriginalInstalledCommand(const Arguments: String): Boolean;
 var
@@ -252,17 +318,12 @@ var
   Output: TExecOutput;
 begin
   Result := '';
-  if VcRuntimeRestartRequired then begin
-    try
-      if not ExecAndCaptureOutput(SetupProbePath, '--current-sid',
-        ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) then Exit;
-    except
-      Log(GetExceptionMessage);
-      Exit;
-    end;
-  end else begin
-    if not GuardInstall('Check') or not ExecAndCaptureOutput(InstallPath + '\Prismestra.exe',
-      '--setup-current-user', ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) then Exit;
+  try
+    if not ExecAndCaptureOutput(SetupProbePath, '--current-sid',
+      ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) then Exit;
+  except
+    Log(GetExceptionMessage);
+    Exit;
   end;
   if (Code = 0) and not Output.Error and (GetArrayLength(Output.StdOut) = 1) and
     ValidSID(Trim(Output.StdOut[0])) then Result := Trim(Output.StdOut[0]);
@@ -274,22 +335,124 @@ var
 begin
   Result := False;
   if not ValidSID(SID) then Exit;
-  if VcRuntimeRestartRequired then
-    Result := RunOriginalSetupProbe('--check-user ' + SID, Code) and (Code = 0)
-  else
-    Result := RunOriginalInstalledCommand('--setup-check-user ' + SID);
+  Result := RunOriginalSetupProbe('--check-original-user ' + SID, Code) and (Code = 0);
 end;
 
-function RunManagedPolicy(const Operation, SID: String): Boolean;
+function CanonicalStartupSID(const SID: String): Boolean;
+var
+  Tail, Component: String;
+  I, Separator: Integer;
+  Value: Int64;
+begin
+  Result := False;
+  if not ValidSID(SID) or
+    ((Copy(SID, 1, 9) <> 'S-1-5-21-') and (Copy(SID, 1, 9) <> 'S-1-12-1-')) then Exit;
+  Tail := Copy(SID, 10, Length(SID));
+  for I := 1 to 4 do begin
+    Separator := Pos('-', Tail);
+    if (Separator = 0) <> (I = 4) then Exit;
+    if Separator = 0 then Component := Tail
+    else begin
+      Component := Copy(Tail, 1, Separator - 1);
+      Delete(Tail, 1, Separator);
+    end;
+    if (Length(Component) = 0) or (Length(Component) > 10) then Exit;
+    if (Length(Component) > 1) and (Component[1] = '0') then Exit;
+    Value := StrToInt64Def(Component, -1);
+    if (Value < 0) or (Value > 4294967295) then Exit;
+  end;
+  Result := True;
+end;
+
+function OriginalStartupSID: String;
+var
+  Hives, Candidates: TArrayOfString;
+  I, Count, Code: Integer;
+  List: String;
+begin
+  Result := '';
+  if not RegGetSubkeyNames(HKU, '', Hives) then Exit;
+  SetArrayLength(Candidates, MaxStartupCandidates);
+  Count := 0;
+  List := '';
+  for I := 0 to GetArrayLength(Hives) - 1 do begin
+    if CanonicalStartupSID(Hives[I]) then begin
+      if Count = MaxStartupCandidates then Exit;
+      Candidates[Count] := Hives[I];
+      Count := Count + 1;
+      if List <> '' then List := List + ',';
+      List := List + Hives[I];
+    end;
+  end;
+  if Count = 0 then Exit;
+  if RunOriginalSetupProbe('--identify-startup-user "' + List + '"', Code) and
+    (Code >= StartupMatchCode) and (Code < StartupMatchCode + Count) then
+    Result := Candidates[Code - StartupMatchCode];
+end;
+
+function ReadUpdateOwner(var SID: String): Boolean;
+begin
+  SID := '-';
+  Result := True;
+  if RegValueExists(HKLM64, ProductKey, 'PolicySid') then
+    Result := RegQueryStringValue(HKLM64, ProductKey, 'PolicySid', SID) and ValidSID(SID);
+end;
+
+function RunSetupUpgrade(const Operation, Owner: String; var State: String): Boolean;
+var
+  Tool, RegistryOwner, Authority: String;
+  Code, I: Integer;
+  Output: TExecOutput;
+begin
+  Result := False;
+  State := '';
+  try
+    if not ReadUpdateOwner(RegistryOwner) or (Owner <> RegistryOwner) then Exit;
+    if not UpdateFilesExtracted then begin
+      ExtractTemporaryFile('Prismestra-Setup-Policy.exe');
+      ExtractTemporaryFile('Prismestra-Update-Target.json');
+      SourceSetupSha256 := Lowercase(GetSHA256OfFile(ExpandConstant('{srcexe}')));
+      UpdateFilesExtracted := True;
+    end;
+    Tool := ExpandConstant('{tmp}\Prismestra-Setup-Policy.exe');
+    if GetSHA256OfFile(Tool) <> '{#PolicyToolSha256}' then Exit;
+    Authority := '-';
+    if Operation <> '--inspect-upgrade' then begin
+      if ManagedUpdate then Authority := 'managed'
+      else Authority := 'ordinary';
+    end;
+    if not ExecAndCaptureOutput(Tool, Operation + ' ' + Owner + ' {#UpdateTargetSha256} ' +
+      SourceSetupSha256 + ' ' + Authority,
+      ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) then Exit;
+    for I := 0 to GetArrayLength(Output.StdErr) - 1 do Log(Output.StdErr[I]);
+    if Output.Error or (Code <> 0) then Exit;
+    if GetArrayLength(Output.StdOut) = 1 then State := Trim(Output.StdOut[0]);
+    Result := True;
+  except
+    Log(GetExceptionMessage);
+  end;
+end;
+
+function RunInstalledPolicy(const Arguments: String): Boolean;
 var
   Tool: String;
   Code: Integer;
 begin
-  Tool := InstallPath + '\Prismestra-Setup-Policy.exe';
-  Result := ValidSID(SID) and FileExists(Tool) and
-    (GetSHA256OfFile(Tool) = '{#PolicyToolSha256}') and
-    ExecAndLogOutput(Tool, Operation + ' ' + SID, ExpandConstant('{sys}'),
-      SW_HIDE, ewWaitUntilTerminated, Code, nil) and (Code = 0);
+  Result := False;
+  try
+    Tool := InstallPath + '\Prismestra-Setup-Policy.exe';
+    Result := GuardInstall('Check') and FileExists(Tool) and
+      (GetSHA256OfFile(Tool) = '{#PolicyToolSha256}') and
+      ExecAndLogOutput(Tool, Arguments, ExpandConstant('{sys}'),
+        SW_HIDE, ewWaitUntilTerminated, Code, nil) and (Code = 0);
+  except
+    Log(GetExceptionMessage);
+  end;
+end;
+
+function RunManagedPolicy(const Operation, SID: String): Boolean;
+begin
+  Result := ValidSID(SID) and RunInstalledPolicy(Operation + ' ' + SID);
 end;
 
 procedure InstallPolicy;
@@ -302,7 +465,7 @@ begin
     Log('Existing managed PC policy belongs to a different administrator; no new policy provisioned.');
     Exit;
   end;
-  if not PawnIOPresent then Exit;
+  if PawnIODeferred or not PawnIOPresent then Exit;
   if not ProbeOriginalUser(SID) then begin
     Log('Managed PC task needs matching ordinary and elevated identities; ordinary backend available.');
     Exit;
@@ -312,7 +475,7 @@ begin
     Log('Could not record managed PC policy ownership; no task provisioned.');
     Exit;
   end;
-  if not (GuardInstall('Check') and RunManagedPolicy('--install', SID)) then
+  if not RunManagedPolicy('--install', SID) then
     Log('Managed PC task unavailable; retained ownership intent for safe cleanup.');
 end;
 
@@ -332,13 +495,11 @@ begin
     Result := Code;
 end;
 
-procedure RetireLegacyStartup;
+procedure RetireLegacyStartup(const SID: String);
 var
-  SID: String;
   Code: Integer;
 begin
-  SID := CurrentSID;
-  if not ProbeOriginalUser(SID) then begin
+  if CurrentSID <> SID then begin
     Log('Legacy startup migration requires matching original and elevated user identities.');
     Exit;
   end;
@@ -362,6 +523,35 @@ begin
   else if Code <> 0 then
     Log('Legacy startup migration was deferred; previous startup definitions were preserved.');
 end;
+
+procedure ApplyStartupPreference;
+var
+  SID, Operation, Preference: String;
+  Code: Integer;
+begin
+  if WizardIsTaskSelected('autostart') then Preference := 'enable'
+  else if not StartupUpdate or WizardIsTaskSelected('disableautostart') then Preference := 'disable'
+  else Preference := 'preserve';
+  Log('Sign-in startup preference: ' + Preference + '.');
+  if Preference = 'preserve' then Exit;
+
+  SID := OriginalStartupSID;
+  if SID = '' then begin
+    Log('Could not verify the original ordinary user. Previous sign-in startup was preserved.');
+    Exit;
+  end;
+  Operation := '--startup-' + Preference;
+  if not RunInstalledPolicy(Operation + ' ' + SID) then begin
+    Log('Could not apply the original ordinary user''s sign-in startup preference. Previous startup entries were preserved.');
+    Exit;
+  end;
+  if not RunOriginalSetupProbe('--retire-startup ' + SID + ' "' + InstallPath + '\Prismestra.exe"', Code) or
+    (Code <> 0) then begin
+    Log('The sign-in task preference was applied, but Setup could not finish retiring previous startup entries. Run Setup again to retry.');
+    Exit;
+  end;
+  RetireLegacyStartup(SID);
+end;
 #endif
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -370,12 +560,12 @@ var
   InstalledVersion, SetupVersion: Int64;
 #ifndef LifecycleTest
   Code: Integer;
+  State: String;
 #endif
 begin
   Result := '';
-  if RegQueryStringValue(HKLM64,
-    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#InstallerAppId}' + '}_is1',
-    'DisplayVersion', DisplayVersion) and StrToVersion(DisplayVersion, InstalledVersion) and
+  if RegQueryStringValue(HKLM64, UninstallKey, 'DisplayVersion', DisplayVersion) and
+    StrToVersion(DisplayVersion, InstalledVersion) and
     StrToVersion('{#InstallerVersion}', SetupVersion) and
     (ComparePackedVersion(InstalledVersion, SetupVersion) > 0) then begin
     Result := 'Prismestra ' + DisplayVersion + ' is already installed. This Setup is for {#InstallerVersion}.'#13#10#13#10 +
@@ -383,26 +573,27 @@ begin
     Log(Result);
     Exit;
   end;
-  if not GuardInstall('Stop') then begin
-    Result := 'Setup could not close Prismestra or verify its installation folder.'#13#10#13#10 +
-      'If Prismestra is running, apply or discard any pending changes, then choose Exit Prismestra from the notification area and run Setup again. ' +
-      'If Prismestra is already closed, check the Setup log for details.';
+#ifndef LifecycleTest
+  if StartupUpdate and WizardIsTaskSelected('autostart') and WizardIsTaskSelected('disableautostart') then begin
+    Result := 'Select only one sign-in startup option.';
+    Log(Result);
     Exit;
   end;
-#ifndef LifecycleTest
-  if not VcRuntimeReady then begin
-    if not InstallPrerequisite('vc_redist.x64.exe', '/install /quiet /norestart', Code) then
-      Result := 'Could not start the offline Visual C++ installer.'
-    else if (Code = 3010) or (Code = 1641) then begin
-      VcRuntimeRestartRequired := True;
-      RebootRequired := True;
-    end
-    else if (Code <> 0) and (Code <> 1638) then
-      Result := 'The required x64 Visual C++ runtime could not be installed.'
-    else if not VcRuntimeReady then
-      Result := 'Setup could not verify the minimum x64 Visual C++ runtime version.';
-    if Result <> '' then Exit;
+
+  if not GuardInstall('Check') or not ReadUpdateOwner(UpdateOwner) or
+    not RunSetupUpgrade('--inspect-upgrade', UpdateOwner, State) or
+    ((State <> 'managed') and (State <> 'ordinary')) then begin
+    Result := 'Setup could not verify the existing installation. If an update was interrupted, run the same Setup again. See the Setup log for details.';
+    Exit;
   end;
+  ManagedUpdate := State = 'managed';
+  if ManagedUpdate and ((CurrentSID <> UpdateOwner) or not ProbeOriginalUser(UpdateOwner) or
+    not PawnIOPresent) then begin
+    Result := 'Open Setup from the ordinary Windows session that owns Prismestra and use the same account for elevation. The existing managed PC installation must be available.';
+    Exit;
+  end;
+  { Resolve required runtimes before stopping the existing resident.
+    Light can reject missing network access before installing the local VC runtime. }
   if not WebViewReady then begin
     if not InstallPrerequisite('{#WebViewInstaller}', '/silent /install', Code) then
       Result := 'Could not start the WebView2 installer.'
@@ -419,6 +610,26 @@ begin
       Exit;
     end;
   end;
+  if not VcRuntimeReady then begin
+    if not InstallPrerequisite('vc_redist.x64.exe', '/install /quiet /norestart', Code) then
+      Result := 'Could not start the offline Visual C++ installer.'
+    else if (Code = 3010) or (Code = 1641) then begin
+      RebootRequired := True;
+    end
+    else if (Code <> 0) and (Code <> 1638) then
+      Result := 'The required x64 Visual C++ runtime could not be installed.'
+    else if not VcRuntimeReady then
+      Result := 'Setup could not verify the minimum x64 Visual C++ runtime version.';
+    if Result <> '' then Exit;
+  end;
+#endif
+  if not GuardInstall('Stop') then begin
+    Result := 'Setup could not close Prismestra or verify its installation folder.'#13#10#13#10 +
+      'If Prismestra is running, apply or discard any pending changes, then choose Exit Prismestra from the notification area and run Setup again. ' +
+      'If Prismestra is already closed, check the Setup log for details.';
+    Exit;
+  end;
+#ifndef LifecycleTest
 #ifdef IncludePawnIO
   if WizardIsTaskSelected('pawnio') and not PawnIOPresent then begin
     if not InstallPrerequisite('PawnIO_setup.exe', '-install -silent', Code) then
@@ -426,60 +637,82 @@ begin
     else if (Code = 3010) or (Code = 1641) then RebootRequired := True
     else if ((Code <> 0) and (Code <> 183)) or not PawnIOPresent then
       Result := 'The selected PawnIO driver could not be installed.';
+    if Result <> '' then begin
+      Log(Result + ' Prismestra will continue with independent outputs.');
+      PawnIODeferred := True;
+      Result := '';
+    end;
   end;
 #endif
 #endif
   if (Result = '') and not GuardInstall('Prepare') then
     Result := 'Setup could not prepare the protected Program Files directory.';
+#ifndef LifecycleTest
+  if (Result = '') and not RunSetupUpgrade('--begin-upgrade', UpdateOwner, State) then
+    Result := 'Setup could not prepare a recoverable installation update. See the Setup log for details.';
+#endif
 end;
 
-function NeedRestart: Boolean;
+#ifndef LifecycleTest
+function UnfinishedUpdateMessage: String;
 begin
-  Result := RebootRequired;
+  Result := 'Prismestra Setup did not finish the update. Run the same Setup again to recover. See the Setup log for details.';
 end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  { Inno checks NeedRestart before ssPostInstall. Report prerequisite
+    restarts only after the protected update has actually finished. }
+  if not UpdateFinalized then Result := 9
+  else if RebootRequired then Result := StrToIntDef(ExpandConstant('{param:RESTARTEXITCODE|3010}'), 3010);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and not UpdateFinalized then begin
+    WizardForm.FinishedLabel.Caption := UnfinishedUpdateMessage;
+    if WizardForm.NoRadio.Visible then WizardForm.NoRadio.Checked := True;
+  end else if (CurPageID = wpFinished) and RebootRequired then begin
+    WizardForm.FinishedLabel.Caption := 'Restart Windows to complete the installation of shared runtimes.'#13#10#13#10 +
+      WizardForm.FinishedLabel.Caption;
+  end;
+end;
+#endif
 
 procedure CurStepChanged(Step: TSetupStep);
 var
+#ifdef LifecycleTest
   StartupReady: Boolean;
-#ifndef LifecycleTest
-  ProbeCode: Integer;
+#else
+  State: String;
 #endif
 begin
   if Step = ssPostInstall then begin
     if not GuardInstall('Check') then
       RaiseException('The installed Prismestra files did not pass access checks.');
 #ifndef LifecycleTest
-    InstallPolicy;
-#endif
-    StartupReady := False;
+    if not RunSetupUpgrade('--finish-upgrade', UpdateOwner, State) then
+      RaiseException(UnfinishedUpdateMessage);
+    UpdateFinalized := True;
+    if not ManagedUpdate then InstallPolicy;
+    ApplyStartupPreference;
+#else
     if WizardIsTaskSelected('autostart') then begin
-      { The app imports the VC++ runtime, which may be unavailable until restart. }
-#ifndef LifecycleTest
-      if VcRuntimeRestartRequired then
-        StartupReady := RunOriginalSetupProbe('--enable-startup "' + InstallPath + '\Prismestra.exe"', ProbeCode) and
-          (ProbeCode = 0)
-      else
-#endif
-        StartupReady := RunOriginalInstalledCommand('--setup-enable-startup');
+      StartupReady := RunOriginalInstalledCommand('--setup-enable-startup');
       if not StartupReady then
         Log('Could not enable sign-in startup for the original ordinary user.');
     end else begin
-#ifndef LifecycleTest
-      if VcRuntimeRestartRequired then
-        StartupReady := RunOriginalSetupProbe('--disable-startup "' + InstallPath + '\Prismestra.exe"', ProbeCode) and
-          (ProbeCode = 0)
-      else
-#endif
-        StartupReady := RunOriginalInstalledCommand('--setup-disable-startup');
+      StartupReady := RunOriginalInstalledCommand('--setup-disable-startup');
       if not StartupReady then
         Log('Could not check sign-in startup for the original ordinary user.');
     end;
-#ifndef LifecycleTest
-    if StartupReady then RetireLegacyStartup
-    else Log('Previous startup kept because the new startup preference could not be applied.');
 #endif
   end;
   if (Step = ssDone) and not WizardSilent and not RebootRequired and
+#ifndef LifecycleTest
+    UpdateFinalized and
+#endif
     WizardIsTaskSelected('launch') and not RunOriginalInstalledCommand('--setup-launch-installed') then
     Log('Setup could not open Prismestra. Open Prismestra from the Start menu in your usual Windows account.');
 #ifndef LifecycleTest
@@ -491,20 +724,25 @@ begin
 #endif
 end;
 
-procedure RemoveOwnedStartup;
+#ifdef LifecycleTest
+procedure RemoveLoadedRunEntries;
 var
   Hives: TArrayOfString;
   I: Integer;
   Key, Command: String;
 begin
-  if not RegGetSubkeyNames(HKU, '', Hives) then Exit;
+  if not RegGetSubkeyNames(HKU, '', Hives) then
+    RaiseException('Could not inspect loaded Windows user startup entries.');
   for I := 0 to GetArrayLength(Hives) - 1 do begin
     Key := Hives[I] + '\' + RunKey;
     if RegQueryStringValue(HKU, Key, '{#StartupValue}', Command) and
-      (Command = '"' + InstallPath + '\Prismestra.exe" --installed --autostart') then
-      RegDeleteValue(HKU, Key, '{#StartupValue}');
+      (Command = '"' + InstallPath + '\Prismestra.exe" --installed --autostart') then begin
+      if not RegDeleteValue(HKU, Key, '{#StartupValue}') then
+        RaiseException('Could not remove an owned Prismestra sign-in entry from HKEY_USERS\' + Key + '.');
+    end;
   end;
 end;
+#endif
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 #ifndef LifecycleTest
@@ -513,17 +751,35 @@ var
 #endif
 begin
   if Step <> usUninstall then Exit;
+#ifndef LifecycleTest
+  if FileExists(ExpandConstant('{commonappdata}\Prismestra\update-pending.json')) or
+    DirExists(ExpandConstant('{commonappdata}\Prismestra\update-pending.json')) then
+    RaiseException('Finish the interrupted update with the same Prismestra Setup before uninstalling.');
+  if not ReadUpdateOwner(SID) then
+    RaiseException('The Prismestra policy ownership entry is invalid. See the uninstall log for details.');
+  if SID <> '-' then begin
+    if not RunManagedPolicy('--verify-uninstall', SID) then
+      RaiseException('Could not verify the installer-owned managed PC policy. See the uninstall log for details.');
+  end;
+#endif
   if not GuardInstall('Stop') then
     RaiseException('The uninstaller could not close Prismestra or verify its installation folder.'#13#10#13#10 +
       'If Prismestra is running, apply or discard any pending changes, then choose Exit Prismestra from the notification area and try uninstalling again. ' +
       'If Prismestra is already closed, check the uninstall log for details.');
 #ifndef LifecycleTest
-  if RegQueryStringValue(HKLM64, ProductKey, 'PolicySid', SID) then begin
+  if not RunInstalledPolicy('--startup-remove-all') then
+    RaiseException('Could not remove installer-owned Prismestra sign-in tasks. See the uninstall log for details.');
+  { A logon may have started the resident after the first graceful stop. }
+  if not GuardInstall('Stop') then
+    RaiseException('Prismestra started again during uninstall and could not be closed. Exit Prismestra from the notification area and try uninstalling again.');
+  if SID <> '-' then begin
     if not RunManagedPolicy('--uninstall', SID) then
       RaiseException('Could not remove the installer-owned managed PC policy.');
-    RegDeleteValue(HKLM64, ProductKey, 'PolicySid');
+    if not RegDeleteValue(HKLM64, ProductKey, 'PolicySid') then
+      RaiseException('Could not remove the Prismestra policy ownership entry.');
     RegDeleteKeyIfEmpty(HKLM64, ProductKey);
   end;
+#else
+  RemoveLoadedRunEntries;
 #endif
-  RemoveOwnedStartup;
 end;

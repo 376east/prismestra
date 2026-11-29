@@ -206,6 +206,18 @@ def build_component(root, vsdevcmd):
            "--source-archives-dir", archives, "--licenses-dir", COMPONENT / "licenses",
            "--recipes-dir", REPO / "scripts/components", "--asset-manifest", assets,
            "--verification-doc", REPO / "docs/openrgb-component-verification.md", "--output", bundle)
-    recipe("components/test_parent_pipe.py", "--exe", runtime / "OpenRGB.exe",
-           "--sha256", sha256(runtime / "OpenRGB.exe"), "--artifacts", root / "component-parent-smoke")
+    with ZipFile(bundle) as archive:
+        engine_sha256 = json_object(archive.read("component-manifest.json"))["engine_sha256"]
+    failures = []
+    for check, output in (
+        ("test_parent_pipe.py", "component-parent-smoke"),
+        ("test_lighting_only.py", "component-lighting-smoke"),
+    ):
+        try:
+            recipe(f"components/{check}", "--exe", runtime / "OpenRGB.exe",
+                   "--sha256", engine_sha256, "--artifacts", root / output)
+        except subprocess.CalledProcessError:
+            failures.append(check)
+    if failures:
+        raise ValueError("OpenRGB smoke failed: " + ", ".join(failures))
     return bundle

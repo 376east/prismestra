@@ -8,9 +8,14 @@ mod windows_protected_path;
 
 mod identity;
 mod install;
+mod startup;
+mod startup_run;
+mod upgrade;
+mod upgrade_policy;
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read},
@@ -51,6 +56,9 @@ use windows_sys::Win32::{
         GetSecurityDescriptorOwner, LookupAccountNameW, PSID, SECURITY_MAX_SID_SIZE,
         WinBuiltinAdministratorsSid,
     },
+    Storage::FileSystem::{
+        FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    },
     UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles},
 };
 
@@ -65,13 +73,17 @@ struct Ownership {
     sid: String,
     app_sha256: String,
     previous_app_sha256: Option<String>,
+    #[serde(default)]
+    first_provision_pending: bool,
 }
 
 #[derive(Deserialize)]
 struct Policy {
     version: u32,
     sid: String,
+    endpoint: String,
     app_sha256: String,
+    runtime_sha256: BTreeMap<String, String>,
 }
 
 struct Apartment;
@@ -152,7 +164,16 @@ fn principal_sid(name: &BSTR) -> Result<String, String> {
     sid_string(sid.as_mut_ptr().cast())
 }
 
-fn validate_task_acl(sddl: &BSTR) -> Result<(), String> {
+fn scheduler_descriptor(
+    sddl: &BSTR,
+) -> Result<
+    (
+        LocalAllocation,
+        PSID,
+        *mut windows_sys::Win32::Security::ACL,
+    ),
+    String,
+> {
     let (mut descriptor, mut owner, mut dacl) = (null_mut(), null_mut(), null_mut());
     let (mut owner_defaulted, mut dacl_present, mut dacl_defaulted) = (0, 0, 0);
     if unsafe {
@@ -166,7 +187,7 @@ fn validate_task_acl(sddl: &BSTR) -> Result<(), String> {
     {
         return Err(win32_error());
     }
-    let _descriptor = LocalAllocation(descriptor);
+    let allocation = LocalAllocation(descriptor);
     if unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut owner_defaulted) } == 0
         || unsafe {
             GetSecurityDescriptorDacl(
@@ -180,7 +201,31 @@ fn validate_task_acl(sddl: &BSTR) -> Result<(), String> {
     {
         return Err("Could not read the task security descriptor".into());
     }
-    unsafe { protected_acl(owner, dacl, false, 0) }
+    Ok((allocation, owner, dacl))
+}
+
+fn validate_scheduler_acl(sddl: &BSTR, root: bool) -> Result<(), String> {
+    let (_descriptor, owner, dacl) = scheduler_descriptor(sddl)?;
+    let allowed = if root {
+        // Windows grants the root task folder 0x120116 to ordinary callers.
+        // Creation and metadata on that folder leave each task's own DACL
+        // in force. Parent delete-child and security changes stay forbidden.
+        FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+    } else {
+        0
+    };
+    unsafe { protected_acl(owner, dacl, root, allowed) }.map_err(|reason| {
+        let object = if root { "root folder" } else { "task" };
+        format!("Task Scheduler {object} ACL: {reason}")
+    })
+}
+
+fn validate_task_acl(sddl: &BSTR) -> Result<(), String> {
+    validate_scheduler_acl(sddl, false)
+}
+
+fn validate_scheduler_root_acl(sddl: &BSTR) -> Result<(), String> {
+    validate_scheduler_acl(sddl, true)
 }
 
 fn validate_task(task: &IRegisteredTask, sid: &str, install: &Path) -> Result<(), String> {
@@ -325,6 +370,7 @@ fn validate_policy_state(
         && !record.is_some_and(|record| {
             policy.version == 1
                 && policy.sid == sid
+                && policy.endpoint == "127.0.0.1:17422"
                 && hash_pin(&policy.app_sha256)
                 && (policy.app_sha256 == record.app_sha256
                     || Some(policy.app_sha256.as_str()) == record.previous_app_sha256.as_deref())
@@ -339,8 +385,40 @@ fn validate_policy_state(
     Ok(())
 }
 
-fn uninstall(sid: &str, install: &Path, policy_home: &Path) -> Result<(), String> {
-    let (record, _) = read_policy_state(sid, install, policy_home)?;
+enum UninstallPhase {
+    Verify,
+    Remove,
+}
+
+fn uninstall(
+    sid: &str,
+    install: &Path,
+    program_data: &Path,
+    policy_home: &Path,
+) -> Result<(), String> {
+    process_uninstall(
+        UninstallPhase::Remove,
+        sid,
+        install,
+        program_data,
+        policy_home,
+    )
+}
+
+fn process_uninstall(
+    phase: UninstallPhase,
+    sid: &str,
+    install: &Path,
+    program_data: &Path,
+    policy_home: &Path,
+) -> Result<(), String> {
+    // A retry can find the ownership directory already removed. Still verify
+    // that no task remains: an exact name alone does not establish ownership.
+    let record = if protected_chain(policy_home, program_data, true)? {
+        read_policy_state(sid, install, policy_home)?.0
+    } else {
+        None
+    };
 
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
@@ -365,6 +443,11 @@ fn uninstall(sid: &str, install: &Path, policy_home: &Path) -> Result<(), String
                     return Err("The existing task has no installation ownership record.".into());
                 }
                 validate_task(&task, sid, install)?;
+                if matches!(phase, UninstallPhase::Verify) {
+                    return validate_scheduler_root_acl(
+                        &folder.GetSecurityDescriptor(7).map_err(display_error)?,
+                    );
+                }
                 let deadline = Instant::now() + Duration::from_secs(45);
                 loop {
                     let state = task.State().map_err(display_error)?;
@@ -393,6 +476,11 @@ fn uninstall(sid: &str, install: &Path, policy_home: &Path) -> Result<(), String
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
+                // Deletion addresses the task by name. Check that its parent
+                // cannot grant an ordinary caller the right to replace it.
+                validate_scheduler_root_acl(
+                    &folder.GetSecurityDescriptor(7).map_err(display_error)?,
+                )?;
                 let current = folder.GetTask(&name).map_err(display_error)?;
                 validate_task(&current, sid, install)?;
                 if current
@@ -409,7 +497,7 @@ fn uninstall(sid: &str, install: &Path, policy_home: &Path) -> Result<(), String
             }
         }
     }
-    if record.is_some() {
+    if matches!(phase, UninstallPhase::Remove) && record.is_some() {
         fs::remove_dir_all(policy_home).map_err(display_error)?;
     }
     Ok(())
@@ -417,12 +505,6 @@ fn uninstall(sid: &str, install: &Path, policy_home: &Path) -> Result<(), String
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [operation, sid] = args.as_slice() else {
-        return Err("Expected --install or --uninstall followed by an account SID.".into());
-    };
-    if operation != "--uninstall" && operation != "--install" {
-        return Err("Unknown Setup policy operation.".into());
-    }
     let mut admin_sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
     let mut bytes = SECURITY_MAX_SID_SIZE;
     let mut admin = 0;
@@ -440,24 +522,55 @@ fn run() -> Result<(), String> {
     {
         return Err("Setup policy operations require elevation.".into());
     }
-    let sid = sid.to_str().ok_or("Expected a Unicode SID.")?;
-    if !(sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")) || canonical_sid(sid)? != sid
-    {
-        return Err(io::Error::from_raw_os_error(ERROR_INVALID_SID as i32).to_string());
-    }
     let image = std::env::current_exe().map_err(display_error)?;
     let program_files = known_folder(&FOLDERID_ProgramFiles)?;
     let install = program_files.join("Prismestra");
-    if !path_matches(
-        &install.join("Prismestra-Setup-Policy.exe"),
-        checked_disk_path(&image)?.as_os_str(),
-    ) {
-        return Err(
-            "The Setup policy tool must run from the fixed installed product directory.".into(),
+    let program_data = known_folder(&FOLDERID_ProgramData)?;
+    if let [operation, owner, target_sha256, setup_sha256, state] = args.as_slice() {
+        let owner = if owner == "-" {
+            None
+        } else {
+            Some(checked_account_sid(owner)?)
+        };
+        let managed = match state.to_str() {
+            Some("-") => None,
+            Some("managed") => Some(true),
+            Some("ordinary") => Some(false),
+            _ => return Err("Invalid Setup upgrade authority.".into()),
+        };
+        protected_chain(&install, &program_files, true)?;
+        return upgrade::run(
+            operation,
+            upgrade::Authority { owner, managed },
+            target_sha256,
+            setup_sha256,
+            &image,
+            &install,
+            &program_data,
         );
     }
-    protected_chain(&install, &program_files, false)?;
-    let program_data = known_folder(&FOLDERID_ProgramData)?;
+    let startup = match args.as_slice() {
+        [operation, sid] if operation == "--startup-enable" => {
+            Some(startup::Operation::Enable(checked_account_sid(sid)?))
+        }
+        [operation, sid] if operation == "--startup-disable" => {
+            Some(startup::Operation::Disable(checked_account_sid(sid)?))
+        }
+        [operation] if operation == "--startup-remove-all" => Some(startup::Operation::RemoveAll),
+        _ => None,
+    };
+    if let Some(operation) = startup {
+        require_installed_tool(&image, &install, &program_files)?;
+        return startup::run(operation, &install, &program_data);
+    }
+    let [operation, sid] = args.as_slice() else {
+        return Err("Expected a Setup operation and its identity arguments.".into());
+    };
+    if operation != "--uninstall" && operation != "--verify-uninstall" && operation != "--install" {
+        return Err("Unknown Setup policy operation.".into());
+    }
+    let sid = checked_account_sid(sid)?;
+    require_installed_tool(&image, &install, &program_files)?;
     let policy_home: PathBuf = program_data.join("Prismestra").join("Policies").join(sid);
     if !protected_chain(&program_data, &program_data, false)? {
         return Err("Expected the protected Windows ProgramData folder.".into());
@@ -466,10 +579,42 @@ fn run() -> Result<(), String> {
         identity::require_split_session(sid)?;
         return install::provision(sid, &install, &program_data, &policy_home);
     }
-    if !protected_chain(&policy_home, &program_data, true)? {
-        return Ok(());
+    if operation == "--verify-uninstall" {
+        return process_uninstall(
+            UninstallPhase::Verify,
+            sid,
+            &install,
+            &program_data,
+            &policy_home,
+        );
     }
-    uninstall(sid, &install, &policy_home)
+    uninstall(sid, &install, &program_data, &policy_home)
+}
+
+fn require_installed_tool(
+    image: &Path,
+    install: &Path,
+    program_files: &Path,
+) -> Result<(), String> {
+    if !path_matches(
+        &install.join("Prismestra-Setup-Policy.exe"),
+        checked_disk_path(image)?.as_os_str(),
+    ) {
+        return Err(
+            "The Setup policy tool must run from the fixed installed product directory.".into(),
+        );
+    }
+    protected_chain(install, program_files, false)?;
+    Ok(())
+}
+
+fn checked_account_sid(sid: &OsStr) -> Result<&str, String> {
+    let sid = sid.to_str().ok_or("Expected a Unicode SID.")?;
+    if !(sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")) || canonical_sid(sid)? != sid
+    {
+        return Err(io::Error::from_raw_os_error(ERROR_INVALID_SID as i32).to_string());
+    }
+    Ok(sid)
 }
 
 fn main() -> std::process::ExitCode {
@@ -493,7 +638,9 @@ mod tests {
         let mut policy = Policy {
             version: 1,
             sid: sid.into(),
+            endpoint: "127.0.0.1:17422".into(),
             app_sha256: "a".repeat(64),
+            runtime_sha256: BTreeMap::new(),
         };
         let mut record = Ownership {
             version: 1,
@@ -501,6 +648,7 @@ mod tests {
             sid: sid.into(),
             app_sha256: "b".repeat(64),
             previous_app_sha256: Some(policy.app_sha256.clone()),
+            first_provision_pending: false,
         };
         let stored = serde_json::to_vec(&record).unwrap();
         let restored: Ownership = serde_json::from_slice(&stored).unwrap();
@@ -528,6 +676,21 @@ mod tests {
         assert!(validate_task_acl(&BSTR::from("O:BAG:BAD:P(A;;GA;;;BA)(A;;GW;;;BU)")).is_err());
         assert!(validate_task_acl(&BSTR::from("O:BUG:BAD:P(A;;GA;;;BA)")).is_err());
         assert!(validate_task_acl(&BSTR::from("O:BAG:BAD:NO_ACCESS_CONTROL")).is_err());
+    }
+
+    #[test]
+    fn scheduler_root_accepts_stock_folder_permissions_and_rejects_replacement_rights() {
+        let stock = concat!(
+            "O:SYG:SYD:PAI(A;CI;FA;;;BA)(A;OI;0x1f019f;;;BA)",
+            "(A;CI;FA;;;SY)(A;OI;0x1f019f;;;SY)(A;CI;0x120116;;;AU)",
+            "(A;CI;0x120116;;;NS)(A;CI;0x120116;;;LS)(A;OICIIO;FA;;;CO)",
+        );
+        assert!(validate_scheduler_root_acl(&BSTR::from(stock)).is_ok());
+        assert!(validate_task_acl(&BSTR::from(stock)).is_err());
+        for extra in ["0x40", "SD", "WD", "WO", "GW", "GA"] {
+            let descriptor = BSTR::from(format!("{stock}(A;;{extra};;;AU)"));
+            assert!(validate_scheduler_root_acl(&descriptor).is_err(), "{extra}");
+        }
     }
 
     #[test]

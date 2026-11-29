@@ -9,6 +9,9 @@ type Hkey = *mut c_void;
 const HKEY_USERS: Hkey = -2147483645i32 as isize as Hkey;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_MORE_DATA: i32 = 234;
+const KEY_QUERY_VALUE: u32 = 0x0001;
+const KEY_SET_VALUE: u32 = 0x0002;
+const KEY_CREATE_SUB_KEY: u32 = 0x0004;
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
 
@@ -67,36 +70,17 @@ fn checked(status: i32) -> io::Result<()> {
     }
 }
 
-pub(super) fn set(sid: &[u16], name: &str, command: &[u16], enable: bool) -> io::Result<i32> {
-    let sid: Vec<_> = sid.iter().copied().chain([0]).collect();
-    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
-    let run: Vec<_> = r"Software\Microsoft\Windows\CurrentVersion\Run"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let mut hive = null_mut();
-    // Open the verified, already loaded user hive. Never fall back to .DEFAULT.
-    checked(unsafe { RegOpenKeyExW(HKEY_USERS, sid.as_ptr(), 0, 4, &mut hive) })?;
-    let hive = Key(hive);
-    let mut key = null_mut();
-    checked(unsafe {
-        RegCreateKeyExW(
-            hive.0,
-            run.as_ptr(),
-            0,
-            null(),
-            0,
-            3,
-            null(),
-            &mut key,
-            null_mut(),
-        )
-    })?;
-    let key = Key(key);
+#[derive(PartialEq, Eq)]
+enum RunValue {
+    Absent,
+    Owned,
+    Other,
+}
+
+fn run_value(key: &Key, name: &[u16], command: &[u16]) -> io::Result<RunValue> {
     let mut kind = 0;
     let mut buffer = vec![0u16; command.len() + 1];
-    let capacity = (buffer.len() * size_of::<u16>()) as u32;
-    let mut size = capacity;
+    let mut size = (buffer.len() * size_of::<u16>()) as u32;
     let status = unsafe {
         RegQueryValueExW(
             key.0,
@@ -107,19 +91,68 @@ pub(super) fn set(sid: &[u16], name: &str, command: &[u16], enable: bool) -> io:
             &mut size,
         )
     };
-    let owns_value = match status {
-        ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA => false,
+    match status {
+        ERROR_FILE_NOT_FOUND => Ok(RunValue::Absent),
+        ERROR_MORE_DATA => Ok(RunValue::Other),
         _ => {
             checked(status)?;
-            size.is_multiple_of(2)
+            let owns_value = size.is_multiple_of(2)
                 && matches!(kind, REG_SZ | REG_EXPAND_SZ)
                 && buffer
                     .get(..size as usize / 2)
-                    .is_some_and(|data| data.strip_suffix(&[0]).unwrap_or(data) == command)
+                    .is_some_and(|data| data.strip_suffix(&[0]).unwrap_or(data) == command);
+            Ok(if owns_value {
+                RunValue::Owned
+            } else {
+                RunValue::Other
+            })
         }
+    }
+}
+
+pub(super) fn set(sid: &[u16], name: &str, command: &[u16], enable: bool) -> io::Result<i32> {
+    let sid: Vec<_> = sid.iter().copied().chain([0]).collect();
+    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let run: Vec<_> = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut hive = null_mut();
+    // Open the verified, already loaded user hive. Never fall back to .DEFAULT.
+    let hive_access = if enable {
+        KEY_CREATE_SUB_KEY
+    } else {
+        KEY_QUERY_VALUE
     };
+    checked(unsafe { RegOpenKeyExW(HKEY_USERS, sid.as_ptr(), 0, hive_access, &mut hive) })?;
+    let hive = Key(hive);
+    let mut key = null_mut();
+    let access = KEY_QUERY_VALUE | KEY_SET_VALUE;
     if enable {
-        if status != ERROR_FILE_NOT_FOUND && !owns_value {
+        checked(unsafe {
+            RegCreateKeyExW(
+                hive.0,
+                run.as_ptr(),
+                0,
+                null(),
+                0,
+                access,
+                null(),
+                &mut key,
+                null_mut(),
+            )
+        })?;
+    } else {
+        let status = unsafe { RegOpenKeyExW(hive.0, run.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(0);
+        }
+        checked(status)?;
+    }
+    let key = Key(key);
+    let value = run_value(&key, &name, command)?;
+    if enable {
+        if value == RunValue::Other {
             return Ok(2);
         }
         let data: Vec<u16> = command.iter().copied().chain([0]).collect();
@@ -130,13 +163,22 @@ pub(super) fn set(sid: &[u16], name: &str, command: &[u16], enable: bool) -> io:
                 0,
                 REG_SZ,
                 data.as_ptr().cast(),
-                capacity,
+                (data.len() * size_of::<u16>()) as u32,
             )
         })?;
-    } else if owns_value {
-        let deleted = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
-        if deleted != ERROR_FILE_NOT_FOUND {
-            checked(deleted)?;
+    } else if value == RunValue::Owned {
+        let mut writable = null_mut();
+        let status = unsafe { RegOpenKeyExW(hive.0, run.as_ptr(), 0, access, &mut writable) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(0);
+        }
+        checked(status)?;
+        let writable = Key(writable);
+        if run_value(&writable, &name, command)? == RunValue::Owned {
+            let deleted = unsafe { RegDeleteValueW(writable.0, name.as_ptr()) };
+            if deleted != ERROR_FILE_NOT_FOUND {
+                checked(deleted)?;
+            }
         }
     }
     Ok(0)

@@ -286,6 +286,45 @@ exit 0
             installer.LEGACY_STARTUP_TOOL: fingerprint(legacy),
         })
 
+    def test_production_setup_pins_the_files_required_to_finalize_an_upgrade(self):
+        lock = self.root / "prerequisites.json"
+        installer.write_json(lock, self.prerequisite_lock())
+        args = self.arguments(
+            test_namespace=None, prerequisite_lock=lock, prerequisite_dir=self.root, release_dir=self.root,
+        )
+        tool_bytes = {
+            installer.POLICY_TOOL: b"fixture policy tool",
+            installer.LEGACY_STARTUP_TOOL: b"fixture legacy helper",
+        }
+
+        def setup_tools(payload):
+            for name, data in tool_bytes.items():
+                (payload / name).write_bytes(data)
+            return {name: fingerprint(data) for name, data in tool_bytes.items()}
+
+        with (
+            patch.object(installer, "stage_app_notices", return_value="Sources.zip"),
+            patch.object(installer, "stage_prerequisites", side_effect=lambda pins, source, path: path.mkdir()),
+            patch.object(installer, "stage_webview_probe", return_value="0" * 64),
+            patch.object(installer, "stage_setup_tools", side_effect=setup_tools),
+        ):
+            installer.package(args)
+        stage = args.output / "stage"
+        payload = stage / "payload"
+        target = stage / "prerequisites" / installer.UPDATE_TARGET
+        pins = json.loads(target.read_bytes())
+        component = payload / "components/openrgb"
+        self.assertEqual(pins, {
+            "app_sha256": installer.sha256(payload / "Prismestra.exe"),
+            "policy_tool_sha256": installer.sha256(payload / installer.POLICY_TOOL),
+            "legacy_startup_sha256": installer.sha256(payload / installer.LEGACY_STARTUP_TOOL),
+            "install_manifest_sha256": installer.sha256(payload / "install-manifest.json"),
+            "component_manifest_sha256": installer.sha256(component / "component-manifest.json"),
+            "runtime_sha256": {"OpenRGB.exe": installer.sha256(component / "runtime/OpenRGB.exe")},
+        })
+        self.assertIn(f'#define UpdateTargetSha256 "{installer.sha256(target)}"',
+                      (stage / "generated.iss").read_text())
+
     def test_native_setup_companions_cannot_use_the_console_subsystem(self):
         with self.assertRaisesRegex(ValueError, "Windows GUI executable"):
             installer.check_amd64_executable(io.BytesIO(amd64_fixture()), "helper.exe", require_gui=True)
@@ -295,10 +334,37 @@ exit 0
         guard = (installer.ROOT / "installer/guard-native.iss").read_text(encoding="utf-8")
         for shell in ("powershell.exe", "pwsh.exe", "cmd.exe", "sh.exe", ".ps1"):
             self.assertNotIn(shell, (source + guard).lower())
-        retirement = source.split("procedure RetireLegacyStartup;", 1)[1]
+        retirement = source.split("procedure RetireLegacyStartup(", 1)[1].split("procedure ApplyStartupPreference;", 1)[0]
         self.assertLess(retirement.index("LegacyStartup('Prepare'"), retirement.index("--setup-prepare-installed"))
         self.assertLess(retirement.index("--setup-prepare-installed"), retirement.index("LegacyStartup('Disable'"))
         self.assertIn("RunManagedPolicy('--uninstall'", source)
+
+    def test_new_startup_policy_targets_the_original_account_and_precedes_legacy_removal(self):
+        source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
+        apply = source.split("procedure ApplyStartupPreference;", 1)[1].split("#endif", 1)[0]
+        retire_run = "RunOriginalSetupProbe('--retire-startup "
+        self.assertLess(apply.index("if Preference = 'preserve' then Exit;"), apply.index("SID := OriginalStartupSID"))
+        self.assertLess(apply.index("SID := OriginalStartupSID"), apply.index("RunInstalledPolicy(Operation"))
+        self.assertLess(apply.index("RunInstalledPolicy(Operation"), apply.index(retire_run))
+        self.assertLess(apply.index(retire_run), apply.index("RetireLegacyStartup(SID)"))
+        self.assertNotIn("CurrentSID", apply)
+        uninstall = source.split("procedure CurUninstallStepChanged(", 1)[1]
+        self.assertLess(uninstall.index("RunManagedPolicy('--verify-uninstall'"), uninstall.index("GuardInstall('Stop')"))
+        self.assertLess(uninstall.index("GuardInstall('Stop')"), uninstall.index("--startup-remove-all"))
+        self.assertLess(uninstall.index("--startup-remove-all"), uninstall.rindex("GuardInstall('Stop')"))
+        self.assertLess(uninstall.index("--startup-remove-all"), uninstall.index("RunManagedPolicy('--uninstall'"))
+
+    def test_startup_changes_on_update_require_a_current_choice(self):
+        source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
+        tasks = source.split("[Tasks]", 1)[1].split("[Files]", 1)[0]
+        for name in ("autostart", "disableautostart"):
+            upgrade = [line for line in tasks.splitlines() if f'Name: "{name}";' in line and "Check: IsStartupUpdate" in line]
+            self.assertEqual(len(upgrade), 1)
+            self.assertIn("Flags: unchecked checkedonce;", upgrade[0])
+        self.assertRegex(tasks, r'Name: "autostart";[^\n]+Check: IsFreshStartupInstall')
+        prepare = source.split("function PrepareToInstall(", 1)[1]
+        conflict = "WizardIsTaskSelected('autostart') and WizardIsTaskSelected('disableautostart')"
+        self.assertLess(prepare.index(conflict), prepare.index("GuardInstall('Check')"))
 
     def test_setup_notifies_only_interactive_verified_legacy_deferrals(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
@@ -313,7 +379,7 @@ exit 0
         )
         self.assertEqual(source.count("RetireLegacyStartup"), 2)
         self.assertEqual(source.count("SuppressibleMsgBox("), 1)
-        finish = source.split("if (Step = ssDone)", 1)[1].split("procedure RemoveOwnedStartup;", 1)[0]
+        finish = source.split("if (Step = ssDone)", 1)[1].split("procedure RemoveLoadedRunEntries;", 1)[0]
         self.assertRegex(
             finish,
             r"if \(Step = ssDone\) and not WizardSilent and LegacyStartupPermissionsDeferred then"
@@ -324,6 +390,33 @@ exit 0
         self.assertIn("entries whose actions reference the folder", finish)
         self.assertIn("See the Setup log", finish)
         self.assertNotRegex(finish, r"(?m)^\s*#[0-9]")
+
+    def test_setup_resolves_required_runtimes_before_stopping_the_resident(self):
+        source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
+        prepare = source.split("function PrepareToInstall(", 1)[1].split("function UnfinishedUpdateMessage", 1)[0]
+        self.assertEqual(prepare.count("GuardInstall('Stop')"), 1)
+        steps = (
+            "RunSetupUpgrade('--inspect-upgrade'",
+            "if ManagedUpdate and",
+            "if not WebViewReady then",
+            "if not VcRuntimeReady then",
+            "GuardInstall('Stop')",
+            "InstallPrerequisite('PawnIO_setup.exe'",
+            "GuardInstall('Prepare')",
+            "RunSetupUpgrade('--begin-upgrade'",
+        )
+        positions = [prepare.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        webview = prepare[positions[2]:positions[3]]
+        self.assertIn("if Result <> '' then begin", webview)
+        self.assertIn("Exit;", webview)
+        self.assertIn("if Result <> '' then Exit;", prepare[positions[3]:positions[4]])
+
+    def test_unfinished_update_takes_priority_over_a_prerequisite_restart(self):
+        source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
+        self.assertNotIn("function NeedRestart:", source)
+        exit_handler = source.split("function GetCustomSetupExitCode:", 1)[1].split("procedure CurPageChanged", 1)[0]
+        self.assertRegex(exit_handler, r"if not UpdateFinalized then Result := 9\s+else if RebootRequired")
 
     @unittest.skipUnless(os.name == "nt", "Requires the x64 Windows Rust toolchain")
     def test_builds_webview_probe_without_a_redistributable_and_checks_versions(self):

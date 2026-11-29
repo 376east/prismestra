@@ -16,7 +16,7 @@ class PackagingChecks(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="openrgb-package-")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.args = argparse.Namespace(**{name: self.root / name for name in (
             "runtime_dir", "source_archives_dir", "licenses_dir", "recipes_dir", "source_lock",
             "dependency_lock", "patch", "inventory", "asset_manifest", "verification_doc")})

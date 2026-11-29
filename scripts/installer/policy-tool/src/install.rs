@@ -1,6 +1,7 @@
 use crate::{
     Apartment, LocalAllocation, MAX_PRIVILEGED_ENTRIES, Ownership, display_error, hash_pin,
-    private_entry, read_json, read_policy_state, validate_task, win32_error,
+    private_entry, read_json, read_policy_state, upgrade_policy, validate_scheduler_root_acl,
+    validate_task, win32_error,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -117,11 +118,7 @@ fn runtime_pins(
     Ok(pins)
 }
 
-fn verify_pin(path: &Path, expected: &str) -> Result<(), String> {
-    if !hash_pin(expected) || private_entry(path)? {
-        return Err(format!("Invalid protected file pin: {}", path.display()));
-    }
-    let file = File::open(path).map_err(display_error)?;
+fn digest(file: File, path: &Path) -> Result<String, String> {
     let mut bounded = file.take(MAX_FILE_BYTES + 1);
     let mut buffer = [0; 65536];
     let mut hash = Sha256::new();
@@ -137,7 +134,24 @@ fn verify_pin(path: &Path, expected: &str) -> Result<(), String> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    if bounded.limit() == 0 || actual != expected {
+    if bounded.limit() == 0 {
+        return Err(format!(
+            "File exceeds the Setup hash limit: {}",
+            path.display()
+        ));
+    }
+    Ok(actual)
+}
+
+pub(super) fn protected_digest(path: &Path) -> Result<String, String> {
+    if private_entry(path)? {
+        return Err(format!("Expected a protected file: {}", path.display()));
+    }
+    digest(File::open(path).map_err(display_error)?, path)
+}
+
+fn verify_pin(path: &Path, expected: &str) -> Result<(), String> {
+    if !hash_pin(expected) || protected_digest(path)? != expected {
         return Err(format!(
             "Installed file differs from its manifest: {}",
             path.display()
@@ -146,7 +160,25 @@ fn verify_pin(path: &Path, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_payload(install: &Path) -> Result<(String, BTreeMap<String, String>), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RuntimeFiles {
+    Complete,
+    AllowMissing,
+}
+
+pub(super) fn read_payload(
+    install: &Path,
+    runtime_files: RuntimeFiles,
+) -> Result<(String, BTreeMap<String, String>), String> {
+    for directory in [
+        "components",
+        "components/openrgb",
+        "components/openrgb/runtime",
+    ] {
+        if !private_entry(&install.join(directory))? {
+            return Err("Expected a protected OpenRGB payload directory.".into());
+        }
+    }
     let manifest: AppManifest = read_json(&install.join("install-manifest.json"), 256 * 1024)?
         .ok_or("Missing application manifest.")?;
     if manifest.version != 1 || manifest.product != "Prismestra" {
@@ -169,7 +201,9 @@ fn read_payload(install: &Path) -> Result<(String, BTreeMap<String, String>), St
         verify_pin(&entry.path(), sha)?;
         actual += 1;
     }
-    if actual != pins.len() {
+    // Initial repair can restore missing runtime files from the new Setup. The
+    // prior manifest's full pin map still authorizes only the original release.
+    if runtime_files == RuntimeFiles::Complete && actual != pins.len() {
         return Err("Installed OpenRGB runtime is missing pinned files.".into());
     }
     Ok((manifest.app_sha256, pins))
@@ -223,7 +257,7 @@ fn set_private(path: &Path, directory: bool, reader: &str) -> Result<(), String>
     Ok(())
 }
 
-fn ensure_directory(path: &Path, reader: &str) -> Result<(), String> {
+pub(super) fn ensure_directory(path: &Path, reader: &str) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -271,7 +305,7 @@ fn protect_payload(install: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_protected(
+pub(super) fn write_protected(
     path: &Path,
     value: &impl Serialize,
     reader: &str,
@@ -326,6 +360,20 @@ fn write_protected(
     result
 }
 
+pub(super) fn preserve_interrupted_copy(source: &Path, destination: &Path) -> Result<(), String> {
+    if unsafe {
+        MoveFileExW(
+            wide(source).as_ptr(),
+            wide(destination).as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(win32_error());
+    }
+    Ok(())
+}
+
 fn publish_staged(temporary: &Path, path: &Path) -> Result<(), String> {
     if unsafe {
         MoveFileExW(
@@ -345,10 +393,10 @@ fn publish_staged(temporary: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct StringVariant(VARIANT);
+pub(super) struct StringVariant(pub(super) VARIANT);
 
 impl StringVariant {
-    fn new(value: &str) -> Self {
+    pub(super) fn new(value: &str) -> Self {
         let mut variant = VARIANT::default();
         let mut data = VARIANT_0_0 {
             vt: VT_BSTR,
@@ -374,7 +422,7 @@ pub(super) fn provision(
 ) -> Result<(), String> {
     // Do not touch ProgramData or the scheduler before verifying the complete installed payload.
     crate::protected_tree(install)?;
-    let (app_hash, pins) = read_payload(install)?;
+    let (app_hash, pins) = read_payload(install, RuntimeFiles::Complete)?;
     let data = program_data.join("Prismestra");
     let policies = data.join("Policies");
     ensure_directory(&data, "BU")?;
@@ -401,6 +449,7 @@ pub(super) fn provision(
         let folder = service
             .GetFolder(&BSTR::from("\\"))
             .map_err(display_error)?;
+        validate_scheduler_root_acl(&folder.GetSecurityDescriptor(7).map_err(display_error)?)?;
         let existed = match folder.GetTask(&name) {
             Err(error) if error.code() == HRESULT(0x80070002_u32 as i32) => false,
             Err(error) => return Err(display_error(error)),
@@ -434,6 +483,7 @@ pub(super) fn provision(
             .SetRunLevel(TASK_RUNLEVEL_HIGHEST)
             .map_err(display_error)?;
         let settings = definition.Settings().map_err(display_error)?;
+        settings.SetEnabled(VARIANT_FALSE).map_err(display_error)?;
         settings
             .SetAllowDemandStart(VARIANT_TRUE)
             .map_err(display_error)?;
@@ -472,11 +522,15 @@ pub(super) fn provision(
             | TASK_IGNORE_REGISTRATION_TRIGGERS.0;
 
         let ownership_path = policy_home.join("installation.json");
-        let record = Ownership {
+        let mut record = Ownership {
             version: 1,
             executable: executable.to_owned(),
             sid: sid.to_owned(),
             app_sha256: app_hash.clone(),
+            first_provision_pending: prior_policy.is_none()
+                || prior_record
+                    .as_ref()
+                    .is_some_and(|record| record.first_provision_pending),
             previous_app_sha256: prior_policy.map(|policy| policy.app_sha256),
         };
         if existed {
@@ -515,10 +569,16 @@ pub(super) fn provision(
             validate_task(&verified, sid, install)?;
             folder.DeleteTask(&name, 0).map_err(display_error)?;
             if prior_record.is_none() {
-                fs::remove_file(ownership_path).map_err(display_error)?;
+                fs::remove_file(&ownership_path).map_err(display_error)?;
             }
         }
-        result
+        result?;
+        upgrade_policy::resume(sid, install)?;
+        if record.first_provision_pending {
+            record.first_provision_pending = false;
+            write_protected(&ownership_path, &record, sid, crate::OWNERSHIP_LIMIT)?;
+        }
+        Ok(())
     }
 }
 
@@ -644,9 +704,8 @@ mod tests {
         let install = crate::known_folder(&crate::FOLDERID_ProgramFiles)
             .unwrap()
             .join(&name);
-        let shared = crate::known_folder(&crate::FOLDERID_ProgramData)
-            .unwrap()
-            .join(&name);
+        let program_data = crate::known_folder(&crate::FOLDERID_ProgramData).unwrap();
+        let shared = program_data.join(&name);
         assert!(!install.exists() && !shared.exists());
         ensure_directory(&install, "BU").unwrap();
         ensure_directory(&shared, "BU").unwrap();
@@ -718,6 +777,33 @@ mod tests {
                     return Err("Provisioning did not preserve the previous policy pin.".into());
                 }
                 if hashes.is_empty() {
+                    upgrade_policy::quiesce(&sid, &install)?;
+                    let mut interrupted = record;
+                    interrupted.first_provision_pending = true;
+                    write_protected(
+                        &policy_home.join("installation.json"),
+                        &interrupted,
+                        &sid,
+                        crate::OWNERSHIP_LIMIT,
+                    )?;
+                    let inspect = |expected| {
+                        if upgrade_policy::inspect(
+                            Some(&sid),
+                            &install,
+                            &shared,
+                            false,
+                            RuntimeFiles::Complete,
+                        )? != expected
+                        {
+                            return Err("Unexpected hosted initial provisioning state.".into());
+                        }
+                        Ok::<_, String>(())
+                    };
+                    inspect(upgrade_policy::ManagedState::Provisioning)?;
+                    fs::remove_file(policy_home.join("policy.json")).map_err(display_error)?;
+                    inspect(upgrade_policy::ManagedState::Provisioning)?;
+                    provision(&sid, &install, &shared, &policy_home)?;
+                    inspect(upgrade_policy::ManagedState::Active)?;
                     fs::write(&configuration, config_bytes).map_err(display_error)?;
                     set_private(&configuration, false, &sid)?;
                     check_configuration("after seeding the first provision")?;
@@ -761,6 +847,117 @@ mod tests {
             }
             check_configuration("after retry")?;
             hashes.push(app_hash);
+
+            // Change only the verified synthetic task's demand-start setting.
+            let record_path = policy_home.join("installation.json");
+            let policy_path = policy_home.join("policy.json");
+            let before = (
+                protected_digest(&record_path)?,
+                protected_digest(&policy_path)?,
+            );
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED)
+                    .ok()
+                    .map_err(display_error)?;
+                let _apartment = Apartment;
+                let scheduler: ITaskService =
+                    CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+                        .map_err(display_error)?;
+                let empty = VARIANT::default();
+                scheduler
+                    .Connect(&empty, &empty, &empty, &empty)
+                    .map_err(display_error)?;
+                let folder = scheduler
+                    .GetFolder(&BSTR::from("\\"))
+                    .map_err(display_error)?;
+                validate_scheduler_root_acl(
+                    &folder.GetSecurityDescriptor(7).map_err(display_error)?,
+                )?;
+                let name = BSTR::from(format!("Prismestra-Backend-{sid}"));
+                let task = folder.GetTask(&name).map_err(display_error)?;
+                validate_task(&task, &sid, &install)?;
+                let xml = task.Xml().map_err(display_error)?;
+                let acl = task.GetSecurityDescriptor(7).map_err(display_error)?;
+                let original = task.Definition().map_err(display_error)?;
+                let changed = scheduler.NewTask(0).map_err(display_error)?;
+                changed.SetXmlText(&xml).map_err(display_error)?;
+                changed
+                    .Settings()
+                    .and_then(|s| s.SetAllowDemandStart(VARIANT_FALSE))
+                    .map_err(display_error)?;
+                let user = StringVariant::new(&sid);
+                let descriptor = StringVariant::new(&acl.to_string());
+                let flags = TASK_UPDATE.0
+                    | TASK_DONT_ADD_PRINCIPAL_ACE.0
+                    | TASK_IGNORE_REGISTRATION_TRIGGERS.0;
+                let register = |definition| {
+                    folder
+                        .RegisterTaskDefinition(
+                            &name,
+                            definition,
+                            flags,
+                            &user.0,
+                            &empty,
+                            TASK_LOGON_INTERACTIVE_TOKEN,
+                            &descriptor.0,
+                        )
+                        .map_err(display_error)
+                };
+                let inspect = || {
+                    upgrade_policy::inspect(
+                        Some(&sid),
+                        &install,
+                        &shared,
+                        false,
+                        RuntimeFiles::Complete,
+                    )
+                };
+                let refused = (|| {
+                    let altered_xml = register(&changed)?.Xml().map_err(display_error)?;
+                    let result = inspect();
+                    let current = folder.GetTask(&name).map_err(display_error)?;
+                    if result.as_ref().err().map(String::as_str)
+                        != Some("The Prismestra backend task does not allow on-demand startup.")
+                        || current.Xml().map_err(display_error)? != altered_xml
+                        || current.GetSecurityDescriptor(7).map_err(display_error)? != acl
+                        || (
+                            protected_digest(&record_path)?,
+                            protected_digest(&policy_path)?,
+                        ) != before
+                    {
+                        return Err(format!(
+                            "Demand-start refusal did not preserve the fixture: {result:?}"
+                        ));
+                    }
+                    check_configuration("after refusing a task without demand start")
+                })();
+                register(&original)?;
+                refused?;
+                if inspect()? != upgrade_policy::ManagedState::Active {
+                    return Err("Restored fixture task was not inspectable.".into());
+                }
+            }
+
+            let parked_policy = shared.join("parked-policy");
+            fs::rename(&policy_home, &parked_policy).map_err(display_error)?;
+            let orphan = crate::uninstall(&sid, &install, &program_data, &policy_home);
+            fs::rename(&parked_policy, &policy_home).map_err(display_error)?;
+            if orphan.as_ref().err().map(String::as_str)
+                != Some("The existing task has no installation ownership record.")
+                || upgrade_policy::inspect(
+                    Some(&sid),
+                    &install,
+                    &shared,
+                    false,
+                    RuntimeFiles::Complete,
+                )? != upgrade_policy::ManagedState::Active
+            {
+                return Err(format!(
+                    "Uninstall did not preserve the task without its record: {orphan:?}"
+                ));
+            }
+            check_configuration("after refusing to remove the task without its record")?;
+
             fs::write(&engine_path, b"tampered").map_err(display_error)?;
             if provision(&sid, &install, &shared, &policy_home).is_ok() {
                 return Err("Provisioning accepted a changed runtime file.".into());
@@ -773,11 +970,8 @@ mod tests {
         };
         let result = run();
         // Clean up only the exact, verified synthetic task and its paths.
-        let cleanup = if policy_home.is_dir() {
-            crate::uninstall(&sid, &install, &policy_home)
-        } else {
-            Ok(())
-        };
+        let cleanup = crate::uninstall(&sid, &install, &program_data, &policy_home)
+            .and_then(|()| crate::uninstall(&sid, &install, &program_data, &policy_home));
         if cleanup.is_ok() {
             fs::remove_dir_all(&install).unwrap();
             fs::remove_dir_all(&shared).unwrap();

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import time
 import uuid
 from zipfile import BadZipFile
@@ -15,14 +16,16 @@ from build_openrgb_component import (
     POWERSHELL, REPO, build_component, checkout, read, recipe, run, verify_openrgb_gitlink,
 )
 from component_archive import sha256
-from package_installer import WEBVIEW_PROBE
+from package_installer import LEGACY_STARTUP_TOOL, POLICY_TOOL, WEBVIEW_PROBE, write_json
 from package_release import retain_binary_zip
 from pinned_setup_download import fetch
+from windows_build_environment import build_receipt, native_environment
 
 
 INSTALLER = REPO / "scripts/installer"
+INNO_VERSION = "6.7.4"
 INNO_INPUT = (
-    "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe",
+    f"https://github.com/jrsoftware/issrc/releases/download/is-{INNO_VERSION.replace('.', '_')}/innosetup-{INNO_VERSION}.exe",
     "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c",
     10604576,
 )
@@ -65,38 +68,65 @@ def load_or_build_component(root, vsdevcmd, cache, key, *, write_cache=False):
     return bundle
 
 
-def package_candidate(root, commit, version, component, prerequisites, iscc, pawnio):
+def package_candidate(root, commit, version, component, prerequisites, iscc, pawnio, vsdevcmd, cache, key):
+    env = native_environment(vsdevcmd)
+    restored = cache is not None and component == cache / openrgb_cache.BUNDLE
+    native_build_scope = ["app", "setup_helpers", "upgrade_route_probe"]
+    if not restored:
+        native_build_scope.append("openrgb_component")
+    evidence = build_receipt(env, commit, native_build_scope=native_build_scope)
+    evidence["installer_version"] = version
+    evidence["openrgb"] = {
+        "origin": "verified_cache" if restored else "current_runner",
+        "cache_key": key,
+        "bundle_sha256": sha256(component),
+    }
+    evidence["inno"] = {
+        "bootstrap_sha256": INNO_INPUT[1],
+        "iscc_sha256": sha256(iscc),
+        "pinned_version": INNO_VERSION,
+    }
+    evidence["prerequisites_sha256"] = {path.name: sha256(path) for path in sorted(prerequisites.iterdir())}
     release = root / "release"
-    run("cargo", "fetch", "--locked")
-    recipe("package_release.py", "--expected-commit", commit, "--output", release,
-           "--include-upgrade-route-probe")
+    run("cargo", "fetch", "--locked", env=env)
+    run(sys.executable, "scripts/package_release.py", "--expected-commit", commit, "--output", release,
+        "--include-upgrade-route-probe", env=env)
     binary = release / "binary/Prismestra"
     manifest = read(binary / "release-manifest.json")
     common = ["--app-exe", binary / "Prismestra.exe", "--app-sha256", manifest["executable_sha256"],
-              "--component-zip", component, "--component-sha256", sha256(component),
+              "--component-zip", component, "--component-sha256", evidence["openrgb"]["bundle_sha256"],
               "--expected-commit", commit, "--iscc", iscc]
     production = root / "production"
     candidate = root / "candidate"
     candidate.mkdir()
+    executables = {"Prismestra.exe": manifest["executable_sha256"]}
     for output, manifest_name, flags in (
         (production, "install-manifest.json", ("--lightweight",)),
         (root / "production-offline", "offline-install-manifest.json", ()),
     ):
-        recipe("package_installer.py", *common, "--version", version, "--output", output,
-               "--release-dir", binary, "--prerequisite-lock", INSTALLER / "prerequisites.lock.json",
-               "--prerequisite-dir", prerequisites, *flags)
+        run(sys.executable, "scripts/package_installer.py", *common, "--version", version, "--output", output,
+            "--release-dir", binary, "--prerequisite-lock", INSTALLER / "prerequisites.lock.json",
+            "--prerequisite-dir", prerequisites, *flags, env=env)
         receipt = read(output / "installer-receipt.json")
         setup = output / receipt["installer"]
         shutil.copyfile(setup, candidate / setup.name)
         shutil.copyfile(output / "stage/payload/install-manifest.json", candidate / manifest_name)
+        executables[setup.name] = receipt["installer_sha256"]
+        for tool in (POLICY_TOOL, LEGACY_STARTUP_TOOL):
+            executables[f"{setup.stem}/{tool}"] = sha256(output / "stage/payload" / tool)
+        executables[f"{setup.stem}/{WEBVIEW_PROBE}"] = receipt["webview_probe_sha256"]
         print(f"{setup.name}: {receipt['installer_bytes']} bytes (SHA-256 {receipt['installer_sha256']})",
               flush=True)
     receipt = read(production / "installer-receipt.json")
     sources = candidate / f"Prismestra-Sources-{version}.zip"
     recipe("package_installer_source.py", "--app-source", release / manifest["source_archive"],
            "--component", component, "--pawnio-source-tree", pawnio, "--output", sources)
-    (candidate / "SHA256SUMS.txt").write_text(
-        "".join(f"{sha256(path)}  {path.name}\n" for path in sorted(candidate.iterdir())), encoding="utf-8")
+    candidate_hashes = {path.name: sha256(path) for path in sorted(candidate.iterdir())}
+    sums = candidate / "SHA256SUMS.txt"
+    sums.write_text("".join(f"{digest}  {name}\n" for name, digest in candidate_hashes.items()), encoding="utf-8")
+    install_manifests = {
+        name: candidate_hashes[name] for name in ("install-manifest.json", "offline-install-manifest.json")
+    }
     retain_binary_zip(release, root / "portable", manifest)
 
     # These two builds exercise repair and version transitions in a disposable
@@ -112,13 +142,23 @@ def package_candidate(root, commit, version, component, prerequisites, iscc, paw
     (fixtures / "namespace.txt").write_text(namespace + "\n", encoding="ascii")
     for name, fixture_version in (("first", "0.0.0.0"), ("upgrade", version)):
         build = root / f"fixture-{name}"
-        recipe("package_installer.py", *common, "--version", fixture_version, "--output", build,
-               "--test-namespace", namespace)
+        run(sys.executable, "scripts/package_installer.py", *common, "--version", fixture_version, "--output", build,
+            "--test-namespace", namespace, env=env)
         receipt = read(build / "installer-receipt.json")
+        executables[f"fixture-{name}/{Path(receipt['installer']).name}"] = receipt["installer_sha256"]
+        install_manifests[f"fixture-{name}/install-manifest.json"] = receipt["manifest_sha256"]
         for relative in ("installer-receipt.json", "stage/payload/install-manifest.json", receipt["installer"]):
             destination = fixtures / name / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(build / relative, destination)
+    evidence["executables_sha256"] = executables | {route_probe.name: sha256(route_probe)}
+    evidence["install_manifests_sha256"] = install_manifests
+    evidence["sources_sha256"] = candidate_hashes[sources.name]
+    evidence["sums_sha256"] = sha256(sums)
+    build_receipt_path = root / "build-receipt.json"
+    write_json(build_receipt_path, evidence)
+    # The receipt pins SHA256SUMS.txt, so the artifact ZIP binds the receipt itself.
+    shutil.copyfile(build_receipt_path, candidate / build_receipt_path.name)
 
 
 def main():
@@ -162,7 +202,7 @@ def main():
                 raise ValueError("OpenRGB cache could not be staged for warm-up")
             openrgb_cache.restore(cache, key, root)
         return
-    inno_bootstrap = fetch(root, "innosetup-6.7.4.exe", *INNO_INPUT)
+    inno_bootstrap = fetch(root, f"innosetup-{INNO_VERSION}.exe", *INNO_INPUT)
     prerequisites = root / "prerequisites"
     prerequisites.mkdir()
     for prerequisite, pin in read(INSTALLER / "prerequisites.lock.json")["packages"].items():
@@ -172,7 +212,7 @@ def main():
     component = load_or_build_component(root, vsdevcmd, cache, key, write_cache=args.write_openrgb_cache)
     pawnio = checkout(read(INSTALLER / "pawnio-source.lock.json"), root / "pawnio-source")
     run("git", "-C", pawnio, "submodule", "update", "--init", "--recursive", "--depth=1")
-    package_candidate(root, args.commit, args.version, component, prerequisites, iscc, pawnio)
+    package_candidate(root, args.commit, args.version, component, prerequisites, iscc, pawnio, vsdevcmd, cache, key)
 
 
 if __name__ == "__main__":

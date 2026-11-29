@@ -21,7 +21,7 @@ class OpenRGBCacheTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         self.repo = self.root / "repo"
         self.component = self.repo / "components/openrgb"
         self.cache = self.root / "cache"
@@ -252,7 +252,8 @@ class OpenRGBCacheTests(unittest.TestCase):
             ".gitmodules",
             "scripts/build_openrgb_component.py", "scripts/pinned_setup_download.py",
             "scripts/components/openrgb_cache_key.ps1", "scripts/components/build_openrgb.ps1",
-            "scripts/components/test_verify_openrgb_component.py", "scripts/component_archive.py",
+            "scripts/components/test_verify_openrgb_component.py", "scripts/components/test_lighting_only.py",
+            "scripts/component_archive.py",
             "components/openrgb/source-lock.json", "components/openrgb/dependency-lock.json",
             "components/openrgb/distribution-assets.json", "components/openrgb/prismestra-pc.patch",
             "components/openrgb/licenses/OpenRGB-GPL-2.0.txt", "docs/openrgb-component-verification.md",
@@ -423,6 +424,11 @@ class OpenRGBCacheTests(unittest.TestCase):
                 self.assertEqual(supplied, patch_path)
                 self.assertEqual(sha256(supplied), locked_digest)
                 args[args.index("--output") + 1].write_bytes(original.read_bytes())
+            if name in ("components/test_parent_pipe.py", "components/test_lighting_only.py"):
+                self.assertEqual(args[args.index("--exe") + 1], self.root / "runtime/OpenRGB.exe")
+                with ZipFile(original) as archive:
+                    engine_sha256 = json.loads(archive.read("component-manifest.json"))["engine_sha256"]
+                self.assertEqual(args[args.index("--sha256") + 1], engine_sha256)
 
         with (
             patch.dict(builder.os.environ, {"ProgramFiles": str(self.root)}),
@@ -448,6 +454,7 @@ class OpenRGBCacheTests(unittest.TestCase):
             call("components/verify_openrgb_component.py"),
             call("components/package_openrgb_component.py"),
             call("components/test_parent_pipe.py"),
+            call("components/test_lighting_only.py"),
         ])
         self.assertEqual(result, self.root / builder.BUNDLE)
         self.assertTrue((self.root / cache.READY).is_file())
