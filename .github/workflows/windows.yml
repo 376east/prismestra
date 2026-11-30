@@ -144,7 +144,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or -not $vsdevcmd) { throw 'MSVC build tools were not found' }
           python scripts/windows_build_environment.py --vsdevcmd $vsdevcmd --receipt (Join-Path $env:RUNNER_TEMP 'software-build-receipt.json')
       - name: Retain the software build receipt
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: software-build-receipt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/software-build-receipt.json
@@ -408,7 +408,7 @@ jobs:
           path: ${{ runner.temp }}/prismestra-openrgb-cache
           key: ${{ steps.openrgb.outputs.key }}
       - name: Retain compiled Setup inputs before GUI verification
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
         with:
           name: ${{ steps.build.outputs.candidate }}
@@ -418,7 +418,7 @@ jobs:
           retention-days: 14
       - name: Retain the matching portable ZIP for QA
         if: inputs.validation == 'setup'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prismestra-portable-candidate-${{ github.run_attempt }}
           path: ${{ runner.temp }}/prismestra-candidate/portable/
@@ -481,7 +481,7 @@ jobs:
         if: >-
           always() && (steps.staged-gui-selftest.outcome == 'success' ||
           steps.staged-gui-selftest.outcome == 'failure' || steps.staged-gui-selftest.outcome == 'cancelled')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: staged-gui-selftest-${{ github.run_attempt }}
           path: |
@@ -490,7 +490,7 @@ jobs:
             ${{ runner.temp }}/prismestra-candidate/gui-selftest/state/diagnostics/**/*.log
           if-no-files-found: error
           retention-days: 14
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.validation == 'setup'
         with:
           name: ${{ steps.build.outputs.fixtures }}
@@ -500,7 +500,7 @@ jobs:
           retention-days: 14
       - name: Retain the Setup build receipt
         if: github.event_name == 'pull_request' || inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: setup-build-receipt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/prismestra-candidate/build-receipt.json
@@ -508,7 +508,7 @@ jobs:
           retention-days: 30
       - name: Retain component build diagnostics
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: component-build-diagnostics-${{ github.run_attempt }}
           path: |
@@ -533,7 +533,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.package.outputs.candidate }}
           path: ${{ runner.temp }}/candidate
@@ -565,7 +565,7 @@ jobs:
             ./scripts/installer/test_standard_user.ps1 @setup -InstallerSha256 $digest
           }
       - name: Retain the scenario evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-minimum-${{ matrix.test }}
           path: evidence/*.json
@@ -583,11 +583,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.package.outputs.candidate }}
           path: ${{ runner.temp }}/candidate
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-minimum-*
           path: ${{ runner.temp }}/minimum-reports
@@ -603,7 +603,7 @@ jobs:
             -UpgradeReport (Join-Path $reports 'release-minimum-stable-upgrade/production-upgrade-minimum.json')
           "SHA256SUMS.txt SHA-256: $env:SUMS_SHA256" >> $env:GITHUB_STEP_SUMMARY
       - name: Archive the exact verified candidate
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prismestra-minimum-candidate-${{ github.run_attempt }}-${{ needs.package.outputs.version }}
           path: ${{ runner.temp }}/candidate/
@@ -634,12 +634,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.test != 'upgrade-fixtures'
         with:
           name: ${{ needs.package.outputs.candidate }}
           path: ${{ runner.temp }}/candidate
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.test == 'upgrade-fixtures' || matrix.test == 'standard-user' || matrix.test == 'legacy-signed-out-uninstall' || matrix.ddp_devices > 0 || matrix.test == 'stable-upgrade'
         with:
           name: ${{ needs.package.outputs.fixtures }}
@@ -734,7 +734,7 @@ jobs:
           ./scripts/installer/test_lifecycle.ps1 -Namespace $namespace -FirstBuild (Join-Path $root first) -UpgradeBuild (Join-Path $root upgrade) -ReportDirectory evidence -ElevatedFilesOnly
       - name: Retain lifecycle evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lifecycle-${{ matrix.test }}-${{ github.run_attempt }}
           path: evidence/
@@ -750,7 +750,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.package.outputs.candidate }}
           path: ${{ runner.temp }}/candidate
@@ -767,7 +767,7 @@ jobs:
           "Setup SHA-256: $($candidate.SetupSha256)" >> $env:GITHUB_STEP_SUMMARY
           "SHA256SUMS.txt SHA-256: $env:SUMS_SHA256" >> $env:GITHUB_STEP_SUMMARY
       - name: Archive the exact verified candidate
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # Only the exact master ref with an explicit stable version can supply a promotion artifact.
           name: >-

@@ -32,6 +32,7 @@ const copy = {
     board: 'Check the two ARGB headers in Devices.', wired: 'Connect by cable.',
     devicesStep: 'Open Devices in Prismestra to set it up.', lcdStep: 'Open LCD in Prismestra to choose what to display.',
     skydimo: 'Look for an SK model code on the controller or in its documentation.',
+    skydimoMixed: 'In Prismestra 0.2.3, a scene can use either a native Skydimo serial connection or the OpenRGB backend included with Setup.',
     revision: 'Check your hardware revision in the source notes.',
     featureStatuses: {
       implemented: 'Supported', openrgb: 'Supported', 'openrgb-listed': 'Listed in OpenRGB', 'no-direct': 'Scenes unavailable',
@@ -67,6 +68,7 @@ const copy = {
     board: 'Проверьте два разъёма ARGB в разделе «Устройства».', wired: 'Подключите кабелем.',
     devicesStep: 'Для настройки откройте «Устройства» в Prismestra.', lcdStep: 'Выберите изображение в разделе «LCD» в Prismestra.',
     skydimo: 'Поищите код модели SK… на контроллере или в его документации.',
+    skydimoMixed: 'В Prismestra 0.2.3 в одной сцене можно использовать либо прямое подключение Skydimo по USB Serial, либо OpenRGB из установщика.',
     revision: 'Сверьте ревизию устройства с источником.',
     featureStatuses: {
       implemented: 'Поддерживается', openrgb: 'Поддерживается', 'openrgb-listed': 'В каталоге OpenRGB', 'no-direct': 'Сцены недоступны',
@@ -110,14 +112,15 @@ export function connectionHint(status, note, fallback, lang, external = false) {
   return [...new Set([generic, note].filter(Boolean))].join(' ') || fallback;
 }
 
-function deviceRow(card, t, lang) {
+function deviceRow(card, t, lang, route) {
+  const visibleEntries = route ? card.entries.filter((entry) => entry.route === route) : card.entries;
   const row = node('li');
   row.append(node('h2', card.name));
   const evidence = node('details');
   evidence.append(node('summary', t.details));
-  const capabilities = new Set(card.entries.map((entry) => entry.capability));
+  const capabilities = new Set(visibleEntries.map((entry) => entry.capability));
   for (const capability of capabilities) {
-    const entries = card.entries.filter((entry) => entry.capability === capability);
+    const entries = visibleEntries.filter((entry) => entry.capability === capability);
     const status = ['implemented', 'verified', 'openrgb', 'openrgb-listed', 'no-direct', 'research', 'unconfirmed'].find((name) => entries.some((entry) => entry.status === name));
     const supported = entries.filter((entry) => ['implemented', 'verified', 'openrgb'].includes(entry.status));
     const scope = supported[0]?.scope;
@@ -164,10 +167,13 @@ function deviceRow(card, t, lang) {
     }
     evidence.append(group);
   }
-  const hint = card.name === 'Gigabyte B650 EAGLE AX' && card.entries.some((entry) => entry.route === 'native') ? t.board
+  const hint = card.name === 'Gigabyte B650 EAGLE AX' && visibleEntries.some((entry) => entry.route === 'native') ? t.board
     : card.name === 'Skydimo Serial' ? t.skydimo
     : /\(wired\)/i.test(card.name) ? t.wired : '';
   if (hint) row.append(node('p', hint, 'connection-hint'));
+  if (visibleEntries.some((entry) => entry.route === 'native' && entry.vendor === 'Skydimo' && entry.connection === 'USB serial')) {
+    row.append(node('p', t.skydimoMixed, 'connection-hint'));
+  }
   row.append(evidence);
   return row;
 }
@@ -261,7 +267,7 @@ async function start() {
     count.hidden = !message;
     reportMissing.hidden = !active || size > 0 || missing === loads.length;
     el('report').hidden = !reportMissing.hidden;
-    results.replaceChildren(...filtered.slice(0, limit).map((card) => deviceRow(card, t, lang)));
+    results.replaceChildren(...filtered.slice(0, limit).map((card) => deviceRow(card, t, lang, route)));
     results.hidden = !size;
     more.hidden = limit >= size;
   }
