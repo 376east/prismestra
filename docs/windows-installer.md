@@ -1,6 +1,6 @@
 # Windows installer
 
-Download Setup from [Get Windows Setup](https://376east.github.io/prismestra/?download=1). It requires Windows 10 version 1903 (build 18362) or later, or Windows 11, on x64. If the download does not start, choose `Prismestra-Setup-…-x64.exe` from [all release files](https://github.com/376east/prismestra/releases/latest). If you have an older Preview installed, run the current Setup over it to switch to the stable channel. Device support depends on the model and firmware. See the [compatibility guide](compatibility.md).
+Download Setup from [Get Windows Setup](https://376east.github.io/prismestra/?download=1). It requires Windows 10 version 1903 (build 18362) or later, or Windows 11, on x64. If the download does not start, choose `Prismestra-Setup-…-x64.exe` from [all release files](https://github.com/376east/prismestra/releases/latest). Device support depends on the model and firmware. See the [compatibility guide](compatibility.md).
 
 ## Install and use
 
@@ -8,7 +8,7 @@ Run Setup from your ordinary Windows account and approve Windows elevation for i
 
 Updates and repairs keep the current sign-in startup setting by default. Choose **Turn on sign-in startup for this account** or **Turn off sign-in startup for this account** to change it. For an unattended update, use `/MERGETASKS=autostart` to turn it on or `/MERGETASKS=disableautostart` to turn it off. Setup applies the change only for the verified ordinary account that opened it.
 
-Choose **Check for updates…** in the notification area to see the installed version and check the official Windows releases. Stable builds check for newer Stable releases. Builds with channel migration support check for a newer Preview first and then offer a newer Stable if none is available. If an older Preview never offers Stable, download the current Setup from the site and install it once. After confirmation, Prismestra opens the release notes in your browser so you can download and run Setup. Portable and development builds without a known Setup version show their build version and skip the check.
+Choose **Check for updates…** in the notification area to see the installed version and check the official Windows releases. Stable builds check for newer Stable releases. Builds with channel migration support check for a newer Preview first and then offer a newer Stable if none is available. After confirmation, Prismestra opens the release notes in your browser so you can download and run Setup. Portable and development builds without a known Setup version show their build version and skip the check.
 
 Installed sessions check release metadata in the background about once a day. The first check begins at least five minutes after startup, and a failed request retries after an hour. The tray menu shows a newer release from the same channel, including after a restart. Clear **Check for updates automatically** in the tray menu to turn background checks off. Prismestra saves this setting and the last successful background check in the Windows user's state directory.
 
@@ -23,6 +23,10 @@ Uninstall through Windows Settings. It removes the application, its managed back
 An unambiguous same-user running portable Prismestra session can supply its saved profile, local bindings, media and sensor sources. The new app asks only that verified Prismestra session to exit normally and waits for its owned backend before activating the migrated scene. Unsaved edits can block this handover. Other RGB applications and their profiles are not imported or stopped. Ambiguous profiles are preserved rather than selected arbitrarily.
 
 During the existing installation elevation, Setup can also recognize the pinned legacy Prismestra launcher in that same user's logon tasks. It passes the verified source to an ordinary-user profile preparation step, confirms that exact source was imported, and only then disables those old future triggers. The new startup preference must have been saved successfully first. Running tasks are not stopped; their definitions and access controls are retained in a protected rollback record. Unknown launchers, ambiguous sources and different administrator credentials leave previous entries unchanged and are reported in the Setup log.
+
+## Switch from an older Preview
+
+Current Setup requires the native Setup helper layout for an in-place update. For older Preview installers that shipped PowerShell helpers, including Preview 6, back up the signed-in account's `%LOCALAPPDATA%\Prismestra` folder if it exists. Uninstall the Preview from Windows Settings using its registered uninstaller, then run current Stable Setup. Check your saved scenes and connections after launch. If your saved data is missing, exit Prismestra from the notification area, restore the backup to the same folder, and launch the app again.
 
 ## Automatic setup scope
 
@@ -63,13 +67,13 @@ python scripts/package_installer.py --app-exe APP_EXE --app-sha256 APP_SHA256 --
 
 The Setup source checks the installed policy, task, and OpenRGB pins before closing an existing session. A managed update requires the installed owner's ordinary session and the same elevated account. Setup records the exact installer and old and new payload pins before it pauses the owned task and replaces files. The task stays unavailable until its new policy and payload are verified.
 
-Rerunning Setup can restore a missing pinned OpenRGB runtime file from the package. Initial inspection still requires protected manifests, directories and Setup helpers, and checks each existing runtime file against its pin. Setup verifies the full target payload before completion.
+Rerunning Setup can restore a missing `Prismestra.exe` or pinned OpenRGB runtime file from the package. Initial inspection requires protected manifests, directories and Setup helpers, and checks the application and each existing runtime file against its pin. Setup verifies the full target payload before completion. The uninstaller can also remove an installation with a missing `Prismestra.exe` when it can verify the protected application manifest and any owned tasks.
 
 If an update stops during replacement or policy publication, rerun the same Setup file. Setup verifies which installed files already match and removes a retired runtime file only if its bytes match the original manifest. After a hard interruption, the matching Setup preserves protected Inno temporary copies from the OpenRGB runtime in `Program Files/Prismestra-Setup-Recovery/<Setup-SHA-256>` before copying again. Completion verifies both native Setup helpers as well as the application and runtime. The managed task must allow on-demand start. A requested prerequisite restart is reported after completion. An unfinished update returns its own failure code and leaves a repair record. [Inno file extraction](https://github.com/jrsoftware/issrc/blob/is-6_7_4/Projects/Src/Setup.Install.pas#L1056-L1075)
 
 ### Windows Actions candidates and releases
 
-Push the final release commit to `master` with one `Prismestra-Setup-Candidate: X.Y.Z.0` trailer in its commit message. First update `scripts/installer/stable-upgrade-baseline.lock.json` to the exact Light installer from the published Latest release. CI checks that pin against GitHub and requires a higher installer version.
+Merge a release request into `master` with one `Prismestra-Setup-Candidate: X.Y.Z.0` trailer in the resulting commit message. When squash-merging, include it in the message shown in GitHub. First update `scripts/installer/stable-upgrade-baseline.lock.json` to the exact Light installer from the published Latest release. CI checks that pin against GitHub and requires a higher installer version.
 
 This single master push runs the full software checks and builds one Light Setup, one Offline Setup and their source archive. Three disposable Windows jobs install and launch Light and Offline under ordinary accounts and verify that an update from the pinned Stable keeps the saved profile and bindings. CI retains `prismestra-minimum-candidate-<attempt>-<version>` after all three reports match the exact packages. The run summary gives the SHA-256 of `SHA256SUMS.txt`.
 
@@ -112,9 +116,9 @@ git tag -a $release.Tag -m "Prismestra $($release.Tag)" `
     -OutputFile .local/release/stable-promotion-record.json
 ```
 
-Store the sealed record in `STABLE_PROMOTION_RECORD` in the protected `stable-release` environment. The environment requires **Selected branches and tags** with tag policies under `v*`. Protect the same tag namespace with repository rulesets. Push the tag, then dispatch **Promote Stable Setup** on that tag.
+Store the sealed record in `STABLE_PROMOTION_RECORD` in the protected `stable-release` environment. The environment requires one deployment policy for the **master branch**. Use a repository tag ruleset to restrict creation, updates and deletions under `v*`. Push the tag, then dispatch **Promote Stable Setup** from `master` and enter the tag in **Annotated release tag to publish**.
 
-The workflow checks the live tag, master ancestry, exact master push, current upgrade baseline and approved record. It uploads the verified Light, Offline and Sources files to one draft, checks the GitHub asset digests before marking it Latest, then dispatches Pages. If the retained artifact expires, use **Recover a pending release from the protected exact ZIP reserve** with `STABLE_RESERVE_ARCHIVE_URL` pointing to the original ZIP.
+The workflow runs publication code from `master`. It checks the live tag, master ancestry, exact master push, current upgrade baseline and approved record. It uploads the verified Light, Offline and Sources files to one draft, checks the GitHub asset digests before marking it Latest, then dispatches Pages. If the retained artifact expires, use **Recover a pending release from the protected exact ZIP reserve** with `STABLE_RESERVE_ARCHIVE_URL` pointing to the original ZIP.
 
 ## Extended Windows diagnostics
 

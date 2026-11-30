@@ -1,3 +1,86 @@
+diff --git a/Controllers/ENESMBusController/ENESMBusInterface/ENESMBusInterface_i2c_smbus.cpp b/Controllers/ENESMBusController/ENESMBusInterface/ENESMBusInterface_i2c_smbus.cpp
+index 4fd66fb1745ba3ed946dc4df7ed8ecd6f5caea75..831551484710a61dec55c59cbeeacbc5f877cbc9 100644
+--- a/Controllers/ENESMBusController/ENESMBusInterface/ENESMBusInterface_i2c_smbus.cpp
++++ b/Controllers/ENESMBusController/ENESMBusInterface/ENESMBusInterface_i2c_smbus.cpp
+@@ -10,6 +10,12 @@
+ \*---------------------------------------------------------*/
+ 
+ #include "ENESMBusInterface_i2c_smbus.h"
++#include <cerrno>
++
++static bool SelectRegister(i2c_smbus_interface* bus, ene_dev_id dev, ene_register reg)
++{
++    return bus->i2c_smbus_write_word_data(dev, 0x00, ((reg << 8) & 0xFF00) | ((reg >> 8) & 0x00FF)) == 0;
++}
+ 
+ ENESMBusInterface_i2c_smbus::ENESMBusInterface_i2c_smbus(i2c_smbus_interface* bus)
+ {
+@@ -39,8 +45,11 @@ int ENESMBusInterface_i2c_smbus::GetMaxBlock()
+ 
+ unsigned char ENESMBusInterface_i2c_smbus::ENERegisterRead(ene_dev_id dev, ene_register reg)
+ {
+-    //Write ENE register
+-    bus->i2c_smbus_write_word_data(dev, 0x00, ((reg << 8) & 0xFF00) | ((reg >> 8) & 0x00FF));
++    if(!SelectRegister(bus, dev, reg))
++    {
++        // Match the existing byte-read failure value.
++        return 0xFF;
++    }
+ 
+     //Read ENE value
+     return(bus->i2c_smbus_read_byte_data(dev, 0x81));
+@@ -48,8 +57,10 @@ unsigned char ENESMBusInterface_i2c_smbus::ENERegisterRead(ene_dev_id dev, ene_r
+ 
+ void ENESMBusInterface_i2c_smbus::ENERegisterWrite(ene_dev_id dev, ene_register reg, unsigned char val)
+ {
+-    //Write ENE register
+-    bus->i2c_smbus_write_word_data(dev, 0x00, ((reg << 8) & 0xFF00) | ((reg >> 8) & 0x00FF));
++    if(!SelectRegister(bus, dev, reg))
++    {
++        return;
++    }
+ 
+     //Write ENE value
+     bus->i2c_smbus_write_byte_data(dev, 0x01, val);
+@@ -57,16 +68,31 @@ void ENESMBusInterface_i2c_smbus::ENERegisterWrite(ene_dev_id dev, ene_register
+ 
+ void ENESMBusInterface_i2c_smbus::ENERegisterWriteBlock(ene_dev_id dev, ene_register reg, unsigned char * data, unsigned char sz)
+ {
+-    //Write ENE register
+-    bus->i2c_smbus_write_word_data(dev, 0x00, ((reg << 8) & 0xFF00) | ((reg >> 8) & 0x00FF));
++    if(!SelectRegister(bus, dev, reg))
++    {
++        return;
++    }
+ 
+-    //Write ENE block data
+-    if(bus->i2c_smbus_write_block_data(dev, 0x03, sz, data) == -1)
++    // Keep the legacy -1 fallback for adapters that do not report errno.
++    // An ioctl that sets errno must report unsupported, never contention.
++    errno = 0;
++    const s32 result = bus->i2c_smbus_write_block_data(dev, 0x03, sz, data);
++    const int error = errno;
++    if(result != -1 || (error != 0 && error != EOPNOTSUPP && error != ENOTSUP && error != ENOTTY))
++    {
++        return;
++    }
++
++    // A failed block transfer may have advanced the device's register pointer.
++    if(!SelectRegister(bus, dev, reg))
++    {
++        return;
++    }
++    for(unsigned int block_byte = 0; block_byte < sz; block_byte++)
+     {
+-        //Fall back to individual byte operations if the block operation fails
+-        for(unsigned int block_byte = 0; block_byte < sz; block_byte++)
++        if(bus->i2c_smbus_write_byte_data(dev, 0x01, data[block_byte]) != 0)
+         {
+-            bus->i2c_smbus_write_byte_data(dev, 0x01, data[block_byte]);
++            return;
+         }
+     }
+ }
 diff --git a/DeferredI2C.h b/DeferredI2C.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..8cb0065f32918bcb9ac776402f55cf94590dd0ce
@@ -136,7 +219,7 @@ index 0000000000000000000000000000000000000000..0929a5f3d515e040dfe87051c856f1b7
 +}
 +}
 diff --git a/DetectionManager.cpp b/DetectionManager.cpp
-index 4a5290a8ef3bd45b701d52e6436c854b6c308552..4643da074291c22650c21d5a43226513d266962f 100644
+index 4a5290a8ef3bd45b701d52e6436c854b6c308552..e120d744a2472811cfc270c00d4c8d9524562471 100644
 --- a/DetectionManager.cpp
 +++ b/DetectionManager.cpp
 @@ -14,10 +14,14 @@
@@ -474,7 +557,7 @@ index 4a5290a8ef3bd45b701d52e6436c854b6c308552..4643da074291c22650c21d5a43226513
 +    if(i2c_phase.stage == deferred_i2c::Stage::Stopped)
 +        LOG_INFO("[%s] I2C discovery stopped by cancellation", DETECTIONMANAGER);
 +    else if(i2c_phase.stage == deferred_i2c::Stage::Partial)
-+        LOG_WARNING("[%s] I2C discovery partial after contention; automatic rescan disabled to preserve registered controllers. Manual rescan is available", DETECTIONMANAGER);
++        LOG_WARNING("[%s] I2C discovery partial after contention; registered controllers retained and automatic rescan disabled", DETECTIONMANAGER);
 +}
 +
 +void DetectionManager::BackgroundRetryI2C()
@@ -1884,4 +1967,123 @@ index 0000000000000000000000000000000000000000..670553a52ca329d631607e938b1c954b
 +    assert(!admit(phase, name.c_str(), time));
 +    CloseHandle(mutex);
 +    std::cout << "PASS: private mutex busy/released/abandoned; bounded admission, HID progress, no duplicate scan, partial terminal, probe circuit, independent output, cancellation, no IO on failed acquisition\n";
++}
+diff --git a/tests/ENESMBusInterfaceTest.cpp b/tests/ENESMBusInterfaceTest.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..87754467813c03eb15d1d987e6bf4589c0978c2c
+--- /dev/null
++++ b/tests/ENESMBusInterfaceTest.cpp
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Exercise ENE register sequences against the real SMBus wrappers and a fake bus.
++#include "ENESMBusInterface_i2c_smbus.h"
++#include "RGBController.h"
++
++#include <cassert>
++#include <cerrno>
++#include <initializer_list>
++#include <vector>
++
++void RGBController::RecordWriteResult(bool) {}
++
++struct Transfer
++{
++    char direction;
++    u8 command;
++    int size;
++    s32 result = 0;
++    int error = 0;
++};
++
++class FakeBus : public i2c_smbus_interface
++{
++public:
++    explicit FakeBus(std::initializer_list<Transfer> expected) : expected(expected) {}
++    void CheckComplete() const { assert(next == expected.size()); }
++
++    s32 i2c_smbus_xfer(u8 dev, char direction, u8 command, int size, i2c_smbus_data* data) override
++    {
++        assert(next < expected.size());
++        const Transfer& transfer = expected[next++];
++        assert(dev == 0x70);
++        assert(direction == transfer.direction && command == transfer.command && size == transfer.size);
++        if(command == 0x00)
++        {
++            assert(data->word == 0x3412);
++        }
++        else if(direction == I2C_SMBUS_READ)
++        {
++            data->byte = 0xAB;
++        }
++        errno = transfer.error;
++        return transfer.result;
++    }
++
++    s32 i2c_xfer(u8, char, int*, u8*) override
++    {
++        assert(false);
++        return -1;
++    }
++
++private:
++    std::vector<Transfer> expected;
++    std::size_t next = 0;
++};
++
++int main()
++{
++    const Transfer select = {I2C_SMBUS_WRITE, 0x00, I2C_SMBUS_WORD_DATA};
++    const Transfer read = {I2C_SMBUS_READ, 0x81, I2C_SMBUS_BYTE_DATA};
++    const Transfer write = {I2C_SMBUS_WRITE, 0x01, I2C_SMBUS_BYTE_DATA};
++    const Transfer block = {I2C_SMBUS_WRITE, 0x03, I2C_SMBUS_BLOCK_DATA};
++    unsigned char data[] = {1, 2, 3};
++
++    for(s32 error : {-ETIMEDOUT, -EIO})
++    {
++        Transfer failed_select = select;
++        failed_select.result = error;
++        FakeBus bus({failed_select, failed_select, failed_select});
++        ENESMBusInterface_i2c_smbus ene(&bus);
++        assert(ene.ENERegisterRead(0x70, 0x1234) == 0xFF);
++        ene.ENERegisterWrite(0x70, 0x1234, 0xAB);
++        ene.ENERegisterWriteBlock(0x70, 0x1234, data, sizeof(data));
++        bus.CheckComplete();
++    }
++
++    {
++        FakeBus bus({select, read, select, write, select, block});
++        ENESMBusInterface_i2c_smbus ene(&bus);
++        assert(ene.ENERegisterRead(0x70, 0x1234) == 0xAB);
++        ene.ENERegisterWrite(0x70, 0x1234, 0xAB);
++        ene.ENERegisterWriteBlock(0x70, 0x1234, data, sizeof(data));
++        bus.CheckComplete();
++    }
++
++    for(s32 error : {-ETIMEDOUT, -EBUSY, -EIO, -1})
++    {
++        Transfer failed_block = block;
++        failed_block.result = error;
++        failed_block.error = (error == -1) ? EBUSY : 0;
++        FakeBus bus({select, failed_block});
++        ENESMBusInterface_i2c_smbus ene(&bus);
++        ene.ENERegisterWriteBlock(0x70, 0x1234, data, sizeof(data));
++        bus.CheckComplete();
++    }
++
++    Transfer unsupported = block;
++    unsupported.result = -1;
++    Transfer failed_select = select;
++    failed_select.result = -ETIMEDOUT;
++    Transfer failed_byte = write;
++    failed_byte.result = -ETIMEDOUT;
++    {
++        FakeBus bus({select, unsupported, select, write, write, write,
++                     select, unsupported, failed_select,
++                     select, unsupported, select, write, failed_byte});
++        ENESMBusInterface_i2c_smbus ene(&bus);
++        ene.ENERegisterWriteBlock(0x70, 0x1234, data, sizeof(data));
++        ene.ENERegisterWriteBlock(0x70, 0x1234, data, sizeof(data));
++        ene.ENERegisterWriteBlock(0x70, 0x1234, data, sizeof(data));
++        bus.CheckComplete();
++    }
 +}

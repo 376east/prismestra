@@ -1,6 +1,6 @@
 use crate::{
     Apartment, MAX_PRIVILEGED_ENTRIES, Ownership, Policy, canonical_sid, display_error, hash_pin,
-    install::{RuntimeFiles, read_payload},
+    install::{PayloadFiles, read_payload},
     private_entry, read_policy_state, validate_scheduler_root_acl, validate_task,
     windows_protected_path::protected_chain,
 };
@@ -233,9 +233,9 @@ fn verify_payload(
     install: &Path,
     record: &Ownership,
     policy: Option<&Policy>,
-    runtime_files: RuntimeFiles,
+    payload_files: PayloadFiles,
 ) -> Result<(), String> {
-    let (app, runtime) = read_payload(install, runtime_files)?;
+    let (app, runtime) = read_payload(install, payload_files)?;
     if app != record.app_sha256
         || policy.is_some_and(|policy| app != policy.app_sha256 || runtime != policy.runtime_sha256)
     {
@@ -249,7 +249,7 @@ pub(super) fn inspect(
     install: &Path,
     program_data: &Path,
     recovering: bool,
-    runtime_files: RuntimeFiles,
+    payload_files: PayloadFiles,
 ) -> Result<ManagedState, String> {
     if let Some(sid) = owner
         && canonical_sid(sid)? != sid
@@ -294,7 +294,7 @@ pub(super) fn inspect(
             };
             // A matching protected upgrade journal checks the mixed old and new bytes separately.
             if !recovering {
-                verify_payload(install, &record, policy.as_ref(), runtime_files)?;
+                verify_payload(install, &record, policy.as_ref(), payload_files)?;
             }
             Ok(managed)
         }

@@ -28,6 +28,9 @@ impl RgbDriver for RgbLink {
     fn leds(&self) -> usize {
         match self.1 {
             Driver::Fusion2 { headers } => headers.iter().sum(),
+            Driver::SkydimoSerial { ref model } => {
+                crate::transport::skydimo::model(model).unwrap().leds
+            }
             _ => 1,
         }
     }
@@ -1073,6 +1076,87 @@ fn managed_cold_admission_preserves_reserved_direct_and_independent_outputs() {
     assert!(find(&mut runtime).contains("reserved for direct local RGB"));
     wait(|| runtime.host.rgb_outputs_drained(&direct));
     assert!(find(&mut runtime).contains("reserved for direct local RGB"));
+    drain(&mut runtime);
+}
+
+#[cfg(windows)]
+#[test]
+fn scoped_managed_startup_opens_disjoint_direct_serial_and_sdk_outputs() {
+    use crate::{app::backend_helper::Backend, devices::Binding};
+
+    let stand = OwnershipStand::new();
+    let (mut document, mut local, _) = stand.candidate(true, true);
+    let driver = Driver::SkydimoSerial {
+        model: "SK0801".into(),
+    };
+    document.lighting.setup.devices[0].driver = driver.clone();
+    local.devices.insert(
+        "a".into(),
+        Binding::Serial {
+            port: "COM66".into(),
+            instance_id: r"USB\VID_1A86&PID_7523\SOFTWARE_STAND".into(),
+            serial: "ABCDEF".into(),
+        },
+    );
+    let mut outputs = local.prepare(&document, &stand.state).unwrap();
+    for (id, _, open) in &mut outputs.rgb {
+        *open = match id.as_str() {
+            "a" => factory_for(&stand.direct, driver.clone()),
+            "b" => factory(&stand.network),
+            "sdk" => factory_for(&stand.managed, Driver::OpenRgb),
+            _ => unreachable!(),
+        };
+    }
+    let mut runtime = Runtime::new(document.clone(), None).unwrap();
+    let keys = local.devices["a"].endpoint_keys();
+    let settings = std::fs::File::open(stand.state.join("managed-openrgb.json")).unwrap();
+    let backend = Backend::software_ready(stand.endpoint, 1);
+    runtime.managed_backend = Some(backend);
+    assert!(runtime.check_rgb_attachment(&keys).is_err());
+    runtime.managed_backend = Some(
+        runtime
+            .managed_backend
+            .take()
+            .unwrap()
+            .fixture_excludes_ch340(settings),
+    );
+    assert!(runtime.check_rgb_attachment(&keys).is_ok());
+    assert!(runtime.check_rgb_attachment(&keys[..1]).is_err());
+    assert!(
+        runtime
+            .check_rgb_attachment(&["ene-piix4:0:112".into()])
+            .is_err()
+    );
+    let (hid_document, hid_local, mut hid_outputs) = stand.candidate(true, true);
+    assert!(
+        runtime
+            .prepare_managed_outputs(
+                &stand.state,
+                None,
+                &hid_local,
+                &hid_document,
+                &mut hid_outputs,
+            )
+            .is_err()
+    );
+    assert!(
+        !runtime
+            .prepare_managed_outputs(&stand.state, None, &local, &document, &mut outputs.clone(),)
+            .unwrap()
+    );
+    runtime
+        .request_startup_outputs_for(&stand.state, None, &local, document, outputs)
+        .unwrap();
+    let mut now = 0;
+    for id in ["a", "b", "sdk"] {
+        working(&mut runtime, id, &mut now);
+    }
+    let neighbor_generation = runtime.host.status("a").unwrap().generation;
+    runtime.accept_managed_backend_ready(2);
+    assert_eq!(
+        runtime.host.status("a").unwrap().generation,
+        neighbor_generation
+    );
     drain(&mut runtime);
 }
 

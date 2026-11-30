@@ -202,6 +202,9 @@ pub struct OpenRgb {
     rgb: Vec<[u8; 3]>,
     next: Option<Instant>,
 }
+pub(crate) const OPENRGB_IDENTITY_UNAVAILABLE: &str =
+    "OpenRGB controller identity is no longer available; rediscover before Apply";
+
 impl OpenRgb {
     pub fn connect(
         endpoint: SocketAddr,
@@ -261,7 +264,7 @@ impl OpenRgb {
             .iter()
             .filter_map(|entry| entry.identity_fields().map(|fields| (entry, fields)))
             .find(|(_, fields)| metadata::identity_from_fields(*fields) == identity)
-            .ok_or("OpenRGB controller identity is no longer available; rediscover before Apply")?;
+            .ok_or(OPENRGB_IDENTITY_UNAVAILABLE)?;
         if inventory_identity_is_ambiguous(&inventory, fields) {
             return Err("OpenRGB controller identity is ambiguous; no output activated".into());
         }

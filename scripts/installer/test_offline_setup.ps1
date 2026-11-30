@@ -327,12 +327,18 @@ function Exercise-MissingRuntimeRepair([string]$Candidate, [string]$Options, [Sy
     $Evidence.removed_before_repair = -not (Test-Path -LiteralPath $path)
     Assert-Expected $Evidence.removed_before_repair 'The runtime test file was not removed.'
 
+    $appPin = (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).app_sha256
+    Assert-Expected ((Get-Sha256 $image) -ceq $appPin) 'Expected the exact owned app before testing repair.'
+    Remove-Item -LiteralPath $image
+    Assert-Expected (-not (Test-Path -LiteralPath $image)) 'The app was not removed before repair.'
+
     $repairLog = Join-Path $report 'missing-runtime-repair.log'
     $Evidence.exit_code = Invoke-Installer $Candidate $Options $repairLog
     Assert-Expected ($Evidence.exit_code -eq 0 -and -not (Test-Path -LiteralPath $updateJournal)) (
-        'The verified Setup must repair missing runtime files and finish the update.')
+        'The verified Setup must repair the missing app and runtime and finish the update.')
     Assert-ProtectedInstall
     $Evidence.repaired_runtime_sha256 = Get-Sha256 $path
+    Assert-Expected ((Get-Sha256 $image) -ceq $appPin) 'Repair restored the wrong app bytes.'
     Assert-Expected ((Get-Sha256 $manifestPath) -ceq $ManifestSha256 -and
         (Get-Sha256 $componentPath) -ceq $Evidence.component_manifest_sha256 -and
         $Evidence.repaired_runtime_sha256 -ceq $Evidence.runtime_sha256) (
@@ -930,6 +936,12 @@ try {
                     } catch { $failures.Add($_.Exception.Message) }
                 }
                 $loadedStartupFixture = $loadedStartupFixture -and (Read-Startup) -ceq $legacyStartupCommand
+                if ($receipt.upgrade_verified -and !$MinimumUpgrade) {
+                    Assert-Expected ((Get-Sha256 $image) -ceq $receipt.app_sha256) (
+                        'Expected the exact owned app before testing uninstall with the app missing.')
+                    Remove-Item -LiteralPath $image
+                    Assert-Expected (-not (Test-Path -LiteralPath $image)) 'The app was not removed before uninstall.'
+                }
                 $receipt.uninstall_exit_code = Invoke-Installer (Get-RegisteredUninstaller) '' $uninstallLog
                 Assert-Expected ($receipt.uninstall_exit_code -eq 0) "Uninstaller returned $($receipt.uninstall_exit_code)."
                 Assert-Expected (Test-Path -LiteralPath $uninstallLog -PathType Leaf) 'Uninstaller did not write its log.'

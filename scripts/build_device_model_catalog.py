@@ -53,6 +53,7 @@ WINDOWS_CONDITIONS = {
     ("if", "defined(_WIN32) || defined(__APPLE__)"): True,
 }
 NON_WINDOWS = ("_Linux", "_FreeBSD", "_MacOS")
+ENE_SMBUS_INTERFACE = "Controllers/ENESMBusController/ENESMBusInterface/ENESMBusInterface_i2c_smbus.cpp"
 BRAND_PREFIXES = (
     "ASRock", "ASUS", "Cooler Master", "Corsair", "EVGA", "GALAX", "Gigabyte",
     "HyperX", "Kingston", "Lian Li", "Logitech", "MSI", "NZXT", "Patriot",
@@ -107,7 +108,12 @@ def patch_exclusions(lock_path):
     changes = patch.read_text(encoding="utf-8")
     if "prismestra_pc_backend" not in lock["configuration"]:
         raise ValueError("Review catalog extraction for the new OpenRGB build configuration")
-    if re.search(r"^diff --git a/Controllers/|^[+-]\s*#\s*define\s+REGISTER_", changes, re.M):
+    controller_diffs = re.findall(r'^diff --git (?:"?a/Controllers/|.* "?b/Controllers/).*$', changes, re.M)
+    # This transport implementation has neither detector registrations nor model tables.
+    if (
+        any(diff != f"diff --git a/{ENE_SMBUS_INTERFACE} b/{ENE_SMBUS_INTERFACE}" for diff in controller_diffs)
+        or re.search(r"^[+-].*\bREGISTER_", changes, re.M)
+    ):
         raise ValueError("Review catalog extraction for patched OpenRGB detector definitions")
     exclusions = re.findall(r'^\+\s*SOURCES -= \$\$files\("(Controllers/[^"]+)"\)$', changes, re.M)
     if exclusions != ["Controllers/PhilipsHueController/*.cpp"]:

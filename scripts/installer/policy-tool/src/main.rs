@@ -549,6 +549,13 @@ fn run() -> Result<(), String> {
             &program_data,
         );
     }
+    if let [operation] = args.as_slice()
+        && operation == "--verify-uninstall-app"
+    {
+        require_installed_tool(&image, &install, &program_files)?;
+        install::verify_app_manifest(&install, install::PayloadFiles::AllowMissing)?;
+        return Ok(());
+    }
     let startup = match args.as_slice() {
         [operation, sid] if operation == "--startup-enable" => {
             Some(startup::Operation::Enable(checked_account_sid(sid)?))
