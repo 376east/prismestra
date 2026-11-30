@@ -12,9 +12,15 @@ on:
       - resources/prismestra.ico
       - scripts/build_device_model_catalog.py
       - scripts/component_archive.py
+      - scripts/test_build_device_model_catalog.py
       - .github/actions/stage-device-lookup/action.yml
       - .github/workflows/device-lookup.yml
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Require this tag to be the Latest stable release when publishing Pages
+        type: string
+        default: ''
   workflow_call:
     inputs:
       release_tag:
@@ -41,6 +47,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
       - uses: ./.github/actions/stage-device-lookup
       - name: Prepare downloads and OpenRGB catalog for current Latest
         id: latest
@@ -88,11 +95,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
       - name: Verify current Latest and public Setup before deploy
         env:
           GH_TOKEN: ${{ github.token }}
           SITE_RELEASE: ${{ needs.verify.outputs.release }}
         run: node docs/site/setup-download.mjs verify "$SITE_RELEASE"
+      - name: Check that the prepared site is current
+        shell: bash
+        run: |
+          git fetch --quiet --no-tags --depth=1 origin refs/heads/master
+          # Keep these inputs in sync with the push paths. Unrelated pushes can leave the prepared site valid.
+          if ! git diff --quiet HEAD FETCH_HEAD -- \
+            docs/devices docs/site components/openrgb/source-lock.json components/openrgb/upstream \
+            src/ui/windows/web/assets/favicon.svg resources/prismestra.ico \
+            scripts/build_device_model_catalog.py scripts/component_archive.py scripts/test_build_device_model_catalog.py \
+            .github/actions/stage-device-lookup/action.yml .github/workflows/device-lookup.yml; then
+            echo '::error::The prepared site is outdated. Run Device lookup from current master.'
+            exit 1
+          fi
       - id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
         with:
