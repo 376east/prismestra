@@ -1,0 +1,16 @@
+name: Change proposal
+description: Discuss a larger change before opening a pull request.
+title: "[Proposal] "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and expected result
+      description: Describe who is affected, what happens today and what should change.
+    validations:
+      required: true
+  - type: textarea
+    id: approach
+    attributes:
+      label: Proposed approach
+      description: Include alternatives and any known impact on dependencies, installation or maintenance.

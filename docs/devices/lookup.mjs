@@ -7,6 +7,7 @@ const connectionGuides = {
   govee: 'connect-govee-through-openrgb',
   wled: 'connect-wled',
   hue: 'connect-philips-hue-through-home-assistant',
+  alice: 'alice-pilot',
 };
 const connectionDocs = 'https://github.com/376east/prismestra/blob/master/docs/universal-connections.md';
 
@@ -14,8 +15,8 @@ const copy = {
   en: {
     nav: 'Project',
     title: 'Check your devices', intro: 'Find your model to see what Prismestra can control and how to set it up.',
-    installNote: 'Setup installs OpenRGB for supported PC lighting.',
-    download: 'Get Windows Setup', manualDownload: 'All release files', device: 'Model or device type', filter: 'Category', all: 'All devices',
+    installNote: 'Setup includes OpenRGB. The installer is unsigned, so Windows SmartScreen may show a warning.',
+    download: 'Get Windows Setup', manualDownload: 'Release notes and SHA-256', device: 'Model or device type', filter: 'Category', all: 'All devices',
     examples: 'Try', results: 'Matching devices', more: 'Show more', report: 'Report a device',
     guide: 'Compatibility guide', catalog: 'About the catalog', upstream: 'OpenRGB development catalog',
     placeholder: 'Surplife E1, keyboard, B650 Eagle AX…', loading: 'Loading devices…',
@@ -41,7 +42,7 @@ const copy = {
       'no-direct': 'Use the device’s built-in lighting. Prismestra scenes require Direct mode.',
     },
     setup: 'Setup guide', modesSource: 'Driver modes', modelSource: 'Model reference',
-    scopes: { family: 'Compatible models', protocol: 'Protocol support', 'external-openrgb': 'Requires a separate OpenRGB server' },
+    scopes: { family: 'Compatible models', protocol: 'Protocol support', pilot: 'Pilot', 'external-openrgb': 'Requires a separate OpenRGB server' },
     connect: 'How to connect',
     familyStep: 'Check the exact model or controller in Devices.',
     categories: ['Keyboards and mice', 'PC components', 'Strips and controllers', 'Displays', 'Home lighting', 'Other devices', 'OpenRGB listings', 'Prismestra connections', 'Research candidates'],
@@ -49,8 +50,8 @@ const copy = {
   ru: {
     nav: 'Проект',
     title: 'Проверьте свои устройства', intro: 'Найдите свою модель, чтобы узнать, чем можно управлять и как подключить устройство.',
-    installNote: 'Установщик добавляет OpenRGB для совместимой подсветки ПК.',
-    download: 'Установщик для Windows', manualDownload: 'Все файлы релиза', device: 'Модель или тип устройства', filter: 'Категория', all: 'Все устройства',
+    installNote: 'В установщик входит OpenRGB. Установщик без цифровой подписи, поэтому Windows SmartScreen может показать предупреждение.',
+    download: 'Установщик для Windows', manualDownload: 'Описание релиза и SHA-256', device: 'Модель или тип устройства', filter: 'Категория', all: 'Все устройства',
     examples: 'Для примера', results: 'Найденные устройства', more: 'Показать ещё', report: 'Сообщить об устройстве',
     guide: 'Справочник совместимости', catalog: 'О каталоге', upstream: 'Каталог новых сборок OpenRGB',
     placeholder: 'Surplife E1, клавиатура, B650 Eagle AX…', loading: 'Загружаем устройства…',
@@ -76,7 +77,7 @@ const copy = {
       'no-direct': 'Используйте встроенную подсветку устройства. Для сцен Prismestra нужен режим Direct.',
     },
     setup: 'Инструкция по установке', modesSource: 'Режимы драйвера', modelSource: 'Сведения о модели',
-    scopes: { family: 'Совместимые модели', protocol: 'Поддержка протокола', 'external-openrgb': 'Нужен отдельный сервер OpenRGB' },
+    scopes: { family: 'Совместимые модели', protocol: 'Поддержка протокола', pilot: 'Пилот', 'external-openrgb': 'Нужен отдельный сервер OpenRGB' },
     connect: 'Как подключить',
     familyStep: 'Сверьте точную модель или контроллер в разделе «Устройства».',
     categories: ['Клавиатуры и мыши', 'Компоненты ПК', 'Ленты и контроллеры', 'Экраны', 'Домашнее освещение', 'Другие устройства', 'Каталог OpenRGB', 'Подключения Prismestra', 'Исследуемые устройства'],
@@ -101,6 +102,12 @@ function sourceLink(value, label) {
   } catch {
     return null;
   }
+}
+
+export function connectionHint(status, note, fallback, lang, external = false) {
+  const generic = copy[lang].featureSteps[status];
+  if (external) return note ?? generic ?? fallback;
+  return [...new Set([generic, note].filter(Boolean))].join(' ') || fallback;
 }
 
 function deviceRow(card, t, lang) {
@@ -131,7 +138,7 @@ function deviceRow(card, t, lang) {
       row.append(step);
     } else {
       const step = capability === 'display' ? t.lcdStep : scoped && scope === 'family' ? t.familyStep : t.devicesStep;
-      const hint = node('p', external ? note ?? t.featureSteps[status] : t.featureSteps[status] ?? note ?? step, 'connection-hint');
+      const hint = node('p', connectionHint(status, note, step, lang, external), 'connection-hint');
       const anchor = connectionGuides[connection?.connectionGuide];
       if (anchor) hint.append(' ', sourceLink(`${connectionDocs}#${anchor}`, t.connect));
       row.append(hint);

@@ -4,11 +4,7 @@ The production module is `src/transport/fusion2.rs`. Its checked-in `fusion2-nat
 
 ## Source and bounded scope
 
-Source directory relative to repository root:
-
-`../rgb-openrgb-2026-11-05/core-source-1.1/Controllers/GigabyteRGBFusion2USBController/`
-
-Exact SHA-256 hashes:
+The original run used a local `Controllers/GigabyteRGBFusion2USBController/` snapshot with the SHA-256 hashes below. The exact public revision of the complete snapshot is unverified. At the [current OpenRGB pin](https://github.com/hello-nexus/openrgb-headless/tree/6bf7d9f5348be41dcf6a45dc7ad57f00b0b69b43/Controllers/GigabyteRGBFusion2USBController), five listed files match and `RGBController_GigabyteRGBFusion2USB.cpp` hashes to `3ebbcf631fb7aad9413442bb33b272263a81f1cc7e7818fb73a93804d5b3c0e0`.
 
 | File | SHA-256 |
 | --- | --- |
@@ -37,13 +33,19 @@ The native constructor also disables LampArray when supported, resets effect reg
 
 Every send/get requires exactly 64 bytes. There is no source-backed device-level frame ACK or RGB readback: completion means feature-transport submission only. A partial/failed frame makes the controller terminal, drops its own transport, preserves prior successful frame metadata, and performs no automatic retry/reset/blackout. `stop` only drops its transport.
 
-## Actual C++ oracle and checks
+## Run the checked-in test
 
-The local reproduction bundle is `work/fusion2-protocol/`: builder, `oracle.cpp`, HID/RGB mocks, byte-identical source snapshots, `source-sha256.json`, standalone Rust harness and `check.log`. This local bundle is ignored by Git; ordinary Rust tests require only the checked-in public fixture.
+```sh
+cargo test --locked --lib transport::fusion2
+```
+
+## Historical regeneration
+
+The original Windows run used the local `work/fusion2-protocol/` bundle, which Git ignores. It contained the builder, `oracle.cpp`, HID/RGB mocks, source snapshots, `source-sha256.json`, a standalone Rust harness and `check.log`.
 
 The oracle includes the actual unchanged controller `.cpp` and header, including its real calibration lookup and packet methods. Only HID I/O and RGB helper types are mocked; all feature requests remain in memory. The mock native constructor runs against synthetic information. The runner retains its actual query packet but discards the deliberately excluded global constructor initialization writes, then calls real `SetLedCount` and `SetStripBuiltinEffectState(-1,false)` to obtain the bounded initialization reference. Direct packet references call actual `SetStripColors`.
 
-Commands:
+These commands require that historical bundle.
 
 ```powershell
 python ./work/fusion2-protocol/build_oracle.py

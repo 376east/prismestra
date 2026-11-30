@@ -148,11 +148,12 @@
       "source": "https://github.com/376east/prismestra/blob/550017bb09f933a653ef113290c55137b469cf78/src/ui/windows/alice.rs",
       "route": "Prismestra Alice pilot",
       "status": "implemented",
-      "detail": "Sign in with Yandex ID and choose a lamp. Turn it on or off, adjust brightness, or include brightness when applying a scene.",
-      "detailRu": "Войдите с Яндекс ID и выберите лампу. Её можно включать и выключать, менять яркость или применять яркость вместе со сценой.",
-      "note": "Open Settings, go to LAN controls, and sign in with Yandex ID to choose a lamp.",
-      "noteRu": "В настройках откройте управление по сети, войдите с Яндекс ID и выберите лампу.",
-      "scope": "family"
+      "detail": "Physical lamp output has yet to be verified.",
+      "detailRu": "Работа команд на реальной лампе ещё не проверена.",
+      "note": "In Settings → Lamp controls, sign in with Yandex ID and choose a supported lamp. The pilot covers on/off and brightness. A saved scene can also apply brightness.",
+      "noteRu": "Откройте «Настройки» → «Управление лампами», войдите с Яндекс ID и выберите совместимую лампу. В пилоте доступны включение, выключение и настройка яркости. Яркость также можно применить вместе с сохранённой сценой.",
+      "connectionGuide": "alice",
+      "scope": "pilot"
     },
     {
       "name": "Surplife E1",
