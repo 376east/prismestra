@@ -1,4 +1,4 @@
-"""Check the real production Inno script with ISCC output disabled."""
+"""Check production and namespaced lifecycle Inno sources with ISCC output disabled."""
 
 import argparse
 from pathlib import Path
@@ -11,6 +11,13 @@ from package_installer import (
     LEGACY_STARTUP_TOOL, POLICY_TOOL, UPDATE_TARGET, WEBVIEW_PROBE, read_prerequisite_lock, stage_inno_source,
 )
 from pinned_setup_download import fetch
+
+
+def check_source(iscc, stage, variant):
+    print(f"Checking {variant} Inno source", flush=True)
+    started = time.monotonic()
+    subprocess.run([iscc, "/O-", "/Qp", stage / "Prismestra.iss"], cwd=stage, check=True)
+    print(f"{variant} Inno source check passed in {time.monotonic() - started:.2f} s", flush=True)
 
 
 def main():
@@ -39,15 +46,26 @@ def main():
         (payload / "placeholder.txt").touch()
         (payload / POLICY_TOOL).touch()
         fake_hash = "0" * 64
+        version = "0.0.0.1"
         stage_inno_source(
-            stage, "0.0.0.1", "SyntaxCheck", test_namespace=None, webview_probe_hash=fake_hash,
+            stage, version, "SyntaxCheck", test_namespace=None, webview_probe_hash=fake_hash,
             setup_tool_hashes={POLICY_TOOL: fake_hash, LEGACY_STARTUP_TOOL: fake_hash},
             include_pawnio="pawnio" in packages, runtime_floor=runtime_floor,
             update_target_hash=fake_hash,
         )
-        started = time.monotonic()
-        subprocess.run([iscc, "/O-", "/Qp", stage / "Prismestra.iss"], cwd=stage, check=True)
-        print(f"Inno source check passed in {time.monotonic() - started:.2f} s", flush=True)
+        check_source(iscc, stage, "Production")
+
+        stage = root / "lifecycle-source"
+        payload = stage / "payload"
+        payload.mkdir(parents=True)
+        (payload / "Prismestra.exe").touch()
+        namespace = "ac281a3e-0afa-44c7-8f3f-79e4d0f5a8a2"
+        stem = f"Prismestra-{version}-{fake_hash[:12]}-x64-test-{namespace}"
+        stage_inno_source(
+            stage, version, stem, test_namespace=namespace, webview_probe_hash=None,
+            setup_tool_hashes={}, include_pawnio=False, runtime_floor=None, light=False,
+        )
+        check_source(iscc, stage, "Namespaced lifecycle")
 
 
 if __name__ == "__main__":
