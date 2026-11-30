@@ -1,6 +1,6 @@
 # Report a Surplife E1 strip test
 
-Use a test strip you control and an isolated Prismestra profile. Start the build provided for testing and select that controller in Connections. Leave its configured LED count and firmware as they are. If another lighting application owns the strip, arrange access to that strip before applying output. [Connection setup](universal-connections.md)
+Use a test strip you control and a separate Prismestra profile. Open the build under test and select the strip in **Connections**. Keep the controller's LED count and firmware unchanged and give Prismestra sole control of the strip for the test. [Connection setup](universal-connections.md)
 
 ## What to test
 
@@ -38,7 +38,7 @@ retry=2 result=point_count_mismatch expected_points=153 reported_points=152 colo
 retry=3 result=restored points=153 first_frame_fragments=5 scene=current
 ```
 
-In a Windows source checkout, the test below checks that a failed fragment stops the old frame and a fresh connection submits all 153 positions in order. It uses a fixture link.
+This test uses a simulated connection. It checks that a failed fragment stops the frame and that a fresh connection submits all 153 positions in order. Run it from the source checkout.
 
 ```powershell
 cargo test --locked --lib surplife_reconnect_sends_all_153_distinct_colors_from_a_fresh_frame -- --test-threads=1

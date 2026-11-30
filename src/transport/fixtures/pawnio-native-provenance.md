@@ -1,6 +1,6 @@
 # Native PIIX4 owner: exact-module evidence and stand scope
 
-`pawnio_adapter.rs` validates the injected LOAD/EXECUTE protocol; `pawnio_windows.rs` implements the dormant native device/global mutex and explicit runtime factory. `windows_io.rs` shares request completion/drain with feature HID. No installed PawnIO device, module load, physical SMBus or production global mutex was invoked during this stage. Native code is compiled and connected to `attach_bound`, not physically accepted.
+`pawnio_adapter.rs` validates the injected LOAD/EXECUTE protocol; `pawnio_windows.rs` implements the native device, global mutex and explicit runtime factory. `windows_io.rs` shares request completion/drain with feature HID. No installed PawnIO device, module load, physical SMBus or production global mutex was invoked during this stage. The current native factory connects through `bound_factory`. This checkpoint did not exercise physical hardware. [Runtime factory](../../runtime/native.rs)
 
 ## Exact pinned module
 
@@ -32,6 +32,6 @@ Common overlapped completion retains request memory through cancellation/drain. 
 
 ## Verification
 
-Final237tests passed in debug/release (224unit+7devices+4PCpipeline+2runtimepipeline), all-target Clippy-Dwarnings passed; logs and final source hashes are in `work/pawnio-native-stand`. Eight provider tests include complete fake Device->VerifiedPiix4->EneBus->ENEController color/black/drop flows for71/73. Five Windows tests use only their own Local named mutexes or a freshly created delete-on-close temporary file: clone/epoch/recursion, contention, abandoned/cancelled lock, process recheck ordering/drop-before-unlock, and expected IOCTL errors on that file. Existing own-pipe completion/cancel tests also pass through the shared helper.
+The original run recorded 237 passing tests in debug and release (224 unit, seven device, four PC pipeline and two runtime pipeline tests) and a passing all-target Clippy run with warnings denied. Logs and final source hashes are in `work/pawnio-native-stand`. Eight provider tests include complete fake Device->VerifiedPiix4->EneBus->ENEController color/black/drop flows for71/73. Five Windows tests use only their own Local named mutexes or a freshly created delete-on-close temporary file: clone/epoch/recursion, contention, abandoned/cancelled lock, process recheck ordering/drop-before-unlock, and expected IOCTL errors on that file. Existing own-pipe completion/cancel tests also pass through the shared helper.
 
-Fake module images are available only under cfg(test), only to fake Device tests; they are not valid/loadable production modules. No successful physical kernel LOAD/EXECUTE, production-name lock, hardware identity/caps, measured FPS or CPU/RAM savings is claimed. Full native UI/App lifecycle, sensors/cooling, setup/discovery and packaging acceptance remain separate unfinished requirements.
+Fake module images are available only under cfg(test), only to fake Device tests; they are not valid/loadable production modules. No successful physical kernel LOAD/EXECUTE, production-name lock, hardware identity/caps, measured FPS or CPU/RAM savings is claimed. The historical checks predate current editor and packaging validation. [Current product status](../../../docs/status.md)

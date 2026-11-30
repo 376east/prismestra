@@ -39,16 +39,14 @@ PCI I/O decoding: this is not a zero-write hardware path.
 
 Provider polling is1Hz, timestamp-preserving, with finite range-20..150C. Errors
 clear cached data; a real raw0 remains valid0C. Clock/binding drift is terminal.
-`attach_native_ddr5` is dormant and explicit; portable profiles contain no binding.
+The explicit attach helper and session resolver create deferred native factories from a local binding. [Sensor source factories](../../app/sensor_sources.rs) · [Session resolver](../../app/sensor_sessions.rs)
 
 ## Verification and remaining unknowns
 
 5 pure-provider tests,13 transaction/fault/wire tests and a runtime integration test
 exercise two providers -> RAM mean -> real LCD compositor/JPEG -> memory TT ACK.
 The integration test verifies35C mean, failure removing mean, independent surviving
-sensor and valid0C after detach/drain/reattach. Entire suite392 tests passes;
-all-target Clippy passes with warnings denied (`work/ddr5-source/`). Scoped static
-review found no proven P0-P2; it did not test hardware.
+sensor and valid0C after detach/drain/reattach. The original checkpoint recorded 392 passing software tests and a passing all-target Clippy run with warnings denied. The local receipts were kept in `work/ddr5-source/`.
 
 Native driver returned-length/ABI compatibility, physical DIMM-to-address pairing,
 external programs obeying the same lock and actual device behavior remain UNKNOWN.

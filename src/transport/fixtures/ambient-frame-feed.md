@@ -1,28 +1,28 @@
-# Экранная подсветка без тиков окна
+# Ambient frames without window ticks
 
-Capture worker передаёт готовые RGB-массивы непосредственно в автономный Host через ограниченный latest-slot. Runtime больше не копирует кадры на каждом UI tick. Источники: `app/capture_worker.rs`, `app/runtime.rs`, `runtime/frame_feed.rs`, `runtime/autonomous.rs`.
+The capture worker publishes completed RGB arrays directly to the autonomous Host through a bounded latest-frame slot. The Runtime no longer copies every captured frame on a UI tick. [Capture worker](../../app/capture_worker.rs) · [Frame feed](../../runtime/frame_feed.rs) · [Autonomous Host](../../runtime/autonomous.rs)
 
-## Границы и отказы
+## Frame lifetime
 
-- Единственный Publisher имеет фиксированное поколение; Reader не вызывает provider и не выполняет аппаратный I/O. Последний immutable snapshot и пиксели передаются через Arc, очереди кадров нет. Чужие маршруты, неверные размеры, будущие и обратные timestamps отклоняются до замены принятого состояния. Источник: `runtime/frame_feed.rs` и его tests.
-- Host проверяет роль Ambient и число LED до подключения. Замена feed отключает прежний Reader; поздняя публикация прежнего поколения не достигает нового выхода. Отсутствующий, закрытый или просроченный маршрут становится чёрным отдельно от остальных. Источники: `Core::{bind_feed,refresh_feed,feed_deadline}` и `runtime/frame_feed/tests.rs`.
-- Свежесть ограничена TTL источника, включая случай зависшего poll. Истечение проверяет RGB clock независимо от capture и окна. Stop/terminal error закрывает slot; это не доказательство завершения зависшего provider или освобождения его lease: drain по-прежнему ждёт владельца. Источники: `capture_worker::Worker::stop/run`, `runtime/autonomous.rs`, `app/runtime/ambient_feed_tests.rs`.
-- Быстрые off/on сохраняют барьер неактивности: кадр от poll, начатого до выключения, не возвращается из старого cache. Явные команды меняют capture intent сразу через Runtime::bump. Runtime::tick теперь выполняется фоновым Coordinator (`runtime-coordinator.md`); UI ingress общего Registry и child supervisor ещё не перенесены. Источник: `app/runtime.rs` и `ambient_feed_tests.rs`.
-- Capture ждёт реальные deadlines Controller для источников, выходов и TTL. Вторая независимая периодическая сетка удалена: она приводила к пропускам опросов при фазовом дрейфе. Ожидание использует существующий private event/waitable timer; фактический high-resolution/fallback отражён в snapshot. Источники: `Controller::next_due_us`, `capture_worker::run`, `runtime/autonomous/wait.rs`.
+- One publisher owns a fixed generation. The reader shares the latest immutable snapshot and pixels through `Arc`. The slot rejects an unexpected route, wrong frame size, future timestamp or timestamp that moves backwards.
+- The Host validates the Ambient role and LED count before binding. Replacing a feed disconnects its old reader. A missing, closed or stale route goes black independently of the other routes.
+- The RGB clock enforces source freshness even if capture blocks. Stopping the worker or reaching a terminal error closes the slot. Drain still waits for the provider to return and release its lease.
+- Rapid off/on commands discard results from polls that began before the route went inactive. Runtime commands update capture intent immediately through `Runtime::bump`. [Runtime](../../app/runtime.rs) · [Frame feed tests](../../runtime/frame_feed/tests.rs) · [Ambient runtime tests](../../app/runtime/ambient_feed_tests.rs)
+- The capture worker waits for the controller's next source, output or freshness deadline. An independent periodic wakeup missed polls when the two schedules drifted out of phase. The snapshot reports whether the private Windows timer acquired high-resolution mode. [Controller](../../app/ambient.rs) · [Private timer](../../runtime/autonomous/wait.rs)
 
-TTL короче периода источника намеренно может давать чёрный промежуток. Latest-slot может объединять промежуточные кадры; количество отправок не равно числу уникальных изображений. Это не hard real-time гарантия.
+A freshness limit shorter than the capture period can create a black interval. The slot may coalesce intermediate frames, so the submission rate can exceed the rate of unique images.
 
-## Принятые проверки
+## Software checkpoint
 
-`work/frame-feed-final-tests.{out,exit}`: 1049 PASS (980 unit + 69 integration), 6 ignored helpers, exit0. Clippy all-targets с -Dwarnings и build bins: `work/frame-feed-final-{clippy,build}.{out,exit}`, exit0. Нативный GUI на программных фабриках, offscreen/noactivate, 96/144 DPI: `work/frame-feed-ui-accepted/results.json`, оба exit0. Аппаратные factories/discovery выключены.
+The development run recorded 1,049 passing Rust tests (980 unit and 69 integration), six ignored helpers, a passing all-target Clippy run with warnings denied and a successful binary build. Off-screen Windows UI checks at 96 and 144 DPI used software factories with native output and native discovery disabled. Local receipts were recorded under `work/frame-feed-final-*` and `work/frame-feed-ui-accepted/`.
 
-`examples/ambient_cadence_stand.rs` запускает синтетические изображения и memory sink150LED без Runtime/Host/window ticks. В `work/ambient-cadence-accepted/report.json` за окна по 2 секунды:
+The [ambient cadence stand](../../../examples/ambient_cadence_stand.rs) used synthetic images and a 150-LED memory sink. It observed the following rates over two-second windows. The local receipt is `work/ambient-cadence-accepted/report.json`.
 
-| Запрошено, Гц | Опросы источника/с | Отправки RGB/с | Изменения цвета за окно |
-|---|---|---|---|
+| Requested rate (Hz) | Capture polls/s | RGB submissions/s | Color changes per window |
+|---:|---:|---:|---:|
 | 25 | 25 | 25 | 49 |
 | 49 | 49 | 49 | 97 |
 | 60 | 60 | 60 | 111 |
 | 144 | 144 | 144 | 287 |
 
-Оба private timers high-resolution=true; после drain clock остановлен, native writes0. Ранние `ambient-cadence-first` и `ambient-cadence-final` относятся к отвергнутой двойной cadence и не являются финальным результатом. Это не замер DXGI/USB/BLE, тяжёлой сцены или экономии CPU/RAM; рабочие OpenRGB/FanControl/подсветка не переключались.
+Both private timers obtained high-resolution mode. The clock stopped after drain, with zero native writes. The earlier `ambient-cadence-first` and `ambient-cadence-final` receipts used the superseded double cadence. This checkpoint covers the synthetic capture and memory sink on one PC. DXGI, USB, BLE, heavy scenes, resource use and physical results were outside its scope.
