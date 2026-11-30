@@ -11,12 +11,17 @@ param(
     [string]$UpgradeRouteProbe,
     [ValidatePattern('^[0-9a-f]{64}$')][string]$UpgradeRouteProbeSha256,
     [switch]$Lightweight,
+    [switch]$MinimumUpgrade,
     [switch]$DisposableRunner
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $DisposableRunner -or $env:GITHUB_ACTIONS -cne 'true') {
     throw 'Use this installer test only on a disposable GitHub Actions runner.'
+}
+if ($MinimumUpgrade -and ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or !$PreviousInstaller -or !$Lightweight -or
+    $AlternateInstaller -or $AlternateInstallerSha256 -or $UpgradeRouteProbe -or $UpgradeRouteProbeSha256)) {
+    throw 'MinimumUpgrade requires a GitHub-hosted runner and the previous and candidate Light Setups.'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -403,6 +408,24 @@ function Read-ConfigurationEvidence {
     }
 }
 
+function Initialize-MinimumUpgradeFixture {
+    $profile = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'upgrade-profile.fixture.json') -Raw | ConvertFrom-Json -AsHashtable
+    $profile.lighting.setup.devices = @(@{
+        id = 'door'; label = 'Saved door lighting'; role = 'canvas'; driver = @{ type = 'door_ble' }
+        leds = 20; rate_hz = 20; enabled = $false
+    })
+    $profile.lighting.setup.canvas.points = @(0..19 | ForEach-Object { @{ device = 'door'; led = $_; x = $_; y = 0 } })
+    $profile.lighting.groups.door = @('door')
+    $bindings = @{
+        version = 1; devices = @{ door = @{ type = 'ble'; address = 1 } }
+        monitors = @{ monitors = @() }; door_brightness = 80
+    }
+    $null = New-Item -ItemType Directory -Path $userRoot
+    $null = New-Item -ItemType Directory -Path (Join-Path $userRoot 'state')
+    $profile | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $userRoot 'profile.json') -Encoding utf8NoBOM
+    $bindings | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $userRoot 'state/lighting-local.json') -Encoding utf8NoBOM
+}
+
 function Remove-PinnedFixture([string]$Root, [System.Collections.IDictionary]$Pins, [string[]]$Directories) {
     # This runs only after uninstall and only on a fixture root this test created.
     # Validate the exact tree before removing any entry. Never recurse on removal.
@@ -631,7 +654,12 @@ $loadedStartupFixture = $false
 $ownedPolicyFixture = $false
 $savedData = [ordered]@{}
 $receiptName = 'offline-setup.json'
-if ($PreviousInstaller) {
+if ($MinimumUpgrade) {
+    $receipt.scope = 'release_minimum_upgrade'
+    $receipt.saved_data_before = $null
+    $receipt.saved_data_after = $null
+    $receiptName = 'production-upgrade-minimum.json'
+} elseif ($PreviousInstaller) {
     $receipt.scope = 'production_upgrade_lifecycle'
     $receipt.startup_preserved_on_upgrade = $false
     $receipt.startup_preserved_on_repair = $false
@@ -700,7 +728,12 @@ try {
     $receipt.pawnio_before = Get-PawnIOState
     # No optional PawnIO, launch or autostart selections.
     $options = '/SP- /TASKS="" /RESTARTEXITCODE=3010'
-    if ($PreviousInstaller) {
+    if ($MinimumUpgrade) {
+        if ([IO.Path]::GetFileName($installerPath) -cnotmatch '^Prismestra-Setup-(?<version>[0-9]+(?:\.[0-9]+){3})-x64\.exe$') {
+            throw 'Minimum upgrade requires the candidate Light Setup.'
+        }
+        $candidateVersion = $Matches.version
+    } elseif ($PreviousInstaller) {
         Assert-Expected ($Lightweight -and $AlternateInstaller -and $AlternateInstallerSha256) (
             'Recovery requires both verified compiled Setup variants for this candidate.')
         $alternatePath = (Resolve-Path -LiteralPath $AlternateInstaller).Path
@@ -718,13 +751,20 @@ try {
             -not ($probe.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
             (Get-Sha256 $UpgradeRouteProbe) -ceq $UpgradeRouteProbeSha256) 'Unexpected upgrade route probe.'
         $temperatureEvidence.probe_sha256 = $UpgradeRouteProbeSha256
+    }
+    if ($PreviousInstaller) {
         Assert-Expected (-not (Test-Path -LiteralPath $userRoot)) 'Upgrade requires a fresh runner profile.'
         $baseline = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'stable-upgrade-baseline.lock.json') -Raw | ConvertFrom-Json
+        if ($MinimumUpgrade) {
+            Assert-Expected ([version]$candidateVersion -gt [version]$baseline.version) (
+                'Minimum upgrade requires a candidate version above the pinned release.')
+        }
         $previous = Get-Item -LiteralPath $PreviousInstaller
         Assert-Expected ($previous.Name -ceq $baseline.file -and $previous.Length -eq $baseline.size -and
             (Get-Sha256 $previous.FullName) -ceq $baseline.sha256) 'Previous release has an unexpected name, size or SHA-256.'
         $setupAttempted = $true
-        $baselineExit = Invoke-Installer $previous.FullName '/SP- /TASKS=autostart /RESTARTEXITCODE=3010' (Join-Path $report 'previous-setup.log')
+        $baselineOptions = if ($MinimumUpgrade) { $options } else { '/SP- /TASKS=autostart /RESTARTEXITCODE=3010' }
+        $baselineExit = Invoke-Installer $previous.FullName $baselineOptions (Join-Path $report 'previous-setup.log')
         Assert-Expected ($baselineExit -eq 0) "Previous Setup returned $baselineExit. Upgrade requires a completed installation."
         Assert-ProtectedInstall
         $previousManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
@@ -734,6 +774,22 @@ try {
             (Get-Sha256 $image) -ceq $previousManifest.app_sha256 -and
             (Get-Sha256 (Join-Path $install $backend)) -ceq $previousManifest.backend.sha256) 'Previous installed payload does not match the pinned release.'
         $null = Get-RegisteredUninstaller
+        $receipt.previous = [ordered]@{
+            version = $baseline.version
+            commit = $baseline.commit
+            installer_sha256 = $baseline.sha256
+            app_sha256 = $previousManifest.app_sha256
+            backend_sha256 = $previousManifest.backend.sha256
+        }
+        Assert-Expected (-not (Test-Path -LiteralPath $userRoot)) 'Previous Setup touched the synthetic profile location.'
+    }
+    if ($MinimumUpgrade) {
+        Initialize-MinimumUpgradeFixture
+        foreach ($name in 'profile.json', 'state/lighting-local.json') {
+            $savedData[$name] = Get-Sha256 (Join-Path $userRoot $name)
+        }
+        $receipt.saved_data_before = $savedData
+    } elseif ($PreviousInstaller) {
         $selectedTasks = 'Inno Setup: Selected Tasks'
         Assert-Expected ((Get-ItemPropertyValue -LiteralPath $arpKey -Name $selectedTasks) -ceq 'autostart') (
             'Previous Setup did not record the selected autostart task.')
@@ -748,15 +804,7 @@ try {
         $loadedStartupFixture = $true
         # Leave startup tasks to Setup defaults while suppressing the other options.
         $options = '/SP- /MERGETASKS="!launch,!pawnio" /RESTARTEXITCODE=3010'
-        $receipt.previous = [ordered]@{
-            version = $baseline.version
-            commit = $baseline.commit
-            installer_sha256 = $baseline.sha256
-            app_sha256 = $previousManifest.app_sha256
-            backend_sha256 = $previousManifest.backend.sha256
-        }
         $recoveryEvidence.previous_setup_sha256 = $baseline.sha256
-        Assert-Expected (-not (Test-Path -LiteralPath $userRoot)) 'Previous Setup touched the synthetic profile location.'
         [void][IO.Directory]::CreateDirectory((Join-Path $userRoot 'state/assets'))
         Invoke-UpgradeRouteProbe seed
         $temperatureEvidence.before = Invoke-UpgradeRouteProbe verify
@@ -824,6 +872,16 @@ try {
     if ($PreviousInstaller) {
         Assert-Expected (-not $receipt.reboot_required -and
             [version]$manifest.installer_version -gt [version]$baseline.version) 'Production upgrade needs a completed, higher installer version.'
+    }
+    if ($MinimumUpgrade) {
+        Assert-Expected ($manifest.installer_version -ceq $candidateVersion) 'Installed version differs from the candidate Light Setup filename.'
+        $receipt.saved_data_after = [ordered]@{}
+        foreach ($name in $savedData.Keys) {
+            $receipt.saved_data_after[$name] = Get-Sha256 (Join-Path $userRoot $name)
+            Assert-Expected ($receipt.saved_data_after[$name] -ceq $savedData[$name]) "Upgrade changed synthetic data: $name"
+        }
+        $receipt.upgrade_verified = $true
+    } elseif ($PreviousInstaller) {
         Assert-Expected ($log.Contains('Sign-in startup preference: preserve.', [StringComparison]::Ordinal) -and
             (Get-ItemPropertyValue -LiteralPath $arpKey -Name $selectedTasks) -ceq '' -and
             (Read-Startup -ExactString) -ceq $legacyStartupCommand) 'Upgrade replayed a previous startup selection or changed the legacy Run value.'
@@ -863,7 +921,7 @@ try {
             $managedFixtureVerified = $false
             if ($hadInstaller) {
                 Assert-ProtectedInstall
-                if ($receipt.upgrade_verified) {
+                if ($receipt.upgrade_verified -and !$MinimumUpgrade) {
                     try {
                         $previousFailures = $failures.Count
                         $receipt.foreign_task.installer_sha256 = $receipt.installer_sha256
@@ -879,7 +937,7 @@ try {
             Remove-UnprovisionedConfigurationFixture
             Assert-ProductAbsent
             if ($hadInstaller) {
-                Assert-Expected (-not $receipt.upgrade_verified -or $loadedStartupFixture) (
+                Assert-Expected ($MinimumUpgrade -or -not $receipt.upgrade_verified -or $loadedStartupFixture) (
                     'Expected the exact owned legacy startup entry immediately before candidate uninstall.')
                 foreach ($name in $savedData.Keys) {
                     Assert-Expected ((Get-Sha256 (Join-Path $userRoot $name)) -ceq $savedData[$name]) "Uninstall changed synthetic data: $name"
@@ -889,7 +947,8 @@ try {
                 $receipt.loaded_startup_removed = $receipt.upgrade_verified -and $loadedStartupFixture
             }
             if ($savedData.Count) {
-                Remove-PinnedFixture $userRoot $savedData @('state', 'state/assets')
+                $fixtureDirectories = if ($MinimumUpgrade) { 'state' } else { 'state', 'state/assets' }
+                Remove-PinnedFixture $userRoot $savedData $fixtureDirectories
             }
         } catch { $failures.Add($_.Exception.Message) }
         try {
@@ -910,7 +969,7 @@ try {
         $receipt.result = 'passed'
     }
     $receipt.errors = $failures.ToArray()
-    if ($PreviousInstaller) {
+    if ($PreviousInstaller -and !$MinimumUpgrade) {
         $temperatureEvidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $report 'temperature-routes.json') -Encoding UTF8
         $configurationEvidence | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $report 'openrgb-configuration.json') -Encoding UTF8
     }

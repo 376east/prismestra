@@ -68,10 +68,15 @@ def load_or_build_component(root, vsdevcmd, cache, key, *, write_cache=False):
     return bundle
 
 
-def package_candidate(root, commit, version, component, prerequisites, iscc, pawnio, vsdevcmd, cache, key):
+def package_candidate(root, commit, version, component, prerequisites, iscc, pawnio, vsdevcmd, cache, key,
+                      *, release_minimum=False):
     env = native_environment(vsdevcmd)
     restored = cache is not None and component == cache / openrgb_cache.BUNDLE
-    native_build_scope = ["app", "setup_helpers", "upgrade_route_probe"]
+    native_build_scope = ["app", "setup_helpers"]
+    release_args = []
+    if not release_minimum:
+        native_build_scope.append("upgrade_route_probe")
+        release_args.append("--include-upgrade-route-probe")
     if not restored:
         native_build_scope.append("openrgb_component")
     evidence = build_receipt(env, commit, native_build_scope=native_build_scope)
@@ -90,7 +95,7 @@ def package_candidate(root, commit, version, component, prerequisites, iscc, paw
     release = root / "release"
     run("cargo", "fetch", "--locked", env=env)
     run(sys.executable, "scripts/package_release.py", "--expected-commit", commit, "--output", release,
-        "--include-upgrade-route-probe", env=env)
+        *release_args, env=env)
     binary = release / "binary/Prismestra"
     manifest = read(binary / "release-manifest.json")
     common = ["--app-exe", binary / "Prismestra.exe", "--app-sha256", manifest["executable_sha256"],
@@ -127,31 +132,33 @@ def package_candidate(root, commit, version, component, prerequisites, iscc, paw
     install_manifests = {
         name: candidate_hashes[name] for name in ("install-manifest.json", "offline-install-manifest.json")
     }
-    retain_binary_zip(release, root / "portable", manifest)
+    if not release_minimum:
+        retain_binary_zip(release, root / "portable", manifest)
 
-    # These two builds exercise repair and version transitions in a disposable
-    # namespace. The ordinary-user test uses the production EXE above.
-    fixtures = root / "fixtures"
-    namespace = str(uuid.uuid4())
-    (fixtures / "first").mkdir(parents=True)
-    route_probe = fixtures / "setup_upgrade_routes.exe"
-    shutil.copyfile(release / "build/x86_64-pc-windows-msvc/release/examples" / route_probe.name, route_probe)
-    (fixtures / "upgrade-routes.sha256").write_text(sha256(route_probe) + "\n", encoding="ascii")
-    shutil.copyfile(production / "stage/prerequisites" / WEBVIEW_PROBE, fixtures / WEBVIEW_PROBE)
-    (fixtures / "webview-probe.sha256").write_text(receipt["webview_probe_sha256"] + "\n", encoding="ascii")
-    (fixtures / "namespace.txt").write_text(namespace + "\n", encoding="ascii")
-    for name, fixture_version in (("first", "0.0.0.0"), ("upgrade", version)):
-        build = root / f"fixture-{name}"
-        run(sys.executable, "scripts/package_installer.py", *common, "--version", fixture_version, "--output", build,
-            "--test-namespace", namespace, env=env)
-        receipt = read(build / "installer-receipt.json")
-        executables[f"fixture-{name}/{Path(receipt['installer']).name}"] = receipt["installer_sha256"]
-        install_manifests[f"fixture-{name}/install-manifest.json"] = receipt["manifest_sha256"]
-        for relative in ("installer-receipt.json", "stage/payload/install-manifest.json", receipt["installer"]):
-            destination = fixtures / name / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(build / relative, destination)
-    evidence["executables_sha256"] = executables | {route_probe.name: sha256(route_probe)}
+        # These two builds are for the extended repair and lifecycle diagnostics.
+        fixtures = root / "fixtures"
+        namespace = str(uuid.uuid4())
+        (fixtures / "first").mkdir(parents=True)
+        route_probe = fixtures / "setup_upgrade_routes.exe"
+        shutil.copyfile(release / "build/x86_64-pc-windows-msvc/release/examples" / route_probe.name, route_probe)
+        route_probe_sha = sha256(route_probe)
+        executables[route_probe.name] = route_probe_sha
+        (fixtures / "upgrade-routes.sha256").write_text(route_probe_sha + "\n", encoding="ascii")
+        shutil.copyfile(production / "stage/prerequisites" / WEBVIEW_PROBE, fixtures / WEBVIEW_PROBE)
+        (fixtures / "webview-probe.sha256").write_text(receipt["webview_probe_sha256"] + "\n", encoding="ascii")
+        (fixtures / "namespace.txt").write_text(namespace + "\n", encoding="ascii")
+        for name, fixture_version in (("first", "0.0.0.0"), ("upgrade", version)):
+            build = root / f"fixture-{name}"
+            run(sys.executable, "scripts/package_installer.py", *common, "--version", fixture_version, "--output", build,
+                "--test-namespace", namespace, env=env)
+            receipt = read(build / "installer-receipt.json")
+            executables[f"fixture-{name}/{Path(receipt['installer']).name}"] = receipt["installer_sha256"]
+            install_manifests[f"fixture-{name}/install-manifest.json"] = receipt["manifest_sha256"]
+            for relative in ("installer-receipt.json", "stage/payload/install-manifest.json", receipt["installer"]):
+                destination = fixtures / name / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(build / relative, destination)
+    evidence["executables_sha256"] = executables
     evidence["install_manifests_sha256"] = install_manifests
     evidence["sources_sha256"] = candidate_hashes[sources.name]
     evidence["sums_sha256"] = sha256(sums)
@@ -171,6 +178,7 @@ def main():
     parser.add_argument("--openrgb-cache-key")
     parser.add_argument("--write-openrgb-cache", action="store_true")
     parser.add_argument("--openrgb-only", action="store_true")
+    parser.add_argument("--release-minimum", action="store_true")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         parser.error("expected a full checkout commit")
@@ -212,7 +220,8 @@ def main():
     component = load_or_build_component(root, vsdevcmd, cache, key, write_cache=args.write_openrgb_cache)
     pawnio = checkout(read(INSTALLER / "pawnio-source.lock.json"), root / "pawnio-source")
     run("git", "-C", pawnio, "submodule", "update", "--init", "--recursive", "--depth=1")
-    package_candidate(root, args.commit, args.version, component, prerequisites, iscc, pawnio, vsdevcmd, cache, key)
+    package_candidate(root, args.commit, args.version, component, prerequisites, iscc, pawnio, vsdevcmd, cache, key,
+                      release_minimum=args.release_minimum)
 
 
 if __name__ == "__main__":

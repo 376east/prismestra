@@ -1,8 +1,6 @@
 name: Promote Stable Setup
 
 on:
-  push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
     inputs:
       recover_from_reserve:
@@ -20,8 +18,8 @@ jobs:
   release-environment:
     name: Verify the configured Stable release environment
     if: >-
-      github.server_url == 'https://github.com' && github.repository_id == '1450402221' && github.ref_type == 'tag' &&
-      (github.event_name == 'workflow_dispatch' || github.event.created && !github.event.deleted)
+      github.server_url == 'https://github.com' && github.repository_id == '1450402221' &&
+      github.ref_type == 'tag' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -73,6 +71,9 @@ jobs:
         run: |
           if ([string]::IsNullOrWhiteSpace($env:PROMOTION_RECORD)) {
             throw 'Missing the protected stable promotion record.'
+          }
+          if (($env:PROMOTION_RECORD | ConvertFrom-Json -AsHashtable).schema -ne 2) {
+            throw 'The current Stable workflow requires a minimum acceptance record from master.'
           }
           $record = Join-Path $env:RUNNER_TEMP stable-promotion-record.json
           $reserveUrl = $env:RESERVE_ARCHIVE_URL

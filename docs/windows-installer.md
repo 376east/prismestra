@@ -69,29 +69,56 @@ If an update stops during replacement or policy publication, rerun the same Setu
 
 ### Windows Actions candidates and releases
 
-Pull requests and pushes to `master` run quick checks. For an internal candidate, open the [CI workflow](https://github.com/376east/prismestra/actions/workflows/windows.yml), select **Run workflow** on `master` and choose `validation=setup`. Leave `installer_version` at `auto` to use revision one above the current Stable Setup. To validate the next Stable version, enter its four-part version with a final `.0`. Confirm that the run SHA matches the intended commit. The validation run retains the tested candidate after the full software checks and Windows lifecycle matrix pass.
+Push the final release commit to `master` with one `Prismestra-Setup-Candidate: X.Y.Z.0` trailer in its commit message. First update `scripts/installer/stable-upgrade-baseline.lock.json` to the exact Light installer from the published Latest release. CI checks that pin against GitHub and requires a higher installer version.
 
-Stable promotion uses the retained `.0` candidate from the exact `master` commit with successful push CI. The protected `stable-release` environment supplies `STABLE_PROMOTION_RECORD`. The record binds the candidate, the approved acceptance receipts and the exact annotated tag object. Before switching over, configure the environment with **Selected branches and tags** and use a tag pattern within `v*`. The workflow checks that all deployment policies are tag patterns starting with `v` before the publication job can load the protected record. Cover the same tag namespace in the repository rulesets, for example `refs/tags/v*`. Use separate rulesets for tag creation and for tag updates and deletions so the creation operator's bypass applies only to creation. Store the promotion record and optional reserve secret only in `stable-release`. The operator checks the intended commit, rulesets and protected record before pushing the tag. Earlier commits retain their earlier tag workflows, so these tag rules also apply to archived commits.
+This single master push runs the full software checks and builds one Light Setup, one Offline Setup and their source archive. Three disposable Windows jobs install and launch Light and Offline under ordinary accounts and verify that an update from the pinned Stable keeps the saved profile and bindings. CI retains `prismestra-minimum-candidate-<attempt>-<version>` after all three reports match the exact packages. The run summary gives the SHA-256 of `SHA256SUMS.txt`.
 
-CI queues publication and Pages deployment in one group. During publication, make draft and asset changes through this workflow only. Promotion checks the live tag, its ancestry, exact master push CI, current upgrade baseline and acceptance before continuing a draft. It stages both tested Setup variants and the corresponding source ZIP. Before marking the release as Latest, it checks every uploaded digest and both Setup hashes advertised in the release notes. A rerun for an already published release verifies its recorded provenance and assets. Pages reconciles the actual Latest release.
+Use one full run for the final release commit. If a required job fails, reproduce that scenario first and use **Re-run failed jobs** for a retry on the same commit. Retention reuses successful reports from that run only when they still match the exact Setup files, including the previous Setup in the upgrade check. A replacement archive carries its own attempt and digest.
 
-The package job uses a native x64 Windows runner with Visual Studio 2022 and pinned Rust, Inno and OpenRGB build inputs. It verifies the complete OpenRGB package before reuse. A cache miss or rejected package triggers a build from pinned inputs, including backend inventory and parent-lease checks with hardware detection disabled. For a hosted Setup run, CI also checks the staged application against both installer manifests and runs its Win32 software stand. The stand uses synthetic outputs and records a text result without taking screenshots.
+The Visual Studio 2022 build uses pinned Rust, Inno, Windows SDK and OpenRGB inputs. It verifies the OpenRGB cache before reuse. The prerequisite lock also verifies size and SHA-256 for the configured Microsoft URLs and any approved mirrors. [Build inputs](openrgb-component-verification.md#build-and-inspect)
 
-The prerequisite URLs are checked against `prerequisites.lock.json`. If the Microsoft URLs change bytes, approved HTTPS mirrors of the exact files can be configured with `PRISMESTRA_VC_REDIST_X64_URL` and `PRISMESTRA_WEBVIEW2_X64_URL`. Size, SHA-256 and the packager's Authenticode checks still apply.
+### Prepare the promotion record
 
-The run stores both compiled installers, their manifests, the source companion and checksums as an Actions artifact. Separate artifacts contain synthetic repair and upgrade inputs and lifecycle evidence. The offline-payload job runs Offline Setup and the fresh-account job runs the default Setup. Both verify the exact SHA-256 of the chosen installer on separate disposable runners. An Offline Setup run that requests a restart retains its report as incomplete and blocks candidate retention. The fresh-account job exercises the installed startup policy helper for a disposable ordinary account and checks removal by the candidate uninstaller while that profile is unloaded. Setup itself runs under the elevated CI account. Interactive UAC, Windows sign-in or reboot, missing runtimes, optional driver provisioning and physical devices require separate acceptance.
+Keep the retained archive and its digest before it expires. Run these commands from the exact release checkout with PowerShell 7.4 and authenticated GitHub CLI. Obtain the run and artifact IDs and ZIP digest from that run and the checksum digest from its summary.
 
-To reproduce the unmigrated Run case, dispatch `validation=setup` with `signed_out_uninstall=true`. That diagnostic verifies that its disposable profile is unloaded before and immediately after running the installed uninstaller from another account. It records the candidate payload hashes and checks the legacy startup value, an independent Run entry and the saved profile and binding hashes on the next target logon. The job retains the diagnostic `signed-out-uninstall.json` even if the startup value survives. Client acceptance requires its own trial.
+```powershell
+./scripts/installer/verify_promotion_candidate.ps1 -ReleaseMinimum `
+    -WorkflowId $windowsWorkflowId -RunId $runId -RunAttempt $attempt `
+    -ArtifactId $artifactId -ArtifactSha256 $artifactSha256 `
+    -Commit $commit -InstallerVersion $installerVersion -SumsSha256 $sumsSha256 `
+    -OutputDirectory '.local/release'
 
-The stable-upgrade job starts from the pinned installer for the last published Stable release. It writes a synthetic per-user profile and locks the installed manifest while running the exact Light candidate. The job checks the sharing violation and the protected update record, then adds a protected synthetic Inno copy left in the runtime folder. The matching Offline build must refuse the interrupted Light update and keep the copy in place. The same Light EXE must finish the update and preserve the copy outside the runtime with the original SHA-256. It then removes a pinned OpenRGB runtime DLL from the completed installation and verifies that the same Light EXE restores its exact bytes. Before uninstall, it registers a disabled task with the expected name and a foreign action. The candidate must refuse it during update inspection and leave the task, policy and sampled payload unchanged. The job checks both manifests, installed hashes and preserved data under the runner account. The synthetic repair, upgrade and downgrade cases use a separate AppId. After publishing a new Stable release, update `scripts/installer/stable-upgrade-baseline.lock.json` to its exact installer before building the next candidate.
+$release = @{
+    Tag = $tag
+    CandidateReceipt = '.local/release/promotion-candidate-receipt.json'
+    CandidateArchive = '.local/release/candidate.zip'
+    ApprovedAt = [DateTimeOffset]::UtcNow.ToString('o')
+}
+./scripts/installer/prepare_promotion_record.ps1 @release -OutputFile .local/release/approved-draft.json
+```
 
-Only after all required hosted jobs pass does the run retain the tested bytes. A Setup dispatch from `refs/heads/master` with an explicit Stable version ending in `.0` retains `prismestra-promotion-candidate-<attempt>-<version>` and reports the SHA-256 of `SHA256SUMS.txt`. Other validation builds retain `prismestra-verified-candidate-<attempt>`.
+Review the draft against the three hosted checks and the exact archives. This is the pre-tag rehearsal endpoint. Keep the ZIP, the draft and its SHA-256 together.
 
-Record the commit, workflow and run IDs, run attempt, artifact ID, GitHub archive digest, installer version and checksum-file digest. [The candidate verifier](../scripts/installer/verify_promotion_candidate.ps1) checks that each required job actually started in that attempt, including the staged editor self-test, Offline Setup lifecycle, Stable recovery and runtime repair, byte verification and artifact upload. Use **Re-run all jobs** when retrying a promotion candidate. The retained archive includes `build-receipt.json` with the Windows toolchain, build inputs and output hashes. The verifier checks that the build receipt matches the candidate's commit, installer version and exact files, then records its SHA-256 in the promotion receipt. Keep the original archive, extracted files and receipts together before the artifact expires. The receipt establishes hosted provenance and byte identity. The client Windows and physical acceptance receipts attach to the same candidate. A newly compiled or signed EXE requires its own installation checks.
+### Publish the approved candidate
 
-The [promotion record validator](../scripts/installer/verify_promotion_record.ps1) defines the required scenario IDs and evidence fields. Freeze the matrix before packaging. Record Windows 10 build 18362 and Windows 11 build 22000 for the clean installation matrix.
+For an approved publication, create an annotated tag on the exact candidate commit and seal the same draft.
 
-For clean installations and upgrade scenarios, record the final Setup exit code in `setup_exit_code` and whether any Setup attempt requested a restart in `reboot_required`. If a restart was requested, finish the checks after reboot and sign-in. Record exit code 7 for the expected refusal when Light Setup cannot download WebView2. [Inno Setup exit codes](https://jrsoftware.org/inno-setup/documentation/topic_setupexitcodes.htm)
+```powershell
+$approvedDraftSha256 = (Get-FileHash -LiteralPath .local/release/approved-draft.json).Hash.ToLowerInvariant()
+git tag -a $release.Tag -m "Prismestra $($release.Tag)" `
+    -m "Prismestra-Promotion-Draft-SHA256: $approvedDraftSha256" $commit
+./scripts/installer/prepare_promotion_record.ps1 @release -UseLocalTag `
+    -ApprovedDraft .local/release/approved-draft.json -ApprovedDraftSha256 $approvedDraftSha256 `
+    -OutputFile .local/release/stable-promotion-record.json
+```
+
+Store the sealed record in `STABLE_PROMOTION_RECORD` in the protected `stable-release` environment. The environment requires **Selected branches and tags** with tag policies under `v*`. Protect the same tag namespace with repository rulesets. Push the tag, then dispatch **Promote Stable Setup** on that tag.
+
+The workflow checks the live tag, master ancestry, exact master push, current upgrade baseline and approved record. It uploads the verified Light, Offline and Sources files to one draft, checks the GitHub asset digests before marking it Latest, then dispatches Pages. If the retained artifact expires, use **Recover a pending release from the protected exact ZIP reserve** with `STABLE_RESERVE_ARCHIVE_URL` pointing to the original ZIP.
+
+## Extended Windows diagnostics
+
+Use `validation=setup` for the extended hosted lifecycle fixtures and `signed_out_uninstall=true` for the separate legacy Run reproduction. These jobs cover interruption, runtime repair and other diagnostic paths. The clean Windows client matrix and physical device checks remain separate from the routine release minimum.
 
 ### Clean client installation
 
@@ -139,9 +166,9 @@ Keep the private observation trace and the original trial report together. Put `
 | `uninstaller` | `initiating_account_sha256`, `effective_account_sha256`, the uninstaller's `sha256`, `manifest_sha256`, `app_sha256`, `backend_sha256` and integer `exit_code` of 0 |
 | `after` | `account_sha256`, `startup_name_present` as false, `unrelated_startup_present`, `app_removed` and `registration_removed` as true, plus the three preserved hashes from `before` |
 
-### Prepare the promotion record
+### Historical acceptance records
 
-Keep one original JSON report per scenario in a local evidence directory. Name the file `<scenario>.json` and include integer `schema: 1` and a `receipt` object with the scenario, observed candidate hashes, conditions, result and timestamps required by the validator. The builder computes `evidence_sha256` from the exact report bytes. Keep the collector's `observations` object intact for the eight clean-install reports. Other reports can use `observations` for additional measurements. The six physical reports also require the [typed physical observations](openrgb-component-verification.md#required-release-observations). The protected record includes normalized receipts, applicable typed observations and each original report's digest. Receipt validity is capped at 30 days from the test.
+For schema 1 evidence, keep one original JSON report per scenario in a local evidence directory. Name the file `<scenario>.json` and include integer `schema: 1` and a `receipt` object with the scenario, observed candidate hashes, conditions, result and timestamps required by the validator. The builder computes `evidence_sha256` from the exact report bytes. Keep the collector's `observations` object intact for the eight clean-install reports. Other reports can use `observations` for additional measurements. The six physical reports also require the [typed physical observations](openrgb-component-verification.md#required-release-observations). The protected record includes normalized receipts, applicable typed observations and each original report's digest. Receipt validity is capped at 30 days from the test.
 
 For `upgrade-incomplete-intent`, record `interrupted-intent-reconciled-and-install-verified` after the intent has been reconciled and the installed files, policy and task are verified. For `upgrade-task-failure`, record `task-failed-then-retry-verified` after observing the injected failure and verifying the installation after retry. Record the final successful Setup exit code and any required restart for both. For `uninstall-other-profile`, record `original_account` for the account starting uninstall and `effective_uninstaller_account` for the elevated uninstaller process. Both must be `different-user` relative to the signed-out target. Record `same-account` or `alternate-account` for the elevation actually used. Verify removal of the exact Prismestra startup entry and preservation of unrelated entries and user data.
 
@@ -197,37 +224,7 @@ Put `$recoveryObservations` in `recovery_observations` beside `receipt` in `reco
 
 In `after`, also copy `manifest_commit` and `manifest_installer_version` from the installed recovery manifest. They must match the recovery build's pins, and the installed manifest hash must differ from the candidate's. Keep the recovery ZIP, the original build pins and the private observation trace with the protected evidence.
 
-Build and review the draft record before creating the annotated tag. Run these commands from the release checkout in PowerShell with authenticated GitHub CLI access. Supply the UTC timestamps recorded when the matrix was frozen and when the original results were approved. The builder rechecks the recovery artifact's run, attempt and digest through GitHub and verifies both retained ZIPs against the recorded hashes.
-
-```powershell
-$release = @{
-    Tag = 'v0.2.2'
-    CandidateReceipt = '.local/release/promotion-candidate-receipt.json'
-    CandidateArchive = '.local/release/candidate.zip'
-    RecoverySetupRecord = '.local/release/recovery/recovery-setup-receipt.json'
-    RecoveryArchive = '.local/release/recovery/candidate.zip'
-    ReportsDirectory = '.local/release/reports'
-    MatrixFrozenAt = $matrixFrozenAt
-    ApprovedAt = $approvedAt
-}
-./scripts/installer/prepare_promotion_record.ps1 @release -OutputFile .local/release/approved-draft.json
-```
-
-When approving the draft, record its SHA-256 alongside the approval. Put that digest in the annotated tag after approval. Sealing checks the tag and the saved digest, re-reads the original reports, compares the draft byte for byte and verifies both reserve files again. The approved draft retains the recovery provenance checked during preparation, including if GitHub has since removed the artifact.
-
-```powershell
-$commit = git rev-parse HEAD
-git tag -a $release.Tag -m "Prismestra $($release.Tag)" `
-    -m "Prismestra-Promotion-Draft-SHA256: $approvedDraftSha256" $commit
-
-./scripts/installer/prepare_promotion_record.ps1 @release -UseLocalTag `
-    -ApprovedDraft .local/release/approved-draft.json -ApprovedDraftSha256 $approvedDraftSha256 `
-    -OutputFile .local/release/stable-promotion-record.json
-```
-
-Use the sealed file for `STABLE_PROMOTION_RECORD`. Keep the original reports and approved draft in the local evidence archive. The release workflow reads the exact live tag annotation and compares its pin with the approved draft embedded in the sealed record before retrieving candidate bytes. If those approved files are lost after tagging, select a new release version.
-
-If GitHub's retained artifact expires before publication, store a direct HTTPS link to the exact original candidate ZIP in the protected `STABLE_RESERVE_ARCHIVE_URL` environment secret. The link must serve the ZIP without redirects. Dispatch **Promote Stable Setup** on the same annotated tag with **Recover a pending release from the protected exact ZIP reserve** enabled. The job checks the protected record and live tag before downloading, then verifies the stored archive digest before extraction. A pending release still requires current acceptance for the exact files. Publication checks the resulting GitHub release ID, tag, notes and asset digests before reporting success. The draft and publication response must link directly to the verified Light and Offline files. After deployment, Pages verifies the Light Setup URL served by both the homepage and device lookup against the same Latest snapshot.
+Historical records retain their original draft, tag object and evidence hashes.
 
 A workflow rerun reads the promotion record currently stored in the environment. To check an older published release after that record has advanced, use the original sealed record for the older tag and authenticated GitHub read access. Run this from a checkout containing the promotion tools:
 
