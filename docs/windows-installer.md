@@ -73,7 +73,9 @@ python scripts/package_installer.py --app-exe APP_EXE --app-sha256 APP_SHA256 --
 
 The Setup source checks the installed policy, task, and OpenRGB pins before closing an existing session. A managed update requires the installed owner's ordinary session and the same elevated account. Setup records the exact installer and old and new payload pins before it pauses the owned task and replaces files. The task stays unavailable until its new policy and payload are verified.
 
-Rerunning Setup can restore a missing `Prismestra.exe` or pinned OpenRGB runtime file from the package. Initial inspection requires protected manifests, directories and Setup helpers, and checks the application and each existing runtime file against its pin. Setup verifies the full target payload before completion. The uninstaller can also remove an installation with a missing `Prismestra.exe` when it can verify the protected application manifest and any owned tasks.
+Rerunning Setup can restore a missing pinned OpenRGB runtime file from the package. Initial inspection requires protected manifests, directories and Setup helpers, and checks each existing runtime file against its pin. Setup verifies the full target payload before completion.
+
+In v0.2.3, repair and uninstall require the installed `Prismestra.exe`. The unreleased Setup on `master` can repair or remove a registered installation when that file is missing. Repair checks the manifests, installed helpers and existing payload files against their pins, then verifies the restored application. Uninstall verifies the protected application manifest and any owned tasks. [Published v0.2.3 installers](https://github.com/376east/prismestra/releases/tag/v0.2.3) · [Verification status](status.md)
 
 If an update stops during replacement or policy publication, rerun the same Setup file. Setup verifies which installed files already match and removes a retired runtime file only if its bytes match the original manifest. After a hard interruption, the matching Setup preserves protected Inno temporary copies from the OpenRGB runtime in `Program Files/Prismestra-Setup-Recovery/<Setup-SHA-256>` before copying again. Completion verifies both native Setup helpers as well as the application and runtime. The managed task must allow on-demand start. A requested prerequisite restart is reported after completion. An unfinished update returns its own failure code and leaves a repair record. [Inno file extraction](https://github.com/jrsoftware/issrc/blob/is-6_7_4/Projects/Src/Setup.Install.pas#L1056-L1075)
 
@@ -83,7 +85,9 @@ Add the new version to [Changelog](../CHANGELOG.md) in the release request so th
 
 This single master push runs the full software checks and builds one Light Setup, one Offline Setup and their source archive. Three disposable Windows jobs install and launch Light and Offline under ordinary accounts and verify that an update from the pinned Stable keeps the saved profile and bindings. CI retains `prismestra-minimum-candidate-<attempt>-<version>` after all three reports match the exact packages. The run summary gives the SHA-256 of `SHA256SUMS.txt`.
 
-Use one full run for the final release commit. If a required job fails, reproduce that scenario first and use **Re-run failed jobs** for a retry on the same commit. Retention reuses successful reports from that run only when they still match the exact Setup files, including the previous Setup in the upgrade check. A replacement archive carries its own attempt and digest.
+If a required job fails, reproduce that scenario first. Use **Re-run failed jobs** on the same commit only while its required input artifacts are available. Compiled Setup inputs are retained for 14 days and scenario reports for 30 days. The retention job reuses reports from that run only when they still match the exact candidate files and the pinned previous Setup used for the upgrade check.
+
+Before sealing the release tag, rebuild expired or incomplete inputs with **Re-run all jobs** within GitHub's 30-day rerun window, while the pinned upgrade baseline still matches Latest and the commit remains eligible for promotion. Otherwise, prepare a new release commit against current Latest. Verify any replacement archive and prepare its approval record using its own attempt and digest. For a sealed tag, [recover the original candidate](#publish-the-approved-candidate). [Windows CI](../.github/workflows/windows.yml) · [GitHub reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 
 The Windows 2022 build uses pinned Rust, Inno Setup and OpenRGB inputs. The OpenRGB dependency lock also pins its MSVC toolset and Windows SDK. It verifies the OpenRGB cache before reuse. The prerequisite lock also verifies size and SHA-256 for the configured Microsoft URLs and any approved mirrors. [Build inputs](openrgb-component-verification.md#build-and-inspect)
 
@@ -124,9 +128,13 @@ git tag -a $release.Tag -m "Prismestra $($release.Tag)" `
 
 Store the sealed record in `STABLE_PROMOTION_RECORD` in the protected `stable-release` environment. The environment requires one deployment policy for the **master branch**. Use a repository tag ruleset to restrict creation, updates and deletions under `v*`. Push the tag, then dispatch **Promote Stable Setup** from `master` and enter the tag in **Annotated release tag to publish**.
 
-The workflow runs publication code from `master`. It checks the live tag, master ancestry, exact master push, current upgrade baseline and approved record. It uploads the verified Light, Offline and Sources files to one draft and checks the GitHub asset digests before marking it Latest. The same workflow then deploys Pages and checks that both public pages serve the links and catalog for that release. If the Pages job fails after publication, fix the failure and re-run the failed jobs.
+The workflow runs publication code from `master`. It checks the live tag, master ancestry, exact master push, current upgrade baseline and approved record. It uploads the verified Light, Offline and Sources files to one draft and checks the GitHub asset digests before marking it Latest. The same workflow then deploys Pages and checks that both public pages serve the links and catalog for that release.
 
 If the retained candidate expires, **Recover a pending release from the protected exact ZIP reserve** is available when `STABLE_RESERVE_ARCHIVE_URL` points to the original ZIP.
+
+### Repair Pages after publication
+
+If Pages fails after publication, check which stable tag is expected to be Latest. After a Pages fix merges, or if the staged Pages artifact expires after one day, start a fresh **Device lookup** run with **Run workflow** on current `master`. When recovering Pages for a specific published release, enter its tag in the optional `release_tag` input. The standalone workflow deploys Pages from the existing release without republishing it. In the post-deploy check, confirm `Verified Latest` names the expected tag and the Windows Setup links and OpenRGB catalog both pass verification. [Device lookup workflow](https://github.com/376east/prismestra/actions/workflows/device-lookup.yml)
 
 ## Extended Windows diagnostics
 
