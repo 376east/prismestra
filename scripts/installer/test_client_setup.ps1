@@ -15,35 +15,6 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot setup_client_observations.ps1)
 . (Join-Path $PSScriptRoot setup_runtime_facts.ps1)
 
-function Get-SetupDigest([byte[]]$Bytes) {
-    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
-}
-
-function Read-SetupEvidenceBytes([string]$Path, [int]$Limit) {
-    $file = Get-Item -LiteralPath $Path -Force
-    if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'Expected a regular Setup evidence file.'
-    }
-    $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
-    try {
-        if ($stream.Length -lt 1 -or $stream.Length -gt $Limit) { throw 'Invalid Setup evidence file size.' }
-        $bytes = [byte[]]::new([int]$stream.Length)
-        $stream.ReadExactly($bytes, 0, $bytes.Length)
-        if ($stream.ReadByte() -ne -1) { throw 'Setup evidence changed during its read.' }
-        return ,$bytes
-    } finally { $stream.Dispose() }
-}
-
-function Read-SetupJsonEvidence([string]$Path) {
-    $bytes = Read-SetupEvidenceBytes $Path 1MB
-    $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)
-    $document = [System.Text.Json.JsonDocument]::Parse($text)
-    try {
-        if ($document.RootElement.ValueKind -ne 'Object') { throw 'Expected a Setup evidence JSON object.' }
-        @{ data = Convert-SetupJson $document.RootElement; sha256 = Get-SetupDigest $bytes }
-    } finally { $document.Dispose() }
-}
-
 function Write-SetupEvidence([string]$Path, $Value) {
     $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Value -Depth 16))
     $stream = [IO.File]::Open($Path, 'CreateNew', 'Write', 'None')
@@ -54,50 +25,6 @@ function Write-SetupEvidence([string]$Path, $Value) {
         throw
     }
     Get-SetupDigest $bytes
-}
-
-function Get-ClientCandidate($Rule) {
-    $pins = (Read-SetupJsonEvidence $CandidateReceipt).data
-    if ($pins.scope -cne 'github_candidate_provenance_and_bytes' -or
-        $pins.repository -cne '376east/prismestra' -or $pins.commit -cnotmatch '\A[0-9a-f]{40}\z' -or
-        $pins.artifact_id -cnotmatch '\A[1-9][0-9]*\z' -or $pins.artifact_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
-        $pins.installer_version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.0\z' -or
-        $pins.offline_setup_lifecycle_verified -isnot [bool] -or !$pins.offline_setup_lifecycle_verified -or
-        $pins.native_editor_stand_verified -isnot [bool] -or !$pins.native_editor_stand_verified -or
-        $pins.stable_upgrade_recovery_verified -isnot [bool] -or !$pins.stable_upgrade_recovery_verified) {
-        throw 'Expected the verified Stable candidate provenance receipt.'
-    }
-    $candidateInputs = @{ Directory = $CandidateDirectory; Commit = $pins.commit; SumsSha256 = $pins.sums_sha256 }
-    $verified = & (Join-Path $PSScriptRoot verify_candidate.ps1) @candidateInputs
-    $expected = @{
-        installer_version = $verified.InstallerVersion
-        build_receipt_sha256 = $verified.BuildReceiptSha256
-        setup_sha256 = $verified.SetupSha256; offline_setup_sha256 = $verified.OfflineSetupSha256
-        install_manifest_sha256 = $verified.ManifestSha256; offline_install_manifest_sha256 = $verified.OfflineManifestSha256
-        app_sha256 = $verified.AppSha256; backend_sha256 = $verified.BackendSha256
-    }
-    foreach ($key in $expected.Keys) {
-        if ($pins[$key] -isnot [string] -or $pins[$key] -cne $expected[$key]) {
-            throw "Candidate receipt does not match the retained bytes ($key)."
-        }
-    }
-    $offline = $Rule.variant -ceq 'offline'
-    $file = if ($offline) { $verified.OfflineSetup } else { $verified.Setup }
-    $manifestName = if ($offline) { 'offline-install-manifest.json' } else { 'install-manifest.json' }
-    $manifest = Read-SetupJsonEvidence (Join-Path (Split-Path -Parent $file) $manifestName)
-    $manifestPin = if ($offline) { $verified.OfflineManifestSha256 } else { $verified.ManifestSha256 }
-    if ($manifest.sha256 -cne $manifestPin -or
-        $manifest.data.minimum_vc_runtime -cnotmatch '\A[0-9]+(?:\.[0-9]+){3}\z') {
-        throw 'Expected the candidate manifest with the x64 VC++ minimum.'
-    }
-    @{
-        file = $file; minimum_vc = [version]$manifest.data.minimum_vc_runtime
-        pins = [ordered]@{
-            commit = $pins.commit; artifact_id = $pins.artifact_id; artifact_sha256 = $pins.artifact_sha256
-            installer_sha256 = if ($offline) { $verified.OfflineSetupSha256 } else { $verified.SetupSha256 }
-            manifest_sha256 = $manifestPin; app_sha256 = $pins.app_sha256; backend_sha256 = $pins.backend_sha256
-        }
-    }
 }
 
 function Invoke-ClientSetup($Candidate, [string]$LogPath) {
@@ -134,7 +61,7 @@ function Invoke-ClientSetup($Candidate, [string]$LogPath) {
 
 $rule = Get-CleanSetupRule $Scenario
 $hostFacts = Get-ClientSetupHost
-$candidate = Get-ClientCandidate $rule
+$candidate = Get-ClientCandidate $CandidateDirectory $CandidateReceipt $rule
 $provider = $drive = $null
 $evidenceRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDirectory, [ref]$provider, [ref]$drive)
 if ($provider.Name -cne 'FileSystem') { throw 'Expected a filesystem evidence directory.' }

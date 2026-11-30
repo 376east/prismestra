@@ -6,7 +6,7 @@ openrgb-rs2 [![crates.io](https://img.shields.io/crates/v/openrgb2.svg)](https:/
 
 [OpenRGB](https://openrgb.org/) is an RGB Lighting control app that doesn't depend on manufacturer software.
 
-See [documentation](https://docs.rs/openrgb2) and [examples](https://github.com/Achtuur/openrgb-rs2/tree/master/examples).
+See [documentation](https://docs.rs/openrgb2) and [examples](https://github.com/Achtuur/openrgb-rs2/tree/5554922df02709d2928fc7662c3b3e40c73a12de/examples).
 
 `openrgb-rs2` will support the latest protocol version (currently 6) and will support previous protocol versions on a best effort basis. If supporting the older versions becomes too much of a maintenance burden, they will be dropped. This is to say, try to use and up-to-date version of OpenRGB.
 

@@ -1,4 +1,6 @@
 # Shared Setup evidence rules for acquisition and stable promotion.
+. (Join-Path $PSScriptRoot release_minimum_evidence.ps1)
+
 function Get-CleanSetupScenarios {
     $scenarios = [ordered]@{}
     foreach ($family in 'windows-10', 'windows-11') {
@@ -40,6 +42,85 @@ function Convert-SetupJson([System.Text.Json.JsonElement]$Value) {
         False { $false }
         Null { $null }
         default { throw 'Expected scalar or object data in Setup evidence.' }
+    }
+}
+
+function Get-SetupDigest([byte[]]$Bytes) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+}
+
+function Read-SetupEvidenceBytes([string]$Path, [int]$Limit) {
+    $file = Get-Item -LiteralPath $Path -Force
+    if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Expected a regular Setup evidence file.'
+    }
+    $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
+    try {
+        if ($stream.Length -lt 1 -or $stream.Length -gt $Limit) { throw 'Invalid Setup evidence file size.' }
+        $bytes = [byte[]]::new([int]$stream.Length)
+        $stream.ReadExactly($bytes, 0, $bytes.Length)
+        if ($stream.ReadByte() -ne -1) { throw 'Setup evidence changed during its read.' }
+        return ,$bytes
+    } finally { $stream.Dispose() }
+}
+
+function Read-SetupJsonEvidence([string]$Path) {
+    $bytes = Read-SetupEvidenceBytes $Path 1MB
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)
+    $document = [System.Text.Json.JsonDocument]::Parse($text)
+    try {
+        if ($document.RootElement.ValueKind -ne 'Object') { throw 'Expected a Setup evidence JSON object.' }
+        @{ data = Convert-SetupJson $document.RootElement; sha256 = Get-SetupDigest $bytes }
+    } finally { $document.Dispose() }
+}
+
+function Get-ClientCandidate([string]$CandidateDirectory, [string]$CandidateReceipt, $Rule) {
+    $pins = (Read-SetupJsonEvidence $CandidateReceipt).data
+    $minimum = $pins.scope -ceq 'github_minimum_candidate_provenance_and_bytes'
+    if ($pins.scope -isnot [string] -or ($pins.scope -cne 'github_candidate_provenance_and_bytes' -and !$minimum) -or
+        $pins.repository -cne '376east/prismestra' -or
+        $pins.commit -isnot [string] -or $pins.commit -cnotmatch '\A[0-9a-f]{40}\z' -or
+        $pins.artifact_id -isnot [string] -or $pins.artifact_id -cnotmatch '\A[1-9][0-9]*\z' -or
+        $pins.artifact_sha256 -isnot [string] -or $pins.artifact_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+        $pins.installer_version -isnot [string] -or $pins.installer_version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.0\z' -or
+        $pins.sums_sha256 -isnot [string] -or $pins.sums_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+        (!$minimum -and ($pins.offline_setup_lifecycle_verified -isnot [bool] -or !$pins.offline_setup_lifecycle_verified -or
+            $pins.native_editor_stand_verified -isnot [bool] -or !$pins.native_editor_stand_verified -or
+            $pins.stable_upgrade_recovery_verified -isnot [bool] -or !$pins.stable_upgrade_recovery_verified))) {
+        throw 'Expected the verified Stable candidate provenance receipt.'
+    }
+    $candidateInputs = @{ Directory = $CandidateDirectory; Commit = $pins.commit; SumsSha256 = $pins.sums_sha256 }
+    $verified = & (Join-Path $PSScriptRoot verify_candidate.ps1) @candidateInputs
+    $expected = @{
+        installer_version = $verified.InstallerVersion
+        build_receipt_sha256 = $verified.BuildReceiptSha256
+        setup_sha256 = $verified.SetupSha256; offline_setup_sha256 = $verified.OfflineSetupSha256
+        install_manifest_sha256 = $verified.ManifestSha256; offline_install_manifest_sha256 = $verified.OfflineManifestSha256
+        app_sha256 = $verified.AppSha256; backend_sha256 = $verified.BackendSha256
+    }
+    if ($minimum) { $expected.sources_sha256 = $verified.SourcesSha256 }
+    foreach ($key in $expected.Keys) {
+        if ($pins[$key] -isnot [string] -or $pins[$key] -cne $expected[$key]) {
+            throw "Candidate receipt does not match the retained bytes ($key)."
+        }
+    }
+    if ($minimum) { Assert-ReleaseMinimumPins $verified $pins -UseArchivedBaseline }
+    $offline = $Rule.variant -ceq 'offline'
+    $file = if ($offline) { $verified.OfflineSetup } else { $verified.Setup }
+    $manifestName = if ($offline) { 'offline-install-manifest.json' } else { 'install-manifest.json' }
+    $manifest = Read-SetupJsonEvidence (Join-Path (Split-Path -Parent $file) $manifestName)
+    $manifestPin = if ($offline) { $verified.OfflineManifestSha256 } else { $verified.ManifestSha256 }
+    if ($manifest.sha256 -cne $manifestPin -or
+        $manifest.data.minimum_vc_runtime -cnotmatch '\A[0-9]+(?:\.[0-9]+){3}\z') {
+        throw 'Expected the candidate manifest with the x64 VC++ minimum.'
+    }
+    @{
+        file = $file; minimum_vc = [version]$manifest.data.minimum_vc_runtime
+        pins = [ordered]@{
+            commit = $pins.commit; artifact_id = $pins.artifact_id; artifact_sha256 = $pins.artifact_sha256
+            installer_sha256 = if ($offline) { $verified.OfflineSetupSha256 } else { $verified.SetupSha256 }
+            manifest_sha256 = $manifestPin; app_sha256 = $pins.app_sha256; backend_sha256 = $pins.backend_sha256
+        }
     }
 }
 

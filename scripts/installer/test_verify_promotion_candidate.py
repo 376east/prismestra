@@ -206,6 +206,7 @@ class PromotionCandidate(unittest.TestCase):
         offline_name = f"Prismestra-Setup-Offline-{version}-x64.exe"
         sources_name = f"Prismestra-Sources-{version}.zip"
         manifest = {"product": "Prismestra", "commit": commit, "installer_version": version,
+                    "minimum_vc_runtime": "14.51.36247.0",
                     "data_namespace": None, "app_sha256": app_sha256, "backend": {"sha256": backend_sha256}}
         files = {
             setup_name: setup,
@@ -405,6 +406,86 @@ class PromotionCandidate(unittest.TestCase):
         self.assertEqual(json.loads(metadata.stdout), {key: evidence[key] for key in (
             "candidate_job_id", "candidate_job_started_at", "build_started_at", "artifact_expires_at",
         )})
+
+    def test_client_collector_accepts_archived_minimum_and_requires_exact_pins(self):
+        replies, proof = self.release_minimum_fixture()
+        result = self.verify_release_minimum(replies, proof)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = self.output / "promotion-candidate-receipt.json"
+        candidate = self.output / "candidate"
+        pins = json.loads(receipt.read_bytes())
+
+        # Model a receipt issued before the checkout's Stable baseline advanced.
+        proof["baseline_setup_sha256"] = sha256(b"previous Stable Light Setup").hexdigest()
+        build = json.dumps(self.build_receipt | {"release_minimum": proof}, sort_keys=True).encode()
+        (candidate / "build-receipt.json").write_bytes(build)
+        pins.update(baseline_setup_sha256=proof["baseline_setup_sha256"], build_receipt_sha256=sha256(build).hexdigest(),
+                    release_minimum_sha256=sha256(json.dumps(proof, separators=(",", ":")).encode()).hexdigest())
+        script = r"""
+            $ErrorActionPreference = 'Stop'
+            . $env:FIXTURE_CLIENT_RULES
+            Set-Location -LiteralPath $env:FIXTURE_ROOT
+            $rule = Get-CleanSetupRule $env:FIXTURE_SCENARIO
+            try {
+                Get-ClientCandidate './candidate' './promotion-candidate-receipt.json' $rule | ConvertTo-Json -Depth 4
+            } catch {
+                [Console]::Error.WriteLine($_.Exception.Message)
+                exit 1
+            }
+        """
+
+        def collect(evidence, scenario="windows-11-offline-clean-no-egress"):
+            receipt.write_text(json.dumps(evidence), encoding="utf-8")
+            return subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                                  capture_output=True, text=True, timeout=30, env={
+                **os.environ, "FIXTURE_CLIENT_RULES": str(VERIFIER.with_name("setup_client_acceptance.ps1")),
+                "FIXTURE_ROOT": str(self.output), "FIXTURE_SCENARIO": scenario,
+            })
+
+        for scenario, setup_pin, manifest_pin in (
+            ("windows-11-offline-clean-no-egress", "offline_setup_sha256", "offline_install_manifest_sha256"),
+            ("windows-10-light-missing-online", "setup_sha256", "install_manifest_sha256"),
+        ):
+            with self.subTest(scenario=scenario):
+                result = collect(pins, scenario)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                selected = json.loads(result.stdout)
+                self.assertEqual(sha256(Path(selected["file"]).read_bytes()).hexdigest(), pins[setup_pin])
+                self.assertEqual(selected["pins"]["manifest_sha256"], pins[manifest_pin])
+                self.assertEqual(selected["pins"]["artifact_sha256"], pins["artifact_sha256"])
+
+        for field, value, error in (
+            ("scope", "unknown_candidate_scope", "Expected the verified Stable candidate provenance receipt"),
+            ("scope", "github_candidate_provenance_and_bytes", "Expected the verified Stable candidate provenance receipt"),
+            ("commit", "0" * 40, "Expected the production installer manifest for this commit"),
+            ("sums_sha256", "0" * 64, "Checksum list differs from the build output"),
+            ("setup_sha256", "0" * 64, "does not match the retained bytes (setup_sha256)"),
+            ("offline_install_manifest_sha256", "0" * 64, "does not match the retained bytes (offline_install_manifest_sha256)"),
+            ("sources_sha256", "0" * 64, "does not match the retained bytes (sources_sha256)"),
+            ("build_receipt_sha256", "0" * 64, "does not match the retained bytes (build_receipt_sha256)"),
+            ("baseline_setup_sha256", "0" * 64, "differs from the retained candidate or Stable baseline"),
+            ("release_minimum_sha256", "0" * 64, "Release minimum evidence in the candidate archive differs"),
+        ):
+            with self.subTest(tamper=field):
+                result = collect(pins | {field: value})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(error, result.stderr)
+
+        # The diagnostics path still requires its three independent checks.
+        build = self.archive_files["build-receipt.json"]
+        (candidate / "build-receipt.json").write_bytes(build)
+        diagnostics = {key: value for key, value in pins.items() if key not in (
+            "baseline_setup_sha256", "release_minimum_sha256",
+        )} | {
+            "scope": "github_candidate_provenance_and_bytes", "build_receipt_sha256": sha256(build).hexdigest(),
+            "offline_setup_lifecycle_verified": True, "native_editor_stand_verified": True,
+            "stable_upgrade_recovery_verified": True,
+        }
+        result = collect(diagnostics)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = collect(diagnostics | {"stable_upgrade_recovery_verified": False})
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Expected the verified Stable candidate provenance receipt", result.stderr)
 
     def test_release_minimum_rejects_wrong_run_and_step_provenance(self):
         for field, value in (("event", "workflow_dispatch"), ("head_branch", "release/branch"), ("run_attempt", 1)):
@@ -2005,6 +2086,10 @@ class PromotionCandidate(unittest.TestCase):
             }
             function global:gh {
                 $global:LASTEXITCODE = 0
+                if ($env:FIXTURE_NOTES_OUT -and $args[0] -ceq 'release' -and $args[1] -ceq 'create') {
+                    [IO.File]::WriteAllText($env:FIXTURE_NOTES_OUT, $args[$args.IndexOf('--notes') + 1])
+                    throw 'Fixture captured generated draft notes.'
+                }
                 $route = $args.Where({ $_ -clike 'repos/*' }, 'First')[0]
                 $repo = 'repos/376east/prismestra'
                 if ($args[0] -cne 'api' -or 'POST' -cin $args -or 'PATCH' -cin $args -or 'DELETE' -cin $args) {
@@ -2025,7 +2110,8 @@ class PromotionCandidate(unittest.TestCase):
                     "$repo/releases/latest" {
                         # Same tag label and URL are insufficient if the Light digest changed.
                         $pin = Get-Content -LiteralPath $env:FIXTURE_BASELINE -Raw | ConvertFrom-Json
-                        $asset = @{name=$pin.file;state='uploaded';digest=('sha256:' + ('e' * 64));
+                        $digest = if ($env:FIXTURE_NOTES_OUT) { $pin.sha256 } else { 'e' * 64 }
+                        $asset = @{name=$pin.file;state='uploaded';digest="sha256:$digest";
                             browser_download_url=$pin.source;size=$pin.size}
                         $tag = 'v' + $pin.version.Substring(0, $pin.version.Length - 2)
                         return @{tag_name=$tag;draft=$false;prerelease=$false;assets=@($asset)} | ConvertTo-Json -Depth 4
@@ -2135,6 +2221,40 @@ class PromotionCandidate(unittest.TestCase):
                                 })
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("Publication payload differs from the protected candidate", result.stderr)
+
+        shutil.rmtree(self.output)
+        replies, proof = self.release_minimum_fixture()
+        verified = self.verify_release_minimum(replies, proof)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        receipt = json.loads((self.output / "promotion-candidate-receipt.json").read_bytes())
+        minimum = {"schema": 2, "tag": "v0.2.2", "candidate": receipt,
+                   "approved_at": datetime.now(timezone.utc).isoformat()}
+        notes = self.root / "generated-notes.md"
+        for candidate_pins, error in (
+            (receipt | {"release_minimum_sha256": "0" * 64}, "Release minimum evidence in the candidate archive differs"),
+            (receipt, "Fixture captured generated draft notes"),
+        ):
+            with self.subTest(minimum_notes=error):
+                new_pin = seal(minimum | {"candidate": candidate_pins})
+                result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                                        capture_output=True, text=True, timeout=30, env=env | {
+                    "FIXTURE_OUTPUT": str(direct), "FIXTURE_TAG_MESSAGE": f"{DRAFT_PIN}: {new_pin}",
+                    "FIXTURE_TAGGER_DATE": (datetime.fromisoformat(minimum["approved_at"]) + timedelta(seconds=1)).isoformat(),
+                    "FIXTURE_NOTES_OUT": str(notes),
+                })
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(notes.exists(), candidate_pins == receipt)
+        body = notes.read_text(encoding="utf-8")
+        self.assertTrue(body.startswith("**[Download Windows x64 Setup]("))
+        self.assertIn("[Device compatibility](https://376east.github.io/prismestra/devices/)", body)
+        self.assertIn("### Verified\n\n- Light and Offline Setup installed and launched under ordinary accounts", body)
+        self.assertIn("preserved the profile and local device bindings byte for byte.", body)
+        self.assertIn("### Deferred\n\nThe full Windows 10/11 client matrix, physical device checks", body)
+        self.assertIn(f"Setup SHA-256: {receipt['setup_sha256']}\n", body)
+        self.assertIn(f"Offline Setup SHA-256: {receipt['offline_setup_sha256']}\n", body)
+        self.assertTrue(body.endswith(f"<!-- Prismestra release run 20, commit {COMMIT}, tag {TAG_OBJECT}, "
+                                      f"attempt 2, artifact 30 sha256:{receipt['artifact_sha256']} -->"))
 
 
 if __name__ == "__main__":

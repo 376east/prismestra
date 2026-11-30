@@ -141,6 +141,8 @@ def path_scope(path, old_mode, new_mode, status):
         return Scope.PACKAGE
     if path.startswith("docs/") and path.endswith(".md"):
         return Scope.QUICK
+    if len(parts) == 3 and parts[:2] == ["docs", "validation"] and path.endswith(".json"):
+        return Scope.QUICK
     if (
         len(parts) == 4 and parts[0] == "src" and parts[1] in NARRATIVE_FIXTURE_DIRS
         and parts[2] == "fixtures" and path.endswith(".md")
