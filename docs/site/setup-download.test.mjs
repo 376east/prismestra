@@ -144,7 +144,7 @@ test('rejects an invalid, unpublished or incomplete latest release', () => {
   const release = { tag_name, assets: [primary] };
   for (const invalid of [
     null,
-    { ...release, tag_name: 'v0.3.0-preview.1' },
+    { ...release, tag_name: 'v0.3.0-rc.1' },
     { ...release, prerelease: true },
     { ...release, draft: true },
   ]) assert.throws(() => renderWindowsDownloads(pages[0], invalid), /Expected a stable/);

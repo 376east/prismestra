@@ -2667,7 +2667,7 @@ mod tests {
     #[test]
     fn installed_update_menu_keeps_manual_check_and_reflects_background_setting() {
         use crate::app::release_check::Version;
-        let version = Version::from_setup("0.1.0.8").unwrap();
+        let version = Version::from_tag("v0.1.8").unwrap();
         for enabled in [true, false] {
             let menu = create_tray_menu(
                 Language::En,

@@ -182,7 +182,7 @@ class InstallerPackaging(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differ from the production"):
             installer.package(self.arguments(test_namespace=installer.APP_ID))
         with self.assertRaisesRegex(ValueError, "numeric installer version"):
-            installer.package(self.arguments(version="0.1.0-preview.5"))
+            installer.package(self.arguments(version="0.1.0-rc.1"))
         with self.assertRaisesRegex(ValueError, "cannot contain prerequisites"):
             installer.package(self.arguments(prerequisite_lock=self.root / "fake.lock"))
 

@@ -38,13 +38,13 @@ const CONFIG_LIMIT: usize = 16 * 1024;
 const MANIFEST_LIMIT: usize = 256 * 1024;
 static BUNDLED_BACKEND: OnceLock<BundledBackend> = OnceLock::new();
 static SESSION: OnceLock<Session> = OnceLock::new();
-static RELEASE_VERSION: OnceLock<super::release_check::Version> = OnceLock::new();
+static RELEASE_VERSION: OnceLock<super::release_check::InstalledVersion> = OnceLock::new();
 #[cfg(test)]
 thread_local! {
     static TEST_BUNDLE: std::cell::RefCell<Option<BundledBackend>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn release_version() -> Option<super::release_check::Version> {
+pub(crate) fn release_version() -> Option<super::release_check::InstalledVersion> {
     RELEASE_VERSION.get().copied()
 }
 
@@ -230,7 +230,7 @@ pub fn dispatch(args: Vec<OsString>) -> Result<Dispatch, String> {
                 && let Some(version) = manifest
                     .installer_version
                     .as_str()
-                    .and_then(super::release_check::Version::from_setup)
+                    .and_then(super::release_check::InstalledVersion::from_setup)
             {
                 let _ = RELEASE_VERSION.set(version);
             }

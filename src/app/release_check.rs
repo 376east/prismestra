@@ -1,4 +1,4 @@
-//! Read-only update discovery for the published Windows Setup channels.
+//! Read-only update discovery for published Windows Setup releases.
 use crate::transport::winhttp_get::{self, Proxy, Request};
 use serde::Deserialize;
 use std::time::{Duration, Instant};
@@ -21,9 +21,12 @@ const REQUEST: Request<'static> = Request {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Version {
-    core: [u16; 3],
-    preview: Option<u16>,
+pub(crate) struct Version([u16; 3]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InstalledVersion {
+    version: Version,
+    revision: u16,
 }
 
 fn number(text: &str) -> Option<u16> {
@@ -46,81 +49,47 @@ fn core(text: &str) -> Option<[u16; 3]> {
     parts.next().is_none().then_some(core)
 }
 
-impl Version {
+impl InstalledVersion {
     pub(crate) fn from_setup(text: &str) -> Option<Self> {
         let (base, revision) = text.rsplit_once('.')?;
-        let revision = number(revision)?;
         Some(Self {
-            core: core(base)?,
-            preview: (revision != 0).then_some(revision),
+            version: Version(core(base)?),
+            revision: number(revision)?,
         })
     }
 
+    pub(crate) fn identifier(self) -> String {
+        if self.revision == 0 {
+            return self.version.tag();
+        }
+        let [major, minor, patch] = self.version.0;
+        format!("{major}.{minor}.{patch}.{}", self.revision)
+    }
+}
+
+impl Version {
     pub(crate) fn from_tag(text: &str) -> Option<Self> {
-        let tag = text.strip_prefix('v')?;
-        let (base, preview) = if let Some((base, n)) = tag.split_once("-preview.") {
-            let n = number(n)?;
-            if n == 0 {
-                return None;
-            }
-            (base, Some(n))
-        } else {
-            (tag, None)
-        };
-        Some(Self {
-            core: core(base)?,
-            preview,
-        })
+        Some(Self(core(text.strip_prefix('v')?)?))
     }
 
     pub(crate) fn tag(self) -> String {
-        let [major, minor, patch] = self.core;
-        match self.preview {
-            Some(n) => format!("v{major}.{minor}.{patch}-preview.{n}"),
-            None => format!("v{major}.{minor}.{patch}"),
-        }
+        let [major, minor, patch] = self.0;
+        format!("v{major}.{minor}.{patch}")
     }
 
     pub(crate) fn page(self) -> String {
         format!("{REPO}/releases/tag/{}", self.tag())
     }
 
-    pub(crate) fn channel(self) -> &'static str {
-        if self.preview.is_some() {
-            "Preview"
-        } else {
-            "Stable"
-        }
-    }
-
-    fn same_channel(self, other: Self) -> bool {
-        self.preview.is_some() == other.preview.is_some()
-    }
-
-    pub(crate) fn is_update_for(self, current: Self) -> bool {
-        (self.same_channel(current) || self.is_stable_migration_from(current))
-            && self.order() > current.order()
-    }
-
-    pub(crate) fn is_stable_migration_from(self, current: Self) -> bool {
-        // A stable Setup has revision zero, so it only upgrades Windows'
-        // four-part installed version when the three-part version increases.
-        self.preview.is_none() && current.preview.is_some() && self.core > current.core
+    pub(crate) fn is_update_for(self, current: InstalledVersion) -> bool {
+        // Published installers use revision zero. With the same core version
+        // they cannot upgrade any installed revision.
+        self.0 > current.version.0
     }
 
     fn setup_asset(self) -> String {
-        let [major, minor, patch] = self.core;
-        format!(
-            "Prismestra-Setup-{major}.{minor}.{patch}.{}-x64.exe",
-            self.preview.unwrap_or(0)
-        )
-    }
-
-    fn order(self) -> ([u16; 3], u32) {
-        (
-            self.core,
-            self.preview.map_or(u32::from(u16::MAX) + 1, u32::from),
-        )
+        let [major, minor, patch] = self.0;
+        format!("Prismestra-Setup-{major}.{minor}.{patch}.0-x64.exe")
     }
 }
 
@@ -151,10 +120,7 @@ pub(crate) enum ResultState {
 fn eligible_releases(releases: Vec<Release>) -> impl Iterator<Item = Version> {
     releases.into_iter().filter_map(|release| {
         let version = Version::from_tag(&release.tag_name)?;
-        if release.draft
-            || release.prerelease != version.preview.is_some()
-            || release.html_url != version.page()
-        {
+        if release.draft || release.prerelease || release.html_url != version.page() {
             return None;
         }
         let name = version.setup_asset();
@@ -169,13 +135,11 @@ fn eligible_releases(releases: Vec<Release>) -> impl Iterator<Item = Version> {
 }
 
 fn check_with(
-    current: Version,
+    current: InstalledVersion,
     mut fetch: impl FnMut(&Request<'_>, Instant) -> Result<Vec<u8>, winhttp_get::Error>,
 ) -> ResultState {
     let deadline = Instant::now() + DEADLINE;
     let mut newest: Option<Version> = None;
-    let mut newest_stable = None;
-    let mut exhausted = false;
     for page in 1..=MAX_PAGES {
         if Instant::now() >= deadline {
             return ResultState::Unavailable;
@@ -197,25 +161,15 @@ fn check_with(
         if releases.len() > PAGE_SIZE {
             return ResultState::Unavailable;
         }
-        exhausted = releases.len() < PAGE_SIZE;
+        let exhausted = releases.len() < PAGE_SIZE;
         for version in eligible_releases(releases) {
-            let slot = if version.same_channel(current) {
-                &mut newest
-            } else if version.is_stable_migration_from(current) {
-                &mut newest_stable
-            } else {
-                continue;
-            };
-            if slot.is_none_or(|item| version.order() > item.order()) {
-                *slot = Some(version);
+            if newest.is_none_or(|item| version.0 > item.0) {
+                newest = Some(version);
             }
         }
         if exhausted {
             break;
         }
-    }
-    if exhausted && !newest.is_some_and(|version| version.is_update_for(current)) {
-        newest = newest_stable.or(newest);
     }
     match newest {
         Some(version) if version.is_update_for(current) => ResultState::Available(version),
@@ -224,7 +178,7 @@ fn check_with(
     }
 }
 
-pub(crate) fn check(current: Version) -> ResultState {
+pub(crate) fn check(current: InstalledVersion) -> ResultState {
     check_with(current, |request, deadline| {
         winhttp_get::get(request, deadline, &mut || false)
     })
@@ -241,7 +195,7 @@ mod tests {
             "tag_name": tag,
             "html_url": version.page(),
             "draft": false,
-            "prerelease": version.preview.is_some(),
+            "prerelease": false,
             "assets": [{
                 "name": version.setup_asset(),
                 "state": "uploaded",
@@ -253,7 +207,7 @@ mod tests {
 
     fn check_fixture(current: &str, values: Vec<Value>) -> ResultState {
         check_with(
-            Version::from_setup(current).unwrap(),
+            InstalledVersion::from_setup(current).unwrap(),
             |request, deadline| {
                 assert_eq!(request.host, "api.github.com");
                 assert!(request.secure && request.port == 443);
@@ -271,69 +225,64 @@ mod tests {
     #[test]
     fn setup_and_tag_follow_the_numeric_release_contract() {
         assert_eq!(
-            Version::from_setup("0.1.0.7").unwrap().tag(),
-            "v0.1.0-preview.7"
+            InstalledVersion::from_setup("0.1.0.7")
+                .unwrap()
+                .identifier(),
+            "0.1.0.7"
         );
-        assert_eq!(Version::from_setup("1.2.3.0").unwrap().tag(), "v1.2.3");
+        assert_eq!(
+            InstalledVersion::from_setup("1.2.3.0")
+                .unwrap()
+                .identifier(),
+            "v1.2.3"
+        );
+        assert_eq!(
+            Version::from_tag("v1.2.3").unwrap().setup_asset(),
+            "Prismestra-Setup-1.2.3.0-x64.exe"
+        );
         for invalid in [
             "v01.1.0",
-            "v0.1.0-preview.07",
-            "v0.1.0-preview.0",
-            "v0.1.0-pre.1",
+            "v0.1.0-rc.1",
+            "v0.1.0.1",
             "v0.1.0+build",
-            "v0.1.0-preview.65536",
+            "v0.1.65536",
             "v0.1.0/../release",
         ] {
             assert!(Version::from_tag(invalid).is_none(), "{invalid}");
         }
-        assert!(Version::from_setup("0.1.0.07").is_none());
+        assert!(InstalledVersion::from_setup("0.1.0.07").is_none());
     }
 
     #[test]
-    fn selects_numerically_newer_windows_release_on_the_same_channel() {
+    fn selects_the_highest_newer_windows_release_numerically() {
         assert_eq!(
             check_fixture(
-                "0.1.0.7",
-                vec![
-                    release("v0.1.0-preview.9"),
-                    release("v0.1.0-preview.10"),
-                    release("v1.0.0"),
-                    release("v0.1.0-preview.6")
-                ]
+                "0.1.7.0",
+                vec![release("v0.1.9"), release("v0.1.10"), release("v0.1.6"),]
             ),
-            ResultState::Available(Version::from_tag("v0.1.0-preview.10").unwrap())
+            ResultState::Available(Version::from_tag("v0.1.10").unwrap())
         );
         assert_eq!(
-            check_fixture(
-                "0.1.0.7",
-                vec![release("v0.1.0-preview.6"), release("v0.1.0-preview.7")]
-            ),
-            ResultState::NoNewer
-        );
-        assert_eq!(
-            check_fixture(
-                "1.0.0.0",
-                vec![release("v2.0.0-preview.3"), release("v1.0.0")]
-            ),
+            check_fixture("0.1.7.0", vec![release("v0.1.6"), release("v0.1.7")]),
             ResultState::NoNewer
         );
     }
 
     #[test]
-    fn finds_stable_on_the_next_page_after_ten_previews() {
-        let preview_page: Vec<_> = (1..=10)
-            .map(|n| release(&format!("v3.0.0-preview.{n}")))
-            .collect();
+    fn finds_release_on_the_next_page_after_ten_drafts() {
+        let mut draft = release("v3.0.0");
+        draft["draft"] = json!(true);
+        let drafts = vec![draft; 10];
         let mut calls = Vec::new();
         let result = check_with(
-            Version::from_setup("1.0.0.0").unwrap(),
+            InstalledVersion::from_setup("1.0.0.0").unwrap(),
             |request, deadline| {
                 assert_eq!(request.host, "api.github.com");
                 assert!(request.secure && request.port == 443);
                 assert_eq!(request.proxy, Proxy::Automatic);
                 calls.push((request.path.to_owned(), deadline));
                 let page = match request.path {
-                    "/repos/376east/prismestra/releases?per_page=10&page=1" => preview_page.clone(),
+                    "/repos/376east/prismestra/releases?per_page=10&page=1" => drafts.clone(),
                     "/repos/376east/prismestra/releases?per_page=10&page=2" => {
                         vec![release("v1.0.0"), release("v2.0.0")]
                     }
@@ -351,47 +300,36 @@ mod tests {
     }
 
     #[test]
-    fn offers_stable_migration_without_a_newer_preview() {
+    fn offers_a_release_with_a_higher_core_than_the_installed_setup() {
         let stable = Version::from_tag("v0.2.0").unwrap();
-        let mut removed_preview = release("v0.1.0-preview.30");
-        removed_preview["assets"] = json!([]);
         assert_eq!(
-            check_fixture("0.1.0.30", vec![removed_preview, release("v0.2.0")]),
-            ResultState::Available(stable)
-        );
-        assert!(stable.is_update_for(Version::from_setup("0.1.0.30").unwrap()));
-        assert_eq!(
-            check_fixture(
-                "0.1.0.30",
-                vec![
-                    release("v0.1.0-preview.7"),
-                    release("v0.1.0-preview.30"),
-                    release("v0.2.0")
-                ]
-            ),
+            check_fixture("0.1.0.30", vec![release("v0.1.0"), release("v0.2.0")]),
             ResultState::Available(stable)
         );
         assert_eq!(
             check_fixture("0.3.0.1", vec![release("v0.2.0")]),
-            ResultState::Unavailable
+            ResultState::NoNewer
         );
         assert_eq!(
             check_fixture("0.2.0.1", vec![release("v0.2.0")]),
-            ResultState::Unavailable
+            ResultState::NoNewer
         );
     }
 
     #[test]
     fn caps_the_number_of_requests_when_every_page_is_full() {
-        let full_page: Vec<_> = (1..=10)
-            .map(|n| release(&format!("v3.0.0-preview.{n}")))
-            .collect();
+        let mut draft = release("v3.0.0");
+        draft["draft"] = json!(true);
+        let full_page = vec![draft; 10];
         let body = serde_json::to_vec(&full_page).unwrap();
         let mut paths = Vec::new();
-        let result = check_with(Version::from_setup("2.0.0.0").unwrap(), |request, _| {
-            paths.push(request.path.to_owned());
-            Ok(body.clone())
-        });
+        let result = check_with(
+            InstalledVersion::from_setup("2.0.0.0").unwrap(),
+            |request, _| {
+                paths.push(request.path.to_owned());
+                Ok(body.clone())
+            },
+        );
         assert_eq!(result, ResultState::Unavailable);
         assert_eq!(
             paths,
@@ -401,21 +339,30 @@ mod tests {
     }
 
     #[test]
-    fn refuses_drafts_external_links_bad_assets_and_inconsistent_flags() {
-        let mut external = release("v0.1.0-preview.10");
+    fn refuses_drafts_prereleases_external_links_and_bad_assets() {
+        let mut external = release("v0.1.10");
         external["html_url"] = json!("https://example.test/Setup.exe");
-        let mut draft = release("v0.1.0-preview.10");
+        let mut draft = release("v0.1.10");
         draft["draft"] = json!(true);
-        let mut unfinished = release("v0.1.0-preview.10");
+        let mut unfinished = release("v0.1.10");
         unfinished["assets"][0]["state"] = json!("new");
-        let mut no_digest = release("v0.1.0-preview.10");
+        let mut no_digest = release("v0.1.10");
         no_digest["assets"][0]["digest"] = json!("sha256:bad");
-        let mut mismatch = release("v0.1.0-preview.10");
-        mismatch["prerelease"] = json!(false);
+        let mut prerelease = release("v0.1.10");
+        prerelease["prerelease"] = json!(true);
+        let mut wrong_revision = release("v0.1.10");
+        wrong_revision["assets"][0]["name"] = json!("Prismestra-Setup-0.1.10.1-x64.exe");
         assert_eq!(
             check_fixture(
-                "0.1.0.7",
-                vec![external, draft, unfinished, no_digest, mismatch]
+                "0.1.7.0",
+                vec![
+                    external,
+                    draft,
+                    unfinished,
+                    no_digest,
+                    prerelease,
+                    wrong_revision,
+                ]
             ),
             ResultState::Unavailable
         );
@@ -423,7 +370,7 @@ mod tests {
 
     #[test]
     fn network_errors_deadlines_and_invalid_json_are_unavailable() {
-        let current = Version::from_setup("0.1.0.7").unwrap();
+        let current = InstalledVersion::from_setup("0.1.7.0").unwrap();
         for error in [
             winhttp_get::Error::WinHttp(12007),
             winhttp_get::Error::Deadline,

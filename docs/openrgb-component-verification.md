@@ -1,6 +1,6 @@
 # PC backend component
 
-Windows Setup includes a private headless OpenRGB component. To identify the exact source and Prismestra patch shipped with 0.2.3, use the source lock from that release. Use the current locks to build a new candidate. [Prismestra 0.2.3 source lock](https://github.com/376east/prismestra/blob/v0.2.3/components/openrgb/source-lock.json) · [Verified status](status.md)
+Windows Setup includes a private headless OpenRGB component. Use `source-lock.json` and `dependency-lock.json` from the matching revision. The component archive includes them in `build/`, and the repository keeps them in `components/openrgb/`. [Verified status](status.md)
 
 ## Source and selected features
 

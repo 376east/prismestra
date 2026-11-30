@@ -4,12 +4,18 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 
 [Download for Windows](https://376east.github.io/prismestra/?download=1) · [Device compatibility](docs/compatibility.md)
 
-## Unreleased
+## 0.2.4
+
+### Changed
+
+- **Device search.** Browse devices by category, find models by alternate names, and clear filters that hide matching models. Results explain which connection can control lighting and LCDs and link to setup instructions where available. [Device catalog](https://376east.github.io/prismestra/devices/)
+- **Skydimo Serial.** A compatible CH340 serial controller can share a scene with built-in OpenRGB after an administrator disables two OpenRGB detectors. [Managed OpenRGB](docs/managed-openrgb.md#managed-rescan-and-skydimo-coexistence)
+- **Windows updates.** The tray offers updates from published stable releases.
 
 ### Fixed
 
-- **OpenRGB.** ENE controllers stop a transfer when register selection fails. An interrupted managed scan can be restarted from the tray and editor. Native Skydimo Serial can run alongside the installed OpenRGB backend when the protected settings disable both conflicting detectors. [Managed OpenRGB](docs/managed-openrgb.md#coexistence-with-other-software)
-- **Windows Setup.** Repair and uninstall can recover a registered installation with a missing app executable. [Installation guide](docs/windows-installer.md)
+- **OpenRGB.** ENE SMBus transfers stop when register selection fails. If a managed scan was interrupted, use the tray to stop Prismestra's outputs and the editor to turn them back on and start a fresh scan. [Managed OpenRGB](docs/managed-openrgb.md#managed-rescan-and-skydimo-coexistence)
+- **Windows Setup.** Repair and uninstall work for a registered installation even when the Prismestra executable is missing. [Upgrade recovery](docs/releasing.md#upgrade-recovery)
 
 ## 0.2.3 - 2026-11-30
 

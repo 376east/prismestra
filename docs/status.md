@@ -1,12 +1,12 @@
 # Verification status
 
-[Prismestra 0.2.3](https://github.com/376east/prismestra/releases/tag/v0.2.3) is the current public release. Use Light Setup for a normal Windows installation or choose Offline Setup from the release files.
+See the [latest public release](https://github.com/376east/prismestra/releases/latest) for Windows installers. Use Light Setup for a normal installation or choose Offline Setup from the release files.
 
 ## Release verification
 
 Hosted Windows tests installed and launched both 0.2.3 installers under ordinary accounts. An update from 0.2.2 preserved the test profile and local device bindings byte for byte. The full Windows 10/11 client matrix, physical device checks, uncommon upgrade paths and signed-out legacy startup cleanup were deferred. [Windows release checks](https://github.com/376east/prismestra/actions/runs/46380069218)
 
-The follow-up Setup repair and uninstall with a missing `Prismestra.exe`, managed rescan after interrupted discovery, and native Skydimo coexistence are unreleased. The Windows checks for those changes exercised the software suite and built both installers. Installation, upgrade and physical output for those changes still need their own evidence. [PR #349](https://github.com/376east/prismestra/pull/349) · [Windows CI](https://github.com/376east/prismestra/actions/runs/46391960227)
+Windows CI for PR #349 ran the software suite and built both installers for the follow-up changes to Setup repair and uninstall, managed rescan and native Skydimo coexistence. This run records checks for the PR revision. [PR #349](https://github.com/376east/prismestra/pull/349) · [Windows CI](https://github.com/376east/prismestra/actions/runs/46391960227)
 
 ## What the software checks cover
 

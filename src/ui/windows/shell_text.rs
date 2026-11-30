@@ -32,9 +32,8 @@ shell_text! {
     UpdateSetupVersionRequired => "This build has no known installer version. Install Prismestra with the official Windows installer to enable update checks.", "Для этой сборки версия установщика неизвестна. Чтобы проверять обновления, установите Prismestra через официальный установщик Windows.";
     UpdateInstalled => "Installed", "Установлено";
     UpdateOpenRelease => "Open the official release page to download the Windows installer?", "Открыть страницу выпуска, чтобы скачать установщик Windows?";
-    UpdateOpenStable => "Open the stable release page? Download and run its Windows installer to switch to stable.", "Открыть страницу стабильного выпуска? Скачайте и запустите установщик Windows, чтобы перейти на стабильную версию.";
     UpdateOpenFailed => "Couldn’t open the release page in your browser.", "Не удалось открыть страницу выпуска в браузере.";
-    UpdateNoNewer => "No newer release was found on this channel.", "В проверенных выпусках нет более новой версии этого канала.";
+    UpdateNoNewer => "No newer release was found.", "В проверенных выпусках нет более новой версии.";
     UpdateCheckFailed => "Couldn’t check for updates.", "Не удалось проверить выпуски.";
     StopOutputs => "Stop lighting and LCD output", "Остановить передачу на подсветку и LCD";
     OutputsStopped => "Lighting and LCD output stopped. Prismestra is still running. The LCD may keep its last image.", "Передача на подсветку и LCD остановлена. Prismestra продолжает работу. На LCD может остаться последнее изображение.";

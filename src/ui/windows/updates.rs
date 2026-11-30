@@ -1,7 +1,7 @@
 use super::{locale::Language, shell_text::Text, wide};
 use crate::app::{
     installed,
-    release_check::{self, ResultState, Version},
+    release_check::{self, InstalledVersion, ResultState, Version},
 };
 use std::{
     ptr::{null, null_mut},
@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::{
 static CHECK: Mutex<()> = Mutex::new(());
 static MANUAL: Mutex<()> = Mutex::new(());
 
-pub(super) fn try_check(current: Version) -> Option<ResultState> {
+pub(super) fn try_check(current: InstalledVersion) -> Option<ResultState> {
     let _check = CHECK.try_lock().ok()?;
     Some(release_check::check(current))
 }
@@ -47,12 +47,7 @@ pub(super) fn start(available: Option<Version>, language: Language) -> Result<()
                 );
                 return;
             };
-            let version = format!(
-                "{}: {} ({})",
-                text(Text::UpdateInstalled),
-                current.tag(),
-                current.channel()
-            );
+            let version = format!("{}: {}", text(Text::UpdateInstalled), current.identifier());
             let result = if let Some(available) = available {
                 ResultState::Available(available)
             } else {
@@ -62,17 +57,12 @@ pub(super) fn start(available: Option<Version>, language: Language) -> Result<()
             };
             match result {
                 ResultState::Available(available) => {
-                    let prompt = if available.is_stable_migration_from(current) {
-                        Text::UpdateOpenStable
-                    } else {
-                        Text::UpdateOpenRelease
-                    };
                     if show(
                         &format!(
                             "{version}\n{} {}\n\n{}",
                             text(Text::UpdateAvailable),
                             available.tag(),
-                            text(prompt)
+                            text(Text::UpdateOpenRelease)
                         ),
                         MB_YESNO | MB_DEFBUTTON2,
                         language,

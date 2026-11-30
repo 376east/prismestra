@@ -345,13 +345,15 @@ for (const [lang, releaseNotes, supported, alias, unsupported, separateServer, p
 }
 
 for (const [lang, notice] of [
-  ['en', /Prismestra 0\.2\.3.*scene.*either a native Skydimo serial connection or the OpenRGB backend included with Setup/],
-  ['ru', /Prismestra 0\.2\.3.*в одной сцене.*либо прямое подключение Skydimo по USB Serial, либо OpenRGB из установщика/],
+  ['en', /Prismestra 0\.2\.4 and later.*CH340.*alongside built-in OpenRGB.*administrator disables two OpenRGB detectors/],
+  ['ru', /Prismestra 0\.2\.4 и новее.*CH340.*вместе со встроенным OpenRGB.*администратор отключит два детектора OpenRGB/],
 ]) {
-  test(`native Skydimo serial cards disclose the 0.2.3 coexistence restriction in ${lang}`, async (t) => {
+  test(`native Skydimo serial cards explain version-specific coexistence in ${lang}`, async (t) => {
     const { ids } = await lookup(t, `?q=Skydimo&lang=${lang}`);
     for (const model of ['Skydimo SK0121', 'Skydimo SK0402']) {
-      assert.ok(rowNodes(ids, model).some((node) => node.className === 'connection-hint' && notice.test(node.textContent)), model);
+      const hint = rowNodes(ids, model).find((node) => node.className === 'connection-hint' && notice.test(node.textContent));
+      assert.ok(hint, model);
+      assert.ok(hint.childNodes.some((node) => node.tagName === 'a' && node.href.endsWith('/docs/managed-openrgb.md#managed-rescan-and-skydimo-coexistence')));
     }
     const query = ids.get('query');
     query.value = '1A86:E316';

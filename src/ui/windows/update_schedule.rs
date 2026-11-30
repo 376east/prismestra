@@ -1,4 +1,4 @@
-use crate::app::release_check::{ResultState, Version};
+use crate::app::release_check::{InstalledVersion, ResultState, Version};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -29,7 +29,7 @@ struct SuccessfulCheck {
 }
 
 impl SuccessfulCheck {
-    fn available(&self, current: Version) -> Option<Version> {
+    fn available(&self, current: InstalledVersion) -> Option<Version> {
         Version::from_tag(self.available_tag.as_deref()?)
             .filter(|version| version.is_update_for(current))
     }
@@ -51,12 +51,12 @@ impl Preferences {
         crate::storage::atomic_write(path, &serde_json::to_vec(self)?, MAX_PREFS)
     }
 
-    fn delay(&self, current: Version, now: u64) -> Duration {
+    fn delay(&self, current: InstalledVersion, now: u64) -> Duration {
         let remaining = self
             .last_check
             .as_ref()
             .filter(|check| {
-                Version::from_tag(&check.installed_tag) == Some(current)
+                check.installed_tag == current.identifier()
                     && (check.available_tag.is_none() || check.available(current).is_some())
             })
             .and_then(|check| now.checked_sub(check.at))
@@ -75,7 +75,7 @@ fn unix_now() -> u64 {
 }
 
 pub(super) struct Schedule {
-    current: Version,
+    current: InstalledVersion,
     path: PathBuf,
     preferences: Preferences,
     next: Instant,
@@ -83,7 +83,7 @@ pub(super) struct Schedule {
 }
 
 impl Schedule {
-    pub(super) fn load(state_dir: &Path, current: Version) -> Self {
+    pub(super) fn load(state_dir: &Path, current: InstalledVersion) -> Self {
         let path = state_dir.join(FILE);
         let preferences = Preferences::read(&path).unwrap_or_else(|error| Preferences {
             enabled: error.kind() == io::ErrorKind::NotFound,
@@ -144,7 +144,7 @@ impl Schedule {
         &mut self,
         now: Instant,
         completed_at: impl FnOnce() -> u64,
-        start: impl FnOnce(Version) -> io::Result<Receiver<Option<ResultState>>>,
+        start: impl FnOnce(InstalledVersion) -> io::Result<Receiver<Option<ResultState>>>,
     ) {
         if !self.enabled() {
             return;
@@ -161,7 +161,7 @@ impl Schedule {
                     Some(ResultState::Available(_) | ResultState::NoNewer) => {
                         self.preferences.last_check = Some(SuccessfulCheck {
                             at: completed_at(),
-                            installed_tag: self.current.tag(),
+                            installed_tag: self.current.identifier(),
                             available_tag: match outcome {
                                 Some(ResultState::Available(version)) => Some(version.tag()),
                                 _ => None,
@@ -198,8 +198,8 @@ mod tests {
             crate::clock::monotonic_us()
         ));
         std::fs::create_dir(&dir).unwrap();
-        let current = Version::from_setup("0.1.0.7").unwrap();
-        let newer = Version::from_setup("0.1.0.8").unwrap();
+        let current = InstalledVersion::from_setup("0.1.7.0").unwrap();
+        let newer = Version::from_tag("v0.1.8").unwrap();
         let mut schedule = Schedule::load(&dir, current);
         assert!(schedule.enabled());
         let start = schedule.next;
@@ -233,14 +233,10 @@ mod tests {
         );
         assert_eq!(stored.delay(current, completed - 1), START_DELAY);
         assert_eq!(Schedule::load(&dir, current).available(), Some(newer));
-        // The Preview is numerically newer than this Stable build, so only
-        // the channel check can exclude it.
-        let switched_channel = Version::from_setup("0.0.9.0").unwrap();
-        for installed in [
-            switched_channel,
-            newer,
-            Version::from_setup("0.1.0.9").unwrap(),
-        ] {
+        let other_revision = InstalledVersion::from_setup("0.1.7.1").unwrap();
+        assert_eq!(stored.delay(other_revision, completed + 3600), START_DELAY);
+        for setup in ["0.1.8.0", "0.1.9.0"] {
+            let installed = InstalledVersion::from_setup(setup).unwrap();
             assert_eq!(Schedule::load(&dir, installed).available(), None);
             assert_eq!(stored.delay(installed, completed + 3600), START_DELAY);
         }
@@ -260,21 +256,24 @@ mod tests {
     }
 
     #[test]
-    fn caches_an_offered_stable_migration_until_stable_is_installed() {
-        let preview = Version::from_setup("0.1.0.30").unwrap();
-        let stable = Version::from_setup("0.2.0.0").unwrap();
+    fn caches_an_update_for_a_nonzero_installed_revision() {
+        let current = InstalledVersion::from_setup("0.1.0.30").unwrap();
+        let newer = Version::from_tag("v0.2.0").unwrap();
         let check = SuccessfulCheck {
             at: 42,
-            installed_tag: preview.tag(),
-            available_tag: Some(stable.tag()),
+            installed_tag: current.identifier(),
+            available_tag: Some(newer.tag()),
         };
-        assert_eq!(check.available(preview), Some(stable));
-        assert_eq!(check.available(stable), None);
+        assert_eq!(check.available(current), Some(newer));
+        assert_eq!(
+            check.available(InstalledVersion::from_setup("0.2.0.0").unwrap()),
+            None
+        );
     }
 
     #[test]
     fn a_legacy_or_invalid_cache_does_not_postpone_the_next_check() {
-        let current = Version::from_setup("0.1.0.7").unwrap();
+        let current = InstalledVersion::from_setup("0.1.7.0").unwrap();
         let legacy: Preferences =
             serde_json::from_str(r#"{"enabled":true,"last_success":42}"#).unwrap();
         assert!(legacy.enabled);
@@ -284,8 +283,8 @@ mod tests {
             enabled: true,
             last_check: Some(SuccessfulCheck {
                 at: 42,
-                installed_tag: current.tag(),
-                available_tag: Some("https://example.test/Setup.exe".into()),
+                installed_tag: current.identifier(),
+                available_tag: Some("v0.2.0-rc.1".into()),
             }),
         };
         assert!(

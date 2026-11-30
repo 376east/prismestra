@@ -10,6 +10,7 @@ const connectionGuides = {
   alice: 'alice-pilot',
 };
 const connectionDocs = 'https://github.com/376east/prismestra/blob/master/docs/universal-connections.md';
+const skydimoCoexistenceDocs = 'https://github.com/376east/prismestra/blob/master/docs/managed-openrgb.md#managed-rescan-and-skydimo-coexistence';
 
 const copy = {
   en: {
@@ -35,7 +36,7 @@ const copy = {
     board: 'Check the two ARGB headers in Devices.', wired: 'Connect by cable.',
     devicesStep: 'Open Devices in Prismestra to set it up.', lcdStep: 'Open LCD in Prismestra to choose what to display.',
     skydimo: 'Look for an SK model code on the controller or in its documentation.',
-    skydimoMixed: 'In Prismestra 0.2.3, a scene can use either a native Skydimo serial connection or the OpenRGB backend included with Setup.',
+    skydimoMixed: 'Prismestra 0.2.4 and later can use compatible CH340 (1A86:7523) serial devices alongside built-in OpenRGB after an administrator disables two OpenRGB detectors.',
     revision: 'Check your hardware revision in the source notes.',
     featureStatuses: {
       implemented: 'Supported', openrgb: 'Supported', 'openrgb-listed': 'Listed in OpenRGB', 'no-direct': 'Scenes unavailable',
@@ -69,7 +70,7 @@ const copy = {
     board: 'Проверьте два разъёма ARGB в разделе «Устройства».', wired: 'Подключите кабелем.',
     devicesStep: 'Для настройки откройте «Устройства» в Prismestra.', lcdStep: 'Выберите изображение в разделе «LCD» в Prismestra.',
     skydimo: 'Поищите код модели SK… на контроллере или в его документации.',
-    skydimoMixed: 'В Prismestra 0.2.3 в одной сцене можно использовать либо прямое подключение Skydimo по USB Serial, либо OpenRGB из установщика.',
+    skydimoMixed: 'В Prismestra 0.2.4 и новее совместимые устройства CH340 (1A86:7523) могут работать вместе со встроенным OpenRGB, если администратор отключит два детектора OpenRGB.',
     revision: 'Сверьте ревизию устройства с источником.',
     featureStatuses: {
       implemented: 'Поддерживается', openrgb: 'Поддерживается', 'openrgb-listed': 'В каталоге OpenRGB', 'no-direct': 'Сцены недоступны',
@@ -183,7 +184,9 @@ function deviceRow(card, t, lang, route) {
     : /\(wired\)/i.test(card.name) ? t.wired : '';
   if (hint) row.append(node('p', hint, 'connection-hint'));
   if (visibleEntries.some((entry) => entry.route === 'native' && entry.vendor === 'Skydimo' && entry.connection === 'USB serial')) {
-    row.append(node('p', t.skydimoMixed, 'connection-hint'));
+    const coexistence = node('p', t.skydimoMixed, 'connection-hint');
+    coexistence.append(' ', sourceLink(skydimoCoexistenceDocs, t.connect));
+    row.append(coexistence);
   }
   row.append(evidence);
   return row;

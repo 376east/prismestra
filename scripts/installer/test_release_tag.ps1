@@ -32,7 +32,7 @@ try {
         Comparison = 'ahead'
         Releases = @(
             @{ Tag = 'v1.2.2'; Draft = $false; Prerelease = $false }
-            @{ Tag = 'build-inputs-v1'; Draft = $false; Prerelease = $false }
+            @{ Tag = 'test-fixture-v1'; Draft = $false; Prerelease = $false }
             @{ Tag = 'v9.0.0'; Draft = $true; Prerelease = $false }
             @{ Tag = 'v8.0.0'; Draft = $false; Prerelease = $true }
         )
@@ -225,7 +225,7 @@ try {
     [IO.File]::WriteAllText($recordPath, $sealed)
 
     $otherObject = '0' * 40
-    Assert-Rejected 'v1.2.3-preview.1' 'stable vMAJOR.MINOR.PATCH'
+    Assert-Rejected 'v1.2.3-rc.1' 'stable vMAJOR.MINOR.PATCH'
     Assert-Rejected 'v01.2.3' 'stable vMAJOR.MINOR.PATCH'
     Assert-Rejected 'v65536.2.3' 'stable vMAJOR.MINOR.PATCH'
     Assert-Rejected 'v1.2.4' 'requires an annotated tag'
