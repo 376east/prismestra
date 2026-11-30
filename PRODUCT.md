@@ -16,4 +16,4 @@ Schedules target lighting groups. LCD overlays use logical temperature sources, 
 
 ## Acceptance
 
-The routine release checks cover installation and launch from the exact Light and Offline packages and profile preservation on upgrade from the previous stable release. Physical output after sign-in, clean Windows clients and matched CPU and memory measurements need separate observations. Bit-for-bit reproducibility is still open. [Release results](docs/status.md) · [Windows release workflow](docs/windows-installer.md#windows-actions-candidates-and-releases)
+The routine release checks cover installation and launch from the exact Light and Offline packages and profile preservation on upgrade from the previous stable release. Physical output after sign-in, clean Windows clients and matched CPU and memory measurements need separate observations. Bit-for-bit reproducibility is still open. [Release results](docs/status.md) · [Windows release workflow](docs/releasing.md#windows-actions-candidates-and-releases)

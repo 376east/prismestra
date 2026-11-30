@@ -1,6 +1,6 @@
 # Compatibility
 
-Search by model to see the available lighting and display connections. **Listed in OpenRGB** identifies a model or controller in the version of OpenRGB included in Setup. Prismestra scenes require Direct mode on the detected controller. **Scenes unavailable** marks a controller that lacks a usable Direct mode. **Requires a separate OpenRGB server** identifies a connection that needs its own SDK6 server, such as supported Govee LAN lighting with Direct mode. [Find your device](https://376east.github.io/prismestra/devices/)
+Search by model to see the available lighting and display connections. **Supported** means a match in the OpenRGB version included in Setup or an available Prismestra connection. Follow the conditions on the card. For OpenRGB lighting, the detected controller must offer Direct mode to run Prismestra scenes. **Scenes unavailable** marks a controller that lacks a usable Direct mode. **Requires a separate OpenRGB server** identifies a connection that needs its own SDK6 server, such as supported Govee LAN lighting with Direct mode. [Find your device](https://376east.github.io/prismestra/devices/)
 
 **Compatible models** marks a driver that supports a family of devices or a shared controller. Search for your retail name, board code or USB ID when available. A shared ID can match several models. **Protocol support** means the device needs the matching firmware or a configured connection. A device can have separate entries for RGB lighting and its LCD.
 

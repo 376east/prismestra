@@ -13,7 +13,7 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 
 ## 0.2.3 - 2026-11-30
 
-- **Windows release.** Light and Offline Setup installed and launched on hosted Windows under ordinary accounts. Updating from 0.2.2 preserved the test profile and local bindings. The release notes list the remaining checks and installer hashes. [Release 0.2.3](https://github.com/376east/prismestra/releases/tag/v0.2.3)
+- **Windows release.** Light and Offline Setup installed and launched on hosted Windows under ordinary accounts. Updating from 0.2.2 preserved the test profile and local bindings. See the [release verification](docs/status.md#release-verification) for the test scope. [Release 0.2.3](https://github.com/376east/prismestra/releases/tag/v0.2.3)
 
 ## 0.2.1 - 2026-11-28
 

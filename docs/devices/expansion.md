@@ -1,5 +1,7 @@
 # Device compatibility backlog
 
+Check the bundled OpenRGB version and existing connections before adding a driver. Some RGB.NET providers require a separate vendor SDK or service. [RGB.NET](https://github.com/DarthAffe/RGB.NET) · [Artemis](https://github.com/Artemis-RGB/Artemis) · [Aurora OpenRGB setup](https://project-aurora.com/Docs/devices/openrgb/)
+
 [Device catalog](prismestra.json) · [Compatibility and evidence levels](../compatibility.md#what-counts-as-support)
 
 Record the model, hardware revision, firmware, OS, connection and Prismestra commit for each run. Specify which outputs were observed on the device. Sanitize device reports before publishing. A fixture can establish parser and worker behavior. Physical acceptance requires a visible result on the named model and revision.
