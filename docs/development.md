@@ -31,7 +31,13 @@ Start in `app::first_run` for initial discovery and automatic setup. Start in `a
 
 [Windows CI](https://github.com/376east/prismestra/actions/workflows/windows.yml) shows the results for each source revision.
 
-Merge changes to `master` through a pull request with **Required Windows checks**. Pull requests and pushes to `master` run formatting and embedded editor checks. Pull requests that change packaging inputs run the full Windows software suite and build a Setup candidate. The inputs include application and component sources, packaging tools and the OpenRGB verification guide. Changes to standalone checks and test fixtures run the software suite according to the workflow's path rules. The required check verifies that every job selected for the change completed successfully. A master push with an explicit release candidate trailer runs the full suite, packages both installers and checks the three release scenarios in the same run. Use `software` or `setup` dispatches for separate diagnostics. Follow the [release procedure](windows-installer.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
+Merge changes to `master` through a pull request with **Required Windows checks**. Quick checks run on every PR and master push. They cover formatting, embedded editor commands, catalog generation tests and packaged launch guides.
+
+- PRs limited to the scene engine or embedded editor run the Windows software suite and compile the x64 app in the release profile. The required check also verifies that the executable passed the architecture and VC runtime checks.
+- Changes limited to application tests run the software suite. Known prose-only changes use quick checks.
+- Changes to Setup, OpenRGB, packaging inputs or unknown paths run software checks and build Light, Offline and Sources. This includes the OpenRGB verification guide, which is part of the component archive. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
+
+A master push with a release candidate trailer runs the full suite, packages both installers and verifies the three release scenarios on those files. Use `software` or `setup` dispatches for separate diagnostics. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](windows-installer.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
 
 The manual `openrgb` mode on hosted `master` warms only the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Pull requests can read a matching cache entry from `master`. Restored archives pass the bundle validator before use. A cold build exercises parent-pipe and lighting-only on the executable from the candidate component archive.
 
