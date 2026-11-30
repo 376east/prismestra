@@ -1,6 +1,8 @@
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import sys
 import unittest
@@ -14,6 +16,48 @@ spec.loader.exec_module(release)
 
 
 class PackageChecks(unittest.TestCase):
+    def test_portable_zip_contains_the_committed_guides(self):
+        repo = Path(__file__).resolve().parent.parent
+        guides = {
+            "docs/managed-openrgb.md": "managed-openrgb.md",
+            "docs/portable-launch.md": "PORTABLE-LAUNCH.md",
+        }
+        tree = subprocess.check_output(["git", "ls-tree", "-z", "HEAD", "--", *guides], cwd=repo)
+        entries = {}
+        for record in tree.decode("utf-8").split("\0"):
+            if record:
+                metadata, path = record.split("\t", 1)
+                entries[path] = metadata.split()
+
+        for path in guides:
+            self.assertIn(path, entries, f"Missing release guide in HEAD: {path}")
+            mode, object_type, _ = entries[path]
+            self.assertIn((mode, object_type), (("100644", "blob"), ("100755", "blob")),
+                          f"Release guide must be a regular file in HEAD: {path}")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, binary = root / "prismestra-source", root / "Prismestra"
+            binary.mkdir()
+            git_archive = root / "tracked-source.zip"
+            subprocess.run(["git", "archive", "--format=zip", f"--output={git_archive}",
+                            "HEAD", "--", *guides], cwd=repo, check=True)
+            with zipfile.ZipFile(git_archive) as archive:
+                for path in guides:
+                    self.assertIn(path, archive.namelist(), f"Release guide missing from git archive: {path}")
+                # The packager copies the exported bytes, including Git's text conversion.
+                expected = {name: archive.read(path) for path, name in guides.items()}
+                archive.extractall(source)
+
+            hashes = release.copy_launch_files(source, binary)
+            self.assertEqual(hashes, {name: hashlib.sha256(data).hexdigest() for name, data in expected.items()})
+            portable_zip = root / "portable.zip"
+            release.write_zip(binary, portable_zip)
+            with zipfile.ZipFile(portable_zip) as archive:
+                self.assertCountEqual(archive.namelist(), [f"Prismestra/{name}" for name in expected])
+                for name, data in expected.items():
+                    self.assertEqual(archive.read(f"Prismestra/{name}"), data, name)
+
     def test_portable_zip_excludes_shell_scripts_and_preserves_existing_helper_state(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
