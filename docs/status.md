@@ -4,9 +4,7 @@ See the [latest public release](https://github.com/376east/prismestra/releases/l
 
 ## Release verification
 
-Hosted Windows tests installed and launched both 0.2.3 installers under ordinary accounts. An update from 0.2.2 preserved the test profile and local device bindings byte for byte. The full Windows 10/11 client matrix, physical device checks, uncommon upgrade paths and signed-out legacy startup cleanup were deferred. [Windows release checks](https://github.com/376east/prismestra/actions/runs/46380069218)
-
-Windows CI for PR #349 ran the software suite and built both installers for the follow-up changes to Setup repair and uninstall, managed rescan and native Skydimo coexistence. This run records checks for the PR revision. [PR #349](https://github.com/376east/prismestra/pull/349) · [Windows CI](https://github.com/376east/prismestra/actions/runs/46391960227)
+Hosted Windows tests installed and launched both 0.2.4 installers under ordinary accounts. An update from 0.2.3 preserved the test profile and local device bindings byte for byte. Physical devices, the full Windows 10/11 client matrix, uncommon upgrade paths and signed-out legacy startup cleanup remain outside these checks. [Windows release checks](https://github.com/376east/prismestra/actions/runs/46519620014)
 
 ## What the software checks cover
 

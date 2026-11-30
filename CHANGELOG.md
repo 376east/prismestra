@@ -4,7 +4,7 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 
 [Download for Windows](https://376east.github.io/prismestra/?download=1) · [Device compatibility](docs/compatibility.md)
 
-## 0.2.4
+## 0.2.4 - 2026-11-30
 
 ### Changed
 
@@ -22,12 +22,12 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 ### Changed
 
 - **Lighting in the background.** The editor runs separately from the lighting process. Reopening the editor reconnects it to the running session.
-- **Windows updates.** Setup checks the application and its OpenRGB backend before completing an upgrade. Updating from 0.2.2 preserved the saved profile and device connections in the [release checks](docs/status.md#release-verification).
+- **Windows updates.** Setup checks the application and its OpenRGB backend before completing an upgrade. Updating from 0.2.2 preserved the saved profile and device connections in the [release checks](https://github.com/376east/prismestra/actions/runs/46380069218).
 - **Device catalog.** The website looks up devices against the OpenRGB version that comes with the published Setup.
 
 ## 0.2.2
 
-Light and Offline Setup launched on hosted Windows. Updating from 0.2.1 preserved the profile and device connections. The 0.2.2 Light installer served as the baseline for the [0.2.3 upgrade check](docs/status.md#release-verification).
+Light and Offline Setup launched on hosted Windows. Updating from 0.2.1 preserved the profile and device connections. The 0.2.2 Light installer served as the baseline for the [0.2.3 upgrade check](#023).
 
 ## 0.2.1 - 2026-11-28
 
