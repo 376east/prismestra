@@ -192,6 +192,23 @@ if ($VerifyExisting) {
 
 $id = Find-ReleaseId
 if (!$id) {
+    $coverage = ''
+    if ($promoted -and $promoted.scope -ceq 'github_minimum_candidate_provenance_and_bytes') {
+        . (Join-Path $PSScriptRoot release_minimum_evidence.ps1)
+        Assert-ReleaseMinimumPins $candidate $promoted
+        $coverage = @"
+
+
+### Verified
+
+- Light and Offline Setup installed and launched under ordinary accounts on GitHub-hosted Windows.
+- Updating from the pinned Stable Light Setup preserved the profile and local device bindings byte for byte.
+
+### Deferred
+
+The full Windows 10/11 client matrix, physical device checks, uncommon upgrade paths, and signed-out legacy startup cleanup.
+"@
+    }
     $signature = Get-AuthenticodeSignature -LiteralPath $candidate.Setup
     $signatureNote = if ($signature.Status -eq 'NotSigned') { " $unsignedNote" }
     $notes = @"
@@ -199,7 +216,7 @@ $setupLine
 
 $offlineLine$signatureNote
 
-[Changelog]($sourceUrl/CHANGELOG.md) · [Device compatibility]($sourceUrl/docs/compatibility.md) · [Windows release checks]($runUrl)
+[Changelog]($sourceUrl/CHANGELOG.md) · [Device compatibility](https://376east.github.io/prismestra/devices/) · [Windows release checks]($runUrl)$coverage
 
 Setup SHA-256: $($candidate.SetupSha256)
 Offline Setup SHA-256: $($candidate.OfflineSetupSha256)

@@ -8,6 +8,10 @@ runs:
       shell: bash
       run: |
         yamllint --config-data '{rules: {key-duplicates: enable}}' .github/ISSUE_TEMPLATE
+    - name: Check historical validation receipts
+      if: github.event_name == 'pull_request'
+      shell: bash
+      run: python3 scripts/check_validation_records.py
     - name: Test device lookup and Setup links
       shell: bash
       run: node --test docs/devices/lookup.test.mjs docs/site/setup-download.test.mjs

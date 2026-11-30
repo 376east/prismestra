@@ -24,11 +24,11 @@ function stagedSite(t) {
 // changes to the markup as well as to the modules.
 function page(t, url, html) {
   const element = (tagName) => ({
-    tagName, childNodes: [], dataset: {}, textContent: '',
+    tagName, childNodes: [], dataset: {}, listeners: new Map(), textContent: '',
     append(...children) { this.childNodes.push(...children); },
     replaceChildren(...children) { this.childNodes = children; },
     setAttribute() {},
-    addEventListener() {},
+    addEventListener(event, listener) { this.listeners.set(event, listener); },
   });
   const ids = new Map();
   for (const [, tagName, attributes, id] of html.matchAll(/<(\w+)([^>]*\bid="([^"]+)"[^>]*)>/g)) {
@@ -64,6 +64,27 @@ function moduleURL(directory, html, basename) {
   const source = modules.find((src) => src?.split('?')[0] === basename);
   assert.ok(source, `${basename} script is linked by the page`);
   return new URL(source, pathToFileURL(`${directory}/`));
+}
+
+async function lookup(t, parameters) {
+  const devices = join(stagedSite(t), 'devices');
+  const html = readFileSync(join(devices, 'index.html'), 'utf8');
+  const browser = page(t, new URL(`devices/${parameters}`, publishedSite).href, html);
+  t.mock.method(globalThis, 'fetch', async (path) => new Response(readFileSync(join(devices, path))));
+  await import(moduleURL(devices, html, 'lookup.mjs').href);
+  await new Promise((resolve) => setImmediate(resolve));
+  return browser;
+}
+
+function rowNodes(ids, model) {
+  const row = ids.get('results').childNodes.find((result) => result.childNodes[0].textContent === model);
+  assert.ok(row, model);
+  function* children(node) {
+    if (typeof node === 'string') return;
+    yield node;
+    for (const child of node.childNodes) yield* children(child);
+  }
+  return [...children(row)];
 }
 
 test('the staged README download works when the optional preview module fails to load', async (t) => {
@@ -114,3 +135,55 @@ test('the staged home forwards a lookup and the devices page searches the releas
   assert.deepEqual(results, ['Fixture Keyboard']);
   assert.deepEqual(requests, ['prismestra.json']);
 });
+
+test('source selection filters visible features, hints and evidence while retaining shared model aliases', async (t) => {
+  const { ids, history } = await lookup(t, '?q=VK-99&route=openrgb');
+  const filter = ids.get('filter');
+  const keyboard = 'Valkyrie VK99';
+  const row = () => rowNodes(ids, keyboard);
+  const status = () => row().find((node) => node.className === 'feature-status').textContent;
+  const hints = () => row().filter((node) => node.className === 'connection-hint').map((node) => node.textContent).join(' ');
+  const links = () => row().filter((node) => node.tagName === 'a').map((node) => node.textContent);
+  assert.equal(filter.value, 'route:openrgb');
+  assert.equal(status(), 'Listed in OpenRGB');
+  assert.match(hints(), /Direct/);
+  assert.deepEqual(links(), ['OpenRGB source']);
+
+  filter.value = 'route:native';
+  filter.listeners.get('change')();
+  assert.equal(history.mock.calls.at(-1).arguments[2].searchParams.get('route'), 'native');
+  assert.equal(status(), 'Supported');
+  assert.match(hints(), /Open Devices/);
+  assert.deepEqual(links(), ['Prismestra source']);
+
+  filter.value = '';
+  filter.listeners.get('change')();
+  assert.equal(history.mock.calls.at(-1).arguments[2].searchParams.get('route'), null);
+  assert.equal(status(), 'Supported');
+  assert.deepEqual(links(), ['OpenRGB source', 'Prismestra source']);
+
+  const query = ids.get('query');
+  query.value = 'Kraken 2024 Elite RGB';
+  filter.value = 'route:research';
+  filter.listeners.get('change')();
+  const kraken = rowNodes(ids, 'NZXT Kraken Elite RGB 2024');
+  assert.deepEqual(kraken.filter((node) => node.tagName === 'strong').map((node) => node.textContent), ['LCD']);
+  assert.ok(kraken.some((node) => node.textContent === 'Technical reference'));
+  assert.ok(!kraken.some((node) => node.textContent === 'OpenRGB source'));
+});
+
+for (const [lang, notice] of [
+  ['en', /Prismestra 0\.2\.3.*scene.*either a native Skydimo serial connection or the OpenRGB backend included with Setup/],
+  ['ru', /Prismestra 0\.2\.3.*в одной сцене.*либо прямое подключение Skydimo по USB Serial, либо OpenRGB из установщика/],
+]) {
+  test(`native Skydimo serial cards disclose the 0.2.3 coexistence restriction in ${lang}`, async (t) => {
+    const { ids } = await lookup(t, `?q=Skydimo&lang=${lang}`);
+    for (const model of ['Skydimo SK0121', 'Skydimo SK0402']) {
+      assert.ok(rowNodes(ids, model).some((node) => node.className === 'connection-hint' && notice.test(node.textContent)), model);
+    }
+    const query = ids.get('query');
+    query.value = '1A86:E316';
+    query.listeners.get('input')();
+    assert.ok(!rowNodes(ids, 'Skydimo SK0902').some((node) => notice.test(node.textContent)));
+  });
+}

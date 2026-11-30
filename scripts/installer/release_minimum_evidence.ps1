@@ -1,13 +1,16 @@
 # Shared checks for the normalized release minimum in an already verified archive.
-function Read-ReleaseMinimum([string]$Path, $Verified, [string]$Commit, [string]$InstallerVersion) {
-    $baseline = Get-Content -LiteralPath (Join-Path $PSScriptRoot stable-upgrade-baseline.lock.json) -Raw | ConvertFrom-Json
-    if ($baseline.sha256 -isnot [string] -or $baseline.sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+function Read-ReleaseMinimum([string]$Path, $Verified, [string]$Commit, [string]$InstallerVersion, $BaselineSha256) {
+    if (!$PSBoundParameters.ContainsKey('BaselineSha256')) {
+        $baseline = Get-Content -LiteralPath (Join-Path $PSScriptRoot stable-upgrade-baseline.lock.json) -Raw | ConvertFrom-Json
+        $BaselineSha256 = $baseline.sha256
+    }
+    if ($BaselineSha256 -isnot [string] -or $BaselineSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
         throw 'Expected the exact current Stable upgrade baseline digest.'
     }
     $expected = [ordered]@{
         commit = $Commit
         installer_version = $InstallerVersion
-        baseline_setup_sha256 = $baseline.sha256
+        baseline_setup_sha256 = $BaselineSha256
         setup_sha256 = $Verified.SetupSha256
         offline_setup_sha256 = $Verified.OfflineSetupSha256
         sources_sha256 = $Verified.SourcesSha256
@@ -52,4 +55,16 @@ function Read-ReleaseMinimum([string]$Path, $Verified, [string]$Commit, [string]
 function Get-ReleaseMinimumDigest($Minimum) {
     $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Minimum -Compress))
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
+
+function Assert-ReleaseMinimumPins($Verified, $Pins, [switch]$UseArchivedBaseline) {
+    $receipt = Join-Path (Split-Path -Parent $Verified.Setup) 'build-receipt.json'
+    $inputs = @{ Path = $receipt; Verified = $Verified; Commit = $Pins.commit; InstallerVersion = $Pins.installer_version }
+    # Client trials can replay a verified receipt after the checkout's Stable baseline advances.
+    if ($UseArchivedBaseline) { $inputs.BaselineSha256 = $Pins.baseline_setup_sha256 }
+    $minimum = Read-ReleaseMinimum @inputs
+    if ($Pins.baseline_setup_sha256 -isnot [string] -or $minimum.baseline_setup_sha256 -cne $Pins.baseline_setup_sha256 -or
+        $Pins.release_minimum_sha256 -isnot [string] -or (Get-ReleaseMinimumDigest $minimum) -cne $Pins.release_minimum_sha256) {
+        throw 'Release minimum evidence in the candidate archive differs from the receipt.'
+    }
 }
