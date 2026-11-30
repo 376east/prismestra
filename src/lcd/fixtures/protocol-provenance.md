@@ -1,11 +1,19 @@
-# Public LCD protocol fixtures
+# TT LCD protocol corpus
 
-`protocol-native.bin` is synthetic original-native output, not an image-ready media file and not private device data. Tests must not treat structurally accepted JPEG examples as decoded JPEGs.
+The [C++ oracle](protocol-oracle.cpp) includes the original `tt-lcd-plugin/Protocol.h` through `LCD_PROTOCOL_HEADER` and links the original `Protocol.cpp` with Qt Core 6.8.3. It works with synthetic data and needs no HID transport or GUI. The original local generation records were kept in `work/lcd-protocol/`. The [Rust differential tests](../protocol.rs) read [the checked-in corpus](protocol-native.bin).
 
-Generation: `protocol-oracle.cpp` includes the original `tt-lcd-plugin/Protocol.h` through `LCD_PROTOCOL_HEADER` macro, links original `Protocol.cpp`, QtCore only. It does not include HidTransport, open devices or start GUI. Private work evidence: `work/lcd-protocol/{REPORT.md,manifest.json,driver.cpp}`. No runtime test dependency on work.
+## Binary format
 
-Format: all integer little-endian. `LCP1` + packetcount:u32(512). Each packet record: frame_length:u32,index:u32,seed:u32,native_report_length:u16, then report bytes(0or1025). Frame input byte[i] is low8bits of uint32(i*31+seed), with wrappingaddition. First255cases use MAX_FRAME260100 and index0..254. More boundary/randomcases include invalid requests.
+All integers are little-endian. The file starts with `LCP1` and a `u32` packet count of 512.
 
-Then jpegcount:u32(169), each record jpeg_length:u32 + jpegbytes + ok:u8 + error_length:u16 + nativeUTF8errorbytes. Contains structurally plausible synthetic baseline480x4804:4:4 headers, deliberately invalid cases, and size boundary cases. Original code checks structure and returns on SOS without validating entropy.
+| Packet record field | Encoding |
+|---|---|
+| Frame length, packet index, seed | Three `u32` values |
+| Native report length | `u16`, either 0 or 1,025 |
+| Native report | Exact bytes of the indicated length |
 
-Bounds: MAX_FRAME260100, payload1020, report1025 includingID0. Packet oracle checks entire native bytes, JPEG oracle checks outcome/error text. No source/fixture proves hardwareframe delivery, fullJPEGdecoding, arbitraryLCDcompatibility orACKpayloadmeaning. Existing ACKgate knows only length17/reportID0.
+Input byte `i` is the low eight bits of `i * 31 + seed` with wrapping unsigned 32-bit arithmetic. The first 255 cases use the maximum frame length of 260,100 bytes and indexes 0 through 254. The remaining cases cover boundaries and deterministic randomized inputs, including invalid requests. A report contains 1,020 payload bytes and uses report ID 0.
+
+The packet records are followed by a `u32` JPEG count of 169. Each record contains a `u32` JPEG length, the JPEG bytes, a `u8` success flag, a `u16` error length and the original UTF-8 error text. Cases include synthetic baseline 480 × 480, 4:4:4 headers, malformed data and size boundaries.
+
+The source JPEG check returns at Start of Scan without entropy decoding. The tests compare structural outcomes and error text. The simulated ACK gate accepts only a 17-byte report with ID 0. Physical delivery, LCD compatibility and the meaning of the ACK payload require separate evidence.

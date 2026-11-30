@@ -1,6 +1,6 @@
-# Own NVIDIA GPU Core provider: source and CPU evidence
+# NVIDIA GPU Core provider source and CPU evidence
 
-Scope: read-only GPU Core through an injected backend and a dormant Windows x64 NVAPI adapter. This is not FanControl cached IPC, full GPU telemetry, CPU/RAM sensing, or cooling control. No native backend/DLL was invoked to produce this evidence.
+The fixture covers the read-only GPU Core provider and its Windows x64 NVAPI structure. The CPU oracle used no native backend or vendor DLL.
 
 ## Exact local sources
 
@@ -34,7 +34,7 @@ The builder verifies both source SHA-256 pins, includes the actual header, extra
 
 Observed CPU ABI: size **68**, alignment **4**; each sensor **20** bytes. Outer offsets version/count/sensor: **0/4/8**. Sensor offsets controller/min/max/current/target: **0/4/8/12/16**. Initialized version **0x00020044**, count/sensors all zero. `nvapi-thermal-native.json` SHA-256: `ebaae4b3e61077bbb75b0fb4941a7864b220d167f70301bb5b6b9033a9ccd93c`.
 
-The Rust inline check compares all offsets, sizes, version, GPU target and all initialized bytes against this checked-in native fixture. Other fake checks cover zero as a valid temperature, bounds, absent/duplicate targets, count overflow, wrong version/identity, I/O failure without parsing bad data, monotonic/overflow rejection, one-second retry cadence and stale cached timestamps. Rust tests are not claimed executed by this source task; root owns the integrated test run.
+The Rust inline check compares all offsets, sizes, version, GPU target and all initialized bytes against this checked-in native fixture. Other fake checks cover zero as a valid temperature, bounds, absent/duplicate targets, count overflow, wrong version/identity, I/O failure without parsing bad data, monotonic/overflow rejection, one-second retry cadence and stale cached timestamps. The source checkpoint records the CPU oracle run. It does not record an integrated Rust test run.
 
 ## Rust policy
 
@@ -44,8 +44,8 @@ The Rust inline check compares all offsets, sizes, version, GPU target and all i
 
 PCI identity includes all four source fields and deliberately has no serde implementation. Physical identifiers/module locations do not enter portable profiles through this module. Duplicate full PCI matches are rejected; there is no first-GPU/index-zero fallback. This PCI tuple can be ambiguous for identical boards, in which case the user must choose a future stronger supported binding rather than this implementation guessing.
 
-## Dormant native adapter and remaining limits
+## Native adapter and remaining limits
 
-Only explicit `nvidia_windows::NativeBackend::open(expected_identity)` performs native work. It rejects invalid PCI bindings before loading; obtains the system directory from Windows; requires a regular, non-reparse System32 directory/DLL; loads the absolute `nvapi64.dll` with `LOAD_LIBRARY_SEARCH_SYSTEM32`; verifies the loaded module's canonical path; and retains its own HMODULE/function pointers until Drop. It is owner-thread-bound and !Send. All NVAPI outputs start zeroed; nonzero statuses are errors, counts/null/duplicate handles fail closed, and each runtime identity read uses the selected original handle. No automatic handle re-enumeration/fallback is performed after a failure.
+For a locally bound NVIDIA source, the session resolver defers `nvidia_windows::NativeBackend::open(expected_identity)` to the sensor owner thread. [Sensor source factories](../../app/sensor_sources.rs) · [Session resolver](../../app/sensor_sessions.rs) It rejects invalid PCI bindings before loading; obtains the system directory from Windows; requires a regular, non-reparse System32 directory/DLL; loads the absolute `nvapi64.dll` with `LOAD_LIBRARY_SEARCH_SYSTEM32`; verifies the loaded module's canonical path; and retains its own HMODULE/function pointers until Drop. It is owner-thread-bound and !Send. All NVAPI outputs start zeroed; nonzero statuses are errors, counts/null/duplicate handles fail closed, and each runtime identity read uses the selected original handle. No automatic handle re-enumeration/fallback is performed after a failure.
 
 The path checks trust the OS-managed System32 location; they are not Authenticode or a driver-binary hash pin. Hardware/driver compatibility, individual calls' wall time/cancellation behavior, and native initialization/global teardown behavior remain **UNKNOWN**. Drop balances only this object's LoadLibrary reference through FreeLibrary; NvAPI_Unload is outside the requested four-function allowlist. No clock/power/fan/voltage/I2C setters or driver installation APIs are exposed. GPU memory/hotspot/fractional-temperature parity and all other cooling providers remain separate work.

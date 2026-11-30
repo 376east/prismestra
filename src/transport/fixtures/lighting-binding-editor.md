@@ -1,33 +1,25 @@
-# Редактор локальных подключений
+# Local bindings in the native Connections editor
 
-Нативная страница «Подключения» отделяет логический профиль от физических адресов. Она читает и сохраняет `lighting-local.json` в выбранном каталоге состояния либо файл, переданный `--native-lighting`. Сохранение не открывает выходы и не переключает Runtime. Источники: `src/app/lighting_bindings.rs`, `src/ui/windows/connections.rs`.
+Connections stores physical addresses in `lighting-local.json` under the selected state directory, or in the file supplied with `--native-lighting`. Local addresses stay out of the portable profile. Saving connection settings leaves the active output plan in place. [Workspace](../../app/lighting_bindings.rs) · [Native Connections editor](../../ui/windows/connections.rs)
 
-## Подключение и замена
+1. Add a logical device or screen-lighting source. Select it in Connections.
+2. For a supported discovery route, choose **Find devices** and select a result. Discovery does not select the first result for you.
+3. Review and save the fields. Incomplete or older bindings can be opened for repair. Hardware activation requires a complete, valid binding.
+4. To replace hardware, save the replacement address against the existing logical ID. Remove orphaned bindings explicitly after deleting their source.
+5. Choose **Apply** to prepare deferred output factories. The installed editor checks that its workspace still matches the file. The portable path reads the saved file. The preflight rejects an incomplete or incompatible plan before stopping the previous outputs. The Runtime's drain and persistence steps then govern the switch.
+6. If opening the new output fails, fix the binding and apply it again or use the native editor's explicit **Return** operation. Return waits for the current outputs to drain and restores the previous factories without rewriting the saved bindings. A journal persistence failure offers retry or cancellation. [Output setup](../../app/lighting_outputs.rs) · [Runtime output replacement](../../app/runtime/outputs.rs)
 
-1. Создать логическое устройство в «Устройствах» либо источник экранной подсветки.
-2. В «Подключениях» выбрать этот источник. Для поддерживаемого поиска нажать «Найти устройства», явно выбрать результат. Поиск не выбирает первое устройство автоматически.
-3. Проверить поля и сохранить. Незавершённые и прежние привязки можно открыть для исправления; аппаратный запуск требует отдельной полной проверки.
-4. При замене сохранить новый физический адрес для прежнего логического ID. Для удалённых источников предусмотрено отдельное явное удаление оставшихся привязок.
-5. В обычном интерактивном режиме нажать «Применить»: читается сохранённый файл и строится полный план отложенных фабрик. Неполные и неверные связи отклоняются до остановки прежних потоков. Применение использует общий configuration drain/persistence barrier Runtime; охлаждение не останавливается. Источники: `Local::prepare`, `Runtime::request_outputs`, `configuration_tick`.
-6. При ошибке открытия можно исправить файл и применить его снова либо нажать «Вернуть». Возврат явно запускает предыдущий набор фабрик после завершения текущих потоков; сохранённый файл не переписывается. При ошибке сохранения журнала доступны «Повторить» и «Отменить»; отмена сохраняет прежний набор. Автоматического скрытого возврата нет. Источники: `runtime/outputs.rs`, `windows/connections.rs::apply_connections/poll_connection_switch`.
+The native editor reports the current mode and applied bindings separately from saved settings. A device can open successfully before frame submission or visible output is confirmed. The editor blocks leaving or closing with an unconfirmed edit. If the file changes on disk between read and save, the editor keeps the local edits and prompts for reload. This check detects ordinary external changes before the write. It provides no interprocess transaction.
 
-Верхняя строка страницы отделяет текущий режим и применённую привязку от сохранённой. Открытие потока не доказывает физическую передачу/качество: состояния передачи проверяются отдельно. Источник: `refresh_connections`, `outputs_ready`.
+## Direct discovery boundaries
 
+- Fusion2 and supported Valkyrie devices use HID metadata and descriptor checks. Discovery does not send feature reports.
+- TT LCD checks display-interface metadata without opening the frame stream.
+- Monitor discovery uses Windows display descriptors without starting capture.
+- Skydimo lists candidate CH340/COM metadata without opening the port or querying a hexadecimal controller ID. Enter a confirmed ID separately.
+- The legacy door BLE strip takes a known MAC address. Surplife E1 uses its separate capability discovery.
+- ENE RAM takes a verified module and address. Discovery does not scan SMBus.
 
-Неподтверждённая текущая правка блокирует уход со страницы и закрытие. Изменившийся с момента чтения файл не перезаписывается: форма сохраняет правки, предлагает перечитать файл. Это обнаружение обычного внешнего изменения перед записью, не межпроцессная транзакция против враждебного писателя. Частичные черновики не проходят полный `Local::read` для аппаратного запуска. Источники: `Workspace::assign/save`, `Local::validate_draft/validate`.
+See the [discovery implementation](../../app/lighting_bindings/discovery.rs) and [connection guide](../../../docs/universal-connections.md) for current routes, including OpenRGB and network lights.
 
-## Доказанные границы поиска
-
-- Fusion2 и поддерживаемые Valkyrie: Windows HID metadata и проверка дескриптора без feature reports. SetupDi-список ограничен; проверяются VID/PID, family path и необходимые capabilities.
-- TT LCD: существующий metadata backend и проверка display interface, без открытия потока отправки кадров.
-- Монитор: Windows display descriptors. Захват рабочего стола при поиске не запускается.
-- Skydimo: только CH340/COM metadata. CH340 не доказывает Skydimo, порт не открывается, запрос HEX ID не выполняется. ID нужно указать отдельно.
-- Дверная BLE-лента: ручной известный MAC, автоматического поиска нет.
-- ENE RAM: ручной проверенный модуль и адрес, SMBus не сканируется.
-- Неизвестный протокол не становится поддерживаемым от наличия адреса.
-
-Источники: `src/app/lighting_bindings/discovery.rs`, `src/lcd/hid_windows.rs::metadata_paths`. Сам native metadata backend на рабочем ПК в этой приёмке не запускался; стенд использует явно помеченные программные примеры.
-
-## Остаётся
-
-Native режим выбирается явным «Применить» в обычном окне либо `--native-lighting`; положительный native запуск на рабочем ПК не выполнялся. Snapshot не получает native activation capability, selftest использует исключительно внедрённые программные фабрики. Возврат одноразовый: он не превращает отказавший набор в новый вариант для повторного «Вернуть». Предыдущий набор хранится только в текущем процессе, режим не запоминается для автоматического аппаратного старта после перезапуска. При несовместимом изменении логической топологии старый набор отклоняется до переключения. Нет доказанной универсальной межпроцессной эксклюзивности, физической приёмки устройств или совместимости с произвольным оборудованием. Полный продукт и перенос охлаждения остаются незавершёнными.
+The original off-screen native editor stand used software factories. Snapshot mode has no native activation capability. The Return operation retains one compatible previous plan in the current process, consumes it on use and leaves the saved file independent. The historical check did not exercise physical hardware or machine-wide ownership against other RGB programs.

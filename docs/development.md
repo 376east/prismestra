@@ -1,6 +1,6 @@
 # Repository and development workflow
 
-This is the single current Prismestra source repository. It must be a self-contained Git checkout, not depend on the object database of a retired experiment. Use Git history for previous source versions; do not create dated copies of the product tree.
+Keep Prismestra source in a self-contained Git checkout. Use Git history for previous versions.
 
 ## Where things belong
 
@@ -17,7 +17,7 @@ This is the single current Prismestra source repository. It must be a self-conta
 | `target/`, `work/` | Ignored build cache and generated test fixtures; safe to regenerate, not product source |
 | `.local/` | Ignored workstation pointers/notes, never credentials or profiles to publish |
 
-Installed releases, profiles, private captures, rollback backups and raw acceptance results are local artifacts. They are not a second source checkout and must not be copied wholesale into Git. For the maintained product's actual state, read [status](status.md), not a filename containing `final` in an experimental directory.
+Keep installed releases, profiles, private captures, rollback backups and raw acceptance results local. Read the [verified status](status.md) for current results and dated acceptance evidence.
 
 ## Runtime boundaries
 
@@ -31,7 +31,7 @@ Start in `app::first_run` for initial discovery and automatic setup. Start in `a
 
 [Windows CI](https://github.com/376east/prismestra/actions/workflows/windows.yml) shows the results for each source revision.
 
-Merge changes to `master` through a pull request with **Required Windows checks**. Pull requests and pushes to `master` run formatting and embedded editor checks. Pull requests that touch the application, Windows build, Setup or OpenRGB also run the full native software suite and package a test installer. Test-only changes run the full suite. The required check verifies that every job selected for the change completed successfully. A master push with an explicit release candidate trailer runs the full suite, packages both installers and checks the three release scenarios in the same run. Use `software` or `setup` dispatches for separate diagnostics. Follow the [release procedure](windows-installer.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
+Merge changes to `master` through a pull request with **Required Windows checks**. Pull requests and pushes to `master` run formatting and embedded editor checks. Pull requests that change packaging inputs run the full Windows software suite and build a Setup candidate. The inputs include application and component sources, packaging tools and the OpenRGB verification guide. Changes to standalone checks and test fixtures run the software suite according to the workflow's path rules. The required check verifies that every job selected for the change completed successfully. A master push with an explicit release candidate trailer runs the full suite, packages both installers and checks the three release scenarios in the same run. Use `software` or `setup` dispatches for separate diagnostics. Follow the [release procedure](windows-installer.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
 
 The manual `openrgb` mode on hosted `master` warms only the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Pull requests can read a matching cache entry from `master`. Restored archives pass the bundle validator before use. A cold build exercises parent-pipe and lighting-only on the executable from the candidate component archive.
 
@@ -65,7 +65,7 @@ Use a clean committed checkout and an output directory **outside the repository*
 python scripts/package_release.py --expected-commit COMMIT_SHA --output C:/PrismestraArtifacts/release
 ```
 
-This includes the source/dependency/license material and portable launchers. Never package a workstation profile or credentials. Check the resulting archive/manifests and exact packaged EXE; a development build is not release validation.
+The command builds the portable application and a matching source archive with dependency sources and licenses. Check the archive manifests and test the exact packaged EXE in an isolated profile. See [portable packaging](releasing.md) for the file set and verification steps.
 
 ## Build and package the PC component
 

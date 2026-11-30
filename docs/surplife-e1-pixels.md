@@ -1,6 +1,6 @@
 # Surplife E1 pixel output
 
-The BLE adapter has two explicit profile modes: `door_ble` with 20 LEDs retains the legacy E1 03 color-group command; the same driver with 153 LEDs uses E1 04 preview frames. The `door153` preset selects the latter at a requested 10 Hz. Existing profiles keep their previous mode. These are the two implemented counts, not a claim that every Surplife controller supports pixel output. Sources: [profile validation](../src/devices.rs), [presets](../src/app/device_setup.rs), [runtime dispatch](../src/runtime/adapters.rs).
+Existing `door_ble` profiles use E1 03 for 20 color groups or E1 04 for 153 addressable points. The `door153` preset requests 10 Hz. The newer Surplife E1 connection verifies the controller's reported point count before using E1 04. See [Surplife E1 setup](universal-connections.md#connect-a-device) for supported protocol and geometry. [Profile validation](../src/devices.rs) · [Presets](../src/app/device_setup.rs) · [Runtime dispatch](../src/runtime/adapters.rs)
 
 ## Protocol evidence
 
@@ -23,7 +23,7 @@ E1 0D also contains a selected-index bitmask in the app, but it is not used by t
 
 Installed first-run discovery passively filters advertisements before connecting. Its discriminator uses the manufacturer/product/version fields documented in the MIT-licensed [lednetwf_ble protocol implementation](https://github.com/8none1/lednetwf_ble/blob/main/custom_components/lednetwf_ble/protocol.py): company 0x5Axx, exactly 27 remaining bytes, product 0x00AA and LED protocol version 11. An incompatible IOTBT name vetoes a candidate. The new Rust parser reuses these wire-format facts; it does not redistribute the Python integration. A matching advertisement only permits a bounded read-only capacity query, not an assumption about LED count. Live advertising and first-run discovery on additional controllers remain unverified. [Implementation and rejection tests](../src/transport/ble_windows.rs).
 
-A controller reporting product 0xAA, LED protocol version11 and one segment of 153 configured points accepted the E1 04 candidate. In a stationary marker0 test on 2026-11-13 the observer explicitly confirmed one physical LED. This establishes single-LED resolution on that kit; it is not an exhaustive optical test of all 153 positions, other firmware or other controllers. Source: [hardware observation](validation/surplife-153.json).
+A controller reporting product `0xAA`, LED protocol version 11 and one segment of 153 configured points accepted the E1 04 candidate. On 13 November 2026, a marker at index 0 lit one physical LED. Other positions, controllers and firmware require their own observations. [Hardware observation](validation/surplife-153.json)
 
 The encoder sends preview colors and the existing off command. It sends no LED-length, IC-type or firmware configuration commands. The host's preview flag does not independently establish the firmware's EEPROM behavior. All fragments are prepared before the first write; cancellation or a failed fragment aborts the frame without replaying its tail. An eight-second budget covers the whole frame, including in-flight waits. A black frame uses the existing off command. Source: [bounded frame submission and failure tests](../src/transport/ble.rs).
 

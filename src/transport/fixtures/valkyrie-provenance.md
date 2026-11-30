@@ -35,4 +35,4 @@ Rust tests compare **640 SET_FEATURE packets and128 GET_FEATURE request buffers*
 
 Reproduction scripts/stubs/logs are retained in ignored `work/valkyrie-protocol`: `Build-Oracle.ps1`, `mocks`, `extract-arrays.py`, `check.rs`, `native-results.txt`, `test-results.txt`. MSVC native oracle then `rustc --edition=2024 --test check.rs -o check.exe; ./check.exe`; no root Cargo invocation. Original source sleeps are retained; no device APIs are linked by the mocks.
 
-This is finite source/CPU evidence. Actual HID report caps, driver blocking/permissions, physical model/key appearance, native adapter, hot unplug and hardware acceptance remain UNKNOWN/unperformed. Merely sharing VID/PID is insufficient to open or write a device.
+This is finite source/CPU evidence. The Windows adapter has separate [software coverage](feature-hid-provenance.md). On-device descriptor capabilities, driver blocking and permissions, physical key appearance, hot unplug and visible output remain outside this fixture. Merely sharing VID/PID is insufficient to open or write a device.

@@ -1,26 +1,24 @@
-# Installation-bound journal entry
+# Historical installation-bound cooling journal
 
-`app::cooling_process::InstallationJournalSession` получает `Arc<NativeState>`, уже открытый через штатную проверку машинного хранилища, и валидированный `ResolvedOwner`. Scope берётся из реального installation ID, а не из caller-selected JSON. Перед транспортом и созданием журнала проверяется known/current reported boot stamp. Это согласованность метаданных, не boot UUID, quiescence или аппаратное разрешение. Источник: `owner_session/installation.rs`, `NativeState`, `resource_catalog::validate_entry`.
+This checkpoint describes the earlier `InstallationJournalSession` cooling owner prototype. Its implementation and named tests are absent from the current tree. The current product leaves cooling to the existing cooling application. [Product status](../../../docs/status.md)
 
-Parent `accept` проверяет exact authenticated child, Hello role/owner/target/channel order/scope/boot и удерживает lifetime handles. Имя журнала выводится из connection fingerprint; caller не задаёт произвольный путь. Журнал является непосредственным файлом в retained root. Существующий resource catalog запрещает второй файл/подмножество каналов для уже claimed device. Claim, marker и initial snapshot сохраняются ДО Accepted. При ошибке ACK/последующей связи файлы остаются, автоматического retry/clear нет. Источники: `OwnerSession::receive/into_guardian/acknowledge`, `InstallationJournalSession::accept` и прежние contextual writers.
+The prototype took a validated owner and a handle to the checked machine store. It used the installation ID for scope and compared the reported boot stamp before opening transport or creating the journal. The stamp established consistency between the supplied metadata. Driver quiescence and permission to access hardware required separate checks.
 
-Host удерживает NativeState через durable writer/resource claim до собственного Drop. `connect` - child-side metadata entry с независимо открытым NativeState; он использует общий Hello/Accepted protocol7. Production owner launcher/аппаратные factories этим API не подключаются автоматически. Wire/context/claim форматы не менялись: role7/context3/claim4. Старый injected путь сохраняется. Источники: новые entry methods и прежний `Expected::new`.
+The parent authenticated the exact child and verified its Hello role, owner, target, channel order, scope and boot stamp. It derived the journal filename from the connection fingerprint and kept its handles until the host dropped. The resource catalog rejected a second claim for the same device, including a claim for fewer channels. The claim, marker and initial snapshot were durable before Accepted. Later communication failures left these files in place. The child entry used the existing Hello/Accepted handshake. The role, context and claim formats used versions 7, 3 and 4 respectively.
 
-## Проверки и пределы
+## Prototype checks
 
-Четыре новых tests используют настоящие собственные hidden child processes/local pipes и файлы. Проверка security descriptor/установки root в этих fixtures INJECTED, это не UAC/cross-user/machine security acceptance:
+The earlier run recorded four passing tests using owned hidden child processes, local pipes and files. It injected the root installation and security checks. The local receipt was `work/installation-entry-ack-tests.out`.
 
-- NVIDIA: child получает Accepted, отправляет simulated capture через настоящий Client/Host, получает ACK после durable write, затем закрывает канал. Parent сохраняет original37%, capture/context/marker и наблюдение exact child exit. Root жив до Drop Host, затем handles освобождаются, файлы остаются.
-- ITE: выбранные header IDs0/3/5 и точный target доходят до contextual snapshot без bus opener.
-- Injected вместо installation scope отклоняется до файлов. Повторная installation session для retained device не получает Accepted; старые claim/snapshot bytes не меняются.
-- Empty/duplicate selection и unavailable/changed expected boot stamp отклоняются до transport/files.
+- The NVIDIA example acknowledged a simulated capture after the durable write. It kept the original 37% value, capture, context, marker and exact child-exit observation. The handles closed after host drop and the files remained.
+- The ITE example recorded header IDs 0, 3 and 5 and the exact target without opening a bus.
+- Injected scope and a duplicate installation claim were rejected before acceptance. Existing claim and snapshot bytes were preserved.
+- Empty or duplicate selections and an unavailable or changed boot stamp were rejected before transport or file creation.
 
-Источники: `owner_session/namespace_tests.rs`, `installation.rs::tests`. Целевой окончательный ACK-прогон: `work/installation-entry-ack-tests.out`,4PASS. Child-side `connect` отдельно с независимо OS-открытым privileged root здесь не испытывался; проверен общий wire handshake в child и parent installation entry. Native device ownership/quiescence, recovery actor/coordinator, retirement/new generation и real signed-driver acceptance остаются незавершёнными.
+The checkpoint exercised the shared handshake and parent entry. An independently opened privileged root on the child side, UAC, cross-user access, native device ownership, driver quiescence and signed-driver recovery were outside its scope.
 
-## Длинные пути Windows
+## Windows long-path regression
 
-Первый capture test обнаружил os error3 при durable replacement: destination253chars был создан Rust API, но имя временного файла `.save-PID-counter` превышало MAX_PATH для сырого MoveFileExW. Предыдущий raw wide path передавался без extended prefix. Логи: `work/installation-entry-targeted-2.out`; после исправления тот же длинный fixture проходит `installation-entry-targeted-3.out`/`installation-entry-ack-tests.out`.
+The first capture test hit Windows error 3 because the temporary `.save-PID-counter` path exceeded `MAX_PATH`. Rust had already created the 253-character destination path. The raw `MoveFileExW` call needed the extended prefix. The local failure and passing receipts were `work/installation-entry-targeted-2.out`, `work/installation-entry-targeted-3.out` and `work/installation-entry-ack-tests.out`.
 
-`storage::replace` теперь приводит путь через `std::path::absolute` и extended disk/UNC prefix, сохраняет уже verbatim paths. Нет canonicalize/symlink traversal для подготовки пути, изменения registry/manifest/global policy или copy/reboot flags. Поведение absolute описано [Rust](https://doc.rust-lang.org/std/path/fn.absolute.html), длинный путь MoveFileExW - [Microsoft](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw). Это исправление длины, не новый security boundary для произвольных небезопасных папок.
-
-Отдельный test `long_windows_destination_and_temporary_paths_replace_without_global_policy` проверяет новый и существующий destination>260chars, уже verbatim canonical path, отказ locked destination, сохранение старых bytes и удаление временного файла. Network/UNC share, volume GUID mount и filesystem failure после kernel commit в этом тесте не проверялись. Источник: `storage.rs::tests`. Причины прежнего отдельного Access5 не установлены этим исправлением и не объявляются закрытыми.
+`storage::replace` uses an absolute path with the extended disk or UNC prefix and preserves existing verbatim paths. Its regression test covers new and existing destinations over 260 characters, a verbatim path, and a locked destination whose original bytes survive while the temporary file is deleted. Network shares, volume GUID mounts, failure after kernel commit and the separate earlier access-denied error were outside that test's scope. [Storage code and regression test](../../storage.rs) · [Rust absolute paths](https://doc.rust-lang.org/std/path/fn.absolute.html) · [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
