@@ -401,11 +401,28 @@ class OpenRGBCacheTests(unittest.TestCase):
         locked_digest = builder.read(self.component / "source-lock.json")["patch_sha256"]
         sha256 = builder.sha256
         vsdevcmd = self.root / "vs.bat"
+        environment = {"VCTOOLSINSTALLDIR": str(self.root / "MSVC Toolset")}
+        ene_work = self.root / "ene-smbus-test"
         calls = []
 
-        def run(exe, *args):
+        def run(exe, *args, cwd=None, env=None):
             if exe == "git":
                 calls.append(call(exe, *args))
+            elif exe.name == "cl.exe":
+                self.assertEqual(exe, Path(environment["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64/cl.exe")
+                self.assertEqual((cwd, env), (ene_work, environment))
+                self.assertIn("/DWIN32", args)
+                source_files = [(cwd / arg).resolve() for arg in args if isinstance(arg, Path) and arg.suffix == ".cpp"]
+                self.assertEqual(source_files, [
+                    source / "tests/ENESMBusInterfaceTest.cpp",
+                    source / "Controllers/ENESMBusController/ENESMBusInterface/ENESMBusInterface_i2c_smbus.cpp",
+                    source / "i2c_smbus/i2c_smbus.cpp",
+                ])
+                calls.append(call("compile ENE fixture"))
+            elif exe == ene_work / "ENESMBusInterfaceTest.exe":
+                self.assertEqual((cwd, env), (ene_work, environment))
+                fetch.assert_not_called()
+                calls.append(call("run ENE fixture"))
             elif exe.name == "7z.exe":
                 qmake = self.root / "qt/bin/qmake.exe"
                 qmake.parent.mkdir(parents=True)
@@ -435,7 +452,7 @@ class OpenRGBCacheTests(unittest.TestCase):
             patch.multiple(builder, COMPONENT=self.component, run=run, recipe=recipe),
             patch.object(builder, "checkout_openrgb", return_value=source),
             patch.object(builder, "fetch", side_effect=lambda _, name, *pin: downloads / name) as fetch,
-            patch.object(build_hidapi, "msvc_environment", return_value={}),
+            patch.object(build_hidapi, "msvc_environment", return_value=environment),
             patch.object(builder, "stage_sources") as stage_sources,
             patch.object(builder, "stage_runtime", side_effect=lambda _, runtime, __: runtime.mkdir()),
             patch.object(builder, "stage_pinned_pawnio") as stage_pawnio,
@@ -451,6 +468,8 @@ class OpenRGBCacheTests(unittest.TestCase):
             call("git", "-C", source, "apply", "--check", patch_path),
             call("git", "-C", source, "apply", patch_path),
             call("git", "-C", source, "add", "--intent-to-add", "--all"),
+            call("compile ENE fixture"),
+            call("run ENE fixture"),
             call("components/verify_openrgb_component.py"),
             call("components/package_openrgb_component.py"),
             call("components/test_parent_pipe.py"),

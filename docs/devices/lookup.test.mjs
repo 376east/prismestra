@@ -22,7 +22,7 @@ test('catalog retains true provenance and supported evidence labels', () => {
   for (const entry of entries) {
     assert.ok(entry.name.trim());
     assert.match(entry.source, /^https:\/\//);
-    assert.ok(['openrgb', 'no-direct', 'implemented', 'verified', 'research', 'unconfirmed'].includes(entry.status));
+    assert.ok(['openrgb', 'openrgb-listed', 'no-direct', 'implemented', 'verified', 'research', 'unconfirmed'].includes(entry.status));
     assert.ok(['lighting', 'display'].includes(entry.capability));
     assert.ok(!entry.scope || ['family', 'protocol', 'external-openrgb'].includes(entry.scope));
   }
@@ -35,12 +35,15 @@ test('known missing Direct mode applies only to checked models on the pinned Ope
     assert.equal(card.entries[0].status, 'no-direct');
     assert.match(card.entries[0].modesSource, new RegExp(locked.revision));
   }
-  assert.equal(named('Acer Nitro keyboard controller').entries[0].status, 'openrgb');
+  assert.equal(named('Acer Nitro keyboard controller').entries[0].status, 'openrgb-listed');
   const vengeance = named('Corsair Vengeance RGB DDR4');
   assert.equal(vengeance.entries[0].status, 'no-direct');
   assert.match(vengeance.entries[0].modesSource, /RGBController_CorsairVengeance.cpp/);
+  const siberia = named('SteelSeries Siberia 350').entries[0];
+  assert.equal(siberia.status, 'no-direct');
+  assert.match(siberia.modesSource, /RGBController_SteelSeriesSiberia.cpp/);
   const newRevision = buildCatalog({ ...openrgb, revision: 'new' }, null);
-  assert.equal(findCards(newRevision, '17EF:619A')[0].entries[0].status, 'openrgb');
+  assert.equal(findCards(newRevision, '17EF:619A')[0].entries[0].status, 'openrgb-listed');
 });
 
 test('distinguishes built-in keyboard effects from a live scene', () => {
@@ -52,7 +55,7 @@ test('distinguishes built-in keyboard effects from a live scene', () => {
     assert.match(result.entries[0].modesSource, new RegExp(locked.revision));
   }
   for (const query of ['BYGG CSB ICL01', 'Keychron Q1 V2 ANSI', 'TUXEDO Stellaris 16 Gen7 AMD']) {
-    assert.equal(find(query, 'peripherals', 'openrgb')[0].entries[0].status, 'openrgb', query);
+    assert.equal(find(query, 'peripherals', 'openrgb')[0].entries[0].status, 'openrgb-listed', query);
   }
 });
 
@@ -236,7 +239,7 @@ test('finds additional retail models with their exact route and level of evidenc
   };
   expect('Dig-Quad v4', 'strips', 'native', 'implemented', 'LAN / UDP DDP');
   expect('Hue Bridge V2', 'home', 'native', 'implemented', 'LAN / HTTP(S)');
-  expect('ASRock X870E Nova WiFi', 'pc', 'openrgb', 'openrgb', 'USB HID');
+  expect('ASRock X870E Nova WiFi', 'pc', 'openrgb', 'openrgb-listed', 'USB HID');
   expect('RL-KN240-B1', 'displays', 'research', 'research', 'USB HID / bulk');
   expect('SP630E', 'strips', 'research', 'research', 'Bluetooth LE');
   expect('KD98A Sunset', 'peripherals', 'research', 'unconfirmed', 'USB');
@@ -256,6 +259,7 @@ test('finds Kraken Standard models by retail code and does not infer a size from
 test('connects each supported lighting route to its setup guidance', () => {
   for (const query of ['Govee', 'H619A', 'H607C']) {
     const [card] = find(query, 'home', 'openrgb');
+    assert.equal(card.entries[0].status, 'openrgb-listed');
     assert.equal(card.entries[0].scope, 'external-openrgb');
     assert.equal(card.entries[0].connectionGuide, 'govee');
     assert.match(card.entries[0].note, /separate OpenRGB server/);

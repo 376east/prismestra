@@ -3,7 +3,7 @@
   "repository": "https://github.com/hello-nexus/openrgb-headless",
   "revision": "6bf7d9f5348be41dcf6a45dc7ad57f00b0b69b43",
   "patch": "prismestra-pc.patch",
-  "patch_sha256": "c526d4e56b936f43e075dff3b68b6f47aa14bcc4d0b5f868907754ddd297ca3f",
+  "patch_sha256": "319dd3d6174b68bcd26a9b8fb8883624ee8f672fb8f05dfea9862acf207f10ac",
   "configuration": [
     "release",
     "prismestra_pc_backend"
@@ -15,7 +15,7 @@
     "unconditional Windows timer-resolution worker"
   ],
   "limitations": [
-    "mid-scan contention is Partial and requires explicit rescan",
+    "mid-scan contention leaves the I2C inventory Partial until a new discovery pass",
     "synchronous driver IOCTLs cannot be cancelled by mutex timeout",
     "other hardware and clean Windows remain unverified",
     "cooperative shutdown has a 30-second parent grace; hard crash or forced termination can still abandon shared mutexes"

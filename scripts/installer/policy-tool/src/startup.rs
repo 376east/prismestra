@@ -1,7 +1,9 @@
 use crate::{
     Apartment, MAX_PRIVILEGED_ENTRIES, OWNERSHIP_LIMIT, checked_account_sid, display_error,
     hash_pin,
-    install::{StringVariant, ensure_directory, write_protected},
+    install::{
+        PayloadFiles, StringVariant, ensure_directory, verify_app_manifest, write_protected,
+    },
     path_matches, principal_sid, private_entry, read_json, scheduler_descriptor,
     validate_scheduler_root_acl, win32_error,
     windows_protected_path::{
@@ -579,13 +581,16 @@ pub(super) fn run(
     program_data: &Path,
 ) -> Result<(), String> {
     let image = install.join("Prismestra.exe");
-    for file in [&image, &install.join("Prismestra-Setup-Policy.exe")] {
-        if private_entry(file)? {
-            return Err(format!(
-                "Expected a protected installed file: {}",
-                file.display()
-            ));
-        }
+    if private_entry(&install.join("Prismestra-Setup-Policy.exe"))? {
+        return Err("Expected a protected installed Setup policy tool.".into());
+    }
+    if matches!(operation, Operation::RemoveAll) {
+        verify_app_manifest(install, PayloadFiles::AllowMissing)?;
+    } else if private_entry(&image)? {
+        return Err(format!(
+            "Expected a protected installed file: {}",
+            image.display()
+        ));
     }
     let _lock = operation_lock()?;
     let product = program_data.join("Prismestra");

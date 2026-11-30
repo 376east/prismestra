@@ -157,6 +157,23 @@ impl InstalledPolicy {
         Self::load(&sid, &executable)
     }
 
+    /// Keep the exact protected settings stable through this client's owned launches.
+    pub(super) fn lock_detector_settings(&self) -> Result<File, String> {
+        // OpenRGB.json contains detectors. Configuration.json is the separate
+        // saved controller and zone configuration.
+        let path = self.config_dir.join("OpenRGB.json");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .map_err(error)?;
+        if inspect_protected_handle(file.as_raw_handle(), &path, false, 0, true)? {
+            return Err(error("expected a protected OpenRGB settings file"));
+        }
+        Ok(file)
+    }
+
     pub(super) fn helper() -> Result<(Self, Vec<HelperAuthority>), String> {
         let expected = ExpectedOwner::current()?;
         let policy = Self::load(&expected.sid, &expected.executable)?
