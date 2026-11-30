@@ -2,15 +2,19 @@
 
 Download Setup from [Get Windows Setup](https://376east.github.io/prismestra/?download=1). Use Windows 10 version 1903 (build 18362) or later or Windows 11 on an x64 PC. If the download does not start, choose `Prismestra-Setup-…-x64.exe` from [all release files](https://github.com/376east/prismestra/releases/latest). Device support depends on the model and firmware. See the [compatibility guide](compatibility.md).
 
+## Install and use
+
+1. Run Setup from the Windows account you use for Prismestra. Approve the Windows elevation prompt to install the application.
+2. Open **Prismestra** from the Start menu and look in **Devices** to see what connected automatically.
+3. In **Scenes**, pick an effect and click **Apply scene**. Closing the editor leaves the scene running.
+
+The v0.2.3 installers are unsigned. If [Windows SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) shows **Windows protected your PC**, [verify the download](#verify-the-download) before continuing. On a managed PC, ask your administrator if policy blocks the installer.
+
 ## Verify the download
 
 GitHub shows the SHA-256 digest beside each installer under **Assets** on the [release page](https://github.com/376east/prismestra/releases/latest). With PowerShell open in your Downloads folder, run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\Prismestra-Setup-0.2.3.0-x64.exe'`, using the name of the file you downloaded. Compare the result with the checksum for that version and installer before running it.
 
-The v0.2.3 installers are unsigned. If [Windows SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) shows **Windows protected your PC**, check the installer against the digest on the official release page before continuing. On a managed PC, ask your administrator if policy blocks the installer.
-
-## Install and use
-
-Run Setup from your ordinary Windows account and approve Windows elevation for installation. Setup places protected application files under Program Files and adds a Start-menu entry and Windows uninstall registration. The sign-in startup option registers a task for the ordinary account that opened Setup, including when a different administrator approves elevation. The task starts the resident with ordinary user privileges. Closing the editor keeps the saved scene running. On first launch, Prismestra restores a verified existing profile when it finds one. It can also discover supported local devices and save a scene and initial map automatically. Subsequent sign-ins restore saved outputs and run a bounded discovery pass for additional supported devices. Existing device placement and disabled outputs are preserved.
+## Updates and uninstall
 
 Updates and repairs keep the current sign-in startup setting by default. Choose **Turn on sign-in startup for this account** or **Turn off sign-in startup for this account** to change it. For an unattended update, use `/MERGETASKS=autostart` to turn it on or `/MERGETASKS=disableautostart` to turn it off. Setup applies the change only for the verified ordinary account that opened it.
 
@@ -29,6 +33,10 @@ Uninstall through Windows Settings. It removes the application, its managed back
 An unambiguous same-user running portable Prismestra session can supply its saved profile, local bindings, media and sensor sources. The new app asks only that verified Prismestra session to exit normally and waits for its owned backend before activating the migrated scene. Unsaved edits can block this handover. Other RGB applications and their profiles are not imported or stopped. Ambiguous profiles are preserved rather than selected arbitrarily.
 
 During the existing installation elevation, Setup can also recognize the pinned legacy Prismestra launcher in that same user's logon tasks. It passes the verified source to an ordinary-user profile preparation step, confirms that exact source was imported, and only then disables those old future triggers. The new startup preference must have been saved successfully first. Running tasks are not stopped; their definitions and access controls are retained in a protected rollback record. Unknown launchers, ambiguous sources and different administrator credentials leave previous entries unchanged and are reported in the Setup log.
+
+## Sign-in startup
+
+Setup installs Prismestra under Program Files and registers it in Windows Settings. If you enable sign-in startup, the task runs as the account that opened Setup, even when another administrator approves installation. At sign-in, Prismestra restores saved outputs and looks for supported new devices. It preserves existing placement and disabled outputs.
 
 ## Automatic setup scope
 

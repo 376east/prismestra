@@ -13,7 +13,11 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 
 ## 0.2.3 - 2026-11-30
 
-- **Windows release.** Light and Offline Setup installed and launched on hosted Windows under ordinary accounts. Updating from 0.2.2 preserved the test profile and local bindings. See the [release verification](docs/status.md#release-verification) for the test scope. [Release 0.2.3](https://github.com/376east/prismestra/releases/tag/v0.2.3)
+### Changed
+
+- **Lighting in the background.** The editor runs separately from the lighting process. Reopening the editor reconnects it to the running session.
+- **Windows updates.** Setup checks the application and its OpenRGB backend before completing an upgrade. Updating from 0.2.2 preserved the saved profile and device connections in the [release checks](docs/status.md#release-verification).
+- **Device catalog.** The website looks up devices against the OpenRGB version that comes with the published Setup.
 
 ## 0.2.1 - 2026-11-28
 
@@ -33,6 +37,8 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 - **Profile recovery.** If another editor saves the profile during automatic device setup, Prismestra preserves the edited file. If recovery is still pending or the saved connections no longer match, the profile opens in preview with steps to finish recovery or repair the connections.
 
 ## 0.2.0 - 2026-11-26
+
+First stable Windows release.
 
 ### Added
 
@@ -54,3 +60,11 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 - **LCD.** Temperature cards keep their saved position. Static images skip duplicate frame writes, and the LCD can resume when the same USB interface returns. [Card placement](https://github.com/376east/prismestra/pull/215) · [LCD recovery](https://github.com/376east/prismestra/pull/258)
 - **Surplife E1.** Turning the strip off works with the default Bluetooth packet size. [BLE lights off](https://github.com/376east/prismestra/pull/257)
 - **Alice lamps.** If the response to a command is lost, the app keeps the last observed lamp state and reports that the command outcome is unknown. [Command status](https://github.com/376east/prismestra/pull/279)
+
+## 0.1.0
+
+Initial development series.
+
+- Built the Rust scene engine to render lighting across devices from a shared layout, with effects, schedules and screen capture.
+- Added OpenRGB for PC components, WLED and Home Assistant for network lights, and direct connections for selected Bluetooth and USB devices. Supported Thermaltake LCDs could show images, GIFs and temperatures.
+- Added a Windows editor and a tray process to keep the scene running after the editor closed. Scenes and media could be exported separately from local device connections and credentials.

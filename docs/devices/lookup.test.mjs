@@ -60,7 +60,7 @@ test('distinguishes built-in keyboard effects from a live scene', () => {
   }
 });
 
-test('keeps specific compatibility advice alongside the Direct-mode requirement', () => {
+test('uses specific compatibility advice and reserves Direct-mode hints for known limitations', () => {
   for (const [model, english, russian] of [
     ['Keychron Q1 V2 ANSI', /firmware version/, /прошивку клавиатуры/],
     ['YICO 14 LCD', /Display media is outside this connection/, /Изображения на экран/],
@@ -68,16 +68,16 @@ test('keeps specific compatibility advice alongside the Direct-mode requirement'
     const [entry] = named(model).entries;
     for (const [lang, note, advice] of [['en', entry.note, english], ['ru', entry.noteRu, russian]]) {
       const hint = connectionHint(entry.status, note, '', lang);
-      assert.match(hint, /Direct/);
+      assert.doesNotMatch(hint, /Direct/);
       assert.match(hint, advice);
     }
   }
 
-  const generic = connectionHint('openrgb-listed', undefined, '', 'en');
-  assert.equal(connectionHint('openrgb-listed', generic, '', 'en'), generic);
+  assert.equal(connectionHint('openrgb-listed', undefined, 'Open Devices', 'en'), 'Open Devices');
+  assert.match(connectionHint('no-direct', undefined, '', 'en'), /lacks Direct mode/);
   const note = named('Govee').entries[0].note;
-  assert.ok(note);
-  assert.equal(connectionHint('openrgb-listed', note, '', 'en', true), note);
+  assert.match(note, /separate OpenRGB server/);
+  assert.equal(connectionHint('openrgb-listed', note, '', 'en'), note);
 });
 
 test('joins exact models with evidence from each route and keeps retail variants separate', () => {
@@ -201,6 +201,29 @@ test('search respects word boundaries and recognizes common Russian device types
   assert.ok(!find('материнская плата').includes(wled));
   assert.deepEqual(find('WLED', 'peripherals'), []);
   assert.deepEqual(find('no-such-product-7e54782a'), []);
+});
+
+test('matches category labels and common synonyms in both languages', () => {
+  for (const [category, queries] of [
+    ['peripherals', ['Keyboards and mice', 'Клавиатуры и мыши']],
+    ['pc', ['PC components', 'Компоненты ПК', 'PC hardware', 'Комплектующие ПК']],
+    ['strips', ['Strips and controllers', 'Ленты и контроллеры', 'LED strips', 'Светодиодные ленты', 'LED ленты']],
+    ['displays', ['Displays', 'Экраны', 'LCDs', 'LCD и мониторы']],
+    ['home', ['Home lighting', 'Домашнее освещение', 'Smart lights', 'умный свет']],
+    ['other', ['Other devices', 'Другие устройства']],
+  ]) {
+    const expected = find('', category);
+    assert.ok(expected.length);
+    for (const query of queries) {
+      const results = new Set(find(query).map((card) => card.name));
+      assert.ok(expected.every((card) => results.has(card.name)), query);
+    }
+  }
+  assert.deepEqual(find('Smart lights', 'strips'), []);
+  assert.deepEqual(find('Smart lights', '', 'native'), find('', 'home', 'native'));
+  assert.deepEqual(find('Smart lights Unknown Model'), []);
+  assert.ok(find('светодиодные ленты').some((card) => card.name === 'Govee RGBIC LED Strip Lights (H619A)'));
+  assert.ok(find('peripherals').some((card) => card.name === 'LightSalt Peripherals'));
 });
 
 test('shows a readable Acer label while keeping the exact detector name searchable', () => {
