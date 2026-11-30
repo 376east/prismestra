@@ -2,13 +2,13 @@
 
 Run the same lighting effect on your keyboard, LED strips and the lights behind your monitor. Show an image, animation or temperature readings on a compatible LCD. Your lights stay on when you close the editor.
 
-**[Get Windows Setup](https://376east.github.io/prismestra/?download=1)** · [Find your device](https://376east.github.io/prismestra/devices/) · [Get help](#get-help) · [Russian](README.ru.md)
+**[Get Windows Setup](https://376east.github.io/prismestra/?download=1)** · [Find your device](https://376east.github.io/prismestra/devices/) · [Get help](#get-help) · [Русский](README.ru.md)
 
-Setup works on Windows 10 version 1903 or later and Windows 11 (x64). It includes an OpenRGB backend for compatible PC lighting. OpenRGB controllers need Direct mode to follow a scene. [All release files](https://github.com/376east/prismestra/releases/latest)
+[Windows 10 / 11 (x64)](docs/windows-installer.md). [Release notes](https://github.com/376east/prismestra/releases/latest)
 
 ## Get started
 
-1. Run Setup from your Windows account and approve the installation prompt. See [Verify the download](docs/windows-installer.md#verify-the-download) for the SHA-256 checksums and what to expect from SmartScreen.
+1. Run Setup from your Windows account and approve the installation prompt. See the [installation guide](docs/windows-installer.md) if Windows shows a warning.
 2. Open **Prismestra** from the Start menu. On first launch, Prismestra looks for compatible lights and starts a scene on the ones it can set up. Check **Devices** for anything that needs manual setup.
 3. Open **Scenes** and click **Apply scene** on the scene you want.
 
@@ -20,6 +20,4 @@ You can keep FanControl running for cooling. If another app controls the same li
 - [Report a device](https://github.com/376east/prismestra/issues/new?template=device.yml)
 - [Report a security issue privately](SECURITY.md)
 
-## Project links
-
-[Documentation](docs/README.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [GPL-2.0-or-later](LICENSE)
+[Documentation](docs/README.md) · [Changelog](CHANGELOG.md)

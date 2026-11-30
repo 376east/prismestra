@@ -91,10 +91,8 @@ $expected[$sourceName] = @{ Path = $sources; Sha256 = $candidate.SourcesSha256 }
 $title = "Prismestra $($Tag.Substring(1))"
 $setupUrl = "https://github.com/$Repository/releases/download/$Tag/$setupName"
 $offlineUrl = "https://github.com/$Repository/releases/download/$Tag/$offlineName"
-$setupLine = "**[Download Windows x64 Setup]($setupUrl)** · Windows 10 version 1903 or later, or Windows 11 (x64)."
-$offlineLine = "Setup includes OpenRGB and downloads Microsoft WebView2 only if needed. [Offline Setup]($offlineUrl) includes the full runtime. The ZIP contains the corresponding sources."
-$unsignedNote = 'The Setup is unsigned.'
-$runUrl = "https://github.com/$Repository/actions/runs/$RunId"
+$setupLine = "**[Download Windows Setup]($setupUrl)** · [Windows 10 / 11 (x64)](https://github.com/$Repository/blob/master/docs/windows-installer.md)"
+$offlineLine = "[Offline Setup]($offlineUrl) includes the full WebView2 Runtime."
 $sourceUrl = "https://github.com/$Repository/blob/$Commit"
 $provenance = if ($promoted) {
     ", attempt $($promoted.run_attempt), artifact $($promoted.artifact_id) sha256:$($promoted.artifact_sha256)"
@@ -150,8 +148,12 @@ function Get-MissingAssets($Data, [string]$ReleaseId, [bool]$Draft, [hashtable]$
     Confirm-AdvertisedDigest $Data.body 'Offline Setup SHA-256' $candidate.OfflineSetupSha256
     if (!$VerifyExisting) {
         $lines = $Data.body -csplit '\r?\n', 4
-        if ($lines.Count -lt 3 -or $lines[0] -cne $setupLine -or $lines[1] -cne '' -or
-            $lines[2].TrimEnd() -cnotin @($offlineLine, "$offlineLine $unsignedNote")) {
+        # A draft created before this copy change can resume with the original direct links.
+        $oldSetupLine = "**[Download Windows x64 Setup]($setupUrl)** · Windows 10 version 1903 or later, or Windows 11 (x64)."
+        $oldOfflineLine = "Setup includes OpenRGB and downloads Microsoft WebView2 only if needed. [Offline Setup]($offlineUrl) includes the full runtime. The ZIP contains the corresponding sources."
+        if ($lines.Count -lt 3 -or $lines[1] -cne '' -or
+            $lines[0] -cnotin @($setupLine, $oldSetupLine) -or
+            $lines[2].TrimEnd() -cnotin @($offlineLine, $oldOfflineLine, "$oldOfflineLine The Setup is unsigned.")) {
             throw "$state notes must link directly to the verified Light and Offline Setup downloads."
         }
     }
@@ -192,34 +194,21 @@ if ($VerifyExisting) {
 
 $id = Find-ReleaseId
 if (!$id) {
-    $coverage = ''
     if ($promoted -and $promoted.scope -ceq 'github_minimum_candidate_provenance_and_bytes') {
         . (Join-Path $PSScriptRoot release_minimum_evidence.ps1)
         Assert-ReleaseMinimumPins $candidate $promoted
-        $coverage = @"
-
-
-### Verified
-
-- Light and Offline Setup installed and launched under ordinary accounts on GitHub-hosted Windows.
-- Updating from the pinned Stable Light Setup preserved the profile and local device bindings byte for byte.
-
-### Deferred
-
-The full Windows 10/11 client matrix, physical device checks, uncommon upgrade paths, and signed-out legacy startup cleanup.
-"@
     }
-    $signature = Get-AuthenticodeSignature -LiteralPath $candidate.Setup
-    $signatureNote = if ($signature.Status -eq 'NotSigned') { " $unsignedNote" }
     $notes = @"
 $setupLine
 
-$offlineLine$signatureNote
+$offlineLine
 
-[Changelog]($sourceUrl/CHANGELOG.md) · [Device compatibility](https://376east.github.io/prismestra/devices/) · [Windows release checks]($runUrl)$coverage
+[Changelog]($sourceUrl/CHANGELOG.md) · [Device compatibility](https://376east.github.io/prismestra/devices/)
 
+<!-- Prismestra candidate digests
 Setup SHA-256: $($candidate.SetupSha256)
 Offline Setup SHA-256: $($candidate.OfflineSetupSha256)
+-->
 $marker
 "@
     $null = Confirm-Publishable

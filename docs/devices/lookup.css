@@ -94,7 +94,7 @@
 
 .device-page #filters {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(11rem, 15rem);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem;
 }
 
@@ -147,6 +147,7 @@
 .device-page #query { padding-inline-start: 2.75rem; }
 .device-page #query::placeholder { color: var(--catalog-muted); opacity: 1; }
 
+.device-source-filter,
 .device-examples {
   display: flex;
   flex-wrap: wrap;
@@ -159,6 +160,7 @@
 
 .device-examples > span { margin-right: .25rem; }
 
+.device-source-filter button,
 .device-examples button,
 .device-page #more {
   min-height: 44px;
@@ -171,6 +173,7 @@
   cursor: pointer;
 }
 
+.device-source-filter button:hover,
 .device-examples button:hover,
 .device-page #more:hover { border-color: var(--catalog-accent); color: var(--catalog-accent); }
 
@@ -227,6 +230,7 @@
 
 .device-page .feature-status[data-state="supported"] { color: var(--catalog-accent); }
 
+.device-page .device-alias,
 .device-page .connection-hint {
   margin-block: .375rem .65rem;
   max-width: 72ch;
@@ -271,7 +275,6 @@
 }
 
 .device-help-links { display: flex; flex-wrap: wrap; column-gap: 1.25rem; }
-.device-page .device-install-note { margin-block: .3rem .5rem; }
 .device-footer details p { margin-bottom: .5rem; }
 
 @media (max-width: 37rem) {

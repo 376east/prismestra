@@ -10,6 +10,6 @@
 | Understand the OpenRGB backend | [Managed OpenRGB](managed-openrgb.md) · [Backend source and verification](openrgb-component-verification.md) |
 | Find work that needs help | [Roadmap](roadmap.md) · [Device expansion](devices/expansion.md) |
 | Check what shipped and what was tested | [Changelog](../CHANGELOG.md) · [Verified status](status.md) |
-| Prepare or publish a release | [Windows release workflow](windows-installer.md#windows-actions-candidates-and-releases) · [Portable packaging and licensing](releasing.md) |
+| Prepare or publish a release | [Windows release workflow](releasing.md#windows-actions-candidates-and-releases) · [Portable packaging and licensing](releasing.md#portable-package) |
 
 For private vulnerability reports, see the [security policy](../SECURITY.md).
