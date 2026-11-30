@@ -29,13 +29,11 @@ class PackageChecks(unittest.TestCase):
                 metadata, path = record.split("\t", 1)
                 entries[path] = metadata.split()
 
-        expected = {}
-        for path, name in guides.items():
+        for path in guides:
             self.assertIn(path, entries, f"Missing release guide in HEAD: {path}")
-            mode, object_type, oid = entries[path]
+            mode, object_type, _ = entries[path]
             self.assertIn((mode, object_type), (("100644", "blob"), ("100755", "blob")),
                           f"Release guide must be a regular file in HEAD: {path}")
-            expected[name] = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=repo)
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -47,6 +45,8 @@ class PackageChecks(unittest.TestCase):
             with zipfile.ZipFile(git_archive) as archive:
                 for path in guides:
                     self.assertIn(path, archive.namelist(), f"Release guide missing from git archive: {path}")
+                # The packager copies the exported bytes, including Git's text conversion.
+                expected = {name: archive.read(path) for path, name in guides.items()}
                 archive.extractall(source)
 
             hashes = release.copy_launch_files(source, binary)
