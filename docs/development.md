@@ -63,10 +63,10 @@ This starts the default scene with software outputs. Exit from the Prismestra tr
 
 [Windows CI](https://github.com/376east/prismestra/actions/workflows/windows.yml) shows the results for each source revision.
 
-Merge changes to `master` through a pull request with **Required Windows checks**. Quick checks run on every PR and master push. They cover formatting, embedded editor commands, catalog generation tests and packaged launch guides. Each PR also runs the device lookup and download tests and stages the Pages files in a parallel Linux job. The required check includes that result.
+Merge changes to `master` through a pull request with **Required Windows checks**. Quick checks run on every PR and master push. They cover formatting, embedded editor commands, catalog generation tests and packaged launch guides. A parallel Linux job checks the issue template YAML and stages and tests the site, including download, device lookup and catalog generation from release sources. The required check includes that result.
 
 - PRs limited to the scene engine or embedded editor run the Windows software suite and compile the x64 app in the release profile. The required check also verifies that the executable passed the architecture and VC runtime checks.
-- Changes limited to application tests run the software suite. Known prose-only changes use quick checks.
+- Changes limited to application tests run the software suite. Known prose-only and issue-template changes use quick checks.
 - Changes to Setup, OpenRGB, packaging inputs or unknown paths run software checks and build Light, Offline and Sources. The PR keeps build receipts. Compiled installer archives are retained for release candidates and manual Setup diagnostics. This scope includes the OpenRGB verification guide, which is part of the component archive. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
 
 A master push with a release candidate trailer runs the full suite, packages both installers and verifies the three release scenarios on those files. Use `software` or `setup` dispatches for separate diagnostics. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](windows-installer.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.

@@ -1,5 +1,3 @@
-import { connectScenePreview } from './scene-preview.mjs?v=flipbook-align';
-
 const params = new URLSearchParams(location.search);
 const language = document.getElementById('language');
 const devices = document.getElementById('devices');
@@ -9,7 +7,6 @@ if (['q', 'category', 'route'].some((key) => params.has(key))) {
   location.replace(new URL('devices/' + location.search + location.hash, location.href));
 } else {
   if (russian) showRussian();
-  connectScenePreview();
   if (params.get('download') === '1') {
     params.delete('download');
     const query = params.toString();

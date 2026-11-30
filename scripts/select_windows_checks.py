@@ -39,6 +39,10 @@ PACKAGING_NAME = re.compile(
 )
 
 QUICK_PATHS = {
+    ".github/ISSUE_TEMPLATE/bug.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/ISSUE_TEMPLATE/device.yml",
+    ".github/ISSUE_TEMPLATE/proposal.yml",
     ".github/actions/stage-device-lookup/action.yml",
     ".github/workflows/device-lookup.yml",
     "AGENTS.md",
