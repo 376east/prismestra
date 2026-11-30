@@ -41,13 +41,14 @@ pub fn valid_usb_id(value: &str) -> bool {
         && value.len() <= 1024
         && !value.chars().any(char::is_control)
 }
+pub(crate) fn valid_usb_instance_id(id: &str) -> bool {
+    valid_usb_id(id) && id.split('\\').count() == 3 && !id.ends_with('\\')
+}
+
 impl Binding {
     pub fn validate(&self) -> Result<(), String> {
         port_path(&self.descriptor.port)?;
-        if !valid_usb_id(&self.descriptor.instance_id)
-            || self.descriptor.instance_id.split('\\').count() != 3
-            || self.descriptor.instance_id.ends_with('\\')
-        {
+        if !valid_usb_instance_id(&self.descriptor.instance_id) {
             return Err("Invalid CH340 USB instance binding".into());
         }
         let model =

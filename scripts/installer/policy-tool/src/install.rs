@@ -48,7 +48,7 @@ const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RUNTIME_FILES: usize = 1024;
 
 #[derive(Deserialize)]
-struct AppManifest {
+pub(super) struct AppManifest {
     version: u32,
     product: String,
     app_sha256: String,
@@ -161,14 +161,36 @@ fn verify_pin(path: &Path, expected: &str) -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RuntimeFiles {
+pub(super) enum PayloadFiles {
     Complete,
     AllowMissing,
 }
 
+pub(super) fn verify_app_manifest(
+    install: &Path,
+    payload_files: PayloadFiles,
+) -> Result<AppManifest, String> {
+    let manifest: AppManifest = read_json(&install.join("install-manifest.json"), 256 * 1024)?
+        .ok_or("Missing application manifest.")?;
+    if manifest.version != 1 || manifest.product != "Prismestra" || !hash_pin(&manifest.app_sha256)
+    {
+        return Err("Invalid application manifest.".into());
+    }
+    let image = install.join("Prismestra.exe");
+    if payload_files == PayloadFiles::AllowMissing {
+        match fs::symlink_metadata(&image) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(manifest),
+            Err(error) => return Err(display_error(error)),
+            Ok(_) => {}
+        }
+    }
+    verify_pin(&image, &manifest.app_sha256)?;
+    Ok(manifest)
+}
+
 pub(super) fn read_payload(
     install: &Path,
-    runtime_files: RuntimeFiles,
+    payload_files: PayloadFiles,
 ) -> Result<(String, BTreeMap<String, String>), String> {
     for directory in [
         "components",
@@ -179,12 +201,7 @@ pub(super) fn read_payload(
             return Err("Expected a protected OpenRGB payload directory.".into());
         }
     }
-    let manifest: AppManifest = read_json(&install.join("install-manifest.json"), 256 * 1024)?
-        .ok_or("Missing application manifest.")?;
-    if manifest.version != 1 || manifest.product != "Prismestra" {
-        return Err("Invalid application manifest.".into());
-    }
-    verify_pin(&install.join("Prismestra.exe"), &manifest.app_sha256)?;
+    let manifest = verify_app_manifest(install, payload_files)?;
     let component = install.join("components").join("openrgb");
     let metadata = read_json(&component.join("component-manifest.json"), 2 * 1024 * 1024)?
         .ok_or("Missing OpenRGB component manifest.")?;
@@ -201,9 +218,9 @@ pub(super) fn read_payload(
         verify_pin(&entry.path(), sha)?;
         actual += 1;
     }
-    // Initial repair can restore missing runtime files from the new Setup. The
-    // prior manifest's full pin map still authorizes only the original release.
-    if runtime_files == RuntimeFiles::Complete && actual != pins.len() {
+    // Initial repair can restore missing app and runtime files. The original
+    // protected manifests still supply the full pin map.
+    if payload_files == PayloadFiles::Complete && actual != pins.len() {
         return Err("Installed OpenRGB runtime is missing pinned files.".into());
     }
     Ok((manifest.app_sha256, pins))
@@ -422,7 +439,7 @@ pub(super) fn provision(
 ) -> Result<(), String> {
     // Do not touch ProgramData or the scheduler before verifying the complete installed payload.
     crate::protected_tree(install)?;
-    let (app_hash, pins) = read_payload(install, RuntimeFiles::Complete)?;
+    let (app_hash, pins) = read_payload(install, PayloadFiles::Complete)?;
     let data = program_data.join("Prismestra");
     let policies = data.join("Policies");
     ensure_directory(&data, "BU")?;
@@ -792,7 +809,7 @@ mod tests {
                             &install,
                             &shared,
                             false,
-                            RuntimeFiles::Complete,
+                            PayloadFiles::Complete,
                         )? != expected
                         {
                             return Err("Unexpected hosted initial provisioning state.".into());
@@ -909,7 +926,7 @@ mod tests {
                         &install,
                         &shared,
                         false,
-                        RuntimeFiles::Complete,
+                        PayloadFiles::Complete,
                     )
                 };
                 let refused = (|| {
@@ -949,7 +966,7 @@ mod tests {
                     &install,
                     &shared,
                     false,
-                    RuntimeFiles::Complete,
+                    PayloadFiles::Complete,
                 )? != upgrade_policy::ManagedState::Active
             {
                 return Err(format!(

@@ -761,6 +761,8 @@ begin
     if not RunManagedPolicy('--verify-uninstall', SID) then
       RaiseException('Could not verify the installer-owned managed PC policy. See the uninstall log for details.');
   end;
+  if not RunInstalledPolicy('--verify-uninstall-app') then
+    RaiseException('Could not verify the installer-owned Prismestra application. See the uninstall log for details.');
 #endif
   if not GuardInstall('Stop') then
     RaiseException('The uninstaller could not close Prismestra or verify its installation folder.'#13#10#13#10 +

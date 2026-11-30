@@ -49,6 +49,7 @@ const withoutDirect = new Map([
   ['MSI Katana 15 B13V', { type: 'Keyboard', source: 'MSIKeyboardController/MSIKeyboard1565Controller/RGBController_MSIMysticLightKB.cpp#L94' }],
   ['Winbond Gaming Keyboard', { type: 'Keyboard', source: 'WinbondGamingKeyboardController/RGBController_WinbondGamingKeyboard.cpp#L17' }],
   ['Pulsar PCMK TKL', { type: 'Keyboard', source: 'WinbondGamingKeyboardController/RGBController_WinbondGamingKeyboard.cpp#L17' }],
+  ['SteelSeries Siberia 350', { type: 'Headset', source: 'SteelSeriesController/SteelSeriesSiberiaController/RGBController_SteelSeriesSiberia.cpp#L36-L40' }],
 ]);
 const evisionV1 = '/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardControllerDetect.cpp';
 const goveeConnection = {
@@ -71,7 +72,7 @@ function entryFor(device, catalog, inherited) {
     type: 'Keyboard', source: 'EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.cpp#L26',
   } : withoutDirect.get(device.name)) : undefined;
   const modes = known?.source;
-  const status = inherited ? (modes || device.scenes === 'unavailable' ? 'no-direct' : 'openrgb') : device.status;
+  const status = inherited ? (modes || device.scenes === 'unavailable' ? 'no-direct' : 'openrgb-listed') : device.status;
   const [note, noteRu] = (inherited && openRgbFamilyNotes.get(device.name)) || [];
   const [scope, familyNote, familyNoteRu] = pinned ? familyCoverage(device.name) : [];
   const aliases = pinned ? openRgbAliases.get(device.name) : undefined;

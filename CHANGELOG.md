@@ -46,7 +46,7 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 
 ### Upgrading from a Preview
 
-Run the current Windows Setup over the existing installation to switch to the stable channel. Setup keeps saved profiles. [Installation guide](docs/windows-installer.md)
+The 0.2.0 Setup upgrade was verified from Preview 7. For current instructions, including how to switch from older Preview installers with PowerShell helpers, see the [installation guide](docs/windows-installer.md#switch-from-an-older-preview).
 
 ## 0.1.0-preview.10 - 2026-11-23
 

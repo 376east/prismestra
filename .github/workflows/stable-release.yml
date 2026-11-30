@@ -3,6 +3,10 @@ name: Promote Stable Setup
 on:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Annotated release tag to publish
+        required: true
+        type: string
       recover_from_reserve:
         description: Recover a pending release from the protected exact ZIP reserve
         type: boolean
@@ -16,15 +20,19 @@ concurrency:
 
 jobs:
   release-environment:
-    name: Verify the configured Stable release environment
+    name: Verify the release tag and environment
     if: >-
       github.server_url == 'https://github.com' && github.repository_id == '1450402221' &&
-      github.ref_type == 'tag' && github.event_name == 'workflow_dispatch'
+      github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    outputs:
+      tag_object: ${{ steps.tag.outputs.object }}
+      commit: ${{ steps.tag.outputs.commit }}
     permissions:
+      contents: read
       actions: read
     steps:
-      - name: Check the environment and its deployment tag policy
+      - name: Check the environment allows only master
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -35,18 +43,39 @@ jobs:
               .name == "stable-release" and
               (.deployment_branch_policy | .custom_branch_policies == true and .protected_branches == false)
             ' >/dev/null; then
-            echo "::error::Configure stable-release with an explicit deployment tag policy before promotion."
+            echo "::error::Configure stable-release with an explicit deployment branch policy before promotion."
             exit 1
           fi
           if ! gh api --hostname github.com --method GET --paginate "$route/deployment-branch-policies?per_page=100" |
             jq -es '
               all(.[]; (.branch_policies | type) == "array") and
-              ([.[].branch_policies[]] | length > 0 and
-                all(.[]; .type == "tag" and (.name | type == "string" and startswith("v"))))
+              ([.[].branch_policies[] | {type,name}] == [{"type":"branch","name":"master"}])
             ' >/dev/null; then
-            echo "::error::Allow only v-prefixed deployment tag policies in stable-release."
+            echo "::error::Allow only the master branch to deploy to stable-release."
             exit 1
           fi
+      - name: Resolve the annotated tag against this master revision
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]]; then
+            echo "::error::Expected an annotated vMAJOR.MINOR.PATCH tag."
+            exit 1
+          fi
+          route="repos/$GITHUB_REPOSITORY"
+          object="$(gh api "$route/git/ref/tags/$RELEASE_TAG" | jq -er '.object | select(.type == "tag").sha')"
+          [[ "$object" =~ ^[a-f0-9]{40}$ ]] || exit 1
+          commit="$(gh api "$route/git/tags/$object" | jq -er --arg tag "$RELEASE_TAG" \
+            'select(.tag == $tag and .object.type == "commit") | .object.sha')"
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || exit 1
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            gh api "$route/compare/$commit...$GITHUB_SHA?per_page=1" |
+              jq -e --arg commit "$commit" '.status == "ahead" and .merge_base_commit.sha == $commit' >/dev/null
+          fi
+          printf 'object=%s\ncommit=%s\n' "$object" "$commit" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Promote the accepted candidate
@@ -61,10 +90,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 0
       - name: Verify the protected record and promote its exact files
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_COMMIT: ${{ needs.release-environment.outputs.commit }}
+          RELEASE_TAG_OBJECT: ${{ needs.release-environment.outputs.tag_object }}
           PROMOTION_RECORD: ${{ secrets.STABLE_PROMOTION_RECORD }}
           USE_RESERVE: ${{ inputs.recover_from_reserve == true }}
           RESERVE_ARCHIVE_URL: ${{ inputs.recover_from_reserve == true && secrets.STABLE_RESERVE_ARCHIVE_URL || '' }}
@@ -80,18 +114,37 @@ jobs:
           Remove-Item Env:RESERVE_ARCHIVE_URL -ErrorAction SilentlyContinue
           [IO.File]::WriteAllText($record, $env:PROMOTION_RECORD)
           Remove-Item Env:PROMOTION_RECORD
+          $releaseCheckout = Join-Path $env:RUNNER_TEMP release-checkout
           try {
-            $tagObject = git rev-parse "refs/tags/$env:GITHUB_REF_NAME"
-            if ($LASTEXITCODE -ne 0) { throw 'The checked-out tag is missing.' }
-            $commit = git rev-parse HEAD
-            if ($LASTEXITCODE -ne 0) { throw 'The checked-out commit is missing.' }
-            $tagInputs = @{ Tag = $env:GITHUB_REF_NAME; Commit = $commit; TagObject = $tagObject }
+            $trustedCommit = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $trustedCommit -cne $env:GITHUB_SHA) {
+              throw 'The publication scripts must come from the selected master commit.'
+            }
+            $tagRef = "refs/tags/$env:RELEASE_TAG"
+            $tagObject = git rev-parse --verify $tagRef
+            if ($LASTEXITCODE -ne 0 -or $tagObject -cne $env:RELEASE_TAG_OBJECT) {
+              throw 'The checked-out release tag differs from the verified request.'
+            }
+            $tagCommit = git rev-parse --verify "${tagRef}^{commit}"
+            if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:RELEASE_COMMIT) {
+              throw 'The checked-out release commit differs from the verified request.'
+            }
+            git worktree add --detach $releaseCheckout $tagCommit
+            if ($LASTEXITCODE -ne 0) { throw 'Could not check out the verified release commit.' }
+            $tagInputs = @{ Tag = $env:RELEASE_TAG; Commit = $tagCommit; TagObject = $tagObject }
             $candidateInputs = @{}
             if ($env:USE_RESERVE -ceq 'true') {
               $candidateInputs.ReserveUrl = $reserveUrl
             }
-            ./scripts/installer/publish_promoted_candidate.ps1 @tagInputs @candidateInputs `
-              -PromotionRecordPath $record -OutputDirectory (Join-Path $env:RUNNER_TEMP stable-candidate)
+            $publisher = Join-Path $env:GITHUB_WORKSPACE scripts/installer/publish_promoted_candidate.ps1
+            Push-Location -LiteralPath $releaseCheckout
+            try {
+              & $publisher @tagInputs @candidateInputs `
+                -PromotionRecordPath $record -OutputDirectory (Join-Path $env:RUNNER_TEMP stable-candidate)
+            }
+            finally {
+              Pop-Location
+            }
           }
           finally {
             Remove-Item -LiteralPath $record -Force

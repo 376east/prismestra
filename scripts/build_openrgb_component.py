@@ -98,6 +98,21 @@ def apply_locked_patch(source, patch, expected_sha256):
         )
 
 
+def test_ene_smbus(source, work, environment):
+    work.mkdir()
+    compiler = Path(environment["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64/cl.exe"
+    source = Path(os.path.relpath(source, work))
+    interface = source / "Controllers/ENESMBusController/ENESMBusInterface"
+    executable = work / "ENESMBusInterfaceTest.exe"
+    run(compiler, "/nologo", "/std:c++17", "/EHsc", "/MT", "/DWIN32",
+        "/I", source, "/I", source / "RGBController", "/I", source / "dependencies/json",
+        "/I", source / "i2c_smbus", "/I", interface,
+        source / "tests/ENESMBusInterfaceTest.cpp", interface / "ENESMBusInterface_i2c_smbus.cpp",
+        source / "i2c_smbus/i2c_smbus.cpp", f"/Fe{executable.name}",
+        cwd=work, env=environment)
+    run(executable, cwd=work, env=environment)
+
+
 def stage_pinned_hidapi(runtime, archives, dependency_lock, dependencies, root, vsdevcmd):
     from components.build_hidapi import build
     from components.package_openrgb_component import hidapi_patch
@@ -166,6 +181,12 @@ def build_component(root, vsdevcmd):
     patch = COMPONENT / lock["patch"]
     source = checkout_openrgb(REPO, root / "openrgb-source")
     apply_locked_patch(source, patch, lock["patch_sha256"])
+    dependencies = read(dependency_lock)
+    hidapi_pins = dependencies["files"]["hidapi-hotplug.dll"]
+    environment = msvc_environment(vsdevcmd, hidapi_pins)
+    print(f"Selected MSVC {hidapi_pins['msvc_toolset']} and Windows SDK {hidapi_pins['windows_sdk']}", flush=True)
+    test_ene_smbus(source, root / "ene-smbus-test", environment)
+
     tools = {name: fetch(root, name, *PINNED_INPUTS[name])
              for name in PINNED_INPUTS}
 
@@ -173,10 +194,6 @@ def build_component(root, vsdevcmd):
     archives = root / "component-sources"
     assets = COMPONENT / "distribution-assets.json"
     stage_sources(archives, assets)
-    dependencies = read(dependency_lock)
-    hidapi_pins = dependencies["files"]["hidapi-hotplug.dll"]
-    environment = msvc_environment(vsdevcmd, hidapi_pins)
-    print(f"Selected MSVC {hidapi_pins['msvc_toolset']} and Windows SDK {hidapi_pins['windows_sdk']}", flush=True)
     stage_runtime(source, runtime, environment)
     stage_pinned_pawnio(runtime, archives, dependencies["files"]["PawnIOLib.dll"],
                        root / "pawnio-build", vsdevcmd, environment)

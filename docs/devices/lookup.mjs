@@ -25,18 +25,20 @@ const copy = {
     byDevice: 'Device type', bySource: 'Connection source',
     sources: { openrgb: 'OpenRGB source', native: 'Prismestra source', research: 'Technical reference' },
     checked: 'Hardware check', noCheck: 'The catalog uses Prismestra drivers and the OpenRGB version installed by Setup.',
-    lighting: 'Lighting', display: 'LCD', openrgb: 'Built-in OpenRGB', 'no-direct': 'Built-in OpenRGB',
+    lighting: 'Lighting', display: 'LCD', openrgb: 'Built-in OpenRGB',
+    'openrgb-listed': 'OpenRGB catalog entry', 'no-direct': 'Built-in OpenRGB',
     implemented: 'Prismestra driver', research: 'Research', unconfirmed: 'Model identification',
     board: 'Check the two ARGB headers in Devices.', wired: 'Connect by cable.',
     devicesStep: 'Open Devices in Prismestra to set it up.', lcdStep: 'Open LCD in Prismestra to choose what to display.',
     skydimo: 'Look for an SK model code on the controller or in its documentation.',
     revision: 'Check your hardware revision in the source notes.',
     featureStatuses: {
-      implemented: 'Supported', openrgb: 'Supported', 'no-direct': 'Scenes unavailable',
+      implemented: 'Supported', openrgb: 'Supported', 'openrgb-listed': 'Listed in OpenRGB', 'no-direct': 'Scenes unavailable',
       verified: 'Supported', research: 'Not supported yet', unconfirmed: 'Compatibility unconfirmed',
     },
     featureSteps: {
-      'no-direct': 'Use the device’s built-in effects. It can’t follow a Prismestra scene.',
+      'openrgb-listed': 'Prismestra scenes require a controller with Direct mode. See Devices for the available modes.',
+      'no-direct': 'Use the device’s built-in lighting. Prismestra scenes require Direct mode.',
     },
     setup: 'Setup guide', modesSource: 'Driver modes', modelSource: 'Model reference',
     scopes: { family: 'Compatible models', protocol: 'Protocol support', 'external-openrgb': 'Requires a separate OpenRGB server' },
@@ -58,18 +60,20 @@ const copy = {
     byDevice: 'Тип устройства', bySource: 'Источник подключения',
     sources: { openrgb: 'Исходники OpenRGB', native: 'Исходники Prismestra', research: 'Технический источник' },
     checked: 'Проверка на устройстве', noCheck: 'Каталог основан на драйверах Prismestra и версии OpenRGB, которую ставит установщик.',
-    lighting: 'Подсветка', display: 'LCD', openrgb: 'Встроенный OpenRGB', 'no-direct': 'Встроенный OpenRGB',
+    lighting: 'Подсветка', display: 'LCD', openrgb: 'Встроенный OpenRGB',
+    'openrgb-listed': 'Запись в каталоге OpenRGB', 'no-direct': 'Встроенный OpenRGB',
     implemented: 'Драйвер Prismestra', research: 'Исследование', unconfirmed: 'Идентификация модели',
     board: 'Проверьте два разъёма ARGB в разделе «Устройства».', wired: 'Подключите кабелем.',
     devicesStep: 'Для настройки откройте «Устройства» в Prismestra.', lcdStep: 'Выберите изображение в разделе «LCD» в Prismestra.',
     skydimo: 'Поищите код модели SK… на контроллере или в его документации.',
     revision: 'Сверьте ревизию устройства с источником.',
     featureStatuses: {
-      implemented: 'Поддерживается', openrgb: 'Поддерживается', 'no-direct': 'Сцены недоступны',
+      implemented: 'Поддерживается', openrgb: 'Поддерживается', 'openrgb-listed': 'В каталоге OpenRGB', 'no-direct': 'Сцены недоступны',
       verified: 'Поддерживается', research: 'Пока не поддерживается', unconfirmed: 'Совместимость не подтверждена',
     },
     featureSteps: {
-      'no-direct': 'Устройство поддерживает собственные эффекты. В общую сцену оно не включается.',
+      'openrgb-listed': 'Для сцен Prismestra нужен режим Direct. Доступные режимы можно посмотреть в разделе «Устройства».',
+      'no-direct': 'Используйте встроенную подсветку устройства. Для сцен Prismestra нужен режим Direct.',
     },
     setup: 'Инструкция по установке', modesSource: 'Режимы драйвера', modelSource: 'Сведения о модели',
     scopes: { family: 'Совместимые модели', protocol: 'Поддержка протокола', 'external-openrgb': 'Нужен отдельный сервер OpenRGB' },
@@ -107,12 +111,14 @@ function deviceRow(card, t, lang) {
   const capabilities = new Set(card.entries.map((entry) => entry.capability));
   for (const capability of capabilities) {
     const entries = card.entries.filter((entry) => entry.capability === capability);
-    const status = ['implemented', 'verified', 'openrgb', 'no-direct', 'research', 'unconfirmed'].find((name) => entries.some((entry) => entry.status === name));
+    const status = ['implemented', 'verified', 'openrgb', 'openrgb-listed', 'no-direct', 'research', 'unconfirmed'].find((name) => entries.some((entry) => entry.status === name));
     const supported = entries.filter((entry) => ['implemented', 'verified', 'openrgb'].includes(entry.status));
     const scope = supported[0]?.scope;
     const scoped = scope && supported.every((entry) => entry.scope === scope);
+    const external = status === 'openrgb-listed' && entries.filter((entry) => entry.status === status)
+      .every((entry) => entry.scope === 'external-openrgb');
     const feature = node('p', '', 'feature');
-    const statusLabel = node('span', scoped ? t.scopes[scope] : t.featureStatuses[status], 'feature-status');
+    const statusLabel = node('span', external ? t.scopes['external-openrgb'] : scoped ? t.scopes[scope] : t.featureStatuses[status], 'feature-status');
     if (supported.length) statusLabel.dataset.state = 'supported';
     feature.append(node('strong', t[capability]), ' ', statusLabel);
     row.append(feature);
@@ -125,7 +131,7 @@ function deviceRow(card, t, lang) {
       row.append(step);
     } else {
       const step = capability === 'display' ? t.lcdStep : scoped && scope === 'family' ? t.familyStep : t.devicesStep;
-      const hint = node('p', t.featureSteps[status] ?? note ?? step, 'connection-hint');
+      const hint = node('p', external ? note ?? t.featureSteps[status] : t.featureSteps[status] ?? note ?? step, 'connection-hint');
       const anchor = connectionGuides[connection?.connectionGuide];
       if (anchor) hint.append(' ', sourceLink(`${connectionDocs}#${anchor}`, t.connect));
       row.append(hint);

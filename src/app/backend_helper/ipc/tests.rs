@@ -726,6 +726,7 @@ fn installed_proxy_recovers_live_pipe_and_pauses_exits_without_files() {
     )
     .unwrap();
     let backend = BackendOwner {
+        detector_scope: Default::default(),
         endpoint,
         retirement: proxy.retirement.clone(),
         inner: Inner::Task(proxy),

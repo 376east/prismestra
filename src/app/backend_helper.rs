@@ -162,8 +162,62 @@ impl RetirementCompletion {
     }
 }
 
+/// A positive backend scope is available only with a live, authenticated
+/// installed launch and an immutable, protected detector setting.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct DetectorScope {
+    excluded_ch340: Option<File>,
+}
+
+#[cfg(windows)]
+impl DetectorScope {
+    fn installed(policy: &InstalledPolicy) -> Self {
+        const SETTINGS_LIMIT: usize = 1 << 20;
+        let Ok(file) = policy.lock_detector_settings() else {
+            return Self::default();
+        };
+        let mut bytes = Vec::new();
+        if (&file)
+            .take(SETTINGS_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return Self::default();
+        }
+        let excluded_ch340 = super::strict_json::unique_json(&bytes, SETTINGS_LIMIT)
+            .is_ok_and(|settings| Self::excludes_ch340(&settings))
+            .then_some(file);
+        Self { excluded_ch340 }
+    }
+
+    fn excludes_ch340(settings: &serde_json::Value) -> bool {
+        // Both pinned OpenRGB callbacks can open the same 1A86:7523 COM
+        // interfaces. Arctic probes from the separate generic detector pass.
+        ["Skydimo Serial", "Arctic RGB controller"]
+            .iter()
+            .all(|name| settings["Detectors"]["detectors"][*name].as_bool() == Some(false))
+    }
+
+    pub(super) fn excludes_direct(&self, keys: &[String]) -> bool {
+        use crate::transport::serial;
+        let [port, instance] = keys else {
+            return false;
+        };
+        self.excluded_ch340.is_some()
+            && port
+                .strip_prefix("serial:")
+                .is_some_and(|port| serial::port_path(port).is_ok())
+            && instance
+                .strip_prefix("usb:")
+                .is_some_and(serial::valid_usb_instance_id)
+    }
+}
+
 pub struct Backend {
     endpoint: SocketAddr,
+    #[cfg(windows)]
+    detector_scope: DetectorScope,
     inner: Inner,
     ownership: Arc<()>,
     reservation: Option<reservation::Reservation>,
@@ -245,6 +299,7 @@ impl Backend {
         Self {
             endpoint,
             inner: Inner::Task(proxy),
+            detector_scope: DetectorScope::default(),
             ownership: Arc::new(()),
             reservation: None,
             retirement,
@@ -256,6 +311,8 @@ impl Backend {
         Self {
             endpoint,
             ownership: Arc::new(()),
+            #[cfg(windows)]
+            detector_scope: DetectorScope::default(),
             inner: Inner::Software(Snapshot {
                 ready_generation: generation,
                 ready: true,
@@ -266,21 +323,41 @@ impl Backend {
             retirement: RetirementCompletion::default(),
         }
     }
-    pub fn start(state_dir: &Path) -> Result<Option<Self>, String> {
+    #[cfg(test)]
+    pub(super) fn fixture_excludes_ch340(mut self, settings: File) -> Self {
+        self.detector_scope.excluded_ch340 = Some(settings);
+        self
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start(
+        state_dir: &Path,
+        check_scope: impl FnOnce(&DetectorScope) -> Result<(), String>,
+    ) -> Result<Option<Self>, String> {
         let Some(config) = Config::read_optional(state_dir)? else {
             return Ok(None);
         };
         let endpoint = config.endpoint();
         let task_path = state_dir.join("backend-task.json");
         let task = match fs::symlink_metadata(&task_path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.to_string()),
-            Ok(_) => {
-                let task: TaskConfig = read_json(&task_path)?;
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+            Ok(_) => read_json::<TaskConfig>(&task_path).and_then(|task| {
                 task.validate()?;
-                Some(task)
-            }
+                Ok(Some(task))
+            }),
         };
+        let installed = task
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .filter(|task| task.version == 2)
+            .and_then(|task| resolve_installed_task(state_dir, &config, task));
+        let detector_scope = installed
+            .as_ref()
+            .map_or_else(DetectorScope::default, DetectorScope::installed);
+        check_scope(&detector_scope)?;
+        let task = task?;
         let mut reservation = Some(reservation::Reservation::acquire(state_dir)?);
         let proxy = if let Some(task) = &task {
             if task.version == 1 {
@@ -291,7 +368,7 @@ impl Backend {
                     None,
                     None,
                 )?)
-            } else if let Some(policy) = resolve_installed_task(state_dir, &config, task) {
+            } else if let Some(policy) = installed {
                 Some(Proxy::start(
                     state_dir,
                     &policy.outbox,
@@ -324,6 +401,7 @@ impl Backend {
         Ok(Some(Self {
             endpoint,
             inner,
+            detector_scope,
             ownership: Arc::new(()),
             reservation,
             retirement,
@@ -355,6 +433,7 @@ impl Backend {
         });
         Self {
             endpoint,
+            detector_scope: DetectorScope::default(),
             inner: Inner::Task(Proxy {
                 state_dir: state_dir.to_owned(),
                 nonce: String::new(),
@@ -369,6 +448,17 @@ impl Backend {
             reservation: None,
             retirement,
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn detector_scope(&self) -> &DetectorScope {
+        &self.detector_scope
+    }
+
+    #[cfg(windows)]
+    pub(super) fn owns_reservation_at(&self, state_dir: &Path) -> bool {
+        // A scoped owner exists only through the authenticated installed IPC.
+        matches!(&self.inner, Inner::Task(proxy) if proxy.live_ipc && proxy.state_dir == state_dir)
     }
 
     pub(crate) fn blocks_direct_rgb(state_dir: &Path) -> bool {
@@ -430,6 +520,10 @@ impl Backend {
             Inner::Direct(manager) => manager.guard(),
             Inner::Task(proxy) => {
                 task_guard(self.endpoint, proxy.snapshot.clone(), proxy.stop.clone())
+            }
+            #[cfg(test)]
+            Inner::Software(_) if self.detector_scope.excluded_ch340.is_some() => {
+                Arc::new(|_| Ok(()))
             }
             #[cfg(test)]
             Inner::Software(_) => Arc::new(|_| Err("Software fixture cannot own a backend".into())),
@@ -2484,6 +2578,32 @@ mod tests {
             }
             self.polls.set(self.polls.get() + 1);
         }
+    }
+
+    #[test]
+    fn ch340_scope_requires_both_pinned_detectors_explicitly_disabled() {
+        let settings = |skydimo, arctic| {
+            serde_json::json!({
+                "Detectors": {"detectors": {
+                    "Skydimo Serial": skydimo,
+                    "Arctic RGB controller": arctic,
+                }},
+            })
+        };
+        let off = serde_json::Value::Bool(false);
+        let on = serde_json::Value::Bool(true);
+        let unknown = serde_json::Value::Null;
+        assert!(DetectorScope::excludes_ch340(&settings(
+            off.clone(),
+            off.clone()
+        )));
+        assert!(!DetectorScope::excludes_ch340(&settings(
+            off.clone(),
+            on.clone()
+        )));
+        assert!(!DetectorScope::excludes_ch340(&settings(on, off.clone())));
+        assert!(!DetectorScope::excludes_ch340(&settings(off, unknown)));
+        assert!(!DetectorScope::excludes_ch340(&serde_json::json!({})));
     }
 
     #[test]

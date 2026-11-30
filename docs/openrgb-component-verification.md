@@ -16,7 +16,7 @@ Before creating I2C buses, Windows discovery attempts the existing shared SMBus 
 
 Actual PawnIO transfers use owned guards. Failed/timed-out acquisition never reaches the driver call. Discovery shares a 100 ms aggregate mutex-wait budget and stops attempting further bus transfers after contention/cancellation. Normal output uses a separate 100 ms per-transfer limit; this is not a whole-frame latency guarantee. Legacy `shared_smbus_access=false` is explicitly ignored with a warning: this variant always coordinates shared bus access.
 
-If contention begins after discovery has already created buses/controllers, the pass becomes **Partial**. It is not automatically rerun, because the upstream registration API has no deduplication guarantee. An explicit rescan performs cleanup on the discovery owner before rebuilding the inventory. Synchronous kernel/driver calls remain outside the mutex wait bound. A hung IOCTL is not solved by this patch.
+If contention begins after discovery has already created buses/controllers, the pass becomes **Partial**. It is not automatically rerun, because the upstream registration API has no deduplication guarantee. An explicit rescan in standalone OpenRGB performs cleanup on the discovery owner before rebuilding the inventory. The installed lighting-only server uses the [owned stop and resume sequence](managed-openrgb.md#coexistence-with-other-software) to start a fresh scan. Synchronous kernel/driver calls remain outside the mutex wait bound. A hung IOCTL is not solved by this patch.
 
 ## Local patch boundaries
 

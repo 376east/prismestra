@@ -1,7 +1,7 @@
 use crate::{
     display_error, hash_pin, identity,
     install::{
-        RuntimeFiles, ensure_directory, preserve_interrupted_copy, protected_digest, read_payload,
+        PayloadFiles, ensure_directory, preserve_interrupted_copy, protected_digest, read_payload,
         write_protected,
     },
     private_entry, protected_chain, read_json, read_policy_state,
@@ -112,7 +112,7 @@ fn read_target(image: &Path, expected: &OsStr) -> Result<Payload, String> {
     Ok(target)
 }
 
-fn snapshot(install: &Path, runtime_files: RuntimeFiles) -> Result<Option<Payload>, String> {
+fn snapshot(install: &Path, payload_files: PayloadFiles) -> Result<Option<Payload>, String> {
     match fs::read_dir(install) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(display_error(error)),
@@ -122,7 +122,7 @@ fn snapshot(install: &Path, runtime_files: RuntimeFiles) -> Result<Option<Payloa
             }
         }
     }
-    let (app_sha256, runtime_sha256) = read_payload(install, runtime_files)?;
+    let (app_sha256, runtime_sha256) = read_payload(install, payload_files)?;
     let installed = Payload {
         app_sha256,
         install_manifest_sha256: protected_digest(&install.join(APP_FILES[1]))?,
@@ -310,17 +310,17 @@ pub(super) fn run(
     } else {
         None
     };
-    let runtime_files = if operation == "--finish-upgrade" {
-        RuntimeFiles::Complete
+    let payload_files = if operation == "--finish-upgrade" {
+        PayloadFiles::Complete
     } else {
-        RuntimeFiles::AllowMissing
+        PayloadFiles::AllowMissing
     };
     let state = upgrade_policy::inspect(
         owner,
         install,
         program_data,
         pending.is_some(),
-        runtime_files,
+        payload_files,
     )?;
     let provisioning = state == ManagedState::Provisioning;
     let managed = provisioning || state == ManagedState::Active;
@@ -374,7 +374,7 @@ pub(super) fn run(
         for path in files.obsolete {
             fs::remove_file(path).map_err(display_error)?;
         }
-        if snapshot(install, RuntimeFiles::Complete)?.as_ref() != Some(&target) {
+        if snapshot(install, PayloadFiles::Complete)?.as_ref() != Some(&target) {
             return Err("Installed payload does not match the compiled Setup target.".into());
         }
         if let Some(sid) = managed_sid {
@@ -386,7 +386,7 @@ pub(super) fn run(
                     install,
                     program_data,
                     false,
-                    RuntimeFiles::Complete
+                    PayloadFiles::Complete
                 )?,
                 ManagedState::Active
             ) {
@@ -405,7 +405,7 @@ pub(super) fn run(
         )?
         .interrupted;
     } else {
-        let previous = snapshot(install, RuntimeFiles::AllowMissing)?;
+        let previous = snapshot(install, PayloadFiles::AllowMissing)?;
         if operation == "--begin-upgrade" {
             ensure_directory(&root, "BU")?;
             write_protected(
@@ -445,6 +445,7 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install::verify_app_manifest;
 
     #[test]
     #[ignore = "requires a disposable hosted Windows runner and protected scratch paths"]
@@ -512,29 +513,51 @@ mod tests {
             };
 
             assert_eq!(
-                snapshot(&scratch, RuntimeFiles::Complete)?.as_ref(),
+                snapshot(&scratch, PayloadFiles::Complete)?.as_ref(),
                 Some(&previous)
             );
+            let app_path = scratch.join(APP_FILES[0]);
+            fs::remove_file(&app_path).map_err(display_error)?;
+            assert_eq!(
+                snapshot(&scratch, PayloadFiles::AllowMissing)?.as_ref(),
+                Some(&previous),
+                "repair must retain the missing app's original pin"
+            );
+            verify_app_manifest(&scratch, PayloadFiles::AllowMissing)?;
+            assert!(snapshot(&scratch, PayloadFiles::Complete).is_err());
+            write(&app_path, "wrong app")?;
+            assert!(snapshot(&scratch, PayloadFiles::AllowMissing).is_err());
+            assert!(verify_app_manifest(&scratch, PayloadFiles::AllowMissing).is_err());
+            fs::remove_file(&app_path).map_err(display_error)?;
+            ensure_directory(&app_path, "BU")?;
+            assert!(verify_app_manifest(&scratch, PayloadFiles::AllowMissing).is_err());
+            fs::remove_dir(&app_path).map_err(display_error)?;
+            fs::rename(&app_manifest, scratch.join("install-manifest.backup"))
+                .map_err(display_error)?;
+            assert!(verify_app_manifest(&scratch, PayloadFiles::AllowMissing).is_err());
+            fs::rename(scratch.join("install-manifest.backup"), &app_manifest)
+                .map_err(display_error)?;
+            write(&app_path, "app")?;
             fs::remove_file(&retired_path).map_err(display_error)?;
             assert_eq!(
-                snapshot(&scratch, RuntimeFiles::AllowMissing)?.as_ref(),
+                snapshot(&scratch, PayloadFiles::AllowMissing)?.as_ref(),
                 Some(&previous),
                 "repair must retain the missing leaf's original pin"
             );
-            assert!(snapshot(&scratch, RuntimeFiles::Complete).is_err());
+            assert!(snapshot(&scratch, PayloadFiles::Complete).is_err());
             let foreign_path = runtime.join("foreign.dll");
             let foreign = write(&foreign_path, "foreign")?;
-            assert!(snapshot(&scratch, RuntimeFiles::AllowMissing).is_err());
+            assert!(snapshot(&scratch, PayloadFiles::AllowMissing).is_err());
             assert_eq!(protected_digest(&foreign_path)?, foreign);
             fs::remove_file(&foreign_path).map_err(display_error)?;
             write(&retired_path, "different bytes")?;
-            assert!(snapshot(&scratch, RuntimeFiles::AllowMissing).is_err());
+            assert!(snapshot(&scratch, PayloadFiles::AllowMissing).is_err());
             write(&retired_path, "retired")?;
             let copied = runtime.join("is-0123AB4XYZ.tmp");
             let copied_hash = write(&copied, "partial Inno file")?;
-            assert!(snapshot(&scratch, RuntimeFiles::AllowMissing).is_err());
+            assert!(snapshot(&scratch, PayloadFiles::AllowMissing).is_err());
             fs::remove_file(&policy_path).map_err(display_error)?;
-            assert!(snapshot(&scratch, RuntimeFiles::AllowMissing).is_err());
+            assert!(snapshot(&scratch, PayloadFiles::AllowMissing).is_err());
 
             let new_policy = write(&policy_path, "new policy tool")?;
             let target = Payload {
