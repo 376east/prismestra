@@ -27,15 +27,47 @@ Keep installed releases, profiles, private captures, rollback backups and raw ac
 
 Start in `app::first_run` for initial discovery and automatic setup. Start in `app::runtime` for applying a scene, retrying an output or reporting session state to the UI. Start in `runtime` for frame timing, rendering or sending updates to an active output.
 
+## Local setup
+
+Clone the repository with Git and run the commands below from the checkout root. The OpenRGB submodule is needed when building the backend component. The editor preview and checks below work without it.
+
+### Catalog and editor checks
+
+Install Node.js 20 or newer and Python 3.11 or newer for these checks. Run them on Windows, macOS or Linux without installing any project packages.
+
+```text
+node --test docs/devices/lookup.test.mjs
+python3 scripts/test_build_device_model_catalog.py
+node --check src/ui/windows/web/app.js
+node tests/native_ui_ipc.cjs
+```
+
+On Windows use `py -3` or `python` if your Python install has no `python3` command. For a Rust change on macOS or Linux, install the native [Rust toolchain](https://rustup.rs/) and run `cargo fmt --all -- --check` and `cargo test --locked --lib -- --test-threads=1` for the portable library. Run the library tests serially because some fixtures share simulated hardware endpoints. The native editor and installer require Windows.
+
+### Windows editor preview
+
+On Windows x64, install [rustup](https://rustup.rs/) and the [Visual Studio C++ build tools](https://rust-lang.github.io/rustup/installation/windows-msvc.html) with the **Desktop development with C++** workload, x64 MSVC toolset and Windows SDK. Install the [WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section) if it is missing.
+
+In PowerShell, select the Rust toolchain used by [Windows CI](../.github/workflows/windows.yml) for this shell and launch the editor with a fresh temporary profile.
+
+```powershell
+$env:RUSTUP_TOOLCHAIN = '1.99.1-x86_64-pc-windows-msvc'
+rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt --component clippy
+$previewState = Join-Path ([System.IO.Path]::GetTempPath()) "prismestra-dev-$([guid]::NewGuid())"
+cargo run --locked --bin pc-control-ui -- --state-dir "$previewState"
+```
+
+This starts the default scene with software outputs. Exit from the Prismestra tray menu when finished. For a packaged build or connected mode, see [portable launch](portable-launch.md).
+
 ## Check and build
 
 [Windows CI](https://github.com/376east/prismestra/actions/workflows/windows.yml) shows the results for each source revision.
 
-Merge changes to `master` through a pull request with **Required Windows checks**. Quick checks run on every PR and master push. They cover formatting, embedded editor commands, catalog generation tests and packaged launch guides.
+Merge changes to `master` through a pull request with **Required Windows checks**. Quick checks run on every PR and master push. They cover formatting, embedded editor commands, catalog generation tests and packaged launch guides. Each PR also runs the device lookup and download tests and stages the Pages files in a parallel Linux job. The required check includes that result.
 
 - PRs limited to the scene engine or embedded editor run the Windows software suite and compile the x64 app in the release profile. The required check also verifies that the executable passed the architecture and VC runtime checks.
 - Changes limited to application tests run the software suite. Known prose-only changes use quick checks.
-- Changes to Setup, OpenRGB, packaging inputs or unknown paths run software checks and build Light, Offline and Sources. This includes the OpenRGB verification guide, which is part of the component archive. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
+- Changes to Setup, OpenRGB, packaging inputs or unknown paths run software checks and build Light, Offline and Sources. The PR keeps build receipts. Compiled installer archives are retained for release candidates and manual Setup diagnostics. This scope includes the OpenRGB verification guide, which is part of the component archive. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
 
 A master push with a release candidate trailer runs the full suite, packages both installers and verifies the three release scenarios on those files. Use `software` or `setup` dispatches for separate diagnostics. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](windows-installer.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
 

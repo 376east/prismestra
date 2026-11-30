@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { buildCatalog, findCards } from './catalog.mjs';
+import { connectionHint } from './lookup.mjs';
 import { families, retailModels } from './openrgb-coverage.mjs';
 
 const load = async (name) => JSON.parse(await readFile(new URL(name, import.meta.url), 'utf8'));
@@ -24,7 +25,7 @@ test('catalog retains true provenance and supported evidence labels', () => {
     assert.match(entry.source, /^https:\/\//);
     assert.ok(['openrgb', 'openrgb-listed', 'no-direct', 'implemented', 'verified', 'research', 'unconfirmed'].includes(entry.status));
     assert.ok(['lighting', 'display'].includes(entry.capability));
-    assert.ok(!entry.scope || ['family', 'protocol', 'external-openrgb'].includes(entry.scope));
+    assert.ok(!entry.scope || ['family', 'protocol', 'pilot', 'external-openrgb'].includes(entry.scope));
   }
   for (const [family] of families) assert.ok(openrgb.devices.some(({ name }) => name === family), family);
 });
@@ -57,6 +58,26 @@ test('distinguishes built-in keyboard effects from a live scene', () => {
   for (const query of ['BYGG CSB ICL01', 'Keychron Q1 V2 ANSI', 'TUXEDO Stellaris 16 Gen7 AMD']) {
     assert.equal(find(query, 'peripherals', 'openrgb')[0].entries[0].status, 'openrgb-listed', query);
   }
+});
+
+test('keeps specific compatibility advice alongside the Direct-mode requirement', () => {
+  for (const [model, english, russian] of [
+    ['Keychron Q1 V2 ANSI', /firmware version/, /прошивку клавиатуры/],
+    ['YICO 14 LCD', /Display media is outside this connection/, /Изображения на экран/],
+  ]) {
+    const [entry] = named(model).entries;
+    for (const [lang, note, advice] of [['en', entry.note, english], ['ru', entry.noteRu, russian]]) {
+      const hint = connectionHint(entry.status, note, '', lang);
+      assert.match(hint, /Direct/);
+      assert.match(hint, advice);
+    }
+  }
+
+  const generic = connectionHint('openrgb-listed', undefined, '', 'en');
+  assert.equal(connectionHint('openrgb-listed', generic, '', 'en'), generic);
+  const note = named('Govee').entries[0].note;
+  assert.ok(note);
+  assert.equal(connectionHint('openrgb-listed', note, '', 'en', true), note);
 });
 
 test('joins exact models with evidence from each route and keeps retail variants separate', () => {
@@ -269,6 +290,11 @@ test('connects each supported lighting route to its setup guidance', () => {
   const [hue] = find('Hue Bridge V2', 'home', 'native');
   assert.equal(hue.entries[0].connectionGuide, 'hue');
   assert.match(hue.entries[0].note, /whole light/);
+  const [alice] = find('Алиса', 'home', 'native');
+  assert.equal(alice.entries[0].connectionGuide, 'alice');
+  assert.equal(alice.entries[0].scope, 'pilot');
+  assert.match(alice.entries[0].note, /Settings → Lamp controls/);
+  assert.match(alice.entries[0].noteRu, /«Настройки» → «Управление лампами»/);
 });
 
 test('keeps the generic Skydimo serial detector distinct from cataloged models', () => {
