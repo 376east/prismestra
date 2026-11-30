@@ -96,9 +96,19 @@ test('joins exact models with evidence from each route and keeps retail variants
 
 test('finds Dark Project by retail model without merging the Valkyrie entries', () => {
   const keyboard = named('Dark Project KD98A');
+  const sunset = named('Dark Project KD98A Sunset');
+  for (const query of ['KD98A', 'kd-98a', 'KD 98A', 'KD 98 A', 'Dark Project KD-98A', 'KD 98', 'KD-98A rev. 1.0']) {
+    assert.deepEqual(find(query), [keyboard, sunset], query);
+  }
+  for (const query of ['DP-KD-98A-100100-GMS', 'dp kd 98a 100100 gms', 'DPKD98A100100GMS']) {
+    assert.deepEqual(find(query), [keyboard], query);
+  }
   for (const query of ['KD98A', 'DP-KD-98A-100100-GMS']) {
     assert.deepEqual(find(query, 'peripherals', 'openrgb'), [keyboard]);
   }
+  assert.deepEqual(find('KD-98A Sunset'), [sunset]);
+  assert.equal(keyboard.entries[0].status, 'openrgb');
+  assert.equal(sunset.entries[0].status, 'unconfirmed');
   assert.equal(keyboard.entries.length, 1);
   assert.ok(!find('Valkyrie VK99').includes(keyboard));
   assert.ok(!find('05AC:024F').includes(keyboard));
@@ -198,6 +208,10 @@ test('search respects word boundaries and recognizes common Russian device types
   assert.ok(find('монитор', 'displays').includes(named('Alienware AW3225QF')));
   assert.ok(find('экраны', 'displays').includes(named('Thermaltake TH420 V2 Ultra EX ARGB Sync')));
   assert.ok(find('Gigabyte материнская плата', 'pc').includes(named('Gigabyte B650 EAGLE AX')));
+  const names = (query, category) => find(query, category).map((card) => card.name);
+  assert.ok(names('controller').includes('Skydimo SK0121'));
+  assert.deepEqual(names('контроллер'), names('controller'));
+  assert.deepEqual(names('Skydimo контроллеры', 'strips'), names('Skydimo controller', 'strips'));
   assert.ok(!find('материнская плата').includes(wled));
   assert.deepEqual(find('WLED', 'peripherals'), []);
   assert.deepEqual(find('no-such-product-7e54782a'), []);

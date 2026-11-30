@@ -926,6 +926,7 @@
       "route": "Candidate LCD media",
       "status": "research",
       "detail": "liquidctl covers the Kraken Z3 1E71:3008 path. Need to pair both interfaces to one instance, verify firmware-specific media behavior and check Windows coexistence with CAM.",
+      "detailRu": "liquidctl работает с Kraken Z3 с USB ID 1E71:3008. Нужно сопоставить оба интерфейса с одним устройством, проверить вывод медиа на конкретной прошивке и совместную работу с CAM в Windows.",
       "modelSource": "https://support.nzxt.com/hc/en-us/articles/37914228751899-Kraken-Z3-Series-Specs"
     },
     {
@@ -942,6 +943,7 @@
       "route": "Candidate LCD media",
       "status": "research",
       "detail": "liquidctl covers the Kraken Z3 1E71:3008 path. Need to pair both interfaces to one instance, verify firmware-specific media behavior and check Windows coexistence with CAM.",
+      "detailRu": "liquidctl работает с Kraken Z3 с USB ID 1E71:3008. Нужно сопоставить оба интерфейса с одним устройством, проверить вывод медиа на конкретной прошивке и совместную работу с CAM в Windows.",
       "modelSource": "https://support.nzxt.com/hc/en-us/articles/37914228751899-Kraken-Z3-Series-Specs"
     },
     {
@@ -958,6 +960,7 @@
       "route": "Candidate LCD media",
       "status": "research",
       "detail": "liquidctl covers the Kraken Z3 1E71:3008 path. Need to pair both interfaces to one instance, verify firmware-specific media behavior and check Windows coexistence with CAM.",
+      "detailRu": "liquidctl работает с Kraken Z3 с USB ID 1E71:3008. Нужно сопоставить оба интерфейса с одним устройством, проверить вывод медиа на конкретной прошивке и совместную работу с CAM в Windows.",
       "modelSource": "https://support.nzxt.com/hc/en-us/articles/37914228751899-Kraken-Z3-Series-Specs"
     },
     {
@@ -972,7 +975,8 @@
       "source": "https://github.com/liquidctl/liquidctl/blob/v1.16.0/liquidctl/driver/kraken3.py",
       "route": "Candidate LCD media",
       "status": "research",
-      "detail": "Separate 1E71:300C path. Upstream describes firmware-specific limitations. Need exact firmware, display-only binding and Windows media tests."
+      "detail": "Separate 1E71:300C path. Upstream describes firmware-specific limitations. Need exact firmware, display-only binding and Windows media tests.",
+      "detailRu": "Используется отдельный USB ID 1E71:300C. В исходниках liquidctl описаны ограничения для отдельных прошивок. Нужно определить точную версию прошивки, подключить только экран и проверить вывод медиа в Windows."
     },
     {
       "name": "NZXT Kraken Elite RGB 2024",
@@ -986,7 +990,8 @@
       "source": "https://github.com/liquidctl/liquidctl/blob/v1.16.0/liquidctl/driver/kraken3.py",
       "route": "Candidate LCD media",
       "status": "research",
-      "detail": "Separate 1E71:3012 path. Need to reproduce the upstream static and GIF sequence on the target firmware and verify Windows interface access."
+      "detail": "Separate 1E71:3012 path. Need to reproduce the upstream static and GIF sequence on the target firmware and verify Windows interface access.",
+      "detailRu": "Используется отдельный USB ID 1E71:3012. Нужно проверить вывод статичных изображений и GIF по протоколу liquidctl на целевой прошивке и доступ к интерфейсам в Windows."
     },
     {
       "name": "Lian Li Galahad II LCD",
@@ -1024,8 +1029,11 @@
       "source": "https://www.home-assistant.io/integrations/matter/",
       "route": "Candidate validation over Home Assistant REST",
       "status": "research",
-      "detail": "Need one exact commissioned model and a stable light entity with reported modes and visible command results. The route relies on Home Assistant and its Matter Server.",
-      "scope": "family"
+      "connectionGuide": "home-assistant",
+      "note": "Add the device to Home Assistant through Matter. If it exposes an available light entity with known capabilities, select that entity in Prismestra.",
+      "noteRu": "Добавьте устройство в Home Assistant через Matter. Если появился доступный светильник с известными режимами управления, выберите его в Prismestra.",
+      "detail": "Requires Home Assistant and its Matter Server. Available controls depend on the exact model and the modes reported by its light entity. Prismestra has no physical test for a specific model on this route.",
+      "detailRu": "Нужны Home Assistant и его Matter Server. Доступное управление зависит от конкретной модели и режимов, которые сообщает светильник. Prismestra пока не проверяла этот способ подключения на конкретной модели."
     },
     {
       "name": "Zigbee lights via ZHA",
@@ -1035,8 +1043,11 @@
       "source": "https://www.home-assistant.io/integrations/zha/",
       "route": "Candidate validation over Home Assistant REST",
       "status": "research",
-      "detail": "Need an exact light model, coordinator and entity capability record with visible command results. The route relies on ZHA.",
-      "scope": "family"
+      "connectionGuide": "home-assistant",
+      "note": "Pair the device with your ZHA coordinator in Home Assistant. If it exposes an available light entity with known capabilities, select that entity in Prismestra.",
+      "noteRu": "Подключите устройство к координатору ZHA в Home Assistant. Если появился доступный светильник с известными режимами управления, выберите его в Prismestra.",
+      "detail": "Available controls depend on the exact model, ZHA coordinator and modes reported by its light entity. Prismestra has no physical test for a specific model on this route.",
+      "detailRu": "Доступное управление зависит от конкретной модели, координатора ZHA и режимов, которые сообщает светильник. Prismestra пока не проверяла этот способ подключения на конкретной модели."
     },
     {
       "name": "Windows Dynamic Lighting",

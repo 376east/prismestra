@@ -90,6 +90,7 @@ function entryFor(device, catalog, inherited) {
   const aliases = pinned ? openRgbAliases.get(device.name) : undefined;
   const settings = pinned && device.source?.includes('/Controllers/GoveeController/') ? goveeConnection
     : pinned && lightingOnly.has(device.name) ? {
+    lightingOnly: true,
     note: 'Controls RGB lighting. Display media is outside this connection.',
     noteRu: 'Это подключение управляет RGB-подсветкой. Изображения на экран через него не выводятся.',
   } : device.source?.includes('/QMKKeychronController_Devices.cpp') ? {
@@ -193,6 +194,7 @@ function queryTerms(query) {
   return words.split(' ').filter(Boolean).map((token) => {
     if (/^клавиатур[а-я]*$/.test(token)) return 'keyboard';
     if (/^мыш[ьи][а-я]*$/.test(token) || token === 'мышка') return 'mouse';
+    if (/^контроллер[а-я]*$/.test(token)) return 'controller';
     if (/^лент[а-я]*$/.test(token)) return 'strip';
     if (/^светодиодн[а-я]*$/.test(token)) return 'led';
     if (/^монитор[а-я]*$/.test(token)) return 'monitor';
@@ -201,10 +203,15 @@ function queryTerms(query) {
   });
 }
 
-function termRank(card, entry, query, terms) {
+const compactModel = (query) => /[a-z]/.test(query) && /[0-9]/.test(query) ? query.replaceAll(' ', '') : '';
+
+function termRank(card, entry, query, compact, terms) {
   const names = entryNames(card, entry);
   if (names.includes(query)) return 0;
-  if (names.some((name) => name.startsWith(query + ' '))) return 1;
+  const compactNames = compact ? names.map((name) => name.replaceAll(' ', '')) : [];
+  if (compactNames.includes(compact)) return 1;
+  if (names.some((name) => name.startsWith(query + ' '))) return 2;
+  if (compactNames.some((name) => name.startsWith(compact))) return 3;
   const deviceTypes = [entry.type, driverName(entry)];
   if (card.category === 'strips') deviceTypes.push('LED strip');
   if (/^Skydimo /i.test(entry.name)) deviceTypes.push('ambient lighting');
@@ -214,7 +221,7 @@ function termRank(card, entry, query, terms) {
   return names.some((name) => {
     const words = [...name.split(' '), ...context];
     return terms.every((term) => words.some((word) => word.startsWith(term)));
-  }) ? 2 : Infinity;
+  }) ? 4 : Infinity;
 }
 
 export function findCards(cards, query, category = '', route = '') {
@@ -222,7 +229,10 @@ export function findCards(cards, query, category = '', route = '') {
   const name = fold(query);
   const queryCategory = categoryQueries.get(name);
   const terms = queryTerms(name);
+  const compact = compactModel(name);
   const baseModel = fold(modelWithoutRevision(query));
+  const baseCompact = compactModel(baseModel);
+  const baseTerms = queryTerms(baseModel);
   const matches = [];
   for (const card of cards) {
     if (category && card.category !== category) continue;
@@ -233,12 +243,11 @@ export function findCards(cards, query, category = '', route = '') {
       if (!entries.some((entry) => entryUsb(entry).some((candidate) =>
         candidate.id === usb.id && (!usb.interface || candidate.interface === usb.interface)))) continue;
     } else if (name) {
-      rank = Math.min(...card.entries.map((entry) => termRank(card, entry, name, terms)));
+      rank = Math.min(...card.entries.map((entry) => termRank(card, entry, name, compact, terms)));
       if (rank === Infinity && baseModel && baseModel !== name) {
-        const baseTerms = queryTerms(baseModel);
-        rank = 3 + Math.min(...card.entries.map((entry) => termRank(card, entry, baseModel, baseTerms)));
+        rank = 5 + Math.min(...card.entries.map((entry) => termRank(card, entry, baseModel, baseCompact, baseTerms)));
       }
-      if (card.category === queryCategory) rank = Math.min(rank, 3);
+      if (card.category === queryCategory) rank = Math.min(rank, 5);
       if (rank === Infinity) continue;
     }
     matches.push({ card, rank });

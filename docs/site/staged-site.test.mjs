@@ -23,12 +23,13 @@ function stagedSite(t) {
 // Read IDs, links and module URLs from the staged HTML so the harness detects
 // changes to the markup as well as to the modules.
 function page(t, url, html) {
+  let focused;
   const element = (tagName) => ({
     tagName, childNodes: [], dataset: {}, listeners: new Map(), textContent: '',
     append(...children) { this.childNodes.push(...children); },
     replaceChildren(...children) { this.childNodes = children; },
     setAttribute() {},
-    focus() {},
+    focus() { focused = this; },
     addEventListener(event, listener) { this.listeners.set(event, listener); },
   });
   const ids = new Map();
@@ -57,7 +58,7 @@ function page(t, url, html) {
   t.after(() => {
     for (const key of Object.keys(browser)) delete globalThis[key];
   });
-  return { ids, assigned, replaced, history };
+  return { ids, assigned, replaced, history, get focused() { return focused; } };
 }
 
 function moduleURL(directory, html, basename) {
@@ -115,7 +116,8 @@ test('the staged Russian home links the installer guide and release notes', asyn
   assert.equal(ids.get('guide').textContent, 'Помощь с установкой');
   assert.match(ids.get('guide').href, /windows-installer\.md$/);
   assert.match(html, /src="shots\/editor\.webp"/);
-  assert.equal(ids.get('editor-caption').textContent, 'Редактор Prismestra с демонстрационной сценой');
+  assert.equal(ids.get('editor-caption').textContent, 'Демонстрационная сцена · Открыть в полном размере');
+  assert.equal(ids.get('editor-image-link').href, new URL('shots/editor.webp', publishedSite).href);
   assert.equal(readFileSync(join(site, 'shots', 'editor.webp')).toString('ascii', 8, 12), 'WEBP');
 });
 
@@ -157,7 +159,8 @@ test('the staged home forwards a lookup and the devices page searches the releas
 });
 
 test('the catalog offers real categories on first visit', async (t) => {
-  const { ids, history } = await lookup(t, '');
+  const browser = await lookup(t, '');
+  const { ids, history } = browser;
   const browse = ids.get('browse');
   const filter = ids.get('filter');
   assert.equal(filter.options[0].textContent, 'Any category');
@@ -172,6 +175,10 @@ test('the catalog offers real categories on first visit', async (t) => {
   assert.match(count, /^Matches: [1-9]/);
 
   filter.value = '';
+  filter.listeners.get('change')();
+  assert.equal(browse.hidden, false);
+  assert.equal(browser.focused, ids.get('query'));
+
   ids.get('query').value = 'LED strips';
   ids.get('query').listeners.get('input')();
   assert.equal(ids.get('count').textContent, count);
@@ -206,7 +213,7 @@ test('device type is the only dropdown filter and legacy source links remain sco
   assert.equal(url().searchParams.get('category'), 'peripherals');
   assert.equal(ids.get('source-filter').hidden, true);
   assert.deepEqual(links(), ['OpenRGB source', 'Prismestra source']);
-  assert.equal(new URL(ids.get('research').href).searchParams.get('route'), 'research');
+  assert.deepEqual(Object.fromEntries(new URL(ids.get('research').href).searchParams), { route: 'research' });
 });
 
 test('source links keep their own hints and capabilities', async (t) => {
@@ -216,13 +223,88 @@ test('source links keep their own hints and capabilities', async (t) => {
   assert.deepEqual(keyboard.filter((node) => node.tagName === 'a').map((node) => node.textContent), ['Prismestra source']);
 });
 
-test('Research can be opened directly and filters mixed cards to the research capability', async (t) => {
+test('filter recovery keeps the query and language and only offers reporting for an unlisted model', async (t) => {
+  const browser = await lookup(t, '?q=VK-99&category=home&route=research&lang=ru');
+  const { ids, history } = browser;
+  assert.equal(ids.get('count').textContent, 'С текущими фильтрами совпадений нет.');
+  assert.equal(ids.get('clear-filters').hidden, false);
+  assert.equal(ids.get('report-missing').hidden, true);
+  assert.equal(ids.get('report').hidden, true);
+  assert.equal(ids.get('research').textContent, 'Показать устройства на проверке');
+
+  ids.get('clear-filters').listeners.get('click')();
+  const updated = new URL(history.mock.calls.at(-1).arguments[2]);
+  assert.deepEqual([...updated.searchParams], [['q', 'VK-99'], ['lang', 'ru']]);
+  assert.equal(browser.focused, ids.get('query'));
+  assert.equal(ids.get('clear-filters').hidden, true);
+  rowNodes(ids, 'Valkyrie VK99');
+
+  ids.get('query').value = 'Unlisted device XZ-0000';
+  ids.get('query').listeners.get('input')();
+  assert.equal(ids.get('clear-filters').hidden, true);
+  assert.equal(ids.get('report-missing').hidden, false);
+  assert.match(ids.get('report-missing').href, /issues\/new\?template=device\.yml$/);
+});
+
+test('Show more preserves the existing cards and focuses the first new heading', async (t) => {
+  const browser = await lookup(t, '?category=peripherals');
+  const results = browser.ids.get('results');
+  const more = browser.ids.get('more');
+  const firstPage = [...results.childNodes];
+  assert.equal(firstPage.length, 24);
+  assert.equal(more.hidden, false);
+  more.listeners.get('click')();
+  assert.equal(results.childNodes.length, 48);
+  assert.ok(firstPage.every((row, index) => results.childNodes[index] === row));
+  assert.equal(browser.focused, results.childNodes[24].childNodes[0]);
+  assert.equal(browser.focused.tagName, 'h2');
+  assert.equal(browser.focused.tabIndex, -1);
+});
+
+test('the research filter can be opened directly and shows the mixed card’s research capability', async (t) => {
   const { ids } = await lookup(t, '?q=Kraken+2024+Elite+RGB&route=research');
   const kraken = rowNodes(ids, 'NZXT Kraken Elite RGB 2024');
   assert.deepEqual(kraken.filter((node) => node.tagName === 'strong').map((node) => node.textContent), ['LCD']);
   assert.ok(kraken.some((node) => node.textContent === 'Technical reference'));
   assert.ok(!kraken.some((node) => node.textContent === 'OpenRGB source'));
 });
+
+for (const [lang, unavailable, conditional, exactModel] of [
+  ['en', 'Unavailable through OpenRGB', 'Depends on the Home Assistant light entity', /exact model/],
+  ['ru', 'Недоступен через OpenRGB', 'Зависит от светильника в Home Assistant', /конкретной модели/],
+]) {
+  test(`LCD limits and conditional Home Assistant routes retain their sources in ${lang}`, async (t) => {
+    const { ids } = await lookup(t, `?lang=${lang}`);
+    const query = ids.get('query');
+    function search(model) {
+      query.value = model;
+      query.listeners.get('input')();
+      return rowNodes(ids, model);
+    }
+
+    for (const model of ['YICO 14 LCD', 'Lian Li 8.8-inch Universal Screen', 'Gigabyte Aorus Waterforce X II 360']) {
+      const nodes = search(model);
+      assert.deepEqual(nodes.filter((node) => node.className === 'feature-status').map((node) => node.textContent),
+        [lang === 'ru' ? 'Поддерживается' : 'Supported', unavailable]);
+      assert.ok(nodes.some((node) => node.tagName === 'a' && node.href.includes('/Controllers/')));
+    }
+    assert.equal(search('Valkyrie VK99').filter((node) => node.className === 'feature-status').length, 1);
+    for (const [model, integration] of [['Matter lights via Home Assistant', 'matter'], ['Zigbee lights via ZHA', 'zha']]) {
+      const nodes = search(model);
+      assert.equal(nodes.find((node) => node.className === 'feature-status').textContent, conditional);
+      assert.ok(nodes.some((node) => exactModel.test(node.textContent)));
+      const links = nodes.filter((node) => node.tagName === 'a').map((node) => node.href);
+      assert.ok(links.some((href) => href.endsWith('#connect-a-home-assistant-light')));
+      assert.ok(links.includes(`https://www.home-assistant.io/integrations/${integration}/`));
+      assert.ok(!links.some((href) => href.includes('/issues/new')));
+    }
+    if (lang === 'ru') {
+      for (const model of ['NZXT Kraken Z53', 'NZXT Kraken Z63', 'NZXT Kraken Z73', 'NZXT Kraken Elite 2023', 'NZXT Kraken Elite RGB 2024']) {
+        assert.ok(search(model).some((node) => /[А-Яа-я].*1E71:30/i.test(node.textContent)), model);
+      }
+    }
+  });
+}
 
 for (const [lang, releaseNotes, supported, alias, unsupported, separateServer, protocol, pilot, family, research] of [
   ['en', 'Release notes', 'Supported', 'May appear in OpenRGB as “Valkyrie VK99”.',

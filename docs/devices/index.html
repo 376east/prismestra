@@ -9,8 +9,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="../site-icon.png">
   <link rel="icon" type="image/svg+xml" href="../site-icon.svg" sizes="any">
   <link rel="stylesheet" href="../site.css">
-  <link rel="stylesheet" href="lookup.css?v=category-browse">
-  <script src="lookup.mjs?v=category-browse" type="module"></script>
+  <link rel="stylesheet" href="lookup.css?v=filter-recovery">
+  <script src="lookup.mjs?v=filter-recovery" type="module"></script>
 </head>
 <body class="device-page">
   <div class="site-nav">
@@ -38,7 +38,7 @@
             <input id="query" name="q" type="search" placeholder="Surplife E1, keyboard, B650 Eagle AX…" autocomplete="off">
           </div>
         </div>
-        <div>
+        <div class="device-category-field">
           <label for="filter" id="filter-label">Category</label>
           <select id="filter" name="category">
             <option value="">Any category</option>
@@ -53,6 +53,7 @@
     </div>
     <div class="device-results">
       <p id="count" role="status">Loading devices…</p>
+      <button id="clear-filters" type="button" hidden>Clear filters</button>
       <a id="report-missing" href="https://github.com/376east/prismestra/issues/new?template=device.yml" hidden>Report a device</a>
       <ul id="results" class="results" role="list" aria-label="Matching devices"></ul>
       <button id="more" type="button" hidden>Show more</button>
@@ -64,7 +65,7 @@
       <a id="setup" href="https://github.com/376east/prismestra/blob/master/docs/windows-installer.md">Setup guide</a>
       <a id="report" href="https://github.com/376east/prismestra/issues/new?template=device.yml">Report a device</a>
       <a id="guide" href="https://github.com/376east/prismestra/blob/master/docs/compatibility.md">Compatibility guide</a>
-      <a id="research" href="?route=research">Research</a>
+      <a id="research" href="?route=research">Show devices under research</a>
       <a id="manual-download" href="https://github.com/376east/prismestra/releases/latest">Release notes</a>
     </div>
     <details>
