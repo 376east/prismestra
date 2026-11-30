@@ -37,7 +37,7 @@ Each hardware observation below applies to the recorded build or research probe.
 | Selected native RGB | Skydimo, Fusion2, ENE and Valkyrie protocol implementations | [Transports and fixtures](../src/transport), [native adapters](../src/runtime/native.rs) | Compatibility is model- and firmware-specific. Per-device acceptance is pending. |
 | Windows Dynamic Lighting / LampArray | Planned | Direct adapter pending | — |
 
-On 9 November 2026, the packaged Windows preview at `76e91606b992` completed a 327-second full-kit run covering editor close and reopen, all seven output counters, and normal tray exit with restoration. The [revision-specific application record](validation/windows-preview1.json) includes its resource sample and limits. Visible colors and LCD pixels were outside that run.
+On 9 November 2026, the packaged Windows build at `76e91606b992` completed a 327-second full-kit run covering editor close and reopen, all seven output counters, and normal tray exit with restoration. The [revision-specific application record](validation/windows-full-kit-20261109.json) includes its resource sample and limits. Visible colors and LCD pixels were outside that run.
 
 ## What counts as support
 
