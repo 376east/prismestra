@@ -40,11 +40,32 @@ jobs:
     outputs:
       software: ${{ steps.scope.outputs.software }}
       package: ${{ steps.scope.outputs.package }}
+      release_version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
+      - name: Read the release candidate request
+        id: release
+        if: github.repository_id == '1450402221' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        shell: pwsh
+        run: |
+          $message = git log -1 --format=%B
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the exact checkout commit.' }
+          $trailers = $message | git interpret-trailers --parse
+          if ($LASTEXITCODE -ne 0) { throw 'Could not parse the release candidate request.' }
+          $request = @($trailers | Where-Object { $_ -match '^Prismestra-Setup-Candidate:' })
+          if (!$request.Count) { return }
+          if ($request.Count -ne 1 -or
+              $request[0] -cnotmatch '^Prismestra-Setup-Candidate: ((?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}\.0)$') {
+            throw 'Expected one Prismestra-Setup-Candidate trailer with a four-part .0 version.'
+          }
+          $version = $Matches[1]
+          if ($version.Split('.').Where({ [int]$_ -gt 65535 }).Count) {
+            throw 'Installer version fields must fit in 16 bits.'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
       - name: Select the required PR checks
         id: scope
         if: github.event_name == 'pull_request'
@@ -115,7 +136,7 @@ jobs:
   software:
     name: Full software checks
     if: >-
-      needs.quick.outputs.software == 'true' ||
+      needs.quick.outputs.software == 'true' || needs.quick.outputs.release_version != '' ||
       (github.event_name == 'workflow_dispatch' && (inputs.validation == 'software' || inputs.validation == 'setup'))
     needs: quick
     runs-on: windows-2022
@@ -204,7 +225,7 @@ jobs:
     needs: quick
     if: >-
       github.repository_id == '1450402221' &&
-      (needs.quick.outputs.package == 'true' ||
+      (needs.quick.outputs.package == 'true' || needs.quick.outputs.release_version != '' ||
        (github.event_name == 'workflow_dispatch' &&
         (inputs.validation == 'setup' ||
          (inputs.validation == 'openrgb' && github.ref == 'refs/heads/master' &&
@@ -220,6 +241,7 @@ jobs:
       fixtures: ${{ steps.build.outputs.fixtures }}
       sums_sha256: ${{ steps.build.outputs.sums_sha256 }}
       staged_gui_attempt: ${{ steps.staged-gui-selftest.outputs.attempt }}
+      version: ${{ steps.setup-version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -236,11 +258,11 @@ jobs:
           "vsdevcmd=$vsdevcmd" >> $env:GITHUB_OUTPUT
       - name: Select the Setup candidate version
         id: setup-version
-        if: github.event_name == 'pull_request' || inputs.validation == 'setup'
+        if: github.event_name == 'pull_request' || inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          REQUESTED_INSTALLER_VERSION: ${{ inputs.installer_version }}
+          REQUESTED_INSTALLER_VERSION: ${{ needs.quick.outputs.release_version || inputs.installer_version }}
         run: |
           if ($env:GITHUB_EVENT_NAME -ceq 'pull_request') {
             'version=0.0.0.1' >> $env:GITHUB_OUTPUT
@@ -294,6 +316,7 @@ jobs:
           OPENRGB_ONLY: ${{ inputs.validation == 'openrgb' }}
           OPENRGB_WRITE: ${{ github.ref == 'refs/heads/master' && runner.environment == 'github-hosted' }}
           OPENRGB_HIT: ${{ steps.openrgb-restore.outputs.cache-hit }}
+          RELEASE_MINIMUM: ${{ needs.quick.outputs.release_version != '' }}
           PRISMESTRA_VC_REDIST_X64_URL: ${{ vars.PRISMESTRA_VC_REDIST_X64_URL }}
           PRISMESTRA_WEBVIEW2_X64_URL: ${{ vars.PRISMESTRA_WEBVIEW2_X64_URL }}
         run: |
@@ -312,7 +335,9 @@ jobs:
           }
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
           if ($LASTEXITCODE) { throw 'Installing the candidate Rust toolchain failed' }
-          python scripts/build_windows_candidate.py --commit $env:GITHUB_SHA --version $env:INSTALLER_VERSION --vsdevcmd $env:VSDEVCMD --output $output @cacheArgs
+          $fixtureArgs = @()
+          if ($env:RELEASE_MINIMUM -ceq 'true') { $fixtureArgs += '--release-minimum' }
+          python scripts/build_windows_candidate.py --commit $env:GITHUB_SHA --version $env:INSTALLER_VERSION --vsdevcmd $env:VSDEVCMD --output $output @cacheArgs @fixtureArgs
           if ($LASTEXITCODE) { throw 'Building the Windows candidate failed' }
           "candidate=prismestra-compiled-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
           "fixtures=prismestra-lifecycle-inputs-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
@@ -329,7 +354,7 @@ jobs:
           key: ${{ steps.openrgb.outputs.key }}
       - name: Retain compiled Setup inputs before GUI verification
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: github.event_name == 'pull_request' || inputs.validation == 'setup'
+        if: github.event_name == 'pull_request' || inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
         with:
           name: ${{ steps.build.outputs.candidate }}
           path: ${{ runner.temp }}/prismestra-candidate/candidate/
@@ -419,7 +444,7 @@ jobs:
           compression-level: 0
           retention-days: 14
       - name: Retain the Setup build receipt
-        if: github.event_name == 'pull_request' || inputs.validation == 'setup'
+        if: github.event_name == 'pull_request' || inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: setup-build-receipt-${{ github.run_attempt }}
@@ -438,6 +463,98 @@ jobs:
             ${{ runner.temp }}/prismestra-candidate/component-lighting-smoke/
           if-no-files-found: ignore
           retention-days: 14
+
+  release-minimum:
+    name: Release minimum (${{ matrix.test }})
+    needs: [quick, package]
+    if: needs.quick.outputs.release_version != ''
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [light-launch, offline-launch, stable-upgrade]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.package.outputs.candidate }}
+          path: ${{ runner.temp }}/candidate
+      - name: Verify exact release installation
+        shell: pwsh
+        env:
+          SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
+          RELEASE_TEST: ${{ matrix.test }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Expected a disposable hosted runner.' }
+          $candidate = ./scripts/installer/verify_candidate.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256
+          $setup = @{
+            Installer = $candidate.Setup; ManifestSha256 = $candidate.ManifestSha256
+            Commit = $env:GITHUB_SHA; ReportDirectory = 'evidence'; DisposableRunner = $true
+          }
+          if ($env:RELEASE_TEST -ceq 'stable-upgrade') {
+            $baseline = Get-Content -LiteralPath scripts/installer/stable-upgrade-baseline.lock.json -Raw | ConvertFrom-Json
+            $previous = Join-Path $env:RUNNER_TEMP $baseline.file
+            Invoke-WebRequest -Uri $baseline.source -OutFile $previous -TimeoutSec 180
+            ./scripts/installer/test_offline_setup.ps1 @setup -Sha256 $candidate.SetupSha256 -PreviousInstaller $previous -Lightweight -MinimumUpgrade
+          } else {
+            $digest = $candidate.SetupSha256
+            if ($env:RELEASE_TEST -ceq 'offline-launch') {
+              $setup.Installer = $candidate.OfflineSetup
+              $setup.ManifestSha256 = $candidate.OfflineManifestSha256
+              $digest = $candidate.OfflineSetupSha256
+            }
+            ./scripts/installer/test_standard_user.ps1 @setup -InstallerSha256 $digest
+          }
+      - name: Retain the scenario evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-minimum-${{ matrix.test }}
+          path: evidence/*.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  release-candidate:
+    name: Retain verified release minimum
+    needs: [quick, software, package, release-minimum]
+    if: needs.quick.outputs.release_version != ''
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.package.outputs.candidate }}
+          path: ${{ runner.temp }}/candidate
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-minimum-*
+          path: ${{ runner.temp }}/minimum-reports
+      - name: Verify tested bytes and release minimum
+        shell: pwsh
+        env:
+          SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
+        run: |
+          $reports = Join-Path $env:RUNNER_TEMP minimum-reports
+          ./scripts/installer/record_release_minimum.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256 `
+            -LightReport (Join-Path $reports 'release-minimum-light-launch/standard-user.json') `
+            -OfflineReport (Join-Path $reports 'release-minimum-offline-launch/standard-user.json') `
+            -UpgradeReport (Join-Path $reports 'release-minimum-stable-upgrade/production-upgrade-minimum.json')
+          "SHA256SUMS.txt SHA-256: $env:SUMS_SHA256" >> $env:GITHUB_STEP_SUMMARY
+      - name: Archive the exact verified candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: prismestra-minimum-candidate-${{ github.run_attempt }}-${{ needs.package.outputs.version }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
 
   installer:
     name: Windows lifecycle (${{ matrix.test }})

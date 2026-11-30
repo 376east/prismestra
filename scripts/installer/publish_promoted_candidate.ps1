@@ -12,6 +12,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot release_minimum_evidence.ps1)
 $repository = '376east/prismestra'
 $published = @(gh api --hostname github.com --paginate --method GET "repos/$repository/releases" -F per_page=100 `
     --jq ".[] | select(.tag_name == `"$Tag`" and .draft == false and .prerelease == false) | .id")
@@ -24,6 +25,7 @@ $archiveReplay = $published.Count -eq 1
 $record = & (Join-Path $PSScriptRoot verify_promotion_record.ps1) -Path $PromotionRecordPath -Tag $Tag `
     -Commit $Commit -TagObject $TagObject -VerifyExisting:$archiveReplay
 $candidate = $record.candidate
+$minimum = $record.schema -eq 2
 $pins = @{
     ArtifactSha256 = $candidate.artifact_sha256
     Commit = $Commit
@@ -60,18 +62,29 @@ try {
             # GitHub provenance. Recovery reuses its exact reserved archive bytes.
             $root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
             $payload = (New-Item -ItemType Directory -Path (Join-Path $root candidate)).FullName
-            $null = & (Join-Path $PSScriptRoot expand_promotion_archive.ps1) @pins -Archive $ReserveArchive -Directory $payload
+            $verified = & (Join-Path $PSScriptRoot expand_promotion_archive.ps1) @pins -Archive $ReserveArchive -Directory $payload
+            if ($minimum) {
+                $evidence = Read-ReleaseMinimum (Join-Path $payload build-receipt.json) $verified $Commit $candidate.installer_version
+                if ($evidence.baseline_setup_sha256 -cne $candidate.baseline_setup_sha256 -or
+                    (Get-ReleaseMinimumDigest $evidence) -cne $candidate.release_minimum_sha256) {
+                    throw 'Reserved archive release minimum evidence differs from the protected receipt.'
+                }
+            }
             $payloadArgs.Directory = $payload
         }
         else {
             $receiptPath = & (Join-Path $PSScriptRoot verify_promotion_candidate.ps1) @pins `
                 -OutputDirectory $OutputDirectory -WorkflowId $candidate.workflow_id -RunId $candidate.run_id `
-                -RunAttempt $candidate.run_attempt -ArtifactId $candidate.artifact_id
+                -RunAttempt $candidate.run_attempt -ArtifactId $candidate.artifact_id -ReleaseMinimum:$minimum
             $observed = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -AsHashtable
             if ($observed.candidate_job_id -cne $candidate.candidate_job_id -or
                 $observed.candidate_job_started_at -cne $candidate.candidate_job_started_at -or
                 $observed.build_started_at -cne $candidate.build_started_at) {
                 throw 'The current archive provenance differs from the protected receipt.'
+            }
+            if ($minimum -and ($observed.baseline_setup_sha256 -cne $candidate.baseline_setup_sha256 -or
+                $observed.release_minimum_sha256 -cne $candidate.release_minimum_sha256)) {
+                throw 'Downloaded candidate release minimum evidence differs from the protected receipt.'
             }
             $payloadArgs.Directory = Join-Path (Split-Path -Parent $receiptPath) candidate
         }

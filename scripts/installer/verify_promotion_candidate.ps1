@@ -12,12 +12,15 @@ param(
     [string]$InstallerVersion,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$SumsSha256,
     [switch]$ForRecovery,
+    [switch]$ReleaseMinimum,
     [ValidatePattern('\A[^\x00-\x20\x7f]+\z')][string]$HeadBranch = 'master',
     [Parameter(Mandatory, ParameterSetName = 'Download')][string]$OutputDirectory,
     [Parameter(Mandatory, ParameterSetName = 'Provenance')][switch]$ProvenanceOnly
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot release_minimum_evidence.ps1)
+if ($ReleaseMinimum -and $ForRecovery) { throw 'Release minimum and recovery modes are mutually exclusive.' }
 if ($InstallerVersion.Split('.').Where({ [int]$_ -gt 65535 }).Count) {
     throw 'Installer version fields must fit in 16 bits.'
 }
@@ -62,14 +65,30 @@ function Read-CompletedStep($Job, [string]$Name) {
 $repositoryId = '1450402221'
 $workflowPath = '.github/workflows/windows.yml'
 $attemptRoute = "repos/$Repository/actions/runs/$RunId/attempts/$RunAttempt"
+$event = if ($ReleaseMinimum) { 'push' } else { 'workflow_dispatch' }
+
+function Test-PinnedAttempt($Run, [string]$Attempt) {
+    (Test-GitHubId $Run.id $RunId) -and (Test-GitHubId $Run.run_attempt $Attempt) -and
+        (Test-GitHubId $Run.workflow_id $WorkflowId) -and (Test-ExactText $Run.path $workflowPath) -and
+        (Test-GitHubId $Run.repository.id $repositoryId) -and (Test-GitHubId $Run.head_repository.id $repositoryId) -and
+        (Test-ExactText $Run.event $event) -and (Test-ExactText $Run.head_branch $HeadBranch) -and
+        (Test-ExactText $Run.head_sha $Commit) -and (Test-ExactText $Run.status 'completed')
+}
+
+function Confirm-MinimumJob($Job, [long]$Attempt, [string]$Name) {
+    if (-not (Test-GitHubId $Job.run_id $RunId) -or -not (Test-GitHubId $Job.run_attempt) -or
+        $Job.run_attempt -gt $Attempt -or -not (Test-GitHubId $Job.id) -or
+        -not (Test-ExactText $Job.head_sha $Commit) -or -not (Test-ExactText $Job.head_branch $HeadBranch) -or
+        !$Job.started_at -or !$Job.completed_at -or
+        -not (Test-ExactText $Job.status 'completed') -or -not (Test-ExactText $Job.conclusion 'success') -or
+        [DateTimeOffset]$Job.completed_at -lt [DateTimeOffset]$Job.started_at) {
+        throw "Required release minimum job did not succeed in the pinned run: $Name."
+    }
+}
+
 $run = Get-GitHubObject $attemptRoute
-if (-not (Test-GitHubId $run.id $RunId) -or -not (Test-GitHubId $run.run_attempt $RunAttempt) -or
-    -not (Test-GitHubId $run.workflow_id $WorkflowId) -or -not (Test-ExactText $run.path $workflowPath) -or
-    -not (Test-GitHubId $run.repository.id $repositoryId) -or
-    -not (Test-GitHubId $run.head_repository.id $repositoryId) -or
-    -not (Test-ExactText $run.event 'workflow_dispatch') -or -not (Test-ExactText $run.head_branch $HeadBranch) -or
-    -not (Test-ExactText $run.head_sha $Commit) -or -not (Test-ExactText $run.status 'completed') -or
-    -not (Test-ExactText $run.conclusion 'success')) {
+if (!(Test-PinnedAttempt $run $RunAttempt) -or !(Test-ExactText $run.conclusion 'success')) {
+    if ($ReleaseMinimum) { throw 'Expected the pinned successful Windows CI attempt from the exact master push.' }
     throw "Expected the pinned successful Windows CI attempt dispatched from $HeadBranch for this commit."
 }
 if (!$run.run_started_at) { throw 'Missing the pinned Windows CI attempt start time.' }
@@ -79,53 +98,107 @@ $attemptStart = [DateTimeOffset]$run.run_started_at
 # candidate job within the requested attempt as well.
 $attemptJobs = Get-GitHubObject "$attemptRoute/jobs?per_page=100"
 if ($attemptJobs.jobs -isnot [array]) { throw 'Invalid GitHub job list for the pinned attempt.' }
-$dependentJobs = 'Windows lifecycle (offline-setup)', 'Windows lifecycle (standard-user)',
-    'Windows lifecycle (first-scene-one-ddp)', 'Windows lifecycle (first-scene-two-ddp)',
-    'Windows lifecycle (stable-upgrade)', 'Windows lifecycle (upgrade-fixtures)',
-    'Retain verified Windows candidate'
-$required = @('Quick checks', 'Full software checks', 'Build Windows Setup candidate') + $dependentJobs
+if ($ReleaseMinimum) {
+    $lifecycleJobs = 'Release minimum (light-launch)', 'Release minimum (offline-launch)', 'Release minimum (stable-upgrade)'
+    $retentionJob = 'Retain verified release minimum'
+    $byteCheckName = 'Verify tested bytes and release minimum'
+} else {
+    $lifecycleJobs = 'Windows lifecycle (offline-setup)', 'Windows lifecycle (standard-user)',
+        'Windows lifecycle (first-scene-one-ddp)', 'Windows lifecycle (first-scene-two-ddp)',
+        'Windows lifecycle (stable-upgrade)', 'Windows lifecycle (upgrade-fixtures)'
+    $retentionJob = 'Retain verified Windows candidate'
+    $byteCheckName = 'Verify the tested bytes'
+}
+$required = @('Quick checks', 'Full software checks', 'Build Windows Setup candidate') + $lifecycleJobs + $retentionJob
 $jobs = @{}
+$inherited = @{}
 foreach ($name in $required) {
     $matching = @($attemptJobs.jobs | Where-Object { Test-ExactText $_.name $name })
     if ($matching.Count -ne 1) { throw "Expected one required job in the pinned attempt: $name." }
     $job = $matching[0]
-    if (-not (Test-GitHubId $job.run_id $RunId) -or -not (Test-GitHubId $job.run_attempt $RunAttempt) -or
-        -not (Test-GitHubId $job.id) -or !$job.started_at -or !$job.completed_at -or
-        -not (Test-ExactText $job.status 'completed') -or -not (Test-ExactText $job.conclusion 'success')) {
-        throw "Required candidate job did not succeed in the pinned attempt: $name."
-    }
-    # A selective retry can report reused jobs with the current run_attempt.
-    $jobStart = [DateTimeOffset]$job.started_at
-    if ($jobStart -lt $attemptStart -or [DateTimeOffset]$job.completed_at -lt $jobStart) {
-        throw "Required candidate job timing is outside the pinned attempt: $name. Re-run all jobs."
+    if ($ReleaseMinimum) {
+        Confirm-MinimumJob $job ([long]$RunAttempt) $name
+        if ([DateTimeOffset]$job.started_at -lt $attemptStart -or !(Test-GitHubId $job.run_attempt $RunAttempt)) {
+            if ($name -ceq $retentionJob -or [DateTimeOffset]$job.completed_at -gt $attemptStart) {
+                throw "Release minimum job must run in the pinned attempt: $name."
+            }
+            $inherited[$name] = $job
+        }
+    } else {
+        if (-not (Test-GitHubId $job.run_id $RunId) -or -not (Test-GitHubId $job.run_attempt $RunAttempt) -or
+            -not (Test-GitHubId $job.id) -or !$job.started_at -or !$job.completed_at -or
+            -not (Test-ExactText $job.status 'completed') -or -not (Test-ExactText $job.conclusion 'success')) {
+            throw "Required candidate job did not succeed in the pinned attempt: $name."
+        }
+        # A selective retry can report reused jobs with the current run_attempt.
+        $jobStart = [DateTimeOffset]$job.started_at
+        if ($jobStart -lt $attemptStart -or [DateTimeOffset]$job.completed_at -lt $jobStart) {
+            throw "Required candidate job timing is outside the pinned attempt: $name. Re-run all jobs."
+        }
     }
     $jobs[$name] = $job
 }
-$job = $jobs['Retain verified Windows candidate']
+if ($inherited.Count) {
+    # GitHub re-labels inherited successful jobs in the selected attempt's list
+    # while preserving their original timestamps. The retry has its own start.
+    $original = if ($RunAttempt -ceq '1') { $run } else {
+        Get-GitHubObject "repos/$Repository/actions/runs/$RunId/attempts/1"
+    }
+    if (!(Test-PinnedAttempt $original '1') -or !$original.run_started_at -or
+        [DateTimeOffset]$original.run_started_at -gt $attemptStart) {
+        throw 'Could not authenticate the start of the original release minimum run.'
+    }
+    foreach ($name in $inherited.Keys) {
+        if ([DateTimeOffset]$inherited[$name].started_at -lt [DateTimeOffset]$original.run_started_at) {
+            throw "Inherited release minimum job started before the original run: $name."
+        }
+    }
+}
+$job = $jobs[$retentionJob]
 $buildJob = $jobs['Build Windows Setup candidate']
 $buildStarted = [DateTimeOffset]$buildJob.started_at
 $build = Read-CompletedStep $buildJob 'Build the installer and lifecycle inputs'
-$editorStand = Read-CompletedStep $buildJob 'Self-test the staged Prismestra GUI'
-if ($build.end -gt $editorStand.start) {
-    throw 'The native editor stand started before candidate build completion.'
-}
-foreach ($name in $dependentJobs) {
-    if ($editorStand.end -gt [DateTimeOffset]$jobs[$name].started_at) {
-        throw "The native editor stand had not completed before $name."
-    }
-}
-$offline = Read-CompletedStep $jobs['Windows lifecycle (offline-setup)'] 'Verify Offline Setup and uninstall without a pending restart'
-$recovery = Read-CompletedStep $jobs['Windows lifecycle (stable-upgrade)'] 'Verify interrupted Stable update recovery and pinned runtime repair'
-$byteCheck = Read-CompletedStep $job 'Verify the tested bytes'
+$byteCheck = Read-CompletedStep $job $byteCheckName
 $upload = Read-CompletedStep $job 'Archive the exact verified candidate'
-if ($buildStarted -gt $offline.start -or $offline.end -gt $byteCheck.start -or
-    $buildStarted -gt $recovery.start -or $recovery.end -gt $byteCheck.start -or $byteCheck.end -gt $upload.start) {
-    throw 'Candidate retention preceded the completed Offline lifecycle, Stable recovery or byte verification.'
+if ($ReleaseMinimum) {
+    foreach ($name in $lifecycleJobs) {
+        $lifecycle = Read-CompletedStep $jobs[$name] 'Verify exact release installation'
+        if ($build.end -gt [DateTimeOffset]$jobs[$name].started_at -or
+            [DateTimeOffset]$buildJob.completed_at -gt $lifecycle.start -or
+            [DateTimeOffset]$jobs[$name].completed_at -gt [DateTimeOffset]$job.started_at -or
+            $lifecycle.end -gt $byteCheck.start) {
+            throw "Release minimum timing does not follow build and precede retention: $name."
+        }
+    }
+    foreach ($name in 'Quick checks', 'Full software checks') {
+        if ([DateTimeOffset]$jobs[$name].completed_at -gt [DateTimeOffset]$job.started_at) {
+            throw "Release minimum retention must follow $name."
+        }
+    }
+    if ($byteCheck.end -gt $upload.start) { throw 'Release minimum artifact upload preceded byte verification.' }
+} else {
+    $editorStand = Read-CompletedStep $buildJob 'Self-test the staged Prismestra GUI'
+    if ($build.end -gt $editorStand.start) {
+        throw 'The native editor stand started before candidate build completion.'
+    }
+    foreach ($name in $lifecycleJobs + $retentionJob) {
+        if ($editorStand.end -gt [DateTimeOffset]$jobs[$name].started_at) {
+            throw "The native editor stand had not completed before $name."
+        }
+    }
+    $offline = Read-CompletedStep $jobs['Windows lifecycle (offline-setup)'] 'Verify Offline Setup and uninstall without a pending restart'
+    $recovery = Read-CompletedStep $jobs['Windows lifecycle (stable-upgrade)'] 'Verify interrupted Stable update recovery and pinned runtime repair'
+    if ($buildStarted -gt $offline.start -or $offline.end -gt $byteCheck.start -or
+        $buildStarted -gt $recovery.start -or $recovery.end -gt $byteCheck.start -or $byteCheck.end -gt $upload.start) {
+        throw 'Candidate retention preceded the completed Offline lifecycle, Stable recovery or byte verification.'
+    }
 }
 
 $artifactRoute = "repos/$Repository/actions/artifacts/$ArtifactId"
 $artifact = Get-GitHubObject $artifactRoute
-$artifactName = if ($stableArtifact) {
+$artifactName = if ($ReleaseMinimum) {
+    "prismestra-minimum-candidate-$RunAttempt-$InstallerVersion"
+} elseif ($stableArtifact) {
     "prismestra-promotion-candidate-$RunAttempt-$InstallerVersion"
 } else { "prismestra-verified-candidate-$RunAttempt" }
 $provenance = $artifact.workflow_run
@@ -145,9 +218,22 @@ if ($artifact.expired -isnot [bool] -or (!$ProvenanceOnly -and
 if ($created -lt $upload.start -or $created -gt $upload.end) {
     throw 'Candidate artifact was created outside the pinned attempt job.'
 }
+$candidateJobStartedAt = ([DateTimeOffset]$job.started_at).ToUniversalTime().ToString('o')
+$buildStartedAt = $buildStarted.ToUniversalTime().ToString('o')
+$expiresAt = $expires.ToUniversalTime().ToString('o')
 # A retained ZIP can still be checked against authenticated metadata after its
 # download expires. The caller verifies the archive against this exact digest.
-if ($ProvenanceOnly) { return }
+if ($ProvenanceOnly) {
+    if ($ReleaseMinimum) {
+        [pscustomobject]@{
+            candidate_job_id = [string]$job.id
+            candidate_job_started_at = $candidateJobStartedAt
+            build_started_at = $buildStartedAt
+            artifact_expires_at = $expiresAt
+        }
+    }
+    return
+}
 
 $root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 try {
@@ -179,7 +265,8 @@ try {
         return $evidencePath
     }
     $evidence = [ordered]@{
-        scope = 'github_candidate_provenance_and_bytes'
+        scope = if ($ReleaseMinimum) { 'github_minimum_candidate_provenance_and_bytes' }
+            else { 'github_candidate_provenance_and_bytes' }
         repository = $Repository
         repository_id = $repositoryId
         workflow_path = $workflowPath
@@ -187,14 +274,22 @@ try {
         run_id = $RunId
         run_attempt = $RunAttempt
         candidate_job_id = [string]$job.id
-        candidate_job_started_at = ([DateTimeOffset]$job.started_at).ToUniversalTime().ToString('o')
-        build_started_at = $buildStarted.ToUniversalTime().ToString('o')
+        candidate_job_started_at = $candidateJobStartedAt
+        build_started_at = $buildStartedAt
         artifact_id = $ArtifactId
         artifact_sha256 = $ArtifactSha256
-        offline_setup_lifecycle_verified = $true
-        native_editor_stand_verified = $true
-        stable_upgrade_recovery_verified = $true
-        artifact_expires_at = $expires.ToUniversalTime().ToString('o')
+    }
+    if ($ReleaseMinimum) {
+        $minimum = Read-ReleaseMinimum (Join-Path $candidatePath 'build-receipt.json') $verified $Commit $InstallerVersion
+        $evidence.baseline_setup_sha256 = $minimum.baseline_setup_sha256
+        $evidence.release_minimum_sha256 = Get-ReleaseMinimumDigest $minimum
+    } else {
+        $evidence.offline_setup_lifecycle_verified = $true
+        $evidence.native_editor_stand_verified = $true
+        $evidence.stable_upgrade_recovery_verified = $true
+    }
+    $evidence += [ordered]@{
+        artifact_expires_at = $expiresAt
         commit = $Commit
         installer_version = $InstallerVersion
         sums_sha256 = $SumsSha256

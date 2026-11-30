@@ -105,69 +105,87 @@ try {
     Assert-RecordObject $root 'promotion record'
     $schema = [System.Text.Json.JsonElement]::new()
     if (!$root.TryGetProperty('schema', [ref]$schema) -or $schema.ValueKind -ne 'Number' -or
-        $schema.GetRawText() -cne '1') { throw 'Expected promotion record schema integer 1.' }
-    Assert-RawTimes $root 'promotion record' @('matrix_frozen_at', 'approved_at')
+        $schema.GetRawText() -cnotin @('1', '2')) { throw 'Expected promotion record schema integer 1 or 2.' }
+    $minimum = $schema.GetRawText() -ceq '2'
+    Assert-RawTimes $root 'promotion record' @('approved_at')
     $rawCandidate = [System.Text.Json.JsonElement]::new()
     if (!$root.TryGetProperty('candidate', [ref]$rawCandidate)) { throw 'Missing the protected candidate object.' }
     Assert-RecordObject $rawCandidate 'candidate'
     Assert-RawTimes $rawCandidate 'candidate' @('build_started_at', 'candidate_job_started_at', 'verified_at', 'artifact_expires_at')
-    $rawRecovery = [System.Text.Json.JsonElement]::new()
-    if (!$root.TryGetProperty('recovery_setup', [ref]$rawRecovery)) { throw 'Missing the pinned recovery Setup.' }
-    Assert-RecordObject $rawRecovery 'recovery_setup'
-    $recoveryFields = @($rawRecovery.EnumerateObject() | ForEach-Object Name)
-    $legacyRecoveryPin = $VerifyExisting -and ('manifest_sha256', 'app_sha256', 'backend_sha256' |
-        Where-Object { $_ -cin $recoveryFields }).Count -eq 0
-    $rawReceipts = [System.Text.Json.JsonElement]::new()
-    if (!$root.TryGetProperty('receipts', [ref]$rawReceipts) -or $rawReceipts.ValueKind -ne 'Array') {
-        throw 'Expected the normalized acceptance receipts array.'
-    }
-    foreach ($rawReceipt in $rawReceipts.EnumerateArray()) {
-        Assert-RecordObject $rawReceipt 'acceptance receipt'
-        $scenario = [System.Text.Json.JsonElement]::new()
-        $scope = if ($rawReceipt.TryGetProperty('scenario', [ref]$scenario) -and $scenario.ValueKind -eq 'String' -and
-            $scenario.GetString() -cmatch '\A[a-z0-9-]+\z') { $scenario.GetString() } else { 'acceptance receipt' }
-        Assert-RawTimes $rawReceipt $scope @('tested_at', 'valid_until')
-        $observations = [System.Text.Json.JsonElement]::new()
-        $physical = if ($physicalFields.ContainsKey($scope)) {
-            @('ordinary_installed_resident_observed') + $physicalFields[$scope]
+    if ($minimum) {
+        $recordFields = 'schema', 'tag', 'tag_object', 'candidate', 'approved_at'
+        $candidateFields = 'scope', 'repository', 'repository_id', 'workflow_path', 'workflow_id', 'run_id',
+            'run_attempt', 'candidate_job_id', 'candidate_job_started_at', 'build_started_at', 'artifact_id',
+            'artifact_sha256', 'artifact_expires_at', 'commit', 'installer_version', 'sums_sha256',
+            'build_receipt_sha256', 'setup_sha256', 'offline_setup_sha256', 'install_manifest_sha256',
+            'offline_install_manifest_sha256', 'sources_sha256', 'app_sha256', 'backend_sha256', 'verified_at',
+            'baseline_setup_sha256', 'release_minimum_sha256'
+        foreach ($name in ($root.EnumerateObject() | ForEach-Object Name)) {
+            if ($name -cnotin $recordFields) { throw "Unexpected release minimum record field: $name." }
         }
-        if ($rawReceipt.TryGetProperty('physical_observations', [ref]$observations)) {
-            if (!$physical) { throw "Unexpected physical observations: $scope." }
-            Assert-RecordObject $observations "$scope.physical_observations"
-            if (@($observations.EnumerateObject()).Count -ne $physical.Count) {
-                throw "Expected the exact physical observation fields: $scope."
+        foreach ($name in ($rawCandidate.EnumerateObject() | ForEach-Object Name)) {
+            if ($name -cnotin $candidateFields) { throw "Unexpected release minimum candidate field: $name." }
+        }
+    } else {
+        Assert-RawTimes $root 'promotion record' @('matrix_frozen_at')
+        $rawRecovery = [System.Text.Json.JsonElement]::new()
+        if (!$root.TryGetProperty('recovery_setup', [ref]$rawRecovery)) { throw 'Missing the pinned recovery Setup.' }
+        Assert-RecordObject $rawRecovery 'recovery_setup'
+        $recoveryFields = @($rawRecovery.EnumerateObject() | ForEach-Object Name)
+        $legacyRecoveryPin = $VerifyExisting -and ('manifest_sha256', 'app_sha256', 'backend_sha256' |
+            Where-Object { $_ -cin $recoveryFields }).Count -eq 0
+        $rawReceipts = [System.Text.Json.JsonElement]::new()
+        if (!$root.TryGetProperty('receipts', [ref]$rawReceipts) -or $rawReceipts.ValueKind -ne 'Array') {
+            throw 'Expected the normalized acceptance receipts array.'
+        }
+        foreach ($rawReceipt in $rawReceipts.EnumerateArray()) {
+            Assert-RecordObject $rawReceipt 'acceptance receipt'
+            $scenario = [System.Text.Json.JsonElement]::new()
+            $scope = if ($rawReceipt.TryGetProperty('scenario', [ref]$scenario) -and $scenario.ValueKind -eq 'String' -and
+                $scenario.GetString() -cmatch '\A[a-z0-9-]+\z') { $scenario.GetString() } else { 'acceptance receipt' }
+            Assert-RawTimes $rawReceipt $scope @('tested_at', 'valid_until')
+            $observations = [System.Text.Json.JsonElement]::new()
+            $physical = if ($physicalFields.ContainsKey($scope)) {
+                @('ordinary_installed_resident_observed') + $physicalFields[$scope]
             }
-            foreach ($field in $physical) {
-                $value = [System.Text.Json.JsonElement]::new()
-                if (!$observations.TryGetProperty($field, [ref]$value) -or $value.ValueKind -ne 'True') {
-                    throw "Physical observation must be true: $scope ($field)."
+            if ($rawReceipt.TryGetProperty('physical_observations', [ref]$observations)) {
+                if (!$physical) { throw "Unexpected physical observations: $scope." }
+                Assert-RecordObject $observations "$scope.physical_observations"
+                if (@($observations.EnumerateObject()).Count -ne $physical.Count) {
+                    throw "Expected the exact physical observation fields: $scope."
                 }
+                foreach ($field in $physical) {
+                    $value = [System.Text.Json.JsonElement]::new()
+                    if (!$observations.TryGetProperty($field, [ref]$value) -or $value.ValueKind -ne 'True') {
+                        throw "Physical observation must be true: $scope ($field)."
+                    }
+                }
+            } elseif ($physical -and !$VerifyExisting) {
+                throw "Missing physical observations: $scope."
             }
-        } elseif ($physical -and !$VerifyExisting) {
-            throw "Missing physical observations: $scope."
-        }
-        if ($rawReceipt.TryGetProperty('uninstall_observations', [ref]$observations)) {
-            if ($scope -cne 'uninstall-other-profile') { throw "Unexpected uninstall observations: $scope." }
-            $null = Read-UninstallOtherProfileObservations $observations $rawReceipt
-        } elseif ($scope -ceq 'uninstall-other-profile' -and !$VerifyExisting) {
-            throw 'Missing uninstall observations: uninstall-other-profile.'
-        }
-        if ($rawReceipt.TryGetProperty('recovery_observations', [ref]$observations)) {
-            if ($scope -cne 'recovery-upgrade-compatible') { throw "Unexpected recovery observations: $scope." }
-            $null = Read-RecoveryUpgradeObservations $observations $rawReceipt $rawRecovery
-        } elseif ($scope -ceq 'recovery-upgrade-compatible' -and !$legacyRecoveryPin) {
-            throw 'Missing recovery observations: recovery-upgrade-compatible.'
-        }
-        if ($setupOutcomes.ContainsKey($scope)) {
-            $exitCode = [System.Text.Json.JsonElement]::new()
-            $restartFlag = [System.Text.Json.JsonElement]::new()
-            $hasExitCode = $rawReceipt.TryGetProperty('setup_exit_code', [ref]$exitCode)
-            $hasRestartFlag = $rawReceipt.TryGetProperty('reboot_required', [ref]$restartFlag)
-            if ($VerifyExisting -and !$hasExitCode -and !$hasRestartFlag) { continue }
-            if (!$hasExitCode -or $exitCode.ValueKind -ne 'Number' -or
-                $exitCode.GetRawText() -cnotmatch '\A(?:0|[1-9][0-9]{0,4})\z' -or $exitCode.GetInt32() -gt [uint16]::MaxValue -or
-                !$hasRestartFlag -or $restartFlag.ValueKind -notin @('True', 'False')) {
-                throw "Invalid or missing Setup exit code and reboot flag: $scope."
+            if ($rawReceipt.TryGetProperty('uninstall_observations', [ref]$observations)) {
+                if ($scope -cne 'uninstall-other-profile') { throw "Unexpected uninstall observations: $scope." }
+                $null = Read-UninstallOtherProfileObservations $observations $rawReceipt
+            } elseif ($scope -ceq 'uninstall-other-profile' -and !$VerifyExisting) {
+                throw 'Missing uninstall observations: uninstall-other-profile.'
+            }
+            if ($rawReceipt.TryGetProperty('recovery_observations', [ref]$observations)) {
+                if ($scope -cne 'recovery-upgrade-compatible') { throw "Unexpected recovery observations: $scope." }
+                $null = Read-RecoveryUpgradeObservations $observations $rawReceipt $rawRecovery
+            } elseif ($scope -ceq 'recovery-upgrade-compatible' -and !$legacyRecoveryPin) {
+                throw 'Missing recovery observations: recovery-upgrade-compatible.'
+            }
+            if ($setupOutcomes.ContainsKey($scope)) {
+                $exitCode = [System.Text.Json.JsonElement]::new()
+                $restartFlag = [System.Text.Json.JsonElement]::new()
+                $hasExitCode = $rawReceipt.TryGetProperty('setup_exit_code', [ref]$exitCode)
+                $hasRestartFlag = $rawReceipt.TryGetProperty('reboot_required', [ref]$restartFlag)
+                if ($VerifyExisting -and !$hasExitCode -and !$hasRestartFlag) { continue }
+                if (!$hasExitCode -or $exitCode.ValueKind -ne 'Number' -or
+                    $exitCode.GetRawText() -cnotmatch '\A(?:0|[1-9][0-9]{0,4})\z' -or $exitCode.GetInt32() -gt [uint16]::MaxValue -or
+                    !$hasRestartFlag -or $restartFlag.ValueKind -notin @('True', 'False')) {
+                    throw "Invalid or missing Setup exit code and reboot flag: $scope."
+                }
             }
         }
     }
@@ -180,25 +198,15 @@ $version = $Tag.Substring(1) + '.0'
 $tagMatches = if ($PSCmdlet.ParameterSetName -ceq 'BeforeTagCreation') { !$record.ContainsKey('tag_object') } else {
     Test-ExactText $record.tag_object $TagObject
 }
+$scope = if ($minimum) { 'github_minimum_candidate_provenance_and_bytes' } else { 'github_candidate_provenance_and_bytes' }
 if ($version.Split('.').Where({[int]$_ -gt 65535}).Count -or
     !(Test-ExactText $record.tag $Tag) -or !$tagMatches -or
-    !(Test-ExactText $candidate.scope 'github_candidate_provenance_and_bytes') -or
+    !(Test-ExactText $candidate.scope $scope) -or
     !(Test-ExactText $candidate.repository '376east/prismestra') -or
     !(Test-ExactText $candidate.repository_id '1450402221') -or
     !(Test-ExactText $candidate.workflow_path '.github/workflows/windows.yml') -or
     !(Test-ExactText $candidate.commit $Commit) -or !(Test-ExactText $candidate.installer_version $version)) {
     throw 'The protected record must describe this exact stable tag and candidate.'
-}
-if ($candidate.stable_upgrade_recovery_verified -isnot [bool] -or !$candidate.stable_upgrade_recovery_verified) {
-    throw 'The protected candidate lacks verified stable upgrade recovery.'
-}
-if ((!$VerifyExisting -or $candidate.ContainsKey('offline_setup_lifecycle_verified')) -and
-    ($candidate.offline_setup_lifecycle_verified -isnot [bool] -or !$candidate.offline_setup_lifecycle_verified)) {
-    throw 'The protected candidate lacks verified Offline Setup lifecycle evidence.'
-}
-if ((!$VerifyExisting -or $candidate.ContainsKey('native_editor_stand_verified')) -and
-    ($candidate.native_editor_stand_verified -isnot [bool] -or !$candidate.native_editor_stand_verified)) {
-    throw 'The protected candidate lacks verified native editor stand evidence.'
 }
 foreach ($name in 'workflow_id', 'run_id', 'run_attempt', 'candidate_job_id', 'artifact_id') {
     if ($candidate[$name] -isnot [string] -or $candidate[$name] -cnotmatch '\A[1-9][0-9]*\z') {
@@ -211,9 +219,44 @@ foreach ($name in 'artifact_sha256', 'sums_sha256', 'setup_sha256', 'offline_set
         throw "Missing candidate digest: $name."
     }
 }
-if ((!$VerifyExisting -or $candidate.ContainsKey('build_receipt_sha256')) -and
+if (($minimum -or !$VerifyExisting -or $candidate.ContainsKey('build_receipt_sha256')) -and
     ($candidate.build_receipt_sha256 -isnot [string] -or $candidate.build_receipt_sha256 -cnotmatch '\A[0-9a-f]{64}\z')) {
     throw 'Missing candidate digest: build_receipt_sha256.'
+}
+$buildStarted = Read-Time $candidate.build_started_at 'build_started_at'
+$started = Read-Time $candidate.candidate_job_started_at 'candidate_job_started_at'
+$verified = Read-Time $candidate.verified_at 'candidate.verified_at'
+$expires = Read-Time $candidate.artifact_expires_at 'candidate.artifact_expires_at'
+$approved = Read-Time $record.approved_at 'approved_at'
+$now = [datetimeoffset]::UtcNow
+if ($minimum) {
+    foreach ($name in 'baseline_setup_sha256', 'release_minimum_sha256') {
+        if ($candidate[$name] -isnot [string] -or $candidate[$name] -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw "Missing candidate digest: $name."
+        }
+    }
+    if (!$VerifyExisting) {
+        $pin = Get-Content -LiteralPath (Join-Path $PSScriptRoot stable-upgrade-baseline.lock.json) -Raw | ConvertFrom-Json
+        if (!(Test-ExactText $pin.sha256 $candidate.baseline_setup_sha256)) {
+            throw 'The release minimum baseline differs from the checkout upgrade pin.'
+        }
+    }
+    if ($buildStarted -gt $started -or $started -gt $verified -or $verified -ge $expires -or
+        $approved -lt $verified -or $approved -gt $now) {
+        throw 'Promotion chronology does not bind the verified release minimum candidate.'
+    }
+    return $record
+}
+if ($candidate.stable_upgrade_recovery_verified -isnot [bool] -or !$candidate.stable_upgrade_recovery_verified) {
+    throw 'The protected candidate lacks verified stable upgrade recovery.'
+}
+if ((!$VerifyExisting -or $candidate.ContainsKey('offline_setup_lifecycle_verified')) -and
+    ($candidate.offline_setup_lifecycle_verified -isnot [bool] -or !$candidate.offline_setup_lifecycle_verified)) {
+    throw 'The protected candidate lacks verified Offline Setup lifecycle evidence.'
+}
+if ((!$VerifyExisting -or $candidate.ContainsKey('native_editor_stand_verified')) -and
+    ($candidate.native_editor_stand_verified -isnot [bool] -or !$candidate.native_editor_stand_verified)) {
+    throw 'The protected candidate lacks verified native editor stand evidence.'
 }
 $recovery = $record.recovery_setup
 $recoveryRunFields = 'run_id', 'run_attempt', 'artifact_id'
@@ -254,12 +297,6 @@ if (!$VerifyExisting) {
     if (!(Test-ExactText $pin.sha256 $baseline)) { throw 'The acceptance baseline differs from the checkout upgrade pin.' }
 }
 $frozen = Read-Time $record.matrix_frozen_at 'matrix_frozen_at'
-$buildStarted = Read-Time $candidate.build_started_at 'build_started_at'
-$started = Read-Time $candidate.candidate_job_started_at 'candidate_job_started_at'
-$verified = Read-Time $candidate.verified_at 'candidate.verified_at'
-$expires = Read-Time $candidate.artifact_expires_at 'candidate.artifact_expires_at'
-$approved = Read-Time $record.approved_at 'approved_at'
-$now = [datetimeoffset]::UtcNow
 if ($frozen -gt $buildStarted -or $buildStarted -gt $started -or $started -gt $verified -or $verified -ge $expires -or
     $approved -lt $verified -or $approved -gt $now) {
     throw 'Promotion chronology does not bind a frozen matrix and retained candidate.'

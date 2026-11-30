@@ -3,23 +3,32 @@
 param(
     [Parameter(Mandatory)][string]$CandidateReceipt,
     [Parameter(Mandatory)][string]$CandidateArchive,
-    [Parameter(Mandatory)][string]$RecoverySetupRecord,
-    [Parameter(Mandatory)][string]$RecoveryArchive,
-    [Parameter(Mandatory)][string]$ReportsDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'LegacyDraft')]
+    [Parameter(Mandatory, ParameterSetName = 'LegacySeal')][string]$RecoverySetupRecord,
+    [Parameter(Mandatory, ParameterSetName = 'LegacyDraft')]
+    [Parameter(Mandatory, ParameterSetName = 'LegacySeal')][string]$RecoveryArchive,
+    [Parameter(Mandatory, ParameterSetName = 'LegacyDraft')]
+    [Parameter(Mandatory, ParameterSetName = 'LegacySeal')][string]$ReportsDirectory,
     [Parameter(Mandatory)][ValidatePattern('\Av(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\z', Options = 'None')][string]$Tag,
-    [Parameter(Mandatory)][string]$MatrixFrozenAt,
+    [Parameter(Mandatory, ParameterSetName = 'LegacyDraft')]
+    [Parameter(Mandatory, ParameterSetName = 'LegacySeal')][string]$MatrixFrozenAt,
     [Parameter(Mandatory)][string]$ApprovedAt,
     [Parameter(Mandatory)][string]$OutputFile,
-    [Parameter(Mandatory, ParameterSetName = 'Seal')][switch]$UseLocalTag,
-    [Parameter(Mandatory, ParameterSetName = 'Seal')][string]$ApprovedDraft,
     [Parameter(Mandatory, ParameterSetName = 'Seal')]
+    [Parameter(Mandatory, ParameterSetName = 'LegacySeal')][switch]$UseLocalTag,
+    [Parameter(Mandatory, ParameterSetName = 'Seal')]
+    [Parameter(Mandatory, ParameterSetName = 'LegacySeal')][string]$ApprovedDraft,
+    [Parameter(Mandatory, ParameterSetName = 'Seal')]
+    [Parameter(Mandatory, ParameterSetName = 'LegacySeal')]
     [ValidatePattern('\A[0-9a-f]{64}\z', Options = 'None')][string]$ApprovedDraftSha256
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot setup_client_acceptance.ps1)
 . (Join-Path $PSScriptRoot promotion_tag_binding.ps1)
-if ($PSCmdlet.ParameterSetName -ceq 'Seal' -and !$UseLocalTag) {
+. (Join-Path $PSScriptRoot release_minimum_evidence.ps1)
+$legacy = $PSCmdlet.ParameterSetName -clike 'Legacy*'
+if ($PSCmdlet.ParameterSetName -clike '*Seal' -and !$UseLocalTag) {
     throw 'Sealing requires -UseLocalTag.'
 }
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
@@ -108,98 +117,116 @@ function Confirm-PackageEvidence([string]$Path, $Pins, [hashtable]$HashFields, [
             $field = $HashFields[$property]
             if ($verified.$property -cne $Pins[$field]) { throw "$Mismatch for $field." }
         }
+        if ($Pins.scope -ceq 'github_minimum_candidate_provenance_and_bytes') {
+            $minimum = Read-ReleaseMinimum (Join-Path $reserve build-receipt.json) $verified $Pins.commit $Pins.installer_version
+            if ($minimum.baseline_setup_sha256 -cne $Pins.baseline_setup_sha256 -or
+                (Get-ReleaseMinimumDigest $minimum) -cne $Pins.release_minimum_sha256) {
+                throw 'Release minimum evidence in the candidate archive differs from the receipt.'
+            }
+        }
     } finally { [IO.Directory]::Delete($reserve, $true) }
 }
 
 $document = Read-Document (Read-BoundedBytes $CandidateReceipt 48KB)
 try {
-    $candidate = Read-Scalars $document.RootElement @('scope', 'repository', 'repository_id', 'workflow_path',
+    $candidateFields = @('scope', 'repository', 'repository_id', 'workflow_path',
         'workflow_id', 'run_id', 'run_attempt', 'candidate_job_id', 'candidate_job_started_at', 'build_started_at',
         'artifact_id', 'artifact_sha256', 'artifact_expires_at', 'commit', 'installer_version', 'sums_sha256',
         'build_receipt_sha256', 'setup_sha256', 'offline_setup_sha256', 'install_manifest_sha256',
-        'offline_install_manifest_sha256', 'sources_sha256', 'app_sha256', 'backend_sha256', 'verified_at') `
-        'candidate receipt' @('offline_setup_lifecycle_verified', 'native_editor_stand_verified', 'stable_upgrade_recovery_verified')
-} finally { $document.Dispose() }
-$document = Read-Document (Read-BoundedBytes $RecoverySetupRecord 48KB)
-try {
-    $recoveryPin = $document.RootElement.Clone()
-    $recovery = Read-Scalars $recoveryPin @('setup_sha256', 'commit', 'installer_version',
-        'manifest_sha256', 'app_sha256', 'backend_sha256', 'artifact_sha256', 'sums_sha256',
-        'run_id', 'run_attempt', 'artifact_id', 'head_branch') 'recovery Setup record'
+        'offline_install_manifest_sha256', 'sources_sha256', 'app_sha256', 'backend_sha256', 'verified_at')
+    $candidateFlags = @()
+    if ($legacy) {
+        $candidateFlags = @('offline_setup_lifecycle_verified', 'native_editor_stand_verified', 'stable_upgrade_recovery_verified')
+    } else { $candidateFields += 'baseline_setup_sha256', 'release_minimum_sha256' }
+    $candidate = Read-Scalars $document.RootElement $candidateFields 'candidate receipt' $candidateFlags
 } finally { $document.Dispose() }
 
-$receiptFields = 'scenario', 'result', 'outcome', 'source', 'family', 'variant', 'platform', 'os_build',
-    'original_account', 'elevation', 'reboot', 'previous_setup_sha256', 'tested_at', 'valid_until',
-    'commit', 'artifact_id', 'artifact_sha256', 'installer_sha256', 'manifest_sha256', 'app_sha256', 'backend_sha256',
-    'webview2_before', 'vc_runtime_before', 'egress', 'target_profile', 'effective_uninstaller_account',
-    'offline_binding', 'live_binding_removal',
-    'editors', 'transports', 'recovery_setup_sha256', 'recovery_commit', 'recovery_installer_version'
-$reportRoot = Get-Item -LiteralPath $ReportsDirectory -Force
-if ($reportRoot -isnot [IO.DirectoryInfo] -or ($reportRoot.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    throw 'Expected a regular original reports directory.'
-}
-$reports = @(Get-ChildItem -LiteralPath $reportRoot.FullName -File -Force | Where-Object Extension -IEQ '.json' |
-    Select-Object -First 65)
-if ($reports.Count -eq 0 -or $reports.Count -gt 64) { throw 'Expected between one and 64 original report files.' }
-$cleanSetupScenarios = Get-CleanSetupScenarios
-$receipts = [Collections.Generic.SortedDictionary[string, object]]::new([StringComparer]::Ordinal)
-foreach ($report in $reports) {
-    if ($report.Name -cnotmatch '\A[a-z0-9]+(?:-[a-z0-9]+)*\.json\z') { throw 'Expected a canonical scenario report basename.' }
-    $bytes = Read-BoundedBytes $report.FullName 1MB
-    $document = Read-Document $bytes
+function New-LegacyPromotionRecord {
+    $document = Read-Document (Read-BoundedBytes $RecoverySetupRecord 48KB)
     try {
-        $envelope = Read-Object $document.RootElement @('schema', 'receipt', 'observations', 'physical_observations',
-            'uninstall_observations', 'recovery_observations') $report.Name
-        if (!$envelope.ContainsKey('schema') -or $envelope.schema.ValueKind -ne 'Number' -or
-            $envelope.schema.GetRawText() -cne '1' -or !$envelope.ContainsKey('receipt')) {
-            throw "Expected schema 1 and a receipt in $($report.Name)."
-        }
-        $receipt = Read-Scalars $envelope.receipt $receiptFields $report.Name @('reboot_required') @('setup_exit_code')
-        if ($receipt.scenario -cne $report.BaseName -or $receipts.ContainsKey($report.BaseName)) {
-            throw 'Expected one original report per matching scenario basename.'
-        }
-        if ($cleanSetupScenarios.Contains($receipt.scenario)) {
-            if (!$envelope.ContainsKey('observations')) { throw "Missing clean Setup observations: $($receipt.scenario)." }
-            try { Assert-CleanSetupObservations $envelope.observations $receipt }
-            catch { throw "Invalid clean Setup observations: $($receipt.scenario). $($_.Exception.Message)" }
-        }
-        if ($envelope.ContainsKey('physical_observations')) {
-            $scope = "$($report.Name).physical_observations"
-            $physical = $envelope.physical_observations
-            if ($physical.ValueKind -ne 'Object') { throw "Expected a JSON object for $scope." }
-            $keys = @($physical.EnumerateObject() | Select-Object -First 6 -ExpandProperty Name)
-            if ($keys.Count -gt 5 -or @($keys -cnotmatch '\A[a-z][a-z0-9_]{0,63}\z').Count) {
-                throw "Invalid JSON property in $scope."
-            }
-            # The protected validator checks the exact scenario-specific key set and values.
-            $receipt.physical_observations = Read-Scalars $physical @() $scope $keys
-        }
-        if ($envelope.ContainsKey('uninstall_observations')) {
-            if ($receipt.scenario -cne 'uninstall-other-profile') {
-                throw "Unexpected uninstall observations: $($receipt.scenario)."
-            }
-            $receipt.uninstall_observations = Read-UninstallOtherProfileObservations $envelope.uninstall_observations $envelope.receipt
-        } elseif ($receipt.scenario -ceq 'uninstall-other-profile') {
-            throw 'Missing uninstall observations: uninstall-other-profile.'
-        }
-        if ($envelope.ContainsKey('recovery_observations')) {
-            if ($receipt.scenario -cne 'recovery-upgrade-compatible') {
-                throw "Unexpected recovery observations: $($receipt.scenario)."
-            }
-            $receipt.recovery_observations = Read-RecoveryUpgradeObservations $envelope.recovery_observations $envelope.receipt $recoveryPin
-        } elseif ($receipt.scenario -ceq 'recovery-upgrade-compatible') {
-            throw 'Missing recovery observations: recovery-upgrade-compatible.'
-        }
-        $receipt.evidence_sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
-        $receipts.Add($receipt.scenario, $receipt)
+        $recoveryPin = $document.RootElement.Clone()
+        $recovery = Read-Scalars $recoveryPin @('setup_sha256', 'commit', 'installer_version',
+            'manifest_sha256', 'app_sha256', 'backend_sha256', 'artifact_sha256', 'sums_sha256',
+            'run_id', 'run_attempt', 'artifact_id', 'head_branch') 'recovery Setup record'
     } finally { $document.Dispose() }
+
+    $receiptFields = 'scenario', 'result', 'outcome', 'source', 'family', 'variant', 'platform', 'os_build',
+        'original_account', 'elevation', 'reboot', 'previous_setup_sha256', 'tested_at', 'valid_until',
+        'commit', 'artifact_id', 'artifact_sha256', 'installer_sha256', 'manifest_sha256', 'app_sha256', 'backend_sha256',
+        'webview2_before', 'vc_runtime_before', 'egress', 'target_profile', 'effective_uninstaller_account',
+        'offline_binding', 'live_binding_removal',
+        'editors', 'transports', 'recovery_setup_sha256', 'recovery_commit', 'recovery_installer_version'
+    $reportRoot = Get-Item -LiteralPath $ReportsDirectory -Force
+    if ($reportRoot -isnot [IO.DirectoryInfo] -or ($reportRoot.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Expected a regular original reports directory.'
+    }
+    $reports = @(Get-ChildItem -LiteralPath $reportRoot.FullName -File -Force | Where-Object Extension -IEQ '.json' |
+        Select-Object -First 65)
+    if ($reports.Count -eq 0 -or $reports.Count -gt 64) { throw 'Expected between one and 64 original report files.' }
+    $cleanSetupScenarios = Get-CleanSetupScenarios
+    $receipts = [Collections.Generic.SortedDictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($report in $reports) {
+        if ($report.Name -cnotmatch '\A[a-z0-9]+(?:-[a-z0-9]+)*\.json\z') { throw 'Expected a canonical scenario report basename.' }
+        $bytes = Read-BoundedBytes $report.FullName 1MB
+        $document = Read-Document $bytes
+        try {
+            $envelope = Read-Object $document.RootElement @('schema', 'receipt', 'observations', 'physical_observations',
+                'uninstall_observations', 'recovery_observations') $report.Name
+            if (!$envelope.ContainsKey('schema') -or $envelope.schema.ValueKind -ne 'Number' -or
+                $envelope.schema.GetRawText() -cne '1' -or !$envelope.ContainsKey('receipt')) {
+                throw "Expected schema 1 and a receipt in $($report.Name)."
+            }
+            $receipt = Read-Scalars $envelope.receipt $receiptFields $report.Name @('reboot_required') @('setup_exit_code')
+            if ($receipt.scenario -cne $report.BaseName -or $receipts.ContainsKey($report.BaseName)) {
+                throw 'Expected one original report per matching scenario basename.'
+            }
+            if ($cleanSetupScenarios.Contains($receipt.scenario)) {
+                if (!$envelope.ContainsKey('observations')) { throw "Missing clean Setup observations: $($receipt.scenario)." }
+                try { Assert-CleanSetupObservations $envelope.observations $receipt }
+                catch { throw "Invalid clean Setup observations: $($receipt.scenario). $($_.Exception.Message)" }
+            }
+            if ($envelope.ContainsKey('physical_observations')) {
+                $scope = "$($report.Name).physical_observations"
+                $physical = $envelope.physical_observations
+                if ($physical.ValueKind -ne 'Object') { throw "Expected a JSON object for $scope." }
+                $keys = @($physical.EnumerateObject() | Select-Object -First 6 -ExpandProperty Name)
+                if ($keys.Count -gt 5 -or @($keys -cnotmatch '\A[a-z][a-z0-9_]{0,63}\z').Count) {
+                    throw "Invalid JSON property in $scope."
+                }
+                # The protected validator checks the exact scenario-specific key set and values.
+                $receipt.physical_observations = Read-Scalars $physical @() $scope $keys
+            }
+            if ($envelope.ContainsKey('uninstall_observations')) {
+                if ($receipt.scenario -cne 'uninstall-other-profile') {
+                    throw "Unexpected uninstall observations: $($receipt.scenario)."
+                }
+                $receipt.uninstall_observations = Read-UninstallOtherProfileObservations $envelope.uninstall_observations $envelope.receipt
+            } elseif ($receipt.scenario -ceq 'uninstall-other-profile') {
+                throw 'Missing uninstall observations: uninstall-other-profile.'
+            }
+            if ($envelope.ContainsKey('recovery_observations')) {
+                if ($receipt.scenario -cne 'recovery-upgrade-compatible') {
+                    throw "Unexpected recovery observations: $($receipt.scenario)."
+                }
+                $receipt.recovery_observations = Read-RecoveryUpgradeObservations $envelope.recovery_observations $envelope.receipt $recoveryPin
+            } elseif ($receipt.scenario -ceq 'recovery-upgrade-compatible') {
+                throw 'Missing recovery observations: recovery-upgrade-compatible.'
+            }
+            $receipt.evidence_sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+            $receipts.Add($receipt.scenario, $receipt)
+        } finally { $document.Dispose() }
+    }
+
+    $baseline = Get-Content -LiteralPath (Join-Path $PSScriptRoot stable-upgrade-baseline.lock.json) -Raw | ConvertFrom-Json
+    [ordered]@{
+        schema = 1; tag = $Tag; candidate = $candidate; recovery_setup = $recovery
+        baseline_setup_sha256 = $baseline.sha256; matrix_frozen_at = $MatrixFrozenAt; approved_at = $ApprovedAt
+        receipts = @($receipts.Values)
+    }
 }
 
-$baseline = Get-Content -LiteralPath (Join-Path $PSScriptRoot stable-upgrade-baseline.lock.json) -Raw | ConvertFrom-Json
-$record = [ordered]@{
-    schema = 1; tag = $Tag; candidate = $candidate; recovery_setup = $recovery
-    baseline_setup_sha256 = $baseline.sha256; matrix_frozen_at = $MatrixFrozenAt; approved_at = $ApprovedAt
-    receipts = @($receipts.Values)
+$record = if ($legacy) { New-LegacyPromotionRecord } else {
+    [ordered]@{ schema = 2; tag = $Tag; candidate = $candidate; approved_at = $ApprovedAt }
 }
 $recordBytes = $utf8.GetBytes((ConvertTo-Json -InputObject $record -Depth 6 -Compress))
 $parameters = @{ Tag = $Tag; Commit = $candidate.commit }
@@ -241,12 +268,23 @@ $validationFile = Join-Path ([IO.Path]::GetTempPath()) "prismestra-promotion-$([
 Write-NewFile $validationFile $recordBytes
 try {
     $null = & (Join-Path $PSScriptRoot verify_promotion_record.ps1) -Path $validationFile @parameters
-    if (!$UseLocalTag) {
+    if (!$UseLocalTag -and $legacy) {
+        $recovery = $record.recovery_setup
         $null = & (Join-Path $PSScriptRoot verify_promotion_candidate.ps1) -ForRecovery -ProvenanceOnly `
             -Repository $candidate.repository -WorkflowId $candidate.workflow_id -RunId $recovery.run_id `
             -RunAttempt $recovery.run_attempt -ArtifactId $recovery.artifact_id -HeadBranch $recovery.head_branch `
             -ArtifactSha256 $recovery.artifact_sha256 -Commit $recovery.commit `
             -InstallerVersion $recovery.installer_version -SumsSha256 $recovery.sums_sha256
+    } elseif (!$UseLocalTag) {
+        $observed = & (Join-Path $PSScriptRoot verify_promotion_candidate.ps1) -ReleaseMinimum -ProvenanceOnly `
+            -Repository $candidate.repository -WorkflowId $candidate.workflow_id -RunId $candidate.run_id `
+            -RunAttempt $candidate.run_attempt -ArtifactId $candidate.artifact_id -ArtifactSha256 $candidate.artifact_sha256 `
+            -Commit $candidate.commit -InstallerVersion $candidate.installer_version -SumsSha256 $candidate.sums_sha256
+        foreach ($field in 'candidate_job_id', 'candidate_job_started_at', 'build_started_at', 'artifact_expires_at') {
+            if ($observed.$field -cne $candidate[$field]) {
+                throw "The live candidate provenance differs from the receipt ($field)."
+            }
+        }
     }
     Confirm-PackageEvidence $CandidateArchive $candidate @{
         BuildReceiptSha256 = 'build_receipt_sha256'
@@ -258,12 +296,14 @@ try {
         AppSha256 = 'app_sha256'
         BackendSha256 = 'backend_sha256'
     } 'Candidate archive differs from the receipt'
-    Confirm-PackageEvidence $RecoveryArchive $recovery @{
-        SetupSha256 = 'setup_sha256'
-        ManifestSha256 = 'manifest_sha256'
-        AppSha256 = 'app_sha256'
-        BackendSha256 = 'backend_sha256'
-    } 'Recovery archive differs from the record'
+    if ($legacy) {
+        Confirm-PackageEvidence $RecoveryArchive $record.recovery_setup @{
+            SetupSha256 = 'setup_sha256'
+            ManifestSha256 = 'manifest_sha256'
+            AppSha256 = 'app_sha256'
+            BackendSha256 = 'backend_sha256'
+        } 'Recovery archive differs from the record'
+    }
 
     Write-NewFile $destination $recordBytes
     $destination

@@ -130,7 +130,7 @@ function Wait-UnloadedProfile([string]$Sid) {
 }
 
 $setup = (Resolve-Path -LiteralPath $Installer).Path
-Assert-Expected ([IO.Path]::GetFileName($setup) -cmatch '^Prismestra-Setup-[0-9]+(?:\.[0-9]+){2,3}-x64\.exe$') 'Expected the production Setup.'
+Assert-Expected ([IO.Path]::GetFileName($setup) -cmatch '^Prismestra-Setup-(?:Offline-)?[0-9]+(?:\.[0-9]+){2,3}-x64\.exe$') 'Expected the production Setup.'
 $setupHash = Sha256 $setup
 Assert-Expected ($setupHash -ceq $InstallerSha256) 'Production Setup SHA-256 mismatch.'
 
@@ -733,7 +733,8 @@ try {
     $setupAttempted = $true
     Run-Setup $setup '/TASKS=""' (Join-Path $report 'install.log')
     $manifestPath = Join-Path $install 'install-manifest.json'
-    Assert-Expected ((Sha256 $manifestPath) -ceq $ManifestSha256) 'Installed production manifest SHA-256 mismatch.'
+    $installedManifestSha256 = Sha256 $manifestPath
+    Assert-Expected ($installedManifestSha256 -ceq $ManifestSha256) 'Installed production manifest SHA-256 mismatch.'
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     Assert-Expected ($manifest.commit -ceq $Commit -and $null -eq $manifest.data_namespace) 'Expected the production manifest for this commit.'
     Assert-Expected ((Sha256 (Join-Path $install 'Prismestra.exe')) -ceq $manifest.app_sha256) 'Installed production app SHA-256 mismatch.'
@@ -834,6 +835,8 @@ try {
     $actual = Get-Content -LiteralPath $evidence -Raw | ConvertFrom-Json
     $actual | Add-Member -NotePropertyName installer_sha256 -NotePropertyValue $setupHash
     $actual | Add-Member -NotePropertyName commit -NotePropertyValue $manifest.commit
+    $actual | Add-Member -NotePropertyName installer_version -NotePropertyValue $manifest.installer_version
+    $actual | Add-Member -NotePropertyName manifest_sha256 -NotePropertyValue $installedManifestSha256
     $actual | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $report 'standard-user.json') -Encoding UTF8
     Assert-Expected ($status -eq 0 -and $actual.sid -ceq $sid -and $actual.standard_user -and $actual.empty_profile -and
         $actual.local_bindings -and $actual.backend_pin -and $actual.automatic_setup -and

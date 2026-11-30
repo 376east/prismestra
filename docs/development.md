@@ -31,7 +31,7 @@ Start in `app::first_run` for initial discovery and automatic setup. Start in `a
 
 [Windows CI](https://github.com/376east/prismestra/actions/workflows/windows.yml) shows the results for each source revision.
 
-Pull requests and pushes to `master` run formatting and embedded editor checks. Pull requests that touch the application, Windows build, Setup or OpenRGB also run the full native software suite and package a test installer. Test-only changes run the full suite. Dispatch CI with `software` for the full suite or `setup` for packaging and Windows lifecycle checks. Stable promotion runs in a separate [release workflow](windows-installer.md#windows-actions-candidates-and-releases).
+Pull requests and pushes to `master` run formatting and embedded editor checks. Pull requests that touch the application, Windows build, Setup or OpenRGB also run the full native software suite and package a test installer. Test-only changes run the full suite. A master push with an explicit release candidate trailer runs the full suite, packages both installers and checks the three release scenarios in the same run. Use `software` or `setup` dispatches for separate diagnostics. Follow the [release procedure](windows-installer.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
 
 The manual `openrgb` mode on hosted `master` warms only the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Pull requests can read a matching cache entry from `master`. Restored archives pass the bundle validator before use. A cold build exercises parent-pipe and lighting-only on the executable from the candidate component archive.
 

@@ -278,6 +278,246 @@ class PromotionCandidate(unittest.TestCase):
         self.assertIn(error, result.stderr)
         self.assertFalse(self.output.exists())
 
+    def release_minimum_fixture(self):
+        replies = deepcopy(self.replies)
+        replies[ATTEMPT_ROUTE]["event"] = "push"
+        replies[ARTIFACT_ROUTE]["name"] = f"prismestra-minimum-candidate-2-{VERSION}"
+        jobs = replies[JOBS_ROUTE]["jobs"]
+        jobs[2]["steps"] = jobs[2]["steps"][:1]
+        scenarios = ("light-launch", "offline-launch", "stable-upgrade")
+        for job, scenario in zip(jobs[3:6], scenarios):
+            job["name"] = f"Release minimum ({scenario})"
+            job["steps"] = [jobs[3]["steps"][0] | {"name": "Verify exact release installation"}]
+        jobs[-1]["name"] = "Retain verified release minimum"
+        jobs[-1]["steps"][0]["name"] = "Verify tested bytes and release minimum"
+        replies[JOBS_ROUTE]["jobs"] = jobs[:6] + jobs[-1:]
+        for job in replies[JOBS_ROUTE]["jobs"]:
+            job.update(head_branch="master", head_sha=COMMIT)
+        for job in jobs[:6]:
+            job["completed_at"] = jobs[-1]["started_at"]
+        jobs[2]["completed_at"] = jobs[3]["started_at"]
+        pin = json.loads(VERIFIER.with_name("stable-upgrade-baseline.lock.json").read_text())
+        return replies, {
+            "commit": COMMIT, "installer_version": VERSION, "baseline_setup_sha256": pin["sha256"],
+            "setup_sha256": self.build_receipt["executables_sha256"][self.setup_name],
+            "offline_setup_sha256": self.build_receipt["executables_sha256"][f"Prismestra-Setup-Offline-{VERSION}-x64.exe"],
+            "sources_sha256": self.build_receipt["sources_sha256"],
+            "light_report_sha256": "1" * 64, "offline_report_sha256": "2" * 64, "upgrade_report_sha256": "3" * 64,
+        }
+
+    def verify_release_minimum(self, replies, proof):
+        receipt = self.build_receipt.copy()
+        if proof is not None:
+            receipt["release_minimum"] = proof
+        # Change proof field order to exercise canonical receipt hashing.
+        document = json.dumps(receipt, sort_keys=True).encode()
+        digest = self.write_archive(self.archive_files | {"build-receipt.json": document})
+        replies[ARTIFACT_ROUTE]["digest"] = f"sha256:{digest}"
+        return self.verify(replies, "-ReleaseMinimum", ArtifactSha256=digest)
+
+    def test_record_release_minimum_binds_installer_and_upgrade_reports(self):
+        pin = json.loads(VERIFIER.with_name("stable-upgrade-baseline.lock.json").read_text())
+        major, minor, patch, _ = map(int, pin["version"].split("."))
+        version = f"{major}.{minor}.{patch + 1}.0"
+        files, build = self.package_fixture(COMMIT, version, self.setup, b"offline-fixture", "b" * 64, "c" * 64)
+        candidate = self.root / "built"
+        candidate.mkdir()
+        for name, data in files.items():
+            (candidate / name).write_bytes(data)
+
+        light = {
+            "commit": COMMIT, "installer_version": version,
+            "installer_sha256": build["executables_sha256"][f"Prismestra-Setup-{version}-x64.exe"],
+            "manifest_sha256": build["install_manifests_sha256"]["install-manifest.json"],
+            "standard_user": True, "automatic_setup": True,
+            "first_run": {"native_outputs": True, "phase": "discovered"},
+            "resident_shell": "process_drained_by_shutdown",
+        }
+        offline = light | {
+            "installer_sha256": build["executables_sha256"][f"Prismestra-Setup-Offline-{version}-x64.exe"],
+            "manifest_sha256": build["install_manifests_sha256"]["offline-install-manifest.json"],
+        }
+        saved = {"profile.json": "a" * 64, "state/lighting-local.json": "b" * 64}
+        upgrade = {key: light[key] for key in ("commit", "installer_version", "installer_sha256", "manifest_sha256")} | {
+            "scope": "release_minimum_upgrade", "result": "passed", "upgrade_verified": True,
+            "previous": {"installer_sha256": pin["sha256"]},
+            "saved_data_before": saved, "saved_data_after": saved,
+        }
+        command = ["pwsh", "-NoProfile", "-NonInteractive", "-File",
+                   str(VERIFIER.with_name("record_release_minimum.ps1")), "-Directory", str(candidate),
+                   "-Commit", COMMIT, "-SumsSha256", build["sums_sha256"]]
+        paths = {}
+        for name, report in (("Light", light), ("Offline", offline), ("Upgrade", upgrade)):
+            path = self.root / f"{name}.json"
+            path.write_text(json.dumps(report))
+            paths[name] = path
+            command += [f"-{name}Report", str(path)]
+
+        receipt = candidate / "build-receipt.json"
+        for name, replaced, error in (
+            ("Offline", light, "exact tested installer"),
+            ("Upgrade", upgrade | {"saved_data_after": saved | {"state/lighting-local.json": "e" * 64}},
+             "The upgrade did not preserve state/lighting-local.json"),
+        ):
+            with self.subTest(report=name):
+                original = paths[name].read_bytes()
+                paths[name].write_text(json.dumps(replaced))
+                result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(receipt.read_bytes(), files[receipt.name])
+                paths[name].write_bytes(original)
+
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        recorded = json.loads(receipt.read_bytes())
+        proof = recorded.pop("release_minimum")
+        self.assertEqual(recorded, build)
+        self.assertEqual(proof["baseline_setup_sha256"], pin["sha256"])
+        self.assertEqual(proof["setup_sha256"], light["installer_sha256"])
+        self.assertEqual(proof["offline_setup_sha256"], offline["installer_sha256"])
+        self.assertEqual(proof["sources_sha256"], build["sources_sha256"])
+        for name, path in paths.items():
+            self.assertEqual(proof[f"{name.lower()}_report_sha256"], sha256(path.read_bytes()).hexdigest())
+
+    def test_release_minimum_retains_exact_push_candidate_and_normalized_proof(self):
+        replies, proof = self.release_minimum_fixture()
+        result = self.verify_release_minimum(replies, proof)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads((self.output / "promotion-candidate-receipt.json").read_bytes())
+        self.assertEqual(evidence["scope"], "github_minimum_candidate_provenance_and_bytes")
+        self.assertEqual(evidence["baseline_setup_sha256"], proof["baseline_setup_sha256"])
+        self.assertEqual(evidence["release_minimum_sha256"],
+                         sha256(json.dumps(proof, separators=(",", ":")).encode()).hexdigest())
+        self.assertEqual(evidence["build_receipt_sha256"],
+                         sha256((self.output / "candidate" / "build-receipt.json").read_bytes()).hexdigest())
+        self.assertEqual(evidence["candidate_job_id"], str(replies[JOBS_ROUTE]["jobs"][-1]["id"]))
+        self.assertFalse(any(key.endswith("_verified") for key in evidence))
+
+        inputs = {k: v for k, v in self.inputs.items() if k != "OutputDirectory"}
+        inputs["ArtifactSha256"] = evidence["artifact_sha256"]
+        arguments = " ".join(f"-{key} '{value}'" for key, value in inputs.items())
+        command = ["pwsh", "-NoProfile", "-NonInteractive", "-Command",
+                   f"& $env:MINIMUM_VERIFIER -ReleaseMinimum -ProvenanceOnly {arguments} | ConvertTo-Json -Compress"]
+        metadata = subprocess.run(command, capture_output=True, text=True, timeout=30,
+                                  env=self.github_env(replies, metadata_only=True) | {"MINIMUM_VERIFIER": str(VERIFIER)})
+        self.assertEqual(metadata.returncode, 0, metadata.stderr)
+        self.assertEqual(json.loads(metadata.stdout), {key: evidence[key] for key in (
+            "candidate_job_id", "candidate_job_started_at", "build_started_at", "artifact_expires_at",
+        )})
+
+    def test_release_minimum_rejects_wrong_run_and_step_provenance(self):
+        for field, value in (("event", "workflow_dispatch"), ("head_branch", "release/branch"), ("run_attempt", 1)):
+            with self.subTest(field=field):
+                replies, proof = self.release_minimum_fixture()
+                replies[ATTEMPT_ROUTE][field] = value
+                self.assert_rejected(self.verify_release_minimum(replies, proof), "exact master")
+        for case, error in (
+            ("stale-job", "must run in the pinned attempt"),
+            ("incomplete-step", "Required candidate step did not succeed"),
+            ("early-install", "Release minimum timing"),
+            ("late-offline", "Release minimum timing"),
+            ("early-artifact", "created outside the pinned attempt job"),
+            ("legacy-artifact", "Artifact metadata does not match"),
+        ):
+            with self.subTest(case=case):
+                replies, proof = self.release_minimum_fixture()
+                job = replies[JOBS_ROUTE]["jobs"][4]
+                retain = replies[JOBS_ROUTE]["jobs"][-1]
+                if case == "stale-job":
+                    job["started_at"] = "2000-01-01T00:00:00Z"
+                elif case == "incomplete-step":
+                    job["steps"][0]["conclusion"] = "skipped"
+                elif case == "early-install":
+                    job["started_at"] = replies[JOBS_ROUTE]["jobs"][2]["steps"][0]["started_at"]
+                elif case == "late-offline":
+                    job["completed_at"] = job["steps"][0]["completed_at"] = retain["steps"][0]["completed_at"]
+                elif case == "early-artifact":
+                    replies[ARTIFACT_ROUTE]["created_at"] = retain["steps"][0]["completed_at"]
+                else:
+                    replies[ARTIFACT_ROUTE]["name"] = f"prismestra-promotion-candidate-2-{VERSION}"
+                self.assert_rejected(self.verify_release_minimum(replies, proof), error)
+
+    def selective_release_minimum_fixture(self):
+        replies, proof = self.release_minimum_fixture()
+        earlier_route = ATTEMPT_ROUTE.removesuffix("/2") + "/1"
+        current_run = replies[ATTEMPT_ROUTE]
+        replies[earlier_route] = current_run | {"run_attempt": 1, "conclusion": "failure"}
+        current_jobs = replies[JOBS_ROUTE]["jobs"]
+        retention_start = datetime.fromisoformat(current_jobs[-1]["started_at"])
+        current_run["run_started_at"] = (retention_start - timedelta(minutes=1)).isoformat()
+        for job in current_jobs[:-1]:
+            job["id"] += 100
+            job["completed_at"] = min(job["completed_at"], (retention_start - timedelta(minutes=2)).isoformat())
+        rerun = current_jobs[4]
+        rerun["started_at"] = (retention_start - timedelta(seconds=45)).isoformat()
+        rerun["completed_at"] = (retention_start - timedelta(seconds=10)).isoformat()
+        rerun["steps"][0]["started_at"] = (retention_start - timedelta(seconds=40)).isoformat()
+        rerun["steps"][0]["completed_at"] = (retention_start - timedelta(seconds=20)).isoformat()
+        return replies, proof, earlier_route
+
+    def test_release_minimum_accepts_selective_retry_with_relabelled_jobs(self):
+        replies, proof, _ = self.selective_release_minimum_fixture()
+        result = self.verify_release_minimum(replies, proof)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads((self.output / "promotion-candidate-receipt.json").read_bytes())
+        self.assertEqual(evidence["run_attempt"], "2")
+        self.assertEqual(evidence["candidate_job_id"], str(replies[JOBS_ROUTE]["jobs"][-1]["id"]))
+
+    def test_release_minimum_rejects_unproved_inherited_jobs_or_stale_retention(self):
+        for case, error in (
+            ("wrong-source-commit", "authenticate the start"),
+            ("wrong-job-commit", "did not succeed in the pinned run"),
+            ("failed-job", "did not succeed in the pinned run"),
+            ("missing-job", "Expected one required job"),
+            ("changed-step", "Required candidate step did not succeed"),
+            ("before-run", "started before the original run"),
+            ("overlaps-retry", "must run in the pinned attempt"),
+            ("stale-retention", "must run in the pinned attempt"),
+            ("new-build-old-tests", "Release minimum timing"),
+        ):
+            with self.subTest(case=case):
+                replies, proof, earlier_route = self.selective_release_minimum_fixture()
+                current = replies[JOBS_ROUTE]["jobs"]
+                if case == "wrong-source-commit":
+                    replies[earlier_route]["head_sha"] = "0" * 40
+                elif case == "wrong-job-commit":
+                    current[3]["head_sha"] = "0" * 40
+                elif case == "failed-job":
+                    current[3]["conclusion"] = "failure"
+                elif case == "missing-job":
+                    del current[3]
+                elif case == "changed-step":
+                    current[3]["steps"][0]["conclusion"] = "skipped"
+                elif case == "before-run":
+                    current[3]["started_at"] = "2000-01-01T00:00:00Z"
+                elif case == "overlaps-retry":
+                    current[3]["completed_at"] = current[-1]["started_at"]
+                elif case == "stale-retention":
+                    current[-1]["started_at"] = replies[earlier_route]["run_started_at"]
+                    current[-1]["completed_at"] = replies[ATTEMPT_ROUTE]["run_started_at"]
+                else:
+                    current[2]["started_at"] = current[4]["started_at"]
+                    current[2]["completed_at"] = current[4]["completed_at"]
+                    current[2]["steps"][0]["started_at"] = current[4]["steps"][0]["started_at"]
+                    current[2]["steps"][0]["completed_at"] = current[4]["steps"][0]["completed_at"]
+                self.assert_rejected(self.verify_release_minimum(replies, proof), error)
+
+    def test_release_minimum_rejects_inconsistent_retained_proof(self):
+        for field, value, error in (
+            ("release_minimum", None, "Expected one release_minimum object"),
+            ("baseline_setup_sha256", "0" * 64, "(baseline_setup_sha256)"),
+            ("setup_sha256", "0" * 64, "retained candidate"),
+            ("installer_version", "0.0.0.0", "retained candidate"),
+            ("light_report_sha256", "A" * 64, "Invalid release_minimum digest"),
+            ("offline_report_sha256", ["0" * 64], "release_minimum string field"),
+            ("extra", "0" * 64, "Unexpected or missing release_minimum fields"),
+        ):
+            with self.subTest(field=field):
+                replies, proof = self.release_minimum_fixture()
+                proof = None if value is None else proof | {field: value}
+                self.assert_rejected(self.verify_release_minimum(replies, proof), error)
+
     def test_retains_exact_bytes_and_receipt(self):
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -641,6 +881,66 @@ class PromotionCandidate(unittest.TestCase):
         plain = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)
         result.stderr = re.sub(r"\n[ \t]*\|[ \t]+", " ", plain)
         return result
+
+    def test_prepares_release_minimum_draft_from_live_metadata_and_reserved_bytes(self):
+        replies, proof = self.release_minimum_fixture()
+        verified = self.verify_release_minimum(replies, proof)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        receipt_path = self.output / "promotion-candidate-receipt.json"
+        candidate = json.loads(receipt_path.read_bytes())
+        approved = datetime.now(timezone.utc).isoformat()
+        inputs = {
+            "CandidateReceipt": str(receipt_path), "CandidateArchive": str(self.output / "candidate.zip"),
+            "Tag": "v0.2.2", "ApprovedAt": approved,
+        }
+        output = self.root / "minimum-draft.json"
+        drafted = self.prepare_record(inputs, output, replies=replies)
+        self.assertEqual(drafted.returncode, 0, drafted.stderr)
+        self.assertEqual(json.loads(output.read_bytes()), {
+            "schema": 2, "tag": "v0.2.2", "candidate": candidate, "approved_at": approved,
+        })
+        output.unlink()
+
+        for field, value, error in (
+            ("candidate_job_id", "999", "live candidate provenance differs"),
+            ("baseline_setup_sha256", "0" * 64, "baseline differs from the checkout upgrade pin"),
+            ("build_receipt_sha256", "0" * 64, "Candidate archive differs from the receipt"),
+            ("release_minimum_sha256", "0" * 64, "evidence in the candidate archive differs"),
+        ):
+            with self.subTest(field=field):
+                receipt_path.write_text(json.dumps(candidate | {field: value}))
+                rejected = self.prepare_record(inputs, output, replies=replies)
+                self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
+                self.assertIn(error, rejected.stderr)
+                self.assertFalse(output.exists())
+
+        receipt_path.write_text(json.dumps(candidate))
+        replies[ATTEMPT_ROUTE]["event"] = "workflow_dispatch"
+        rejected = self.prepare_record(inputs, output, replies=replies)
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
+        self.assertIn("exact master push", rejected.stderr)
+        self.assertFalse(output.exists())
+
+    def test_release_minimum_record_replay_keeps_exact_digest_and_provenance_requirements(self):
+        replies, proof = self.release_minimum_fixture()
+        verified = self.verify_release_minimum(replies, proof)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        candidate = json.loads((self.output / "promotion-candidate-receipt.json").read_bytes())
+        sealed = {"schema": 2, "tag": "v0.2.2", "tag_object": TAG_OBJECT,
+                  "candidate": candidate, "approved_at": datetime.now(timezone.utc).isoformat()}
+        current = self.verify_record(sealed)
+        self.assertEqual(current.returncode, 0, current.stderr)
+        older = deepcopy(sealed)
+        older["candidate"]["baseline_setup_sha256"] = "0" * 64
+        replay = self.verify_record(older, "-VerifyExisting")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        for field in ("build_receipt_sha256", "release_minimum_sha256", "candidate_job_id"):
+            with self.subTest(field=field):
+                invalid = deepcopy(sealed)
+                del invalid["candidate"][field]
+                rejected = self.verify_record(invalid, "-VerifyExisting")
+                self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
+                self.assertIn(field, rejected.stderr)
 
     def test_preparation_rejects_clean_setup_when_original_observations_contradict_passed_receipt(self):
         inputs = self.preparation_inputs(self.accepted_record())
@@ -1727,7 +2027,8 @@ class PromotionCandidate(unittest.TestCase):
                         $pin = Get-Content -LiteralPath $env:FIXTURE_BASELINE -Raw | ConvertFrom-Json
                         $asset = @{name=$pin.file;state='uploaded';digest=('sha256:' + ('e' * 64));
                             browser_download_url=$pin.source;size=$pin.size}
-                        return @{tag_name='v0.2.1';draft=$false;prerelease=$false;assets=@($asset)} | ConvertTo-Json -Depth 4
+                        $tag = 'v' + $pin.version.Substring(0, $pin.version.Length - 2)
+                        return @{tag_name=$tag;draft=$false;prerelease=$false;assets=@($asset)} | ConvertTo-Json -Depth 4
                     }
                     default { throw "Unexpected GitHub read: $route" }
                 }
