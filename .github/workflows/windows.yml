@@ -236,22 +236,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The Windows app failed executable verification.' }
           'result=success' >> $env:GITHUB_OUTPUT
 
+  site:
+    name: Device lookup and site staging
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stage-device-lookup
+
   required:
     name: Required Windows checks
     if: always() && github.event_name == 'pull_request'
-    needs: [quick, software, package]
+    needs: [quick, software, package, site]
     runs-on: ubuntu-latest
     steps:
       - name: Verify the required checks for this change
         shell: bash
         env:
           QUICK_RESULT: ${{ needs.quick.result }}
+          SITE_RESULT: ${{ needs.site.result }}
           SCOPE: ${{ needs.quick.outputs.scope }}
           SOFTWARE_RESULT: ${{ needs.software.result }}
           APP_BUILD_RESULT: ${{ needs.software.outputs.app_build }}
           PACKAGE_RESULT: ${{ needs.package.result }}
         run: |
           [[ "$QUICK_RESULT" == success ]] || { echo "::error::Quick checks failed"; exit 1; }
+          [[ "$SITE_RESULT" == success ]] || { echo "::error::Device lookup and site staging checks did not pass"; exit 1; }
           case "$SCOPE:$SOFTWARE_RESULT:$APP_BUILD_RESULT:$PACKAGE_RESULT" in
             quick:skipped::skipped|software:success::skipped|app:success:success:skipped|package:success::success) ;;
             *)
@@ -396,7 +409,7 @@ jobs:
           key: ${{ steps.openrgb.outputs.key }}
       - name: Retain compiled Setup inputs before GUI verification
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: github.event_name == 'pull_request' || inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
+        if: inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
         with:
           name: ${{ steps.build.outputs.candidate }}
           path: ${{ runner.temp }}/prismestra-candidate/candidate/

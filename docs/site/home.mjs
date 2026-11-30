@@ -19,8 +19,8 @@ if (['q', 'category', 'route'].some((key) => params.has(key))) {
       location.assign(setup);
     } else {
       document.getElementById('download-status').textContent = russian
-        ? 'Загрузка не началась. Откройте «Файлы релиза» и выберите установщик Prismestra для x64.'
-        : 'The download did not start. Open Release files and choose the Prismestra x64 installer.';
+        ? 'Загрузка не началась. Откройте описание релиза и выберите установщик Prismestra для x64.'
+        : 'The download did not start. Open the release notes and choose the Prismestra x64 installer.';
     }
   }
 }
@@ -32,7 +32,8 @@ function showRussian() {
     download: 'Скачать для Windows',
     devices: 'Устройства',
     platform: 'Windows 10 (1903+) или 11, x64',
-    'manual-download': 'Файлы релиза',
+    'signature-note': 'Установщик без цифровой подписи, поэтому Windows SmartScreen может показать предупреждение.',
+    'manual-download': 'Описание релиза и SHA-256',
     'effect-miami': 'Майами',
     'effect-breathing': 'Дыхание',
     'effect-rainbow': 'Радуга',
@@ -49,9 +50,9 @@ function showRussian() {
     'step-title-1': 'Установите Prismestra',
     'step-title-2': 'Проверьте подсветку',
     'step-title-3': 'Выберите сцену',
-    'step-1': 'Запустите установщик и откройте Prismestra. Сцена запустится на устройствах, которые настроились автоматически.',
+    'step-1': 'Запустите установщик и откройте Prismestra. Сцена запустится на устройствах, которые настроились автоматически. По умолчанию приложение открывается на английском. Чтобы переключить язык, выберите «Русский» в Settings → Application language, затем нажмите Exit Prismestra в меню значка в трее и откройте приложение снова.',
     'step-2': 'Откройте «Устройства», чтобы увидеть, что подключилось и что ещё нужно настроить.',
-    'step-3': 'Выберите эффект в разделе «Сцены» и нажмите «Применить». Подсветка продолжит работать после закрытия редактора.',
+    'step-3': 'Выберите эффект в разделе «Сцены» и нажмите «Применить сцену». Подсветка продолжит работать после закрытия редактора.',
     guide: 'Помощь с установкой',
     contribute: 'Как помочь проекту',
   };

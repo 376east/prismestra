@@ -36,7 +36,8 @@ class SelectionTest(unittest.TestCase):
                 "docs/devices/openrgb.json",
                 "docs/devices/lookup.test.mjs",
                 "docs/site/setup-download.mjs",
-                "docs/site/shots/desk-1.webp",
+                "docs/site/shots/flipbook/poster.webp",
+                ".github/actions/stage-device-lookup/action.yml",
                 ".github/workflows/device-lookup.yml",
                 "scripts/build_device_model_catalog.py",
                 "scripts/test_build_device_model_catalog.py",
@@ -123,6 +124,7 @@ class SelectionTest(unittest.TestCase):
         cases = (
             ("docs/new guide.md", "000000", "100644", "A", Scope.QUICK),
             ("docs/old guide.md", "100644", "000000", "D", Scope.QUICK),
+            ("docs/site/shots/desk-1.webp", "100644", "000000", "D", Scope.QUICK),
             ("docs/executable.md", "100755", "100755", "M", Scope.PACKAGE),
             ("docs/executable.md", "100644", "100755", "M", Scope.PACKAGE),
             ("docs/executable.md", "000000", "100755", "A", Scope.PACKAGE),

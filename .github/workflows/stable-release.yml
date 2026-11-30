@@ -14,10 +14,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: publish-stable-release
-  queue: max
-
 jobs:
   release-environment:
     name: Verify the release tag and environment
@@ -80,6 +76,9 @@ jobs:
   publish:
     name: Promote the accepted candidate
     needs: release-environment
+    concurrency:
+      group: publish-stable-release
+      queue: max
     environment: stable-release
     runs-on: windows-2025
     timeout-minutes: 45
@@ -151,13 +150,12 @@ jobs:
           }
 
   refresh-site:
-    name: Refresh website downloads
+    name: Deploy and verify website downloads
     needs: publish
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/device-lookup.yml
+    with:
+      release_tag: ${{ inputs.release_tag }}
     permissions:
-      actions: write
-    steps:
-      - name: Dispatch Pages reconciliation
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run device-lookup.yml --repo "github.com/$GITHUB_REPOSITORY" --ref master
+      contents: read
+      pages: write
+      id-token: write

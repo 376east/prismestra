@@ -2,27 +2,30 @@
 
 `skydimo-native.tsv` is public synthetic test data produced by compiling the **actual unchanged** OpenRGB Skydimo driver with memory-only serial mocks. It contains no machine identifiers or captured hardware data. The Rust module tests use this checked-in fixture directly; they do not require the ignored `work` directory or a C++ compiler.
 
-Upstream source snapshot, relative to repository root:
-
-`../rgb-openrgb-2026-11-05/core-source-1.1/Controllers/SkydimoSerialController/SkydimoSerialController.{cpp,h}`
-
-SHA-256 of exact source bytes:
+The controller source bytes match these public OpenRGB files at revision `6bf7d9f5348be41dcf6a45dc7ad57f00b0b69b43`.
 
 | Source | SHA-256 |
 | --- | --- |
-| `.cpp` | `1642d5b4b9748bf99d334c8af45adb253b8f6c37dd31cdc55d18b736432cdbab` |
-| `.h` | `110c7bb2ae52f870d966af6335b1bbc0eb308d52955a39abf85ce904f19dcfd1` |
+| [`SkydimoSerialController.cpp`](https://github.com/hello-nexus/openrgb-headless/blob/6bf7d9f5348be41dcf6a45dc7ad57f00b0b69b43/Controllers/SkydimoSerialController/SkydimoSerialController.cpp) | `1642d5b4b9748bf99d334c8af45adb253b8f6c37dd31cdc55d18b736432cdbab` |
+| [`SkydimoSerialController.h`](https://github.com/hello-nexus/openrgb-headless/blob/6bf7d9f5348be41dcf6a45dc7ad57f00b0b69b43/Controllers/SkydimoSerialController/SkydimoSerialController.h) | `110c7bb2ae52f870d966af6335b1bbc0eb308d52955a39abf85ce904f19dcfd1` |
 
-The local reproducibility bundle is `work/skydimo-protocol/`: `build_oracle.py`, `oracle.cpp`, `mocks/`, exact `oracle-source/` snapshots, original full `oracle.tsv`, hashes, and standalone Rust harness. These local work artifacts are ignored by Git. The runner includes the actual `.cpp`, thereby executing its table, `QueryInfo`, `ConfigureOutput`, `SetMatrixCell`, and `WriteFrame`; no driver algorithm is rewritten as the oracle. Mock writes cap each write at seven bytes; all reads and writes remain in memory.
+## Run the checked-in test
 
-Generate the fixture from the original source, then run the portable Rust test:
+```sh
+cargo test --locked --lib transport::skydimo
+```
+
+## Historical regeneration
+
+The original Windows run used the local `work/skydimo-protocol/` bundle, which Git ignores. It contained `build_oracle.py`, `oracle.cpp`, serial mocks, exact `oracle-source/` snapshots, the full native `oracle.tsv`, hashes and a standalone Rust harness. The runner included the original `.cpp` and executed its table, `QueryInfo`, `ConfigureOutput`, `SetMatrixCell` and `WriteFrame`. Mock writes capped each write at seven bytes. All reads and writes stayed in memory.
+
+The regeneration command requires that historical bundle.
 
 ```powershell
 python ./work/skydimo-protocol/build_oracle.py
-cargo test transport::skydimo
 ```
 
-The local builder uses MSVC C++17 through `C:/Program Files/Microsoft Visual Studio/18/Community/VC/Auxiliary/Build/vcvars64.bat`, with a process-local minimal PATH to avoid an overlong inherited environment. It records and refuses source/fixture drift. Initial complete native output SHA-256: `84c7f72a0f685175a7ab7cdf5463656f897df6f2fea67a6904690a8c299f2845`.
+The local builder used MSVC C++17 and verified the source and fixture hashes. Initial complete native output SHA-256 is `84c7f72a0f685175a7ab7cdf5463656f897df6f2fea67a6904690a8c299f2845`.
 
 TSV schema:
 

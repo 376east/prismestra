@@ -1,12 +1,10 @@
 # ENE native C++ transaction oracle
 
-`ene-native.json` contains only synthetic memory-bus transactions. It was emitted by the actual unchanged OpenRGB ENE controller and I2C/SMBus interface sources compiled with a memory SMBus mock. No PawnIO DLL, driver, kernel, real SMBus adapter, SPD data, user configuration or live device is accessed.
+`ene-native.json` contains synthetic memory-bus transactions. The original run compiled an OpenRGB ENE controller and I2C/SMBus interface snapshot with a memory SMBus mock. All transactions stayed in memory.
 
 ## Sources
 
-Directory relative to repository root:
-
-`../rgb-openrgb-2026-11-05/core-source-1.1/Controllers/ENESMBusController/`
+The original run used a local `Controllers/ENESMBusController/` snapshot with the SHA-256 hashes below. The exact public revision of the complete snapshot is unverified. At the [current OpenRGB pin](https://github.com/hello-nexus/openrgb-headless/tree/6bf7d9f5348be41dcf6a45dc7ad57f00b0b69b43/Controllers/ENESMBusController), four listed files match and `ENESMBusController.cpp` hashes to `5ceb8f3f98d5c6aba2d126986a5252ae0df32473ce649cb30d2cf9e69fee56b9`.
 
 | Exact source file | SHA-256 |
 | --- | --- |
@@ -15,8 +13,6 @@ Directory relative to repository root:
 | `ENESMBusInterface/ENESMBusInterface.h` | `802feb83a1b44a2085eb7243023a0460fd67ce147e8cd779fadf8f4dc29aa256` |
 | `ENESMBusInterface/ENESMBusInterface_i2c_smbus.cpp` | `a1beee34a39d061343b39a8a76122ceaa8390e72093e3cdfd2583a595406b239` |
 | `ENESMBusInterface/ENESMBusInterface_i2c_smbus.h` | `f324f95fff1367cc3795e163b3adef72861857bd4ed35accd19083477de130b1` |
-
-The local reproduction bundle in ignored `work/ene-native/` contains byte-identical snapshots, `oracle.cpp`, memory SMBus/RGB/logging mocks, `build_oracle.py`, `check_fixture.py`, source hashes and `check.json`. The native algorithm is included directly, not rewritten in the runner. The Python checker validates the emitted fixture's internal consistency; it is not the native reference implementation.
 
 ## Cases and source behavior
 
@@ -45,7 +41,17 @@ Trace operations use decimal integers and hexadecimal byte strings:
 
 The upstream interface falls back after **any** block failure and does not reset its pointer before byte fallback. That behavior is not a safe reference for partial failures. The Rust controller falls back only on `UnsupportedWithoutTransfer`. It resets the pointer before byte fallback and stops on other failures. Its tests compare exact successful-block traces and fallback final images. [Rust controller and tests](../ene.rs) Do not require unsafe failure behavior to match the native source.
 
-## Reproduction and checks
+## Run the checked-in test
+
+```sh
+cargo test --locked --lib transport::ene::
+```
+
+## Historical regeneration
+
+The original Windows run used the local `work/ene-native/` bundle, which Git ignores. It contained source snapshots, `oracle.cpp`, memory SMBus/RGB/logging mocks, `build_oracle.py`, `check_fixture.py`, source hashes and `check.json`. The runner included the C++ algorithm directly. The Python checker validated the emitted fixture's internal consistency.
+
+These commands require that historical bundle.
 
 ```powershell
 python ./work/ene-native/build_oracle.py

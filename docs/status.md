@@ -10,6 +10,7 @@ The Windows checks for the follow-up OpenRGB and Setup changes exercised the sof
 
 ## What the software checks cover
 
+- **Website and device catalog.** Required PR checks run the catalog and download tests and stage the site, including the consistency check between the tracked catalog and the pinned OpenRGB revision. The release workflow also verifies the deployed download links and catalog for the published tag.
 - **First run.** The resident can save an initial map for supported OpenRGB, Surplife E1 and Thermaltake LCD devices. Existing layouts, disabled outputs and manual edits take precedence. Fixtures cover discovery, generated frames, interrupted saves and migration. [Startup coordinator](../src/ui/windows/first_run.rs) · [First-run tests](../src/app/first_run.rs)
 - **Output recovery.** The engine retries individual RGB and LCD outputs and keeps independent outputs running. Managed OpenRGB can defer initial detection on a busy bus. Mid-scan contention can leave the inventory incomplete until a fresh scan. [Managed OpenRGB](managed-openrgb.md)
 - **Setup.** The package has separate checks for file ownership, repair, upgrading and uninstall. The release notes record which paths were run against the published installers. [Windows installer](windows-installer.md)
