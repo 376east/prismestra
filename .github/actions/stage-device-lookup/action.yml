@@ -3,16 +3,27 @@ description: Verify device lookup and Setup links and stage the files shared wit
 runs:
   using: composite
   steps:
+    - name: Validate issue template YAML
+      if: github.event_name == 'pull_request'
+      shell: bash
+      run: |
+        yamllint --config-data '{rules: {key-duplicates: enable}}' .github/ISSUE_TEMPLATE
     - name: Test device lookup and Setup links
       shell: bash
       run: node --test docs/devices/lookup.test.mjs docs/site/setup-download.test.mjs
+    - name: Test catalog generation from release sources
+      shell: bash
+      run: python3 scripts/test_build_device_model_catalog.py ReleaseSourcesTest
     - name: Prepare product site
       shell: bash
       run: |
         mkdir -p _site/devices _site/shots/flipbook
         cp docs/site/{index.html,site.css,home.css,home.mjs,scene-preview.mjs} _site/
-        cp docs/site/shots/flipbook/*.webp _site/shots/flipbook/
+        cp docs/site/shots/flipbook/{poster,poster-mask,rooms,lights}.webp _site/shots/flipbook/
         cp docs/site/site-icon.{png,svg} _site/
         cp src/ui/windows/web/assets/favicon.svg _site/
         cp resources/prismestra.ico _site/favicon.ico
         cp docs/devices/{index.html,lookup.css,lookup.mjs,catalog.mjs,openrgb-coverage.mjs,openrgb.json,prismestra.json} _site/devices/
+    - name: Exercise staged download and device lookup
+      shell: bash
+      run: node --test docs/site/staged-site.test.mjs

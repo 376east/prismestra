@@ -25,7 +25,7 @@ async function loadAtlas(file) {
   return image;
 }
 
-export function connectScenePreview() {
+function connectScenePreview() {
   const scene = document.getElementById('scene');
   const frame = scene.querySelector('.scene-frame');
   const shot = scene.querySelector('.scene-shot');
@@ -96,3 +96,5 @@ export function connectScenePreview() {
   document.addEventListener('visibilitychange', syncMotion);
   syncMotion();
 }
+
+connectScenePreview();
