@@ -5,8 +5,8 @@ param(
     [Parameter(Mandatory)][string]$CandidateArchive,
     [Parameter(Mandatory, ParameterSetName = 'LegacyDraft')]
     [Parameter(Mandatory, ParameterSetName = 'LegacySeal')][string]$RecoverySetupRecord,
-    [Parameter(Mandatory, ParameterSetName = 'LegacyDraft')]
-    [Parameter(Mandatory, ParameterSetName = 'LegacySeal')][string]$RecoveryArchive,
+    [Parameter(ParameterSetName = 'LegacyDraft')]
+    [Parameter(ParameterSetName = 'LegacySeal')][string]$RecoveryArchive,
     [Parameter(Mandatory, ParameterSetName = 'LegacyDraft')]
     [Parameter(Mandatory, ParameterSetName = 'LegacySeal')][string]$ReportsDirectory,
     [Parameter(Mandatory)][ValidatePattern('\Av(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\z', Options = 'None')][string]$Tag,
@@ -28,6 +28,9 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot promotion_tag_binding.ps1)
 . (Join-Path $PSScriptRoot release_minimum_evidence.ps1)
 $legacy = $PSCmdlet.ParameterSetName -clike 'Legacy*'
+if ($legacy -and [string]::IsNullOrWhiteSpace($RecoveryArchive)) {
+    throw 'Legacy promotion requires -RecoveryArchive.'
+}
 if ($PSCmdlet.ParameterSetName -clike '*Seal' -and !$UseLocalTag) {
     throw 'Sealing requires -UseLocalTag.'
 }
