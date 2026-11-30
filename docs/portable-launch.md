@@ -1,12 +1,12 @@
 # Portable launch
 
-Extract the complete Windows ZIP into a folder you can write to. Prismestra locates portable data beside the executable, independent of the current working directory. Portable startup uses your existing Windows account. The native session can start an explicitly configured [managed OpenRGB backend](managed-openrgb.md).
+Use the binary ZIP produced by the [development package script](development.md#package-a-specific-revision), then extract it to a folder you can write to. Public releases provide Windows Setup and a separate source ZIP. The portable binary reads its data beside the executable and uses the current Windows account. It can start a configured [managed OpenRGB backend](managed-openrgb.md).
 
 ## First setup
 
 1. Open `Prismestra.exe` from the extracted folder. With the adjacent release manifest, this opens a software preview without activating saved hardware outputs.
 2. Create your device layout or open an exported profile using the editor. Inspect the Connections page and configure the supported devices on this PC. Saving connection settings and applying them are separate actions. See [connection behavior](universal-connections.md).
-3. Save your profile as `data/profile.json` inside the extracted folder. The launcher does not guess which of your scenes to use and does not automatically save unsaved profile edits. Use **Export Profile** to move a profile with its LCD media to another PC. Opening the ZIP imports those files into the local asset store. Save the imported profile at `data/profile.json` afterward.
+3. Save your profile as `data/profile.json` inside the extracted folder. To move the profile and its LCD media, choose **Export profile**. Open the exported ZIP on the other PC to import its media, then save the imported profile as `data/profile.json`.
 4. To activate the saved connections, create a Windows shortcut. Set its target to `"C:\path\to\Prismestra.exe" --portable --start-connected`. Exit the existing session from the tray before switching modes. Start the new shortcut to restore the saved scene and its local connections, including configured temperature routes.
 
 Preview opens `data/profile.json` when it exists and the default scene otherwise. Connected mode requires both the profile and `data/state/lighting-local.json`. Missing inputs show a startup error. The application validates the profile, saved connections and device capabilities at runtime.
@@ -25,7 +25,7 @@ Native startup errors appear in a dialog. After dismissing the dialog, the proce
 | `data/state/` | Local connection bindings, sensor routes, imported media, scene library and editor state |
 | Windows Credential Manager | Home Assistant tokens, outside the folder |
 
-The release ZIP contains no personal profile or state. Your populated folder contains private device details; do not upload or redistribute it. **Export Profile** includes the current profile and its referenced media. The named **My Scenes** library stays in `data/state/scene-library.json` when using the portable launchers. Back up that file separately if you want to keep the library. Local bindings and credentials stay on this PC. On another PC, inspect or replace local connections and temperature sources before activating outputs. Home Assistant credentials must be entered on that PC. Device identity checks are retained; copying files does not grant compatibility with a replacement controller.
+The packaged ZIP starts with empty user data. Keep your populated folder private. **Export profile** includes the current profile and its media. Back up `data/state/scene-library.json` separately to keep **My scenes**. Local bindings and credentials stay on this PC. On another PC, review the local connections and temperature sources and enter the Home Assistant key before activating outputs.
 
 ## OpenRGB and prerequisites
 

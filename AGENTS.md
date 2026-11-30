@@ -8,6 +8,12 @@
 - Preserve a tested revision's evidence as dated evidence. Update `docs/status.md` when a current gate changes; do not silently assign an old hardware result to a newer binary.
 - Preserved local/history refs are not automatically public. Push only the explicitly reviewed working branch; never use mirror/all-refs publication as a cleanup step.
 
+## Documentation
+
+- Write project documentation in English. Keep the Russian translation in `README.ru.md`.
+- Match the UI labels, scripts and release assets readers can use. Keep maintainer instructions in the relevant guide and link to that guide from other pages.
+- Use `docs/status.md` for current verification and `CHANGELOG.md` for release changes. Keep detailed historical evidence with its tested revision. Link a CI run when its result is needed to verify a claim.
+
 ## Research before a new mechanism
 
 When a bug, compatibility gap or architectural obstacle appears, first check existing solutions before adding another driver, workaround, dependency or fork.

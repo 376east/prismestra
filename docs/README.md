@@ -6,9 +6,10 @@
 | Check a model or connect a device | [Compatibility](compatibility.md) · [Device connections](universal-connections.md) |
 | Build and edit a scene | [Desktop editor](desktop-editor.md) |
 | Make my first contribution | [Contributing](../CONTRIBUTING.md) · [Build and checks](development.md#check-and-build) |
-| Find the code that handles scenes, devices or output | [Source layout](development.md#where-things-belong) · [The two runtime modules](development.md#runtime-boundaries) |
+| Find the code that handles scenes, devices or output | [Source layout](development.md#where-things-belong) · [Runtime boundaries](development.md#runtime-boundaries) |
 | Understand the OpenRGB backend | [Managed OpenRGB](managed-openrgb.md) · [Backend source and verification](openrgb-component-verification.md) |
 | Find work that needs help | [Roadmap](roadmap.md) · [Device expansion](devices/expansion.md) |
-| Check what passed or publish a release | [Verified status](status.md) · [Release process](releasing.md) · [Changelog](../CHANGELOG.md) |
+| Check what shipped and what was tested | [Changelog](../CHANGELOG.md) · [Verified status](status.md) |
+| Prepare or publish a release | [Windows release workflow](windows-installer.md#windows-actions-candidates-and-releases) · [Portable packaging and licensing](releasing.md) |
 
 For private vulnerability reports, see the [security policy](../SECURITY.md).

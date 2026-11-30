@@ -1,20 +1,20 @@
 # Desktop editor
 
-The interface is compiled into Prismestra; it does not start a local HTTP server or load a website. WebView2 renders the window, while the existing Rust session owns scenes, device transports and sensor subscriptions. Source: [embedded host](../src/ui/windows/web_shell.rs), [command bridge](../src/ui/windows/modern.rs), [native form adapter](../src/ui/windows/native_forms.rs).
+The editor loads resources embedded in Prismestra. WebView2 renders the window. The Rust session owns scenes, device connections and temperature sources. [Embedded host](../src/ui/windows/web_shell.rs) · [Command bridge](../src/ui/windows/modern.rs) · [Native forms](../src/ui/windows/native_forms.rs)
 
 ## Scenes and profiles
 
-A scene in the library contains RGB effect parameters. Editing and previewing it do not change the running scene. Apply explicitly updates the Rust scene. The preview and library thumbnails use the same native Renderer as the engine; their regular sample grid is not a physical device layout. Source: [scene renderer](../src/runtime/scene.rs), [catalog](../src/ui/catalog.rs).
+A library scene stores RGB effect settings. Use **Apply scene** to change the active lighting. The preview and library thumbnails use the engine's renderer on a sample grid. Your device layout belongs to the profile. [Scene renderer](../src/runtime/scene.rs) · [Scene library](../src/ui/catalog.rs)
 
 Device topology, output groups, LCD media, screen capture and temperature routes belong to the profile. Open, Save and Export use the existing profile and media handling. Local hardware bindings and credentials remain separate from portable profiles. Applying a connection is an explicit hardware operation; saving its form does not activate it. Source: [profiles](../src/app/document.rs), [connections](../src/ui/windows/connections.rs).
 
-**Scene File** opens a separate composition preview in the library or scene editor. It starts with a copy of the current draft effect. You can add color layers, set layer opacity, choose a region for one logical LCD and choose the ordered edges for one logical strip. **Open File** restores the composition from a scene JSON file. **Save File** writes the composition and the logical assignments. The preview draws the LCD and strip from the same composed frame. Use the existing library for named RGB scenes and the profile for physical output. Source: [scene files](../src/app/scene_file.rs), [preview](../src/app/scene_file/preview.rs).
+**Scene file** opens a composition preview with a copy of the current draft. Add color layers, set their opacity, select a region for one logical LCD and choose the ordered edges for one logical strip. **Open file…** and **Save file…** use a scene JSON file. The preview draws the LCD and strip from the same composed frame. Use the scene library for named RGB effects and the profile for physical outputs. [Scene files](../src/app/scene_file.rs) · [Preview](../src/app/scene_file/preview.rs)
 
 In **Screen**, choose **Scene edges** as the strip source to follow the active RGB scene. LEDs sample the perimeter clockwise from the top left. The existing reverse setting flips the order. The profile keeps the selected source and retains the monitor settings for switching back. A strip using scene edges does not need a local monitor binding. [Routing and geometry](../src/app/ambient.rs)
 
 Closing the editor first requests the latest RGB draft and waits for its atomic save. A save error or timeout keeps the editor open. If the close confirmation appears for unapplied fields, choose **Return to edits** to keep editing or **Close without applying** to discard those field edits. The active scene keeps running in the tray. [Close handshake](../src/ui/windows/modern.rs)
 
-**Turn lights off** in the editor requests darkness for the active lighting groups while the app stays open. **Stop outputs** in the tray releases the devices and keeps Prismestra in the tray. Use **Turn lights on** to resume the last applied connections after stopping. **Exit** releases the devices and closes Prismestra. Some controllers hold their last color after they are released. [Lighting state](../src/app/runtime.rs) · [Tray actions](../src/ui/windows/resident.rs)
+**Turn lights off** in the editor requests darkness for the active lighting groups. **Stop lighting and LCD output** in the tray releases the devices and keeps Prismestra running. Use **Turn lights on** to resume the last applied connections. **Exit** releases the devices and closes Prismestra. Some controllers hold their last color after release. [Lighting state](../src/app/runtime.rs) · [Tray actions](../src/ui/windows/resident.rs)
 
 ## ARGB channels
 
@@ -36,4 +36,4 @@ Settings directories now also contain `scene-library.json`, `editor-scene-draft.
 
 For a configured local profile, `Prismestra.exe --project profile.json --state-dir state --start-connected` opens the saved hardware outputs and starts the exact saved temperature routes at startup. The connection file is `state/lighting-local.json`; assets and sensor routes remain in the same state directory as the editor. Missing or incompatible bindings produce an error rather than selecting another device or inventing temperatures. No discovery runs automatically. The flag requires an explicit profile and is forbidden in snapshots and selftests. Without the flag, startup remains a software preview. Source: [startup options](../src/ui/windows.rs), [saved source subscriptions](../src/ui/windows/sources/bindings.rs).
 
-The source has Rust, frontend-IPC and packaging checks. New UI and hardware acceptance must identify the exact tested executable revision. Existing Preview3 device records do not prove a new WebView2 build's physical behavior, interaction, clean-machine readiness or resource use. Source review of controller teardown is not a measurement that browser processes have exited.
+Rust, editor and packaging checks run in Windows CI. For a physical-output or clean-installation report, record the tested executable revision, Windows version, device model and observed behavior. [Verification status](status.md)

@@ -15,7 +15,7 @@ cleared when Windows suspends the session.
 
 ## Counter-Strike 2 and Dota 2
 
-1. Select an effect in the game group, such as Game resources, and choose **Save CS2 configuration** or **Save Dota 2 configuration** in the editor.
+1. Select a game effect and choose **Export CS2 setup** or **Export Dota 2 setup**.
 2. Save `gamestate_integration_prismestra.cfg` under `game/csgo/cfg` for CS2 or `game/dota/cfg/gamestate_integration` for Dota 2. Steam's **Browse local files** opens the installation directory.
 3. Apply the scene, enable a Canvas RGB group and start the game. If telemetry is disabled, add `-gamestateintegration` in the game's Steam launch options.
 
@@ -23,7 +23,7 @@ The adapters consume Valve Game State Integration data through the local receive
 
 ## Other local producers
 
-Select **Save endpoint and key** in a game or external-data effect. The saved JSON contains local endpoints and an Authorization value scoped to Prismestra's receiver. Keep this file and the CS2 configuration private. The receiver listens on IPv4 loopback while a game or external-data effect needs it. Requests must be POST with an explicit length and `Content-Type: application/json`. Send the exported Authorization value as the header for the two generic routes.
+Choose **Export address and key** in a game or external-data effect. Keep the exported JSON and game configuration files private. The receiver listens on IPv4 loopback while an active effect needs it. For the two generic routes, send a POST request with `Content-Type: application/json`, an explicit `Content-Length` and the exported `Authorization` value.
 
 For `/game`, provide a full current snapshot. Optional `health` and `resource` are fractions. `phase` is one of `menu`, `ready`, `live`, `won`, `lost`. Optional `hazard` is a boolean. Send `event` only when it occurs.
 

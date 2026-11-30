@@ -1,4 +1,4 @@
-# AMD Tctl: exact image, arithmetic and dormant executor
+# AMD Tctl: module image, arithmetic and native executor
 
 No CPUID/topology query, PawnIO device open, module/driver load or physical PCI/SMN operation was performed. Tests use fake Device/Mutex/provider and synthetic topology. The arithmetic oracle is an independently built CPU-only program, not the module or a vendor DLL.
 
@@ -25,10 +25,10 @@ Craft Anything independently observed the selected176-byte indexed-call block ex
 
 ## Native policy and stand scope
 
-The dormant native backend takes a separate non-serialized vendor/raw-CPUID-signature/single-package binding. On Windowsx64 it checks topology/identity before module load and under the PCI guard before/after readings. It opens only the existing PawnIO device, never installs/starts a driver. A module must pass the exact image hash. The common bounded overlapped executor is reused without changing its accepted LOAD/EXECUTE shapes; previous RGB policy remains unchanged.
+The native backend takes a separate non-serialized vendor/raw-CPUID-signature/single-package binding. On Windowsx64 it checks topology/identity before module load and under the PCI guard before/after readings. It opens only the existing PawnIO device, never installs/starts a driver. A module must pass the exact image hash. The common bounded overlapped executor is reused without changing its accepted LOAD/EXECUTE shapes; previous RGB policy remains unchanged.
 
-The thermal request is a fixed40-byte literal `ioctl_read_smn(0x59800)`. Read result must be exactly8 successful bytes and fit a DWORD. Each read requires a newer live mutex epoch. IO/count/epoch/identity faults close the owned device before leaving the guard, and later calls cannot silently resubmit. Lock failure has issued no IOCTL and may recover later. Source provider keeps1Hz cadence, original timestamps, and clears missing/failed data. Only explicit `attach_native_amd` creates this native capability; no document/default UI/test invokes it.
+The thermal request is a fixed40-byte literal `ioctl_read_smn(0x59800)`. Read result must be exactly8 successful bytes and fit a DWORD. Each read requires a newer live mutex epoch. IO/count/epoch/identity faults close the owned device before leaving the guard, and later calls cannot silently resubmit. Lock failure has issued no IOCTL and may recover later. Source provider keeps1Hz cadence, original timestamps, and clears missing/failed data. The explicit attach helper and session resolver create deferred native factories. A portable profile supplies no local binding. [Sensor source factories](../../app/sensor_sources.rs) · [Session resolver](../../app/sensor_sessions.rs)
 
 Tests cover fake LOAD/read/close order, absent guard, wrong output counts/high bits, changed epoch/identity, cancellation, busy lock without I/O, and the full fake Device→verified executor→AMD provider→sensorworker→Runtime logical CPU chain. Kernel errors clear data and do not trigger hidden reloads. Synthetic Windows topology records are parsed with SDK offsets, bounded groups/masks and aligned storage; native topology/CPUID functions are not called by tests.
 
-Installed-driver compatibility/latency, firmware values, multi-package systems, legacy Tdie offsets, CCDs, Intel/other CPU families and physical acceptance remain unproven or unsupported. DDR5/ITE/cooling control/failsafe are separate work. No CPU/RAM savings are claimed.
+Installed-driver compatibility/latency, firmware values, multi-package systems, legacy Tdie offsets, CCDs, Intel/other CPU families and physical acceptance remain unproven or unsupported. This checkpoint did not measure CPU or RAM usage.

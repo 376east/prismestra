@@ -1,10 +1,10 @@
 # Reusable device connections
 
-Prismestra reuses backend capabilities instead of treating every physical setup as a new driver. This document describes the implementation, not a claim of universal hardware acceptance.
+Choose a connection by the controller's protocol. Check the [compatibility guide](compatibility.md) for the available routes and tested models.
 
 ## Connect a device
 
-Add the appropriate family in Devices, then open Connections for that logical device. Discovery does not activate RGB output. Select a result, save its local binding, then Apply. Applying a discovered strip length updates its canvas geometry in the same runtime transaction. Existing same-sized layouts remain intact. Discovery does not guess the physical arrangement of a strip.
+Add the appropriate family in **Devices**, then open **Connections** for that device. **Find devices** looks up available controllers. Select a result and choose **Save draft** in an installed profile or **Save binding** in a portable profile. Then choose **Apply** to switch the connection. A newly selected strip length updates the canvas geometry when applied. Existing layouts with the same size stay in place.
 
 - **OpenRGB:** in an installed session, leave the SDK endpoint empty to use Prismestra’s managed backend at `127.0.0.1:17422`. To use a separate OpenRGB server with SDK 6, enter its address explicitly, such as `127.0.0.1:6742` for a local server with the standard port. Find reads the inventory and controller geometry. Apply revalidates identity and topology before enabling Direct output. Live scenes require a usable Direct mode for that controller.
 - **Surplife E1:** the `surplife-e1` family supports an explicitly selected BLE address. Find issues a fixed read-only EA81 capability query, with no configuration or firmware command. Currently only product `0xAA`, LED protocol `11`, one segment and 1..4096 configured points are accepted. Select the result and Apply to adopt the point count. Before output the connection queries capacity again and rejects a mismatch. The 4096 limit bounds host resources; it is not a claim that every controller supports that many physical LEDs. Existing `door_ble` 20-group and 153-point profiles retain their old behavior and are not silently migrated.
@@ -50,7 +50,7 @@ In **Devices and properties**, enable the route you want and disable the other o
 
 ## Alice pilot
 
-The WebView2 editor has a foreground Alice pilot under **Settings → Lamp controls**. On the first visit, sign in with Yandex ID and confirm catalog and lamp access in the system browser. **Remember sign-in on this PC** stores the access token and expiry in Windows Credential Manager. Opening the dialog with a valid saved sign-in loads the catalog automatically. Sign in again when access expires or is revoked. **Sign out of Alice** clears the local grant. [Yandex OAuth](https://yandex.ru/dev/id/doc/ru/codes/code-url) · [Token revocation](https://yandex.ru/dev/id/doc/ru/tokens/token-invalidate)
+In the WebView2 editor, open **Settings → Lamp controls** and sign in with Yandex ID in your browser. **Stay signed in on this PC** stores the token and expiry in Windows Credential Manager so the dialog can load lamps on the next visit. Sign in again if access expires or is revoked. **Sign out of Alice** clears the local grant. [Yandex OAuth](https://yandex.ru/dev/id/doc/ru/codes/code-url) · [Token revocation](https://yandex.ru/dev/id/doc/ru/tokens/token-invalidate)
 
 Select a supported lamp from any available room. The catalog displays the home, room and lamp names so that lamps with the same name can be told apart. Then turn the selected lamp on or off, or apply brightness to an already lit lamp. Opening the catalog and selecting a lamp only read data. The selection stays in place between commands. Every explicit command rechecks the selected lamp's ID, home and room and is sent once. A lost response requires checking the lamp before issuing another command. [Yandex Smart Home API](https://yandex.ru/dev/dialogs/smart-home/doc/ru/concepts/platform-protocol)
 
@@ -78,10 +78,10 @@ Hardware coverage is recorded separately from software delivery. Missing test ha
 
 | Path | Software evidence | Physical coverage |
 | --- | --- | --- |
-| OpenRGB SDK6 | Inventory, identity/topology checks and native output pipeline | Current PC kit only; device support also depends on OpenRGB |
+| OpenRGB SDK6 | Inventory, identity and topology checks, and native output | [Earlier installed build on one PC](status.md#physical-acceptance-after-sign-in) |
 | WLED | [Discovery, saved metadata, geometry, native HTTP/UDP output, MAC ownership and replacement rejection](../tests/wled_pipeline.rs) | Unverified |
 | Home Assistant | [Binding and capability tests](../tests/home_assistant_bindings.rs), HTTP fixtures and command mapping | Unverified |
-| Surplife E1 | Codec, capacity validation and [notification read-error propagation](../src/transport/ble_windows.rs) | Current 153-point controller only; other controllers/lengths unverified |
-| LCD | Worker, lifecycle and output tests | Current Thermaltake screen only |
+| Surplife E1 | Codec, capacity validation and [notification read-error propagation](../src/transport/ble_windows.rs) | [One 153-point controller](surplife-e1-pixels.md#hardware-and-failure-boundaries) |
+| LCD | Worker, lifecycle and output tests | Earlier Thermaltake screen observations in [compatibility](compatibility.md) |
 
 Loopback HTTP/UDP tests exercise the real software transport against local fixtures. Notification tests inject a read failure into the callback's shared-result path; they do not reproduce a real WinRT or radio failure. Physical unplug/replug remains unverified for all paths.

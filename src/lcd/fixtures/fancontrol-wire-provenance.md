@@ -1,9 +1,21 @@
 # Synthetic FanControl wire corpus
 
-`fancontrol-native.bin` is actual pure C++ output from original TemperatureSensors.cpp, using TT_SENSOR_TEST and TT_LCD_OFFLINE_TRANSPORT with QtCore6.8.3. No IPC, installed process, hardware IDs, private profiles or user paths in public source/fixtures. `fancontrol-wire-oracle.cpp` takes FANCONTROL_SENSOR_HEADER macro and links original source. Generation details/hashes: work/fancontrol-wire/REPORT.md and manifest.json.
+The [C++ oracle](fancontrol-wire-oracle.cpp) uses the original `TemperatureSensors.cpp` with `TT_SENSOR_TEST`, `TT_LCD_OFFLINE_TRANSPORT` and Qt Core 6.8.3. It takes the original header through `FANCONTROL_SENSOR_HEADER`. Generation used only synthetic inputs, with no live IPC or hardware access. The original local report and hashes were kept in `work/fancontrol-wire/`. [Checked-in corpus](fancontrol-native.bin) · [Rust differential test](../fancontrol_wire.rs)
 
-Format: all integers LE. `FWN1` + count:u32(60). Each op:u8:0=request,1=payload,2=packets. Request input deadline:i64; output ok:u8 + blob(requestbytes or native error). Payload input blob; packet input count:u32 + blobs. Then snapshot output ok:u8 + blob(native error UTF8) + readingcount:u32; each reading has blob(idUTF8),blob(nameUTF8),blob(originUTF8),celsius:f64LE. Every blob is length:u32 + bytes.
+## Binary format
 
-Contains 7synthetic request deadlines,33payload and20packet-group cases. Native outcomes are immutable.59cases match Rust successful request/reading bytes and acceptance; case59 is explicitly stronger Rust UTF8 rejection: actual Qt buffers an incomplete final UTF8 trailer detail without error. Rust rejects it. Other metadata error wording can differ due reuse of strict shared filter_fan. Known separate DIMM-LF regex-vs-strict-suffix difference is documented in work REPORT.
+All integers are little-endian. The file starts with `FWN1` and a `u32` count of 60. Each blob is a `u32` length followed by its bytes.
 
-Coverage includes defaults/type3/noValue-vs-zero, finite temperatures, metadata/duplicate fields and IDs, unknown ordinary fields, groups, malformed protobuf, coalesced/separate unary packets, separate raw payload, trailers/status and fixed request deadline format. No physical acquisition timestamp, IPC-provider acceptance or exhaustive protobuf parity is claimed.
+| Operation | Input | Expected output |
+|---|---|---|
+| `0` (request) | Deadline as `i64` | Success flag as `u8`, then a blob containing request bytes or error text |
+| `1` (payload) | One blob | Snapshot |
+| `2` (packet group) | Packet count as `u32`, followed by one blob per packet | Snapshot |
+
+A snapshot contains a `u8` success flag, a UTF-8 error blob and a `u32` reading count. Each reading contains UTF-8 blobs for ID, name and origin, followed by Celsius as a little-endian `f64`.
+
+## Checks and scope
+
+The corpus contains seven request deadlines, 33 payloads and 20 packet groups. The Rust test matches request bytes, readings and acceptance in 59 cases. The last case (index 59) records a deliberate difference. Qt buffers an incomplete final UTF-8 trailer detail, while Rust rejects it. Other metadata errors may use different wording. The local generation report also records a difference between the native DIMM newline regex and Rust's stricter suffix check.
+
+Cases cover defaults and type 3, absent value and zero, finite temperatures, duplicate metadata and IDs, unknown protobuf fields, groups, malformed payloads, separate and coalesced unary packets, separate raw payload, trailers/status and request deadlines. The corpus checks the offline parser. It supplies no evidence for live provider acceptance, physical acquisition timestamps or exhaustive protobuf compatibility.

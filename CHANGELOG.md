@@ -4,6 +4,17 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 
 [Download for Windows](https://376east.github.io/prismestra/?download=1) · [Device compatibility](docs/compatibility.md)
 
+## Unreleased
+
+### Fixed
+
+- **OpenRGB.** ENE controllers stop a transfer when register selection fails. An interrupted managed scan can be restarted from the tray and editor. Native Skydimo Serial can run alongside the installed OpenRGB backend when the protected settings disable both conflicting detectors. [Managed OpenRGB](docs/managed-openrgb.md#coexistence-with-other-software)
+- **Windows Setup.** Repair and uninstall can recover a registered installation with a missing app executable. [Installation guide](docs/windows-installer.md)
+
+## 0.2.3 - 2026-11-30
+
+- **Windows release.** Light and Offline Setup installed and launched on hosted Windows under ordinary accounts. Updating from 0.2.2 preserved the test profile and local bindings. The release notes list the remaining checks and installer hashes. [Release 0.2.3](https://github.com/376east/prismestra/releases/tag/v0.2.3)
+
 ## 0.2.1 - 2026-11-28
 
 ### Changed
@@ -88,8 +99,6 @@ The 0.2.0 Setup upgrade was verified from Preview 7. For current instructions, i
 - **Windows startup.** Reopen the editor from the tray after automatic sign-in startup.
 - **Output recovery.** The managed OpenRGB connection can recover in the background. A saved Surplife E1 strip can reconnect when Bluetooth becomes available later. A failed light or display connection leaves independent outputs running.
 
-[Windows verification](https://github.com/376east/prismestra/actions/runs/45023869783)
-
 ## 0.1.0-preview.7 - 2026-11-21
 
 ### Added
@@ -142,8 +151,6 @@ Opening a portable ZIP profile with connected outputs could send its colors befo
 ### Changed
 
 - **PC lighting setup.** The installed app starts its own OpenRGB backend in the background. There is no separate OpenRGB window or tray icon to manage.
-
-[Windows verification](https://github.com/376east/prismestra/actions/runs/44179270592)
 
 ## 0.1.0-preview.4 - 2026-11-17
 

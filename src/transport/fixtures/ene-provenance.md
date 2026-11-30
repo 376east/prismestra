@@ -43,7 +43,7 @@ Trace operations use decimal integers and hexadecimal byte strings:
 - `["Y", address, command, value]`: byte-data write; source command 1, with memory pointer auto-increment.
 - `["B", address, command, "HEXBYTES", result]`: block-data write; source command 3 and result 0 or -1. In this mock -1 means unsupported with no bytes committed and no pointer progress.
 
-The upstream interface falls back after **any** block failure and does not reset its pointer before byte fallback. That behavior is not a safe reference for partial failures. A stricter Rust port may fall back only on an explicit Unsupported result, reset the pointer, and stop on other failures. Compare exact successful-block traces against the oracle; compare fallback **final images** when the stricter port adds pointer resets. Do not require unsafe failure behavior to match the native source.
+The upstream interface falls back after **any** block failure and does not reset its pointer before byte fallback. That behavior is not a safe reference for partial failures. The Rust controller falls back only on `UnsupportedWithoutTransfer`. It resets the pointer before byte fallback and stops on other failures. Its tests compare exact successful-block traces and fallback final images. [Rust controller and tests](../ene.rs) Do not require unsafe failure behavior to match the native source.
 
 ## Reproduction and checks
 
@@ -54,4 +54,4 @@ python ./work/ene-native/check_fixture.py
 
 The builder uses MSVC C++17 with a process-local minimal PATH. It preserves existing source snapshots/fixture on drift. Existing source conversion/`strcpy` warnings are retained. Fixture SHA-256: `1f4a7ece47ab7c7bdee9d465d85af82a0e79ebf89272d95755d6f6242eb5a2e8` (109,892 bytes).
 
-Finite checks: two complete constructor traces (320 operations); 128 direct/frame cases (4,096 operations), 512 successful block operations, 512 explicit unsupported block operations; 64 address/pattern pairs with equal block/fallback final images. This is source/CPU proof only. Root owns `src/transport/ene.rs` and its Rust differential tests; this oracle task does not claim those tests, real bus behavior, runtime or physical LED acceptance.
+Finite checks: two complete constructor traces (320 operations); 128 direct/frame cases (4,096 operations), 512 successful block operations, 512 explicit unsupported block operations; 64 address/pattern pairs with equal block/fallback final images. The oracle checkpoint covers the native C++ code over the memory bus mock. Real bus and physical LED behavior require separate evidence.

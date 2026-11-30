@@ -1,6 +1,6 @@
 # Liquid: repeated observation through explicit MI00
 
-This is a source-backed adapter over the existing verified TT status reader. No hardware, native helper, HID enumeration or data open was executed. Default UI remains the software stand.
+This is a source-backed adapter over the existing verified TT status reader. The original checkpoint used injected providers. It did not exercise native HID enumeration or open a hardware device.
 
 ## Local source pins
 
@@ -23,10 +23,10 @@ Paths relative to the repository root, under `../rgb-openrgb-2026-11-05/tt-lcd-p
 
 The source adapter requests2000ms through `Provider::poll_interval_ms`. Worker validates this metadata once in100..60000ms and waits after each completed attempt; thus it is conservatively at least the source's minimum start-to-start gap. NVIDIA and other providers retain the default1000ms. There is no alternating not-due `None` which would clear a still-fresh observation. Query-start monotonic time is retained as an observation time; it is not a hardware acquisition timestamp.
 
-`attach_native_liquid` is dormant and is never invoked by document loading, default UI or tests. MI01 is not opened by this helper. The two paths are not derived from one another. Neither the original source nor the current Descriptor establishes common Container ID, parent or serial: physical pairing to a particular LCD must not be claimed.
+The explicit attach helper and session resolver create deferred native factories from a local binding. Document loading alone cannot authorize the source. [Sensor source factories](../../app/sensor_sources.rs) · [Session resolver](../../app/sensor_sessions.rs) MI01 is not opened by this helper. The two paths are not derived from one another. Neither the original source nor the current Descriptor establishes common Container ID, parent or serial: physical pairing to a particular LCD must not be claimed.
 
 ## Stand evidence and limits
 
 `app::runtime::tests` exercises real policy selection among two synthetic valid candidates, the actual441-byte request/parser and sensorworker/runtime selection. Each test has unique synthetic endpoints. Cases cover two-second polling without timestamp refresh, one write/read/open/close per attempt, bad header clearing and recovery, external-writer guard before open, wrong-interface rejection, case-folded lease conflict, and blocked MI00 read while the actual LCD Controller/MI01 adapter continues JPEG/ACK frames. Detach rejects the late result and releases the status link. No physical USB interface was used.
 
-Physical simultaneous MI00/MI01 operation, wall-clock driver latency, and the freshness of a firmware/driver response without a nonce remain UNKNOWN. The existing overlapped adapter must drain kernel I/O before freeing its buffers; nominal timeouts cannot promise bounded completion under a broken driver. A same-shaped response is not proof of a newly acquired physical temperature. CPU/RAM/ITE providers, cooling control/failsafe and local-binding UI remain separate work.
+Physical simultaneous MI00/MI01 operation, wall-clock driver latency, and the freshness of a firmware/driver response without a nonce remain UNKNOWN. The existing overlapped adapter must drain kernel I/O before freeing its buffers; nominal timeouts cannot promise bounded completion under a broken driver. A same-shaped response is not proof of a newly acquired physical temperature. See [local scene inputs](../../../docs/local-scene-inputs.md) for the current binding path.

@@ -1,10 +1,10 @@
 # Windows installer
 
-Download Setup from [Get Windows Setup](https://376east.github.io/prismestra/?download=1). It requires Windows 10 version 1903 (build 18362) or later, or Windows 11, on x64. If the download does not start, choose `Prismestra-Setup-…-x64.exe` from [all release files](https://github.com/376east/prismestra/releases/latest). Device support depends on the model and firmware. See the [compatibility guide](compatibility.md).
+Download Setup from [Get Windows Setup](https://376east.github.io/prismestra/?download=1). Use Windows 10 version 1903 (build 18362) or later or Windows 11 on an x64 PC. If the download does not start, choose `Prismestra-Setup-…-x64.exe` from [all release files](https://github.com/376east/prismestra/releases/latest). Device support depends on the model and firmware. See the [compatibility guide](compatibility.md).
 
 ## Install and use
 
-Run Setup from your ordinary Windows account and approve Windows elevation for installation. Setup places protected application files under Program Files and adds a Start-menu entry and Windows uninstall registration. The sign-in startup option registers a task for the ordinary account that opened Setup, including when a different administrator approves elevation. The task starts the resident with ordinary user privileges. Closing the editor keeps the saved scene running. The first resident launch restores a verified existing Prismestra profile, or discovers supported local devices and saves a working scene and initial map automatically. Subsequent sign-ins restore saved outputs and run a bounded discovery pass for additional supported devices. Existing device placement and disabled outputs are preserved.
+Run Setup from your ordinary Windows account and approve Windows elevation for installation. Setup places protected application files under Program Files and adds a Start-menu entry and Windows uninstall registration. The sign-in startup option registers a task for the ordinary account that opened Setup, including when a different administrator approves elevation. The task starts the resident with ordinary user privileges. Closing the editor keeps the saved scene running. On first launch, Prismestra restores a verified existing profile when it finds one. It can also discover supported local devices and save a scene and initial map automatically. Subsequent sign-ins restore saved outputs and run a bounded discovery pass for additional supported devices. Existing device placement and disabled outputs are preserved.
 
 Updates and repairs keep the current sign-in startup setting by default. Choose **Turn on sign-in startup for this account** or **Turn off sign-in startup for this account** to change it. For an unattended update, use `/MERGETASKS=autostart` to turn it on or `/MERGETASKS=disableautostart` to turn it off. Setup applies the change only for the verified ordinary account that opened it.
 
@@ -14,7 +14,7 @@ Installed sessions check release metadata in the background about once a day. Th
 
 Compatible existing runtimes are reused. The current build needs Visual C++ 14.51.36247.0 or newer and WebView2 105 or newer; the bundled installers can update an older installation. When Windows requests a restart, Setup saves the verified portable source location but does not launch the application or retire prior portable startup tasks. After the restart, the selected sign-in startup launches the app and can import that source; otherwise open it from the Start menu. Rerun Setup after restarting to finish verified retirement of prior portable startup tasks.
 
-The default Setup downloads Microsoft WebView2 only if the required runtime is missing. Offline Setup is available in the release assets and includes the full WebView2 Runtime. For unattended installation, run Setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` and use `/LOG="path"` to save the installation log. Setup checks and installs prerequisites under the same rules in both modes. Review the [Microsoft WebView2 Runtime terms](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section) before deploying.
+The default download is Light Setup. It downloads Microsoft WebView2 when Setup cannot use the runtime already on the machine. Offline Setup includes the full WebView2 Runtime and is available from the same release. See the [verified status](status.md) for the published installers and the checks they passed. For unattended installation, run Setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` and use `/LOG="path"` to save the installation log. Setup checks and installs prerequisites under the same rules in both modes. Review the [Microsoft WebView2 Runtime terms](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section) before deploying.
 
 Each Windows account stores its own scenes, local bindings, assets and editor state under `%LOCALAPPDATA%/Prismestra`. An update replaces application files and the private backend while preserving that data. Setup checks that the required runtimes are ready before asking a running resident to exit normally. It respects unsaved changes. Finish those changes if Setup asks you to close the app.
 
@@ -53,12 +53,12 @@ This installer does not import another RGB application's scene or take ownership
 
 ## Build and verification
 
-Maintained sources: [`scripts/package_installer.py`](../scripts/package_installer.py), [`scripts/installer`](../scripts/installer), and the protected task provisioner. Prerequisite downloads are locked by size, SHA-256, official origin and Authenticode publisher in `prerequisites.lock.json`. Build dependencies are not installed on the end user's machine.
+The [packager](../scripts/package_installer.py) stages the installer inputs. The [Inno Setup script](../scripts/installer/Prismestra.iss) defines installation, and the [native policy tool](../scripts/installer/policy-tool) provisions protected tasks. Prerequisite downloads are locked by size, SHA-256, official origin and Authenticode publisher in `prerequisites.lock.json`. Build dependencies are not installed on the end user's machine.
 
 Use a clean committed checkout, build its app/source release with `scripts/package_release.py`, verify/package the matching PC component, then stage and compile with:
 
 ```powershell
-python scripts/package_installer.py --app-exe APP_EXE --app-sha256 APP_SHA256 --component-zip COMPONENT_ZIP --component-sha256 COMPONENT_SHA256 --expected-commit COMMIT --version VERSION --output NEW_OUTPUT_DIRECTORY --release-dir APPLICATION_NOTICE_DIRECTORY --prerequisite-lock scripts/installer/prerequisites.lock.json --prerequisite-dir VERIFIED_OFFLINE_DOWNLOADS --iscc ISCC_EXE
+python scripts/package_installer.py --app-exe APP_EXE --app-sha256 APP_SHA256 --component-zip COMPONENT_ZIP --component-sha256 COMPONENT_SHA256 --expected-commit COMMIT --version VERSION --output NEW_OUTPUT_DIRECTORY --release-dir APPLICATION_NOTICE_DIRECTORY --prerequisite-lock scripts/installer/prerequisites.lock.json --prerequisite-dir VERIFIED_DOWNLOADS --iscc ISCC_EXE
 ```
 
 `--test-namespace GUID` creates a separately named lifecycle fixture without drivers, prerequisites or elevated tasks. `test_lifecycle.ps1` distinguishes ordinary interactive startup/live-drain checks from elevated disposable-runner file/repair/upgrade/uninstall checks. Those are different gates. Published release notes record actual results; software fixtures do not certify untested hardware or a cold boot on every Windows version.
@@ -79,11 +79,11 @@ This single master push runs the full software checks and builds one Light Setup
 
 Use one full run for the final release commit. If a required job fails, reproduce that scenario first and use **Re-run failed jobs** for a retry on the same commit. Retention reuses successful reports from that run only when they still match the exact Setup files, including the previous Setup in the upgrade check. A replacement archive carries its own attempt and digest.
 
-The Visual Studio 2022 build uses pinned Rust, Inno, Windows SDK and OpenRGB inputs. It verifies the OpenRGB cache before reuse. The prerequisite lock also verifies size and SHA-256 for the configured Microsoft URLs and any approved mirrors. [Build inputs](openrgb-component-verification.md#build-and-inspect)
+The Windows 2022 build uses pinned Rust, Inno Setup and OpenRGB inputs. The OpenRGB dependency lock also pins its MSVC toolset and Windows SDK. It verifies the OpenRGB cache before reuse. The prerequisite lock also verifies size and SHA-256 for the configured Microsoft URLs and any approved mirrors. [Build inputs](openrgb-component-verification.md#build-and-inspect)
 
 ### Prepare the promotion record
 
-Keep the retained archive and its digest before it expires. Run these commands from the exact release checkout with PowerShell 7.4 and authenticated GitHub CLI. Obtain the run and artifact IDs and ZIP digest from that run and the checksum digest from its summary.
+Save the retained archive and its digest before the artifact expires. Run these commands from the exact release checkout with PowerShell 7.4 and authenticated GitHub CLI. Obtain the run and artifact IDs and ZIP digest from that run and the checksum digest from its summary.
 
 ```powershell
 ./scripts/installer/verify_promotion_candidate.ps1 -ReleaseMinimum `
@@ -101,7 +101,7 @@ $release = @{
 ./scripts/installer/prepare_promotion_record.ps1 @release -OutputFile .local/release/approved-draft.json
 ```
 
-Review the draft against the three hosted checks and the exact archives. This is the pre-tag rehearsal endpoint. Keep the ZIP, the draft and its SHA-256 together.
+Review the draft against the results of the three hosted checks and the exact packages they used. Keep the ZIP, the approved draft and its SHA-256 together.
 
 ### Publish the approved candidate
 
@@ -122,11 +122,13 @@ The workflow runs publication code from `master`. It checks the live tag, master
 
 ## Extended Windows diagnostics
 
-Use `validation=setup` for the extended hosted lifecycle fixtures and `signed_out_uninstall=true` for the separate legacy Run reproduction. These jobs cover interruption, runtime repair and other diagnostic paths. The clean Windows client matrix and physical device checks remain separate from the routine release minimum.
+Dispatch Windows CI with `validation=setup` to run the extended hosted checks, including interrupted upgrades and runtime repair. Set `signed_out_uninstall=true` in that dispatch to include the legacy Run reproduction. The clean Windows client matrix and physical device checks run separately. [Windows CI](../.github/workflows/windows.yml)
 
 ### Clean client installation
 
-Use the same candidate and a separately prepared clean client for each of the four scenarios on both base builds. The collector checks client Windows x64, an ordinary interactive account and the observed runtime states. A stale or broken runtime fails preflight. Windows 11 normally includes WebView2, so verify that the prepared image actually meets any missing-runtime scenario before running it. [Microsoft WebView2 Runtime distribution](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/evergreen-vs-fixed-version)
+For the collector below, dispatch Windows CI on `master` with `validation=setup` and an explicit four-part `installer_version` ending in `.0`. Choose a version higher than the [pinned Stable upgrade baseline](../scripts/installer/stable-upgrade-baseline.lock.json). Verify the resulting `prismestra-promotion-candidate-<attempt>-<version>` artifact with the same verifier command as above, omitting `-ReleaseMinimum` and using that dispatch's run and artifact pins. The collector requires a receipt that confirms the staged editor, Offline lifecycle and upgrade recovery checks. [Candidate verifier](../scripts/installer/verify_promotion_candidate.ps1) · [Client collector](../scripts/installer/test_client_setup.ps1)
+
+Use the same verified candidate on Windows 10 build 18362 and Windows 11 build 22000. On each build, prepare a separate clean client for four scenarios. With WebView2 and Visual C++ already present, test Light with egress blocked. With both runtimes missing, test Light with egress allowed, Light with egress blocked, and Offline with egress blocked. The collector checks client Windows x64, an ordinary interactive account and the observed runtime states. A stale or broken runtime fails preflight. Windows 11 normally includes WebView2, so verify that the prepared image actually meets any missing-runtime scenario before running it. [Microsoft WebView2 Runtime distribution](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/evergreen-vs-fixed-version)
 
 Start the egress measurement at the stand boundary before Setup. It must cover the elevated installer and Windows update services for the full run. Collect the UAC observation when Setup requests credentials. Run the collector from non-elevated x64 PowerShell in the signed-in test account. Setup opens normally and records its own exit and log. Keep the optional startup, launch and driver tasks clear in the clean-install cases. The collector checks the test account for both a legacy startup entry and a managed sign-in task before and after Setup.
 
@@ -150,7 +152,9 @@ $measurement = '.local/release/trials/egress-observation.txt'
 ./scripts/installer/test_client_setup.ps1 @test -Complete -WitnessPath $witness -NetworkMeasurement $measurement
 ```
 
-After the collector emits the completed `<scenario>.json`, keep the trial directory and copy that report into the promotion input directory. Draft preparation and sealing recheck the before and after observations, actual Setup result and witness in the report. If a completed report predates the witness section, keep that report in the evidence archive and run `-Complete` again with the original trial, witness and measurement. Required Windows client flows and physical outputs have their own observations. Run JSON and ZIP import in both the Win32 and WebView2 editors and check that output changes only after Apply. Confirm layout changes for OpenRGB, WLED and Surplife. Verify that renaming keeps frames advancing, a route change keeps other outputs running, and an invalid OpenRGB controller description leaves a healthy controller recoverable.
+Keep the completed `<scenario>.json` with the trial directory. The schema 1 record builder can use this report and rechecks its observations, Setup result and witness. If an archived report lacks a witness, retain it and rerun `-Complete` with the original trial, witness and measurement.
+
+For extended editor and output checks, run JSON and ZIP import in both the Win32 and WebView2 editors and check that output changes only after Apply. Confirm layout changes for OpenRGB, WLED and Surplife. Verify that renaming keeps frames advancing, a route change keeps other outputs running, and an invalid OpenRGB controller description leaves a healthy controller recoverable.
 
 ### Uninstall with the startup owner signed out
 
@@ -158,7 +162,7 @@ For the installed task, run the exact candidate Setup from a dedicated standard 
 
 Keep the unmigrated Run trial separate. Start with a verified older Prismestra Run value that names the installed executable with `--installed --autostart`. Add a separately named, inert binary Run value and hash its registry value kind and bytes together. Record the hashes of the saved profile and local bindings. Use a separate account to initiate uninstall and record the effective elevated account.
 
-Sign out the target account. Hold exclusive control of its credentials for the trial, with automatic and scheduled target logons disabled. Have an independent observer record the controlled interval from the pre-uninstall check through the immediate post-uninstall check. At both checks, confirm that `Win32_UserProfile.Loaded` is false and both the SID and SID-with-`_Classes` keys are absent in `HKEY_USERS`. Before uninstall, hash the registered uninstaller and the actual installed manifest, app and OpenRGB executable. Run the registered uninstaller and record its exit code. Verify that the app and its uninstall registration have disappeared before signing back in as the target. Then check that the Prismestra Run value has disappeared and both saved files and the independent Run value retain their original hashes.
+Sign out the target account. Hold exclusive control of its credentials for the trial, with automatic and scheduled target logons disabled. Have an independent observer record the controlled interval from the pre-uninstall check through the immediate post-uninstall check. At both checks, confirm that `Win32_UserProfile.Loaded` is false and both the SID and SID-with-`_Classes` keys are absent in `HKEY_USERS`. Before uninstall, hash the registered uninstaller and the actual installed manifest, app and OpenRGB executable. Run the registered uninstaller and record its exit code. Verify that the app and its uninstall registration have disappeared before signing back in as the target. Then record whether the Prismestra Run value survived and verify both saved files and the independent Run value retain their original hashes. Removal of the Prismestra value is the acceptance criterion for this legacy scenario.
 
 Keep the private observation trace and the original trial report together. Put `uninstall_observations` beside `receipt` in the original report. Use lowercase SHA-256 and the same trial-local salt for all account identifiers. Keep raw SIDs and paths in the private trace.
 
@@ -172,7 +176,7 @@ Keep the private observation trace and the original trial report together. Put `
 
 ### Historical acceptance records
 
-For schema 1 evidence, keep one original JSON report per scenario in a local evidence directory. Name the file `<scenario>.json` and include integer `schema: 1` and a `receipt` object with the scenario, observed candidate hashes, conditions, result and timestamps required by the validator. The builder computes `evidence_sha256` from the exact report bytes. Keep the collector's `observations` object intact for the eight clean-install reports. Other reports can use `observations` for additional measurements. The six physical reports also require the [typed physical observations](openrgb-component-verification.md#required-release-observations). The protected record includes normalized receipts, applicable typed observations and each original report's digest. Receipt validity is capped at 30 days from the test.
+The earlier schema 1 promotion process used the extended acceptance matrix. For that record format, keep one original JSON report per scenario in a local evidence directory. Name the file `<scenario>.json` and include integer `schema: 1` and a `receipt` object with the scenario, observed candidate hashes, conditions, result and timestamps required by the validator. The builder computes `evidence_sha256` from the exact report bytes. Keep the collector's `observations` object intact for the eight clean-install reports. Other reports can use `observations` for additional measurements. The six physical reports also require the [typed physical observations](openrgb-component-verification.md#required-release-observations). The protected record includes normalized receipts, applicable typed observations and each original report's digest. Receipt validity is capped at 30 days from the test.
 
 For `upgrade-incomplete-intent`, record `interrupted-intent-reconciled-and-install-verified` after the intent has been reconciled and the installed files, policy and task are verified. For `upgrade-task-failure`, record `task-failed-then-retry-verified` after observing the injected failure and verifying the installation after retry. Record the final successful Setup exit code and any required restart for both. For `uninstall-other-profile`, record `original_account` for the account starting uninstall and `effective_uninstaller_account` for the elevated uninstaller process. Both must be `different-user` relative to the signed-out target. Record `same-account` or `alternate-account` for the elevation actually used. Verify removal of the exact Prismestra startup entry and preservation of unrelated entries and user data.
 
