@@ -41,14 +41,9 @@ function showRussian() {
     'browse-home': 'Умный свет',
     'model-label': 'Модель устройства',
     'model-search': 'Найти устройство',
-    bundled: 'Установщик добавляет OpenRGB для совместимой подсветки ПК.',
-    'first-scene': 'Первая сцена',
-    'step-title-1': 'Установите Prismestra',
-    'step-title-2': 'Проверьте подсветку',
-    'step-title-3': 'Выберите сцену',
-    'step-1': 'Запустите установщик и откройте Prismestra. Сцена запустится на устройствах, которые настроились автоматически. По умолчанию приложение открывается на английском. Чтобы переключить язык, выберите «Русский» в Settings → Application language, затем нажмите Exit Prismestra в меню значка в трее и откройте приложение снова.',
-    'step-2': 'Откройте «Устройства», чтобы увидеть, что подключилось и что ещё нужно настроить.',
-    'step-3': 'Выберите эффект в разделе «Сцены» и нажмите «Применить сцену». Подсветка продолжит работать после закрытия редактора.',
+    'first-scene': 'Создайте сцену',
+    'editor-summary': 'Настройте цвета, скорость и яркость, затем примените сцену к своей подсветке.',
+    'editor-caption': 'Редактор Prismestra с демонстрационной сценой',
     guide: 'Помощь с установкой',
     contribute: 'Как помочь проекту',
   };
@@ -56,6 +51,7 @@ function showRussian() {
   document.title = 'Prismestra · Подсветка ПК и комнаты';
   for (const [id, text] of Object.entries(copy)) document.getElementById(id).textContent = text;
   document.getElementById('scene-options').setAttribute('aria-label', 'Сцены подсветки');
+  document.getElementById('editor-shot').alt = 'Редактор сцен Prismestra с эффектом Plum dawn, палитрой, настройками скорости и яркости';
   document.getElementById('scene-art').setAttribute('aria-label', 'Prismestra на фоне разных рабочих мест с синхронной подсветкой');
   document.getElementById('model').placeholder = 'Например, Dark Project KD98A';
   document.getElementById('search-language').value = 'ru';

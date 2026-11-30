@@ -9,8 +9,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="../site-icon.png">
   <link rel="icon" type="image/svg+xml" href="../site-icon.svg" sizes="any">
   <link rel="stylesheet" href="../site.css">
-  <link rel="stylesheet" href="lookup.css?v=balanced-filters">
-  <script src="lookup.mjs?v=compatibility-copy" type="module"></script>
+  <link rel="stylesheet" href="lookup.css?v=category-browse">
+  <script src="lookup.mjs?v=category-browse" type="module"></script>
 </head>
 <body class="device-page">
   <div class="site-nav">
@@ -41,7 +41,7 @@
         <div>
           <label for="filter" id="filter-label">Category</label>
           <select id="filter" name="category">
-            <option value="">All devices</option>
+            <option value="">Any category</option>
           </select>
         </div>
       </form>
@@ -49,7 +49,7 @@
         <span id="source-label"></span>
         <button id="clear-source" type="button">Clear filter</button>
       </div>
-      <div id="examples" class="examples device-examples" hidden></div>
+      <div id="browse" class="device-categories" hidden></div>
     </div>
     <div class="device-results">
       <p id="count" role="status">Loading devices…</p>

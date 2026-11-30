@@ -61,6 +61,18 @@ const goveeConnection = {
 const fold = (value) => String(value ?? '')
   .toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '')
   .replace(/[^\p{L}\p{N}+]+/gu, ' ').trim().replace(/\s*\+\s*/g, '+');
+
+export const deviceCategories = {
+  peripherals: { en: 'Keyboards and mice', ru: 'Клавиатуры и мыши', aliases: ['peripherals', 'периферия'] },
+  pc: { en: 'PC components', ru: 'Компоненты ПК', aliases: ['PC hardware', 'Комплектующие ПК'] },
+  strips: { en: 'Strips and controllers', ru: 'Ленты и контроллеры', aliases: ['LED strips', 'светодиодные ленты', 'LED ленты'] },
+  displays: { en: 'Displays', ru: 'Экраны', aliases: ['LCDs', 'LCD и мониторы'] },
+  home: { en: 'Home lighting', ru: 'Домашнее освещение', aliases: ['smart lights', 'smart lighting', 'умный свет', 'умное освещение'] },
+  other: { en: 'Other devices', ru: 'Другие устройства' },
+};
+const categoryQueries = new Map(Object.entries(deviceCategories).flatMap(([id, { en, ru, aliases = [] }]) =>
+  [en, ru, ...aliases].map((label) => [fold(label), id])));
+
 const modelKey = (name) => name.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
 const boardAlias = (name) => /^(?:gigabyte )?b650 eagle ax$/i.test(name);
 const driverName = (entry) => (entry.source?.split('/Controllers/')[1]?.split('/')[0] ?? '')
@@ -208,6 +220,7 @@ function termRank(card, entry, query, terms) {
 export function findCards(cards, query, category = '', route = '') {
   const usb = parseUsb(String(query ?? '').trim());
   const name = fold(query);
+  const queryCategory = categoryQueries.get(name);
   const terms = queryTerms(name);
   const baseModel = fold(modelWithoutRevision(query));
   const matches = [];
@@ -225,6 +238,7 @@ export function findCards(cards, query, category = '', route = '') {
         const baseTerms = queryTerms(baseModel);
         rank = 3 + Math.min(...card.entries.map((entry) => termRank(card, entry, baseModel, baseTerms)));
       }
+      if (card.category === queryCategory) rank = Math.min(rank, 3);
       if (rank === Infinity) continue;
     }
     matches.push({ card, rank });

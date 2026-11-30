@@ -112,7 +112,11 @@ test('the staged Russian home links the installer guide and release notes', asyn
   await import(moduleURL(site, html, 'home.mjs').href);
   assert.equal(ids.get('platform').textContent, 'Windows 10 / 11 (x64)');
   assert.equal(ids.get('manual-download').textContent, 'Описание релиза');
-  assert.match(ids.get('platform').href, /windows-installer\.md$/);
+  assert.equal(ids.get('guide').textContent, 'Помощь с установкой');
+  assert.match(ids.get('guide').href, /windows-installer\.md$/);
+  assert.match(html, /src="shots\/editor\.webp"/);
+  assert.equal(ids.get('editor-caption').textContent, 'Редактор Prismestra с демонстрационной сценой');
+  assert.equal(readFileSync(join(site, 'shots', 'editor.webp')).toString('ascii', 8, 12), 'WEBP');
 });
 
 test('the staged home forwards a lookup and the devices page searches the release-bound catalog', async (t) => {
@@ -152,6 +156,27 @@ test('the staged home forwards a lookup and the devices page searches the releas
   assert.deepEqual(requests, ['prismestra.json']);
 });
 
+test('the catalog offers real categories on first visit', async (t) => {
+  const { ids, history } = await lookup(t, '');
+  const browse = ids.get('browse');
+  const filter = ids.get('filter');
+  assert.equal(filter.options[0].textContent, 'Any category');
+  assert.equal(browse.hidden, false);
+  const strips = browse.childNodes.find((node) => node.tagName === 'button' && node.textContent === 'Strips and controllers');
+  assert.ok(strips);
+  strips.listeners.get('click')();
+  assert.equal(filter.value, 'strips');
+  assert.equal(new URL(history.mock.calls.at(-1).arguments[2]).searchParams.get('category'), 'strips');
+  assert.equal(browse.hidden, true);
+  const count = ids.get('count').textContent;
+  assert.match(count, /^Matches: [1-9]/);
+
+  filter.value = '';
+  ids.get('query').value = 'LED strips';
+  ids.get('query').listeners.get('input')();
+  assert.equal(ids.get('count').textContent, count);
+});
+
 test('device type is the only dropdown filter and legacy source links remain scoped', async (t) => {
   const { ids, history } = await lookup(t, '?q=VK-99&category=route%3Aopenrgb');
   const filter = ids.get('filter');
@@ -167,7 +192,7 @@ test('device type is the only dropdown filter and legacy source links remain sco
   assert.equal(url().searchParams.get('route'), 'openrgb');
   assert.equal(ids.get('source-label').textContent, 'OpenRGB listings');
   assert.equal(status(), 'Supported');
-  assert.match(hints(), /if your controller offers Direct mode/);
+  assert.doesNotMatch(hints(), /Direct/);
   assert.deepEqual(links(), ['OpenRGB source']);
 
   filter.value = 'peripherals';
@@ -220,13 +245,18 @@ for (const [lang, releaseNotes, supported, alias, unsupported, separateServer, p
       assert.equal(nodes[2].className, 'device-alias');
       assert.ok(nodes[2].textContent.startsWith(alias));
       assert.equal(status(nodes), supported);
+      assert.ok(!nodes.some((node) => node.className === 'connection-hint' && node.textContent.includes('Direct')));
       assert.equal(nodes.filter((node) => node.tagName === 'a' && node.href.includes('ValkyrieKeyboardControllerDetect')).length, 1);
     }
     assert.deepEqual(search('Kraken 2024 Elite RGB', 'NZXT Kraken Elite RGB 2024')
       .filter((node) => node.className === 'feature-status').map((node) => node.textContent), [supported, research]);
     assert.equal(status(search('Acer Nitro keyboard controller')), family);
-    assert.equal(status(search('Lenovo Legion K510 Mini Pro')), unsupported);
-    assert.equal(status(search('Govee')), separateServer);
+    const legion = search('Lenovo Legion K510 Mini Pro');
+    assert.equal(status(legion), unsupported);
+    assert.ok(legion.some((node) => node.className === 'connection-hint' && node.textContent.includes('Direct')));
+    const govee = search('Govee');
+    assert.equal(status(govee), separateServer);
+    assert.ok(govee.some((node) => node.className === 'connection-hint' && node.textContent.includes('LAN Control')));
     assert.equal(status(search('WLED')), protocol);
     assert.equal(status(search('Yandex Alice', 'Alice (Yandex Smart Home)')), pilot);
   });
