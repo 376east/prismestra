@@ -9,8 +9,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="../site-icon.png">
   <link rel="icon" type="image/svg+xml" href="../site-icon.svg" sizes="any">
   <link rel="stylesheet" href="../site.css">
-  <link rel="stylesheet" href="lookup.css">
-  <script src="lookup.mjs?v=source-filter" type="module"></script>
+  <link rel="stylesheet" href="lookup.css?v=balanced-filters">
+  <script src="lookup.mjs?v=compatibility-copy" type="module"></script>
 </head>
 <body class="device-page">
   <div class="site-nav">
@@ -40,11 +40,15 @@
         </div>
         <div>
           <label for="filter" id="filter-label">Category</label>
-          <select id="filter" name="filter">
+          <select id="filter" name="category">
             <option value="">All devices</option>
           </select>
         </div>
       </form>
+      <div id="source-filter" class="device-source-filter" hidden>
+        <span id="source-label"></span>
+        <button id="clear-source" type="button">Clear filter</button>
+      </div>
       <div id="examples" class="examples device-examples" hidden></div>
     </div>
     <div class="device-results">
@@ -60,8 +64,9 @@
       <a id="setup" href="https://github.com/376east/prismestra/blob/master/docs/windows-installer.md">Setup guide</a>
       <a id="report" href="https://github.com/376east/prismestra/issues/new?template=device.yml">Report a device</a>
       <a id="guide" href="https://github.com/376east/prismestra/blob/master/docs/compatibility.md">Compatibility guide</a>
+      <a id="research" href="?route=research">Research</a>
+      <a id="manual-download" href="https://github.com/376east/prismestra/releases/latest">Release notes</a>
     </div>
-    <p class="device-install-note"><span id="install-note">Setup includes OpenRGB. The installer is unsigned, so Windows SmartScreen may show a warning.</span> <a id="manual-download" href="https://github.com/376east/prismestra/releases/latest">Release notes and SHA-256</a></p>
     <details>
       <summary id="catalog-label">About the catalog</summary>
       <p id="provenance"></p>

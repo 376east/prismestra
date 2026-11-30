@@ -1,8 +1,5 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-if (-not (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue)) {
-    function Get-AuthenticodeSignature { [pscustomobject]@{ Status = 'NotSigned' } }
-}
 
 $verifier = Join-Path $PSScriptRoot verify_release_tag.ps1
 $candidateVerifier = Join-Path $PSScriptRoot verify_candidate.ps1

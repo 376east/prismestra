@@ -28,6 +28,7 @@ function page(t, url, html) {
     append(...children) { this.childNodes.push(...children); },
     replaceChildren(...children) { this.childNodes = children; },
     setAttribute() {},
+    focus() {},
     addEventListener(event, listener) { this.listeners.set(event, listener); },
   });
   const ids = new Map();
@@ -43,9 +44,11 @@ function page(t, url, html) {
   const address = new URL(url);
   const assigned = t.mock.fn();
   const replaced = t.mock.fn();
-  const history = t.mock.fn();
+  const history = t.mock.fn((state, title, destination) => {
+    address.href = new URL(destination, address).href;
+  });
   const browser = {
-    document: { baseURI: url, documentElement: {}, getElementById: (id) => ids.get(id), createElement: element },
+    document: { baseURI: url, documentElement: {}, getElementById: (id) => ids.get(id), createElement: element, querySelectorAll: () => [] },
     location: Object.assign(address, { assign: assigned, replace: replaced }),
     window: { location: address },
     history: { replaceState: history },
@@ -100,6 +103,18 @@ test('the staged README download works when the optional preview module fails to
   assert.deepEqual(history.mock.calls.map(({ arguments: args }) => args), [[null, '', '/prismestra/#scene']]);
 });
 
+test('the staged Russian home links the installer guide and release notes', async (t) => {
+  const site = stagedSite(t);
+  const html = readFileSync(join(site, 'index.html'), 'utf8');
+  assert.match(html, /Windows 10 \/ 11 \(x64\)/);
+  assert.match(html, />Release notes<\/a>/);
+  const { ids } = page(t, new URL('?lang=ru', publishedSite).href, html);
+  await import(moduleURL(site, html, 'home.mjs').href);
+  assert.equal(ids.get('platform').textContent, 'Windows 10 / 11 (x64)');
+  assert.equal(ids.get('manual-download').textContent, 'Описание релиза');
+  assert.match(ids.get('platform').href, /windows-installer\.md$/);
+});
+
 test('the staged home forwards a lookup and the devices page searches the release-bound catalog', async (t) => {
   const site = stagedSite(t);
   const devices = join(site, 'devices');
@@ -133,44 +148,89 @@ test('the staged home forwards a lookup and the devices page searches the releas
   assert.equal(ids.get('count').textContent, 'Matches: 1');
   const results = ids.get('results').childNodes.map((row) => row.childNodes[0].textContent);
   assert.deepEqual(results, ['Fixture Keyboard']);
+  assert.equal(rowNodes(ids, 'Fixture Keyboard').find((node) => node.className === 'feature-status').textContent, 'Listed in OpenRGB');
   assert.deepEqual(requests, ['prismestra.json']);
 });
 
-test('source selection filters visible features, hints and evidence while retaining shared model aliases', async (t) => {
-  const { ids, history } = await lookup(t, '?q=VK-99&route=openrgb');
+test('device type is the only dropdown filter and legacy source links remain scoped', async (t) => {
+  const { ids, history } = await lookup(t, '?q=VK-99&category=route%3Aopenrgb');
   const filter = ids.get('filter');
   const keyboard = 'Valkyrie VK99';
   const row = () => rowNodes(ids, keyboard);
   const status = () => row().find((node) => node.className === 'feature-status').textContent;
   const hints = () => row().filter((node) => node.className === 'connection-hint').map((node) => node.textContent).join(' ');
   const links = () => row().filter((node) => node.tagName === 'a').map((node) => node.textContent);
-  assert.equal(filter.value, 'route:openrgb');
-  assert.equal(status(), 'Listed in OpenRGB');
-  assert.match(hints(), /Direct/);
+  const url = () => new URL(history.mock.calls.at(-1).arguments[2]);
+  assert.deepEqual(filter.childNodes.map(({ value }) => value), ['peripherals', 'pc', 'strips', 'displays', 'home', 'other']);
+  assert.equal(filter.value, '');
+  assert.equal(url().searchParams.get('category'), null);
+  assert.equal(url().searchParams.get('route'), 'openrgb');
+  assert.equal(ids.get('source-label').textContent, 'OpenRGB listings');
+  assert.equal(status(), 'Supported');
+  assert.match(hints(), /if your controller offers Direct mode/);
   assert.deepEqual(links(), ['OpenRGB source']);
 
-  filter.value = 'route:native';
+  filter.value = 'peripherals';
   filter.listeners.get('change')();
-  assert.equal(history.mock.calls.at(-1).arguments[2].searchParams.get('route'), 'native');
-  assert.equal(status(), 'Supported');
-  assert.match(hints(), /Open Devices/);
-  assert.deepEqual(links(), ['Prismestra source']);
+  assert.equal(url().searchParams.get('route'), 'openrgb');
+  assert.equal(url().searchParams.get('category'), 'peripherals');
+  assert.deepEqual(links(), ['OpenRGB source']);
 
-  filter.value = '';
-  filter.listeners.get('change')();
-  assert.equal(history.mock.calls.at(-1).arguments[2].searchParams.get('route'), null);
-  assert.equal(status(), 'Supported');
+  ids.get('clear-source').listeners.get('click')();
+  assert.equal(url().searchParams.get('route'), null);
+  assert.equal(url().searchParams.get('category'), 'peripherals');
+  assert.equal(ids.get('source-filter').hidden, true);
   assert.deepEqual(links(), ['OpenRGB source', 'Prismestra source']);
+  assert.equal(new URL(ids.get('research').href).searchParams.get('route'), 'research');
+});
 
-  const query = ids.get('query');
-  query.value = 'Kraken 2024 Elite RGB';
-  filter.value = 'route:research';
-  filter.listeners.get('change')();
+test('source links keep their own hints and capabilities', async (t) => {
+  const { ids } = await lookup(t, '?q=VK-99&route=native');
+  const keyboard = rowNodes(ids, 'Valkyrie VK99');
+  assert.ok(keyboard.some((node) => node.textContent.includes('Open Devices')));
+  assert.deepEqual(keyboard.filter((node) => node.tagName === 'a').map((node) => node.textContent), ['Prismestra source']);
+});
+
+test('Research can be opened directly and filters mixed cards to the research capability', async (t) => {
+  const { ids } = await lookup(t, '?q=Kraken+2024+Elite+RGB&route=research');
   const kraken = rowNodes(ids, 'NZXT Kraken Elite RGB 2024');
   assert.deepEqual(kraken.filter((node) => node.tagName === 'strong').map((node) => node.textContent), ['LCD']);
   assert.ok(kraken.some((node) => node.textContent === 'Technical reference'));
   assert.ok(!kraken.some((node) => node.textContent === 'OpenRGB source'));
 });
+
+for (const [lang, releaseNotes, supported, alias, unsupported, separateServer, protocol, pilot, family, research] of [
+  ['en', 'Release notes', 'Supported', 'May appear in OpenRGB as “Valkyrie VK99”.',
+    'Scenes unavailable', 'Requires a separate OpenRGB server', 'Protocol support', 'Pilot', 'Compatible models', 'Not supported yet'],
+  ['ru', 'Описание релиза', 'Поддерживается', 'В OpenRGB может отображаться как «Valkyrie VK99».',
+    'Сцены недоступны', 'Нужен отдельный сервер OpenRGB', 'Поддержка протокола', 'Пилот', 'Совместимые модели', 'Пока не поддерживается'],
+]) {
+  test(`the staged catalog preserves compatibility distinctions in ${lang}`, async (t) => {
+    const { ids } = await lookup(t, `?lang=${lang}`);
+    const query = ids.get('query');
+    function search(value, model = value) {
+      query.value = value;
+      query.listeners.get('input')();
+      return rowNodes(ids, model);
+    }
+    const status = (nodes) => nodes.find((node) => node.className === 'feature-status').textContent;
+    assert.equal(ids.get('manual-download').textContent, releaseNotes);
+    for (const model of ['AULA F98', 'Dark Project KD98A']) {
+      const nodes = search(model);
+      assert.equal(nodes[2].className, 'device-alias');
+      assert.ok(nodes[2].textContent.startsWith(alias));
+      assert.equal(status(nodes), supported);
+      assert.equal(nodes.filter((node) => node.tagName === 'a' && node.href.includes('ValkyrieKeyboardControllerDetect')).length, 1);
+    }
+    assert.deepEqual(search('Kraken 2024 Elite RGB', 'NZXT Kraken Elite RGB 2024')
+      .filter((node) => node.className === 'feature-status').map((node) => node.textContent), [supported, research]);
+    assert.equal(status(search('Acer Nitro keyboard controller')), family);
+    assert.equal(status(search('Lenovo Legion K510 Mini Pro')), unsupported);
+    assert.equal(status(search('Govee')), separateServer);
+    assert.equal(status(search('WLED')), protocol);
+    assert.equal(status(search('Yandex Alice', 'Alice (Yandex Smart Home)')), pilot);
+  });
+}
 
 for (const [lang, notice] of [
   ['en', /Prismestra 0\.2\.3.*scene.*either a native Skydimo serial connection or the OpenRGB backend included with Setup/],

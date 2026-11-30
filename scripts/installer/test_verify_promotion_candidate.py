@@ -2069,7 +2069,6 @@ class PromotionCandidate(unittest.TestCase):
                 if ($args[0] -ceq 'rev-parse') { return $env:FIXTURE_TAG, $env:FIXTURE_COMMIT, $env:FIXTURE_COMMIT }
                 throw "Unexpected Git command: $args"
             }
-            function global:Get-AuthenticodeSignature { @{ Status = 'NotSigned' } }
             function global:Invoke-WebRequest {
                 param([uri]$Uri, [int]$MaximumRedirection, [int]$TimeoutSec, [string]$OutFile, [string]$Method = 'GET')
                 if ($Uri.AbsoluteUri -cne 'https://reserve.example.invalid/stable.zip' -or $Method -ne 'GET' -or
@@ -2246,13 +2245,18 @@ class PromotionCandidate(unittest.TestCase):
                 self.assertIn(error, result.stderr)
                 self.assertEqual(notes.exists(), candidate_pins == receipt)
         body = notes.read_text(encoding="utf-8")
-        self.assertTrue(body.startswith("**[Download Windows x64 Setup]("))
+        self.assertTrue(body.startswith("**[Download Windows Setup]("))
+        self.assertIn("· [Windows 10 / 11 (x64)](", body)
+        self.assertIn("[Offline Setup](https://github.com/", body)
         self.assertIn("[Device compatibility](https://376east.github.io/prismestra/devices/)", body)
-        self.assertIn("### Verified\n\n- Light and Offline Setup installed and launched under ordinary accounts", body)
-        self.assertIn("preserved the profile and local device bindings byte for byte.", body)
-        self.assertIn("### Deferred\n\nThe full Windows 10/11 client matrix, physical device checks", body)
-        self.assertIn(f"Setup SHA-256: {receipt['setup_sha256']}\n", body)
-        self.assertIn(f"Offline Setup SHA-256: {receipt['offline_setup_sha256']}\n", body)
+        self.assertNotIn("### Verified", body)
+        self.assertNotIn("### Deferred", body)
+        self.assertIn(
+            "<!-- Prismestra candidate digests\n"
+            f"Setup SHA-256: {receipt['setup_sha256']}\n"
+            f"Offline Setup SHA-256: {receipt['offline_setup_sha256']}\n-->",
+            body,
+        )
         self.assertTrue(body.endswith(f"<!-- Prismestra release run 20, commit {COMMIT}, tag {TAG_OBJECT}, "
                                       f"attempt 2, artifact 30 sha256:{receipt['artifact_sha256']} -->"))
 

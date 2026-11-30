@@ -172,6 +172,7 @@ test('binds the public download and corresponding sources to one published relea
     sources: { id: 6, size: 123, sha256: sha, url: sourceURL },
   });
   assert.deepEqual(snapshot, releaseSnapshot({ ...release, body: `Setup SHA-256: \`${sha}\`\n` }));
+  assert.deepEqual(snapshot, releaseSnapshot({ ...release, body: `<!-- Prismestra candidate digests\r\n${body}-->\r\n` }));
   assert.notDeepEqual(snapshot, releaseSnapshot({ ...release, id: 8 }));
   assert.notDeepEqual(snapshot, releaseSnapshot({ ...release, assets: [offline, { ...light, id: 8 }, sources] }));
   assert.throws(() => releaseSnapshot({ ...release, body: body.replace(sha, 'b'.repeat(64)) }), /candidate hash/);

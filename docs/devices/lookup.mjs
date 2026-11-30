@@ -2,7 +2,7 @@ import { buildCatalog, findCards, modelWithoutRevision } from './catalog.mjs';
 
 const pageSize = 24;
 const exampleQueries = ['B650 Eagle AX', 'Surplife E1', 'NZXT Kraken'];
-const filters = ['peripherals', 'pc', 'strips', 'displays', 'home', 'other', 'route:openrgb', 'route:native', 'route:research'];
+const categories = ['peripherals', 'pc', 'strips', 'displays', 'home', 'other'];
 const connectionGuides = {
   govee: 'connect-govee-through-openrgb',
   wled: 'connect-wled',
@@ -15,15 +15,16 @@ const copy = {
   en: {
     nav: 'Project',
     title: 'Check your devices', intro: 'Find your model to see what Prismestra can control and how to set it up.',
-    installNote: 'Setup includes OpenRGB. The installer is unsigned, so Windows SmartScreen may show a warning.',
-    download: 'Get Windows Setup', manualDownload: 'Release notes and SHA-256', device: 'Model or device type', filter: 'Category', all: 'All devices',
+    download: 'Get Windows Setup', manualDownload: 'Release notes', device: 'Model or device type', filter: 'Category', all: 'All devices',
     examples: 'Try', results: 'Matching devices', more: 'Show more', report: 'Report a device',
     guide: 'Compatibility guide', catalog: 'About the catalog', upstream: 'OpenRGB development catalog',
     placeholder: 'Surplife E1, keyboard, B650 Eagle AX…', loading: 'Loading devices…',
     empty: 'No matches. Try a shorter model name or clear the category. If it is still missing, tell us the exact model.',
     unavailable: 'The catalog could not be loaded. See the compatibility guide.',
     partial: ' Part of the catalog could not be loaded.', details: 'Technical details',
-    byDevice: 'Device type', bySource: 'Connection source',
+    sourceFilters: { openrgb: 'OpenRGB listings', native: 'Prismestra connections', research: 'Research' },
+    clearSource: 'Clear filter',
+    openrgbAlias: (name) => `May appear in OpenRGB as “${name}”.`,
     sources: { openrgb: 'OpenRGB source', native: 'Prismestra source', research: 'Technical reference' },
     checked: 'Hardware check', noCheck: 'The catalog uses Prismestra drivers and the OpenRGB version installed by Setup.',
     lighting: 'Lighting', display: 'LCD', openrgb: 'Built-in OpenRGB',
@@ -39,27 +40,28 @@ const copy = {
       verified: 'Supported', research: 'Not supported yet', unconfirmed: 'Compatibility unconfirmed',
     },
     featureSteps: {
-      'openrgb-listed': 'Prismestra scenes require a controller with Direct mode. See Devices for the available modes.',
-      'no-direct': 'Use the device’s built-in lighting. Prismestra scenes require Direct mode.',
+      'openrgb-listed': 'Scenes work if your controller offers Direct mode. Check in Devices.',
+      'no-direct': 'The OpenRGB driver lacks Direct mode.',
     },
     setup: 'Setup guide', modesSource: 'Driver modes', modelSource: 'Model reference',
     scopes: { family: 'Compatible models', protocol: 'Protocol support', pilot: 'Pilot', 'external-openrgb': 'Requires a separate OpenRGB server' },
     connect: 'How to connect',
     familyStep: 'Check the exact model or controller in Devices.',
-    categories: ['Keyboards and mice', 'PC components', 'Strips and controllers', 'Displays', 'Home lighting', 'Other devices', 'OpenRGB listings', 'Prismestra connections', 'Research candidates'],
+    categories: ['Keyboards and mice', 'PC components', 'Strips and controllers', 'Displays', 'Home lighting', 'Other devices'],
   },
   ru: {
     nav: 'Проект',
     title: 'Проверьте свои устройства', intro: 'Найдите свою модель, чтобы узнать, чем можно управлять и как подключить устройство.',
-    installNote: 'В установщик входит OpenRGB. Установщик без цифровой подписи, поэтому Windows SmartScreen может показать предупреждение.',
-    download: 'Установщик для Windows', manualDownload: 'Описание релиза и SHA-256', device: 'Модель или тип устройства', filter: 'Категория', all: 'Все устройства',
+    download: 'Установщик для Windows', manualDownload: 'Описание релиза', device: 'Модель или тип устройства', filter: 'Категория', all: 'Все устройства',
     examples: 'Для примера', results: 'Найденные устройства', more: 'Показать ещё', report: 'Сообщить об устройстве',
     guide: 'Справочник совместимости', catalog: 'О каталоге', upstream: 'Каталог новых сборок OpenRGB',
     placeholder: 'Surplife E1, клавиатура, B650 Eagle AX…', loading: 'Загружаем устройства…',
     empty: 'Совпадений нет. Попробуйте сократить название или убрать фильтр. Если модель так и не нашлась, сообщите о ней.',
     unavailable: 'Каталог не загрузился. Воспользуйтесь справочником совместимости.',
     partial: ' Часть каталога не загрузилась.', details: 'Технические подробности',
-    byDevice: 'Тип устройства', bySource: 'Источник подключения',
+    sourceFilters: { openrgb: 'Каталог OpenRGB', native: 'Подключения Prismestra', research: 'Исследование' },
+    clearSource: 'Снять фильтр',
+    openrgbAlias: (name) => `В OpenRGB может отображаться как «${name}».`,
     sources: { openrgb: 'Исходники OpenRGB', native: 'Исходники Prismestra', research: 'Технический источник' },
     checked: 'Проверка на устройстве', noCheck: 'Каталог основан на драйверах Prismestra и версии OpenRGB, которую ставит установщик.',
     lighting: 'Подсветка', display: 'LCD', openrgb: 'Встроенный OpenRGB',
@@ -75,14 +77,14 @@ const copy = {
       verified: 'Поддерживается', research: 'Пока не поддерживается', unconfirmed: 'Совместимость не подтверждена',
     },
     featureSteps: {
-      'openrgb-listed': 'Для сцен Prismestra нужен режим Direct. Доступные режимы можно посмотреть в разделе «Устройства».',
-      'no-direct': 'Используйте встроенную подсветку устройства. Для сцен Prismestra нужен режим Direct.',
+      'openrgb-listed': 'Сцены работают, если контроллер поддерживает режим Direct. Проверьте в разделе «Устройства».',
+      'no-direct': 'Драйвер OpenRGB не поддерживает режим Direct.',
     },
     setup: 'Инструкция по установке', modesSource: 'Режимы драйвера', modelSource: 'Сведения о модели',
     scopes: { family: 'Совместимые модели', protocol: 'Поддержка протокола', pilot: 'Пилот', 'external-openrgb': 'Нужен отдельный сервер OpenRGB' },
     connect: 'Как подключить',
     familyStep: 'Сверьте точную модель или контроллер в разделе «Устройства».',
-    categories: ['Клавиатуры и мыши', 'Компоненты ПК', 'Ленты и контроллеры', 'Экраны', 'Домашнее освещение', 'Другие устройства', 'Каталог OpenRGB', 'Подключения Prismestra', 'Исследуемые устройства'],
+    categories: ['Клавиатуры и мыши', 'Компоненты ПК', 'Ленты и контроллеры', 'Экраны', 'Домашнее освещение', 'Другие устройства'],
   },
 };
 
@@ -116,24 +118,33 @@ function deviceRow(card, t, lang, route) {
   const visibleEntries = route ? card.entries.filter((entry) => entry.route === route) : card.entries;
   const row = node('li');
   row.append(node('h2', card.name));
+  const noteKey = lang === 'ru' ? 'noteRu' : 'note';
+  const alias = visibleEntries.find((entry) => entry.openrgbAlias);
+  if (alias) {
+    const hint = [t.openrgbAlias(alias.openrgbAlias), alias[noteKey]].filter(Boolean).join(' ');
+    row.append(node('p', hint, 'device-alias'));
+  }
   const evidence = node('details');
   evidence.append(node('summary', t.details));
   const capabilities = new Set(visibleEntries.map((entry) => entry.capability));
   for (const capability of capabilities) {
     const entries = visibleEntries.filter((entry) => entry.capability === capability);
     const status = ['implemented', 'verified', 'openrgb', 'openrgb-listed', 'no-direct', 'research', 'unconfirmed'].find((name) => entries.some((entry) => entry.status === name));
-    const supported = entries.filter((entry) => ['implemented', 'verified', 'openrgb'].includes(entry.status));
+    const supported = entries.filter((entry) => ['implemented', 'verified', 'openrgb'].includes(entry.status)
+      || (entry.status === 'openrgb-listed' && entry.bundled && entry.scope !== 'external-openrgb'));
     const scope = supported[0]?.scope;
     const scoped = scope && supported.every((entry) => entry.scope === scope);
     const external = status === 'openrgb-listed' && entries.filter((entry) => entry.status === status)
       .every((entry) => entry.scope === 'external-openrgb');
     const feature = node('p', '', 'feature');
-    const statusLabel = node('span', external ? t.scopes['external-openrgb'] : scoped ? t.scopes[scope] : t.featureStatuses[status], 'feature-status');
-    if (supported.length) statusLabel.dataset.state = 'supported';
+    const label = external ? t.scopes['external-openrgb'] : scoped ? t.scopes[scope]
+      : supported.length ? t.featureStatuses.openrgb : t.featureStatuses[status];
+    const statusLabel = node('span', label, 'feature-status');
+    if (supported.length && !scoped) statusLabel.dataset.state = 'supported';
     feature.append(node('strong', t[capability]), ' ', statusLabel);
     row.append(feature);
     const connection = entries.find((entry) => entry.status === status && entry.note);
-    const note = connection?.[lang === 'ru' ? 'noteRu' : 'note'];
+    const note = connection === alias ? undefined : connection?.[noteKey];
     if (status === 'research' || status === 'unconfirmed') {
       const step = node('p', note ?? '', 'connection-hint');
       if (note) step.append(' ');
@@ -196,28 +207,28 @@ async function start() {
   const reportMissing = el('report-missing');
   const examples = el('examples');
   const language = el('language');
+  const sourceFilter = el('source-filter');
+  const research = el('research');
+  const clearSource = el('clear-source');
   for (const [id, value] of Object.entries({
-    title: t.title, intro: t.intro, 'install-note': t.installNote, download: t.download, 'manual-download': t.manualDownload, 'query-label': t.device,
+    title: t.title, intro: t.intro, download: t.download, 'manual-download': t.manualDownload, 'query-label': t.device,
     'filter-label': t.filter, count: t.loading, report: t.report, guide: t.guide,
     'catalog-label': t.catalog, upstream: t.upstream, more: t.more, 'report-missing': t.report,
-    setup: t.setup,
+    setup: t.setup, research: t.sourceFilters.research, 'clear-source': t.clearSource,
   })) el(id).textContent = value;
   results.setAttribute('aria-label', t.results);
   query.placeholder = t.placeholder;
   query.value = params.get('q') ?? '';
   filter.options[0].textContent = t.all;
-  const deviceFilters = node('optgroup');
-  const sourceFilters = node('optgroup');
-  deviceFilters.label = t.byDevice;
-  sourceFilters.label = t.bySource;
-  filters.forEach((value, index) => {
+  categories.forEach((value, index) => {
     const option = node('option', t.categories[index]);
     option.value = value;
-    (value.startsWith('route:') ? sourceFilters : deviceFilters).append(option);
+    filter.append(option);
   });
-  filter.append(deviceFilters, sourceFilters);
-  const selected = params.get('category') || (params.has('route') ? 'route:' + params.get('route') : '');
-  filter.value = filters.includes(selected) ? selected : '';
+  const selected = params.get('category') ?? '';
+  filter.value = categories.includes(selected) ? selected : '';
+  const requestedRoute = selected.startsWith('route:') ? selected.slice(6) : params.get('route');
+  let route = Object.hasOwn(t.sourceFilters, requestedRoute) ? requestedRoute : '';
 
   const embeddedOpenRGB = el('openrgb-catalog');
   const loads = await Promise.allSettled(['openrgb.json', 'prismestra.json'].map(async (path) => {
@@ -251,11 +262,15 @@ async function start() {
     language.lang = otherLang;
     language.textContent = otherLang === 'ru' ? 'Русский' : 'English';
 
-    const active = query.value.trim() || filter.value;
+    const researchUrl = new URL(location.href);
+    researchUrl.searchParams.set('route', 'research');
+    research.href = researchUrl.href;
+    sourceFilter.hidden = !route;
+    el('source-label').textContent = t.sourceFilters[route] ?? '';
+
+    const active = query.value.trim() || filter.value || route;
     examples.hidden = Boolean(active) || missing === loads.length;
-    const category = filter.value.startsWith('route:') ? '' : filter.value;
-    const route = filter.value.startsWith('route:') ? filter.value.slice(6) : '';
-    const filtered = active ? findCards(cards, query.value, category, route) : [];
+    const filtered = active ? findCards(cards, query.value, filter.value, route) : [];
     const size = filtered.length;
     const shown = size > limit ? ' · ' + (lang === 'ru' ? 'показано ' : 'showing ') + limit : '';
     const total = (lang === 'ru' ? 'Найдено: ' : 'Matches: ') + size + shown;
@@ -275,9 +290,7 @@ async function start() {
   function applyFilters() {
     limit = pageSize;
     const url = new URL(location.href);
-    const selected = filter.value;
-    const route = selected.startsWith('route:') ? selected.slice(6) : '';
-    for (const [key, value] of [['q', query.value.trim()], ['category', route ? '' : selected], ['route', route]]) {
+    for (const [key, value] of [['q', query.value.trim()], ['category', filter.value], ['route', route]]) {
       if (value) url.searchParams.set(key, value);
       else url.searchParams.delete(key);
     }
@@ -302,11 +315,17 @@ async function start() {
   });
   query.addEventListener('input', applyFilters);
   filter.addEventListener('change', applyFilters);
+  clearSource.addEventListener('click', () => {
+    route = '';
+    query.focus();
+    applyFilters();
+  });
   more.addEventListener('click', () => {
     limit += pageSize;
     render();
   });
-  render();
+  if (selected.startsWith('route:')) applyFilters();
+  else render();
 }
 
 if (typeof document !== 'undefined') start();

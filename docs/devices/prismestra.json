@@ -319,8 +319,7 @@
       "modelSource": "https://darkproject.ru/products/KD98A",
       "route": "OpenRGB",
       "status": "openrgb",
-      "detail": "OpenRGB may show this keyboard as “Valkyrie VK99”. Prismestra can send lighting frames through that connection.",
-      "detailRu": "OpenRGB может показывать эту клавиатуру как «Valkyrie VK99». Prismestra передаёт подсветку через это подключение."
+      "openrgbAlias": "Valkyrie VK99"
     },
     {
       "name": "Valkyrie VK99",

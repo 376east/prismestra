@@ -89,6 +89,7 @@ function entryFor(device, catalog, inherited) {
     ...settings,
     type: device.type ?? settings.type ?? known?.type ?? (device.source?.includes('/MSIMotherboardController/') ? 'Motherboard' : undefined),
     status,
+    ...(pinned && { bundled: true }),
     capability: !inherited && device.type === 'LCD' ? 'display' : 'lighting',
     route: inherited || status === 'openrgb' ? 'openrgb' : ['research', 'unconfirmed'].includes(status) ? 'research' : 'native',
     source: device.source ?? catalog.source,
