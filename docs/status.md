@@ -1,16 +1,18 @@
 # Verified status
 
-Prismestra **0.2.2** is available as `Prismestra-Setup-0.2.2.0-x64.exe`. It coordinates lighting and displays on Windows while existing cooling software stays in control of cooling. [Release 0.2.2](https://github.com/376east/prismestra/releases/tag/v0.2.2) · [Device compatibility](compatibility.md)
+Prismestra **0.2.3** is available as `Prismestra-Setup-0.2.3.0-x64.exe`. It coordinates lighting and displays on Windows while existing cooling software stays in control of cooling. [Release 0.2.3](https://github.com/376east/prismestra/releases/tag/v0.2.3) · [Device compatibility](compatibility.md)
 
 ## Release verification
 
-The published 0.2.2 Light and Offline installers launched on hosted Windows under an ordinary account. Updating from 0.2.1 preserved the saved test profile and bindings. [Windows CI](https://github.com/376east/prismestra/actions/runs/46247911727) · [Exact Offline launch](https://github.com/376east/prismestra/actions/runs/46372211832)
+The 0.2.3 Light and Offline installers installed and launched on hosted Windows under ordinary accounts. Updating from 0.2.2 preserved the exact saved test profile and local bindings. [Windows CI](https://github.com/376east/prismestra/actions/runs/46380069218)
 
 ### Earlier release evidence
 
+The published 0.2.2 Light and Offline installers launched on hosted Windows under an ordinary account. Updating from 0.2.1 preserved the saved test profile and bindings. [Windows CI](https://github.com/376east/prismestra/actions/runs/46247911727) · [Exact Offline launch](https://github.com/376east/prismestra/actions/runs/46372211832)
+
 Release CI built Light and Offline Setup from `ba2259d9`. A cold OpenRGB build selected MSVC `14.44.35207` and SDK `10.0.26100.0`. Six hosted Windows lifecycle jobs passed, including standard-account startup, upgrade from the pinned 0.2.0 Setup and the Offline installer fixture. The Offline fixture ran with network access available. [Source commit](https://github.com/376east/prismestra/commit/ba2259d960e9bffacaafd1fa2192dbc2ee225f6b) · [Release CI #46138131335](https://github.com/376east/prismestra/actions/runs/46138131335)
 
-The published Light SHA-256 is `bd2ecdbe4f3ede135d88ee3328963fea39a0fd33c8935986c94492133af88349`. The published Offline SHA-256 is `9a0a807b23702de010a6a5b6cff79fc31ef739ffe254da80c5475edc306526ee`. Windows client and physical output acceptance for these files remain open. [Release assets](https://github.com/376east/prismestra/releases/tag/v0.2.1)
+The 0.2.1 Light SHA-256 is `bd2ecdbe4f3ede135d88ee3328963fea39a0fd33c8935986c94492133af88349`. The Offline SHA-256 is `9a0a807b23702de010a6a5b6cff79fc31ef739ffe254da80c5475edc306526ee`. Windows client and physical output acceptance for these files remain open.
 
 The upstream-only OpenRGB build passed a cold Windows Setup run, including upgrade from the last stable installer. The component build selects the MSVC and Windows SDK versions recorded in the dependency lock. [Upstream-only build](https://github.com/376east/prismestra/actions/runs/46130538039) · [Component inputs](openrgb-component-verification.md#build-and-inspect)
 
@@ -43,7 +45,7 @@ Software fixtures cover map geometry, actual generated frames through the engine
 
 ## Historical acceptance checkpoints
 
-Release CI built and published Setup 0.2.0 from `2c1675c2`. Quick, Full and four Windows lifecycle jobs passed. They covered offline Setup, standard-account startup, upgrade from Preview 7 and synthetic repair and upgrade. The downloaded EXE matched SHA-256 `0818ed7e00983a40c9616257d4dcaf440a6cdf207941404e50463828f7625482`, and Authenticode inspection returned `NotSigned`. [Release 0.2.0](https://github.com/376east/prismestra/releases/tag/v0.2.0) · [Release CI #45747426619](https://github.com/376east/prismestra/actions/runs/45747426619)
+Release CI built and published Setup 0.2.0 from `2c1675c2`. Quick, Full and four Windows lifecycle jobs passed. They covered offline Setup, standard-account startup, upgrade from Preview 7 and synthetic repair and upgrade. The downloaded EXE matched SHA-256 `0818ed7e00983a40c9616257d4dcaf440a6cdf207941404e50463828f7625482`, and Authenticode inspection returned `NotSigned`. [Release CI #45747426619](https://github.com/376east/prismestra/actions/runs/45747426619)
 
 Preview 10 Setup (0.1.0.10, `75d4396f`) passed software and four Windows lifecycle checks on disposable runners. A separate clean Windows guest on the earlier candidate `7f15be0` covered actual sign-in, empty discovery and tray open and exit. Physical output after sign-in on Preview 10 remained open. [Preview 10 source](https://github.com/376east/prismestra/commit/75d4396f20c7986280ccd794e3b2663ab40ad166) · [Preview 10 CI](https://github.com/376east/prismestra/actions/runs/45138153893) · [Earlier candidate CI](https://github.com/376east/prismestra/actions/runs/45087638746)
 
