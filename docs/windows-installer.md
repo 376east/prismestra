@@ -2,6 +2,12 @@
 
 Download Setup from [Get Windows Setup](https://376east.github.io/prismestra/?download=1). Use Windows 10 version 1903 (build 18362) or later or Windows 11 on an x64 PC. If the download does not start, choose `Prismestra-Setup-…-x64.exe` from [all release files](https://github.com/376east/prismestra/releases/latest). Device support depends on the model and firmware. See the [compatibility guide](compatibility.md).
 
+## Verify the download
+
+The [release notes](https://github.com/376east/prismestra/releases/latest) state whether Setup is signed and list the SHA-256 checksums for Light and Offline. With PowerShell open in your Downloads folder, run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\Prismestra-Setup-0.2.3.0-x64.exe'`, using the name of the file you downloaded. Compare the result with the checksum for that version and installer before running it.
+
+The v0.2.3 installers are unsigned. [Windows SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) may warn about an unrecognized download, and managed Windows policies may block it.
+
 ## Install and use
 
 Run Setup from your ordinary Windows account and approve Windows elevation for installation. Setup places protected application files under Program Files and adds a Start-menu entry and Windows uninstall registration. The sign-in startup option registers a task for the ordinary account that opened Setup, including when a different administrator approves elevation. The task starts the resident with ordinary user privileges. Closing the editor keeps the saved scene running. On first launch, Prismestra restores a verified existing profile when it finds one. It can also discover supported local devices and save a scene and initial map automatically. Subsequent sign-ins restore saved outputs and run a bounded discovery pass for additional supported devices. Existing device placement and disabled outputs are preserved.
@@ -73,7 +79,7 @@ If an update stops during replacement or policy publication, rerun the same Setu
 
 ### Windows Actions candidates and releases
 
-Merge a release request into `master` with one `Prismestra-Setup-Candidate: X.Y.Z.0` trailer in the resulting commit message. When squash-merging, include it in the message shown in GitHub. First update `scripts/installer/stable-upgrade-baseline.lock.json` to the exact Light installer from the published Latest release. CI checks that pin against GitHub and requires a higher installer version.
+Add the new version to [Changelog](../CHANGELOG.md) in the release request so the release notes can link to it at the candidate commit. Update `scripts/installer/stable-upgrade-baseline.lock.json` to the exact Light installer from the published Latest release. CI checks that pin against GitHub and requires a higher installer version. Merge the request into `master` with one `Prismestra-Setup-Candidate: X.Y.Z.0` trailer in the resulting commit message. When squash-merging, include it in the message shown in GitHub.
 
 This single master push runs the full software checks and builds one Light Setup, one Offline Setup and their source archive. Three disposable Windows jobs install and launch Light and Offline under ordinary accounts and verify that an update from the pinned Stable keeps the saved profile and bindings. CI retains `prismestra-minimum-candidate-<attempt>-<version>` after all three reports match the exact packages. The run summary gives the SHA-256 of `SHA256SUMS.txt`.
 
@@ -118,7 +124,9 @@ git tag -a $release.Tag -m "Prismestra $($release.Tag)" `
 
 Store the sealed record in `STABLE_PROMOTION_RECORD` in the protected `stable-release` environment. The environment requires one deployment policy for the **master branch**. Use a repository tag ruleset to restrict creation, updates and deletions under `v*`. Push the tag, then dispatch **Promote Stable Setup** from `master` and enter the tag in **Annotated release tag to publish**.
 
-The workflow runs publication code from `master`. It checks the live tag, master ancestry, exact master push, current upgrade baseline and approved record. It uploads the verified Light, Offline and Sources files to one draft, checks the GitHub asset digests before marking it Latest, then dispatches Pages. If the retained artifact expires, use **Recover a pending release from the protected exact ZIP reserve** with `STABLE_RESERVE_ARCHIVE_URL` pointing to the original ZIP.
+The workflow runs publication code from `master`. It checks the live tag, master ancestry, exact master push, current upgrade baseline and approved record. It uploads the verified Light, Offline and Sources files to one draft and checks the GitHub asset digests before marking it Latest. The same workflow then deploys Pages and checks that both public pages serve the links and catalog for that release. If the Pages job fails after publication, fix the failure and re-run the failed jobs.
+
+If the retained candidate expires, **Recover a pending release from the protected exact ZIP reserve** is available when `STABLE_RESERVE_ARCHIVE_URL` points to the original ZIP.
 
 ## Extended Windows diagnostics
 

@@ -1,26 +1,26 @@
 name: Device lookup
 
 on:
-  pull_request:
-    paths:
-      - docs/devices/**
-      - docs/site/**
-      - src/ui/windows/web/assets/favicon.svg
-      - resources/prismestra.ico
-      - scripts/build_device_model_catalog.py
-      - scripts/component_archive.py
-      - .github/workflows/device-lookup.yml
   push:
     branches: [master]
     paths:
       - docs/devices/**
       - docs/site/**
+      - components/openrgb/source-lock.json
+      - components/openrgb/upstream
       - src/ui/windows/web/assets/favicon.svg
       - resources/prismestra.ico
       - scripts/build_device_model_catalog.py
       - scripts/component_archive.py
+      - .github/actions/stage-device-lookup/action.yml
       - .github/workflows/device-lookup.yml
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Require this tag to be the Latest stable release when publishing Pages
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -33,28 +33,32 @@ jobs:
       catalog_sha256: ${{ steps.latest.outputs.catalog_sha256 }}
       artifact_name: ${{ steps.latest.outputs.artifact_name }}
     steps:
+      - name: Require master for release Pages publication
+        if: inputs.release_tag != '' && github.ref != 'refs/heads/master'
+        run: |
+          echo '::error::The Stable release must publish Pages from master.'
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: node --test docs/devices/lookup.test.mjs docs/site/setup-download.test.mjs
-      - name: Prepare product site
-        run: |
-          mkdir -p _site/devices _site/shots/flipbook
-          cp docs/site/{index.html,site.css,home.css,home.mjs,scene-preview.mjs} _site/
-          cp docs/site/shots/flipbook/*.webp _site/shots/flipbook/
-          cp docs/site/site-icon.{png,svg} _site/
-          cp src/ui/windows/web/assets/favicon.svg _site/
-          cp resources/prismestra.ico _site/favicon.ico
-          cp docs/devices/{index.html,lookup.css,lookup.mjs,catalog.mjs,openrgb-coverage.mjs,openrgb.json,prismestra.json} _site/devices/
+      - uses: ./.github/actions/stage-device-lookup
       - name: Prepare downloads and OpenRGB catalog for current Latest
         id: latest
         if: github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           release="$RUNNER_TEMP/prismestra-site-release.json"
           sources="$RUNNER_TEMP/prismestra-site-sources.zip"
           node docs/site/setup-download.mjs prepare _site "$release" "$sources"
+          if [[ -n "$EXPECTED_RELEASE_TAG" ]]; then
+            actual_tag="$(jq -er '.tag' "$release")"
+            if [[ "$actual_tag" != "$EXPECTED_RELEASE_TAG" ]]; then
+              echo "::error::Expected Latest $EXPECTED_RELEASE_TAG for Pages, found $actual_tag."
+              exit 1
+            fi
+          fi
           python3 scripts/build_device_model_catalog.py "$sources" --release-sources --output _site/devices/openrgb.json
           catalog_sha256="$(node docs/site/setup-download.mjs bind-catalog _site)"
           printf 'release=%s\ncatalog_sha256=%s\nartifact_name=github-pages-%s\n' "$(cat "$release")" "$catalog_sha256" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
