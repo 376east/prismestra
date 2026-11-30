@@ -239,7 +239,8 @@
   border: 1px solid var(--site-line);
   border-radius: var(--site-radius-large);
 }
-.editor-section figcaption { margin-top: .6rem; color: var(--site-muted); font-size: .86rem; }
+.editor-image-link { display: block; }
+.editor-caption { display: block; margin-top: .6rem; font-size: .86rem; }
 .site-footer { border-top: 1px solid var(--site-line); }
 .footer-inner { padding-block: .9rem; }
 .site-footer .text-link { display: inline-flex; align-items: center; min-height: 44px; }

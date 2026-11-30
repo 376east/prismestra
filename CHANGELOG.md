@@ -19,6 +19,10 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 - **Windows updates.** Setup checks the application and its OpenRGB backend before completing an upgrade. Updating from 0.2.2 preserved the saved profile and device connections in the [release checks](docs/status.md#release-verification).
 - **Device catalog.** The website looks up devices against the OpenRGB version that comes with the published Setup.
 
+## 0.2.2
+
+Light and Offline Setup launched on hosted Windows. Updating from 0.2.1 preserved the profile and device connections. The 0.2.2 Light installer served as the baseline for the [0.2.3 upgrade check](docs/status.md#release-verification).
+
 ## 0.2.1 - 2026-11-28
 
 ### Changed

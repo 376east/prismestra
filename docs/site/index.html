@@ -9,8 +9,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="site-icon.png">
   <link rel="icon" type="image/svg+xml" href="site-icon.svg" sizes="any">
   <link rel="stylesheet" href="site.css">
-  <link rel="stylesheet" href="home.css?v=first-visit">
-  <script type="module" src="home.mjs?v=first-visit"></script>
+  <link rel="stylesheet" href="home.css?v=editor-image">
+  <script type="module" src="home.mjs?v=editor-image"></script>
   <script type="module" src="scene-preview.mjs?v=standalone"></script>
 </head>
 <body class="home-page">
@@ -81,12 +81,14 @@
     </section>
 
     <section class="editor-section site-wrap" aria-labelledby="first-scene">
-      <h2 id="first-scene">Make a scene</h2>
+      <h2 id="first-scene">The scene editor</h2>
       <p id="editor-summary">Set the colors, speed and brightness, then apply the scene to your lights.</p>
       <figure>
-        <img class="editor-shot" id="editor-shot" src="shots/editor.webp" width="1200" height="760"
-          loading="lazy" decoding="async" alt="Prismestra scene editor showing the Plum dawn effect, color palette, speed and brightness controls">
-        <figcaption id="editor-caption">Prismestra scene editor with a demo setup</figcaption>
+        <a class="editor-image-link" id="editor-image-link" href="shots/editor.webp">
+          <img class="editor-shot" id="editor-shot" src="shots/editor.webp" width="1200" height="760"
+            loading="lazy" decoding="async" alt="Prismestra scene editor showing the Plum dawn effect, color palette, speed and brightness controls">
+          <span class="editor-caption" id="editor-caption">Demo setup · View full size</span>
+        </a>
       </figure>
     </section>
   </main>

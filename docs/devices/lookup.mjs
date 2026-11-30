@@ -1,10 +1,11 @@
-import { buildCatalog, deviceCategories, findCards, modelWithoutRevision } from './catalog.mjs?v=category-search';
+import { buildCatalog, deviceCategories, findCards, modelWithoutRevision } from './catalog.mjs?v=filter-recovery';
 
 const pageSize = 24;
 const categories = Object.keys(deviceCategories);
 const connectionGuides = {
   govee: 'connect-govee-through-openrgb',
   wled: 'connect-wled',
+  'home-assistant': 'connect-a-home-assistant-light',
   hue: 'connect-philips-hue-through-home-assistant',
   alice: 'alice-pilot',
 };
@@ -18,15 +19,17 @@ const copy = {
     browse: 'Browse by category', results: 'Matching devices', more: 'Show more', report: 'Report a device',
     guide: 'Compatibility guide', catalog: 'About the catalog', upstream: 'OpenRGB development catalog',
     placeholder: 'Surplife E1, keyboard, B650 Eagle AX…', loading: 'Loading devices…',
-    empty: 'No matches. Try a shorter model name or clear the category. If it is still missing, tell us the exact model.',
+    empty: 'No matches. Try a shorter model name or report your exact model.',
+    filteredEmpty: 'No matches with the current filters.',
     unavailable: 'The catalog could not be loaded. See the compatibility guide.',
     partial: ' Part of the catalog could not be loaded.', details: 'Technical details',
     sourceFilters: { openrgb: 'OpenRGB listings', native: 'Prismestra connections', research: 'Research' },
-    clearSource: 'Clear filter',
+    clearSource: 'Clear filter', clearFilters: 'Clear filters', showResearch: 'Show devices under research',
     openrgbAlias: (name) => `May appear in OpenRGB as “${name}”.`,
     sources: { openrgb: 'OpenRGB source', native: 'Prismestra source', research: 'Technical reference' },
     checked: 'Hardware check', noCheck: 'The catalog uses Prismestra drivers and the OpenRGB version installed by Setup.',
     lighting: 'Lighting', display: 'LCD', openrgb: 'Built-in OpenRGB',
+    lcdUnavailable: 'Unavailable through OpenRGB', homeAssistant: 'Depends on the Home Assistant light entity',
     'openrgb-listed': 'OpenRGB catalog entry', 'no-direct': 'Built-in OpenRGB',
     implemented: 'Prismestra driver', research: 'Research', unconfirmed: 'Model identification',
     board: 'Check the two ARGB headers in Devices.', wired: 'Connect by cable.',
@@ -50,15 +53,17 @@ const copy = {
     browse: 'По категориям', results: 'Найденные устройства', more: 'Показать ещё', report: 'Сообщить об устройстве',
     guide: 'Справочник совместимости', catalog: 'О каталоге', upstream: 'Каталог новых сборок OpenRGB',
     placeholder: 'Surplife E1, клавиатура, B650 Eagle AX…', loading: 'Загружаем устройства…',
-    empty: 'Совпадений нет. Попробуйте сократить название или убрать фильтр. Если модель так и не нашлась, сообщите о ней.',
+    empty: 'Совпадений нет. Попробуйте сократить название или сообщите точную модель.',
+    filteredEmpty: 'С текущими фильтрами совпадений нет.',
     unavailable: 'Каталог не загрузился. Воспользуйтесь справочником совместимости.',
     partial: ' Часть каталога не загрузилась.', details: 'Технические подробности',
     sourceFilters: { openrgb: 'Каталог OpenRGB', native: 'Подключения Prismestra', research: 'Исследование' },
-    clearSource: 'Снять фильтр',
+    clearSource: 'Снять фильтр', clearFilters: 'Сбросить фильтры', showResearch: 'Показать устройства на проверке',
     openrgbAlias: (name) => `В OpenRGB может отображаться как «${name}».`,
     sources: { openrgb: 'Исходники OpenRGB', native: 'Исходники Prismestra', research: 'Технический источник' },
     checked: 'Проверка на устройстве', noCheck: 'Каталог основан на драйверах Prismestra и версии OpenRGB, которую ставит установщик.',
     lighting: 'Подсветка', display: 'LCD', openrgb: 'Встроенный OpenRGB',
+    lcdUnavailable: 'Недоступен через OpenRGB', homeAssistant: 'Зависит от светильника в Home Assistant',
     'openrgb-listed': 'Запись в каталоге OpenRGB', 'no-direct': 'Встроенный OpenRGB',
     implemented: 'Драйвер Prismestra', research: 'Исследование', unconfirmed: 'Идентификация модели',
     board: 'Проверьте два разъёма ARGB в разделе «Устройства».', wired: 'Подключите кабелем.',
@@ -115,6 +120,7 @@ function deviceRow(card, t, lang, route) {
   const evidence = node('details');
   evidence.append(node('summary', t.details));
   const capabilities = new Set(visibleEntries.map((entry) => entry.capability));
+  const lcdUnavailable = !capabilities.has('display') && visibleEntries.some((entry) => entry.lightingOnly);
   for (const capability of capabilities) {
     const entries = visibleEntries.filter((entry) => entry.capability === capability);
     const status = ['implemented', 'verified', 'openrgb', 'openrgb-listed', 'no-direct', 'research', 'unconfirmed'].find((name) => entries.some((entry) => entry.status === name));
@@ -124,16 +130,17 @@ function deviceRow(card, t, lang, route) {
     const scoped = scope && supported.every((entry) => entry.scope === scope);
     const external = status === 'openrgb-listed' && entries.filter((entry) => entry.status === status)
       .every((entry) => entry.scope === 'external-openrgb');
+    const connection = entries.find((entry) => entry.status === status && entry.note);
+    const conditionalHomeAssistant = status === 'research' && connection?.connectionGuide === 'home-assistant';
     const feature = node('p', '', 'feature');
-    const label = external ? t.scopes['external-openrgb'] : scoped ? t.scopes[scope]
+    const label = conditionalHomeAssistant ? t.homeAssistant : external ? t.scopes['external-openrgb'] : scoped ? t.scopes[scope]
       : supported.length ? t.featureStatuses.openrgb : t.featureStatuses[status];
     const statusLabel = node('span', label, 'feature-status');
     if (supported.length && !scoped) statusLabel.dataset.state = 'supported';
     feature.append(node('strong', t[capability]), ' ', statusLabel);
     row.append(feature);
-    const connection = entries.find((entry) => entry.status === status && entry.note);
-    const note = connection === alias ? undefined : connection?.[noteKey];
-    if (status === 'research' || status === 'unconfirmed') {
+    const note = connection === alias || (lcdUnavailable && connection?.lightingOnly) ? undefined : connection?.[noteKey];
+    if (!conditionalHomeAssistant && (status === 'research' || status === 'unconfirmed')) {
       const step = node('p', note ?? '', 'connection-hint');
       if (note) step.append(' ');
       step.append(sourceLink('https://github.com/376east/prismestra/issues/new?template=device.yml', t.report));
@@ -166,6 +173,11 @@ function deviceRow(card, t, lang, route) {
     }
     evidence.append(group);
   }
+  if (lcdUnavailable) {
+    const feature = node('p', '', 'feature');
+    feature.append(node('strong', t.display), ' ', node('span', t.lcdUnavailable, 'feature-status'));
+    row.append(feature);
+  }
   const hint = card.name === 'Gigabyte B650 EAGLE AX' && visibleEntries.some((entry) => entry.route === 'native') ? t.board
     : card.name === 'Skydimo Serial' ? t.skydimo
     : /\(wired\)/i.test(card.name) ? t.wired : '';
@@ -193,6 +205,7 @@ async function start() {
   const results = el('results');
   const more = el('more');
   const reportMissing = el('report-missing');
+  const clearFilters = el('clear-filters');
   const browse = el('browse');
   const language = el('language');
   const sourceFilter = el('source-filter');
@@ -202,7 +215,7 @@ async function start() {
     title: t.title, intro: t.intro, download: t.download, 'manual-download': t.manualDownload, 'query-label': t.device,
     'filter-label': t.filter, count: t.loading, report: t.report, guide: t.guide,
     'catalog-label': t.catalog, upstream: t.upstream, more: t.more, 'report-missing': t.report,
-    setup: t.setup, research: t.sourceFilters.research, 'clear-source': t.clearSource,
+    setup: t.setup, research: t.showResearch, 'clear-source': t.clearSource, 'clear-filters': t.clearFilters,
   })) el(id).textContent = value;
   results.setAttribute('aria-label', t.results);
   query.placeholder = t.placeholder;
@@ -217,6 +230,12 @@ async function start() {
   filter.value = categories.includes(selected) ? selected : '';
   const requestedRoute = selected.startsWith('route:') ? selected.slice(6) : params.get('route');
   let route = Object.hasOwn(t.sourceFilters, requestedRoute) ? requestedRoute : '';
+
+  const researchUrl = new URL(location.href);
+  researchUrl.searchParams.delete('q');
+  researchUrl.searchParams.delete('category');
+  researchUrl.searchParams.set('route', 'research');
+  research.href = researchUrl.href;
 
   const embeddedOpenRGB = el('openrgb-catalog');
   const loads = await Promise.allSettled(['openrgb.json', 'prismestra.json'].map(async (path) => {
@@ -241,7 +260,7 @@ async function start() {
   }
 
   let limit = pageSize;
-  function render() {
+  function render(appendFrom = 0) {
     const currentUrl = new URL(location.href);
     const otherLang = lang === 'ru' ? 'en' : 'ru';
     currentUrl.searchParams.set('lang', otherLang);
@@ -250,29 +269,36 @@ async function start() {
     language.lang = otherLang;
     language.textContent = otherLang === 'ru' ? 'Русский' : 'English';
 
-    const researchUrl = new URL(location.href);
-    researchUrl.searchParams.set('route', 'research');
-    research.href = researchUrl.href;
     sourceFilter.hidden = !route;
     el('source-label').textContent = t.sourceFilters[route] ?? '';
 
-    const active = query.value.trim() || filter.value || route;
+    const trimmed = query.value.trim();
+    const active = trimmed || filter.value || route;
     browse.hidden = Boolean(active) || !browse.childNodes.length;
     const filtered = active ? findCards(cards, query.value, filter.value, route) : [];
     const size = filtered.length;
+    const filtersHideMatches = !size && Boolean(filter.value || route)
+      && (trimmed ? findCards(cards, query.value).length > 0 : cards.length > 0);
     const shown = size > limit ? ' · ' + (lang === 'ru' ? 'показано ' : 'showing ') + limit : '';
     const total = (lang === 'ru' ? 'Найдено: ' : 'Matches: ') + size + shown;
     const message = missing === loads.length ? t.unavailable
-      : ((active ? (size ? total : t.empty) : '') + (missing ? t.partial : ''));
-    const trimmed = query.value.trim();
+      : ((active ? (size ? total : filtersHideMatches ? t.filteredEmpty : t.empty) : '') + (missing ? t.partial : ''));
     const revision = size > 0 && modelWithoutRevision(trimmed) !== trimmed ? ' ' + t.revision : '';
     count.textContent = message + revision;
     count.hidden = !message;
-    reportMissing.hidden = !active || size > 0 || missing === loads.length;
-    el('report').hidden = !reportMissing.hidden;
-    results.replaceChildren(...filtered.slice(0, limit).map((card) => deviceRow(card, t, lang, route)));
+    clearFilters.hidden = !filtersHideMatches;
+    reportMissing.hidden = !trimmed || size > 0 || filtersHideMatches || missing === loads.length;
+    el('report').hidden = filtersHideMatches || !reportMissing.hidden;
+    const newRows = filtered.slice(appendFrom, limit).map((card) => deviceRow(card, t, lang, route));
+    if (appendFrom) results.append(...newRows);
+    else results.replaceChildren(...newRows);
     results.hidden = !size;
     more.hidden = limit >= size;
+    if (appendFrom && newRows.length) {
+      const heading = newRows[0].childNodes[0];
+      heading.tabIndex = -1;
+      heading.focus();
+    }
   }
 
   function applyFilters() {
@@ -294,8 +320,8 @@ async function start() {
       button.type = 'button';
       button.addEventListener('click', () => {
         filter.value = category;
-        filter.focus();
         applyFilters();
+        filter.focus();
       });
       browse.append(button);
     }
@@ -305,15 +331,25 @@ async function start() {
     applyFilters();
   });
   query.addEventListener('input', applyFilters);
-  filter.addEventListener('change', applyFilters);
+  filter.addEventListener('change', () => {
+    applyFilters();
+    if (!browse.hidden) query.focus();
+  });
   clearSource.addEventListener('click', () => {
     route = '';
     query.focus();
     applyFilters();
   });
+  clearFilters.addEventListener('click', () => {
+    filter.value = '';
+    route = '';
+    applyFilters();
+    query.focus();
+  });
   more.addEventListener('click', () => {
+    const previousLimit = limit;
     limit += pageSize;
-    render();
+    render(previousLimit);
   });
   if (selected.startsWith('route:')) applyFilters();
   else render();

@@ -162,6 +162,7 @@
 
 .device-source-filter button,
 .device-categories button,
+.device-page #clear-filters,
 .device-page #more {
   min-height: 44px;
   padding: .45rem .8rem;
@@ -175,6 +176,7 @@
 
 .device-source-filter button:hover,
 .device-categories button:hover,
+.device-page #clear-filters:hover,
 .device-page #more:hover { border-color: var(--catalog-accent); color: var(--catalog-accent); }
 
 .device-results:not(:empty) { margin-top: 1rem; }
@@ -279,6 +281,7 @@
 
 @media (max-width: 37rem) {
   .device-page #filters { grid-template-columns: minmax(0, 1fr); }
+  .device-search-panel:has(#browse:not([hidden])) .device-category-field { display: none; }
 }
 
 @media (max-width: 26rem) {
