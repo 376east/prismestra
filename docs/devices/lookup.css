@@ -148,7 +148,7 @@
 .device-page #query::placeholder { color: var(--catalog-muted); opacity: 1; }
 
 .device-source-filter,
-.device-examples {
+.device-categories {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -158,10 +158,10 @@
   font-size: .875rem;
 }
 
-.device-examples > span { margin-right: .25rem; }
+.device-categories > span { flex-basis: 100%; }
 
 .device-source-filter button,
-.device-examples button,
+.device-categories button,
 .device-page #more {
   min-height: 44px;
   padding: .45rem .8rem;
@@ -174,7 +174,7 @@
 }
 
 .device-source-filter button:hover,
-.device-examples button:hover,
+.device-categories button:hover,
 .device-page #more:hover { border-color: var(--catalog-accent); color: var(--catalog-accent); }
 
 .device-results:not(:empty) { margin-top: 1rem; }

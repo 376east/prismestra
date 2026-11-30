@@ -1,8 +1,7 @@
-import { buildCatalog, findCards, modelWithoutRevision } from './catalog.mjs';
+import { buildCatalog, deviceCategories, findCards, modelWithoutRevision } from './catalog.mjs?v=category-search';
 
 const pageSize = 24;
-const exampleQueries = ['B650 Eagle AX', 'Surplife E1', 'NZXT Kraken'];
-const categories = ['peripherals', 'pc', 'strips', 'displays', 'home', 'other'];
+const categories = Object.keys(deviceCategories);
 const connectionGuides = {
   govee: 'connect-govee-through-openrgb',
   wled: 'connect-wled',
@@ -15,8 +14,8 @@ const copy = {
   en: {
     nav: 'Project',
     title: 'Check your devices', intro: 'Find your model to see what Prismestra can control and how to set it up.',
-    download: 'Get Windows Setup', manualDownload: 'Release notes', device: 'Model or device type', filter: 'Category', all: 'All devices',
-    examples: 'Try', results: 'Matching devices', more: 'Show more', report: 'Report a device',
+    download: 'Get Windows Setup', manualDownload: 'Release notes', device: 'Model or device type', filter: 'Category', all: 'Any category',
+    browse: 'Browse by category', results: 'Matching devices', more: 'Show more', report: 'Report a device',
     guide: 'Compatibility guide', catalog: 'About the catalog', upstream: 'OpenRGB development catalog',
     placeholder: 'Surplife E1, keyboard, B650 Eagle AX…', loading: 'Loading devices…',
     empty: 'No matches. Try a shorter model name or clear the category. If it is still missing, tell us the exact model.',
@@ -39,21 +38,16 @@ const copy = {
       implemented: 'Supported', openrgb: 'Supported', 'openrgb-listed': 'Listed in OpenRGB', 'no-direct': 'Scenes unavailable',
       verified: 'Supported', research: 'Not supported yet', unconfirmed: 'Compatibility unconfirmed',
     },
-    featureSteps: {
-      'openrgb-listed': 'Scenes work if your controller offers Direct mode. Check in Devices.',
-      'no-direct': 'The OpenRGB driver lacks Direct mode.',
-    },
+    noDirect: 'The OpenRGB driver lacks Direct mode.',
     setup: 'Setup guide', modesSource: 'Driver modes', modelSource: 'Model reference',
     scopes: { family: 'Compatible models', protocol: 'Protocol support', pilot: 'Pilot', 'external-openrgb': 'Requires a separate OpenRGB server' },
     connect: 'How to connect',
-    familyStep: 'Check the exact model or controller in Devices.',
-    categories: ['Keyboards and mice', 'PC components', 'Strips and controllers', 'Displays', 'Home lighting', 'Other devices'],
   },
   ru: {
     nav: 'Проект',
     title: 'Проверьте свои устройства', intro: 'Найдите свою модель, чтобы узнать, чем можно управлять и как подключить устройство.',
-    download: 'Установщик для Windows', manualDownload: 'Описание релиза', device: 'Модель или тип устройства', filter: 'Категория', all: 'Все устройства',
-    examples: 'Для примера', results: 'Найденные устройства', more: 'Показать ещё', report: 'Сообщить об устройстве',
+    download: 'Установщик для Windows', manualDownload: 'Описание релиза', device: 'Модель или тип устройства', filter: 'Категория', all: 'Любая категория',
+    browse: 'По категориям', results: 'Найденные устройства', more: 'Показать ещё', report: 'Сообщить об устройстве',
     guide: 'Справочник совместимости', catalog: 'О каталоге', upstream: 'Каталог новых сборок OpenRGB',
     placeholder: 'Surplife E1, клавиатура, B650 Eagle AX…', loading: 'Загружаем устройства…',
     empty: 'Совпадений нет. Попробуйте сократить название или убрать фильтр. Если модель так и не нашлась, сообщите о ней.',
@@ -76,15 +70,10 @@ const copy = {
       implemented: 'Поддерживается', openrgb: 'Поддерживается', 'openrgb-listed': 'В каталоге OpenRGB', 'no-direct': 'Сцены недоступны',
       verified: 'Поддерживается', research: 'Пока не поддерживается', unconfirmed: 'Совместимость не подтверждена',
     },
-    featureSteps: {
-      'openrgb-listed': 'Сцены работают, если контроллер поддерживает режим Direct. Проверьте в разделе «Устройства».',
-      'no-direct': 'Драйвер OpenRGB не поддерживает режим Direct.',
-    },
+    noDirect: 'Драйвер OpenRGB не поддерживает режим Direct.',
     setup: 'Инструкция по установке', modesSource: 'Режимы драйвера', modelSource: 'Сведения о модели',
     scopes: { family: 'Совместимые модели', protocol: 'Поддержка протокола', pilot: 'Пилот', 'external-openrgb': 'Нужен отдельный сервер OpenRGB' },
     connect: 'Как подключить',
-    familyStep: 'Сверьте точную модель или контроллер в разделе «Устройства».',
-    categories: ['Клавиатуры и мыши', 'Компоненты ПК', 'Ленты и контроллеры', 'Экраны', 'Домашнее освещение', 'Другие устройства'],
   },
 };
 
@@ -108,10 +97,9 @@ function sourceLink(value, label) {
   }
 }
 
-export function connectionHint(status, note, fallback, lang, external = false) {
-  const generic = copy[lang].featureSteps[status];
-  if (external) return note ?? generic ?? fallback;
-  return [...new Set([generic, note].filter(Boolean))].join(' ') || fallback;
+export function connectionHint(status, note, fallback, lang) {
+  if (status === 'no-direct') return [copy[lang].noDirect, note].filter(Boolean).join(' ');
+  return note || fallback;
 }
 
 function deviceRow(card, t, lang, route) {
@@ -151,8 +139,8 @@ function deviceRow(card, t, lang, route) {
       step.append(sourceLink('https://github.com/376east/prismestra/issues/new?template=device.yml', t.report));
       row.append(step);
     } else {
-      const step = capability === 'display' ? t.lcdStep : scoped && scope === 'family' ? t.familyStep : t.devicesStep;
-      const hint = node('p', connectionHint(status, note, step, lang, external), 'connection-hint');
+      const step = capability === 'display' ? t.lcdStep : t.devicesStep;
+      const hint = node('p', connectionHint(status, note, step, lang), 'connection-hint');
       const anchor = connectionGuides[connection?.connectionGuide];
       if (anchor) hint.append(' ', sourceLink(`${connectionDocs}#${anchor}`, t.connect));
       row.append(hint);
@@ -205,7 +193,7 @@ async function start() {
   const results = el('results');
   const more = el('more');
   const reportMissing = el('report-missing');
-  const examples = el('examples');
+  const browse = el('browse');
   const language = el('language');
   const sourceFilter = el('source-filter');
   const research = el('research');
@@ -220,8 +208,8 @@ async function start() {
   query.placeholder = t.placeholder;
   query.value = params.get('q') ?? '';
   filter.options[0].textContent = t.all;
-  categories.forEach((value, index) => {
-    const option = node('option', t.categories[index]);
+  categories.forEach((value) => {
+    const option = node('option', deviceCategories[value][lang]);
     option.value = value;
     filter.append(option);
   });
@@ -269,7 +257,7 @@ async function start() {
     el('source-label').textContent = t.sourceFilters[route] ?? '';
 
     const active = query.value.trim() || filter.value || route;
-    examples.hidden = Boolean(active) || missing === loads.length;
+    browse.hidden = Boolean(active) || !browse.childNodes.length;
     const filtered = active ? findCards(cards, query.value, filter.value, route) : [];
     const size = filtered.length;
     const shown = size > limit ? ' · ' + (lang === 'ru' ? 'показано ' : 'showing ') + limit : '';
@@ -298,16 +286,19 @@ async function start() {
     render();
   }
 
-  examples.append(node('span', t.examples));
-  for (const sample of exampleQueries) {
-    const button = node('button', sample);
-    button.type = 'button';
-    button.addEventListener('click', () => {
-      query.value = sample;
-      query.focus();
-      applyFilters();
-    });
-    examples.append(button);
+  if (cards.length) {
+    const availableCategories = new Set(cards.map((card) => card.category));
+    browse.append(node('span', t.browse));
+    for (const category of categories.filter((value) => availableCategories.has(value))) {
+      const button = node('button', deviceCategories[category][lang]);
+      button.type = 'button';
+      button.addEventListener('click', () => {
+        filter.value = category;
+        filter.focus();
+        applyFilters();
+      });
+      browse.append(button);
+    }
   }
   el('filters').addEventListener('submit', (event) => {
     event.preventDefault();
