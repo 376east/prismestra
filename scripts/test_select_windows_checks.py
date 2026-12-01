@@ -181,6 +181,13 @@ class SelectionTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(selector.select_checks(raw_change(path)), (Scope.PACKAGE, True))
 
+    def test_only_known_inno_edits_use_light_setup(self):
+        setup = raw_change("scripts/installer/Prismestra.iss")
+        guard = raw_change("scripts/installer/guard-native.iss")
+        self.assertEqual(selector.select_checks(setup + guard), (Scope.SETUP_LIGHT, True))
+        for path in ("scripts/installer/prerequisites.lock.json", "scripts/package_installer.py", "Cargo.lock"):
+            self.assertEqual(selector.select_checks(setup + raw_change(path)), (Scope.PACKAGE, True))
+
     def test_bad_raw_diff_fails_even_after_package_path(self):
         valid = raw_change("Cargo.toml")
         for malformed in (

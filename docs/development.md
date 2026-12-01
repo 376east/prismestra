@@ -65,9 +65,9 @@ This starts the default scene with software outputs. Exit from the Prismestra tr
 
 Merge changes to `master` through a pull request with **Required Windows checks**. Use one squash commit with a concise English title. Set the title explicitly to omit the PR number. Quick checks run on every PR and master push. They cover formatting, embedded editor commands, catalog generation tests and packaged launch guides. A parallel Linux job checks the issue template YAML and stages and tests the site, including download, device lookup and catalog generation from release sources. The required check includes that result.
 
-- Application and application test changes compile the x64 app in the release profile and check its architecture and VC runtime compatibility.
+- Application and application test changes compile the x64 app with Cargo's `ci` profile and check its architecture and VC runtime compatibility. The profile keeps release optimizations, disables link-time optimization, and allows parallel code generation.
 - Known prose, issue templates and JSON receipts directly under `docs/validation/` use quick checks. The Linux job validates the receipts and their documentation links.
-- Changes to Setup, OpenRGB, packaging inputs or unknown paths build Light, Offline and Sources. The PR keeps build receipts. Compiled installer archives are retained for release candidates and manual Setup diagnostics. This scope includes the OpenRGB verification guide, which is part of the component archive. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
+- Ordinary edits to the existing Inno scripts build Light and run compiler syntax checks for the Offline and lifecycle variants. Changes to component pins, packaging inputs or unknown paths build Light, Offline and Sources. PR Setup builds use the `ci` app profile. Stable candidates use the `release` profile and keep both installers. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
 
 A master push with a release candidate trailer packages both installers and verifies the three release scenarios on those files. Use `software` or `setup` dispatches for the full Rust suite and Clippy. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
 
@@ -85,6 +85,8 @@ cargo build --release --locked --bin pc-control-ui
 The final binary is `target/release/pc-control-ui.exe`. The user-facing product name is Prismestra. CLI preview and activation remain separate; see [portable launch](portable-launch.md). Tests that inspect Windows process/listener tables need ordinary native Windows access. A sandbox denial is recorded separately from a passed native rerun.
 
 For regular edits, use the editor preview above with the checkout's existing Cargo target. For Setup-only edits, use the [local Light build](releasing.md#build-and-verification) with an existing application package and verified OpenRGB component.
+
+To match the application PR build on a machine with the pinned Visual Studio 2022 and SDK, run `python scripts/windows_build_environment.py --build-app`. The app uses `target/x86_64-pc-windows-msvc/ci/pc-control-ui.exe`. To compile with the workstation's own installed MSVC instead, use `cargo build --locked --profile ci --bin pc-control-ui`.
 
 ### LCD ACK receipt for installed QA
 

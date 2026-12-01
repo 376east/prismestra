@@ -355,6 +355,27 @@ class OpenRGBCacheTests(unittest.TestCase):
         stages["load_or_build_component"].assert_called_once_with(
             output.resolve(), vsdevcmd.resolve(), self.cache, self.key, write_cache=False)
 
+    def test_light_pr_does_not_fetch_offline_webview_or_pawnio_sources(self):
+        output = self.root / "output"
+        vsdevcmd = self.root / "VsDevCmd.bat"
+        vsdevcmd.touch()
+        argv = ["build_windows_candidate.py", "--commit", "a" * 40, "--version", "0.0.0.1",
+                "--output", str(output), "--vsdevcmd", str(vsdevcmd), "--pr-check", "--light-only"]
+        with (
+            patch.object(sys, "argv", argv),
+            patch("package_release.clean_commit"),
+            patch.object(candidate, "verify_openrgb_gitlink"),
+            patch.multiple(candidate, fetch=DEFAULT, checkout=DEFAULT, run=DEFAULT,
+                           install_inno=DEFAULT, load_or_build_component=DEFAULT,
+                           package_candidate=DEFAULT) as stages,
+        ):
+            candidate.main()
+        self.assertNotIn("MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+                         [call.args[1] for call in stages["fetch"].call_args_list])
+        stages["checkout"].assert_not_called()
+        self.assertEqual(stages["package_candidate"].call_args.kwargs,
+                         dict(release_minimum=True, pr_check=True, light_only=True))
+
     def test_openrgb_only_verifies_new_cache_without_entering_setup_packaging(self):
         source = self.make_bundle()
         output = self.root / "output"

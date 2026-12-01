@@ -11,7 +11,8 @@ class Scope(IntEnum):
     QUICK = 0
     SOFTWARE = 1
     APP = 2
-    PACKAGE = 3
+    SETUP_LIGHT = 3
+    PACKAGE = 4
 
 
 DIFF_COMMAND = ("git", "diff", "--raw", "-z", "--no-renames", "HEAD^1", "HEAD", "--")
@@ -97,6 +98,7 @@ INNO_PATHS = {
     "scripts/package_installer.py",
     "scripts/pinned_setup_download.py",
 }
+SETUP_LIGHT_PATHS = {"scripts/installer/Prismestra.iss", "scripts/installer/guard-native.iss"}
 
 
 def parse_raw_diff(raw):
@@ -154,6 +156,8 @@ def path_scope(path, old_mode, new_mode, status):
 
     if path in SOFTWARE_PATHS:
         return Scope.SOFTWARE
+    if path in SETUP_LIGHT_PATHS and status == b"M":
+        return Scope.SETUP_LIGHT
     if path.startswith("src/") and not path.startswith("src/bin/prismestra-legacy-startup/") and path.endswith(".rs"):
         return Scope.APP
     # An added editor asset may introduce a new packaging input.

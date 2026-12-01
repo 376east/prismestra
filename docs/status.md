@@ -4,7 +4,7 @@ See the [latest public release](https://github.com/376east/prismestra/releases/l
 
 ## Release verification
 
-Pull requests run the quick checks and staged site checks. Application and test changes also build the Windows executable. Changes to installer inputs build the Setup packages. Stable candidates build and launch both installers and test one update from the pinned previous Stable release before retention. Full Rust tests, Clippy and the extended Windows lifecycle are available through the manual software and Setup workflows.
+Pull requests run the quick checks and staged site checks. Application and test changes also build the Windows executable with the faster Cargo `ci` profile. Inno script edits build Light and check Offline source syntax. Packaging input changes build both Setup variants. Stable candidates use the release profile, build and launch both installers, and test one update from the pinned previous Stable release before retention. Full Rust tests, Clippy and the extended Windows lifecycle are available through the manual software and Setup workflows.
 
 Hosted Windows tests installed and launched both 0.2.4 installers under ordinary accounts. An update from 0.2.3 preserved the test profile and local device bindings byte for byte. Physical devices, the full Windows 10/11 client matrix, uncommon upgrade paths and signed-out legacy startup cleanup remain outside these checks. [Windows release checks](https://github.com/376east/prismestra/actions/runs/46519620014)
 
