@@ -1649,6 +1649,44 @@ console.log('PASS: bilingual effect and scene search across 100 saved scenes wit
 }
 console.log('PASS: LCD source choice preserves staged labels and refreshes the editable assignments');
 
+{
+ const readings=[{key:'gpu',label:'GPU; hot spot'},{key:'cpu',label:'CPU'}];
+ const fields=[
+  {key:'overlay',label:'Overlay',value:'true',choices:[],hint:'',file:false},
+  {key:'sources',label:'Readings',value:'cpu=Legacy',choices:[],hint:'',file:false},
+  {key:'sources_json',label:'Readings',value:JSON.stringify(readings,null,2),choices:[],hint:'',file:false},
+ ];
+ const inputs=readings.map(({key,label})=>Object.assign(new Node(),{dataset:{lcdLabel:key},value:label}));
+ const selectAll=document.querySelectorAll;
+ document.querySelectorAll=selector=>selector==='[data-lcd-label]'?inputs:selectAll(selector);
+ try {
+  vm.runInContext('formStages.clear();view="lcd";pendingView=null',context);
+  receiveDeviceState('snapshot',navFixture([navLcd],{editor:{...lcdBackground,fields}}));
+  assert.match(mainMarkup,/data-lcd-label="gpu"[^>]*value="GPU; hot spot"/);
+  const [gpu,cpu]=inputs;
+  const apply=find('#footer-apply');
+  cpu.value='CPU; edited = Lab';
+  events.input({target:cpu});
+  assert.equal(apply.disabled,false);
+  cpu.value=readings[1].label;
+  events.input({target:cpu});
+  assert.equal(apply.disabled,true,'reverting an edit keeps formatted source JSON clean');
+
+  cpu.value='CPU; edited = Lab';
+  events.input({target:cpu});
+  const beforeApply=commands.length;
+  apply.onclick();
+  assert.deepEqual(commands.slice(beforeApply),[{
+   op:'apply_fields',fields:[{key:'sources_json',value:JSON.stringify([
+    {key:'gpu',label:gpu.value},{key:'cpu',label:'CPU; edited = Lab'},
+   ])}],
+  }]);
+ } finally {
+  document.querySelectorAll=selectAll;
+ }
+}
+console.log('PASS: structured LCD labels preserve punctuation and use only the advertised IPC field');
+
 async function checkOutputStatusCopy() {
  const [selected,neighbor]=['private-output-id','private-neighbor-id'].map(id=>({
   id,label:'Private room',role:'canvas',driver:{type:'open_rgb',endpoint:'192.0.2.42:6742'},
