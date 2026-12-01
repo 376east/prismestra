@@ -27,7 +27,7 @@ try {
 
 $directory = [IO.Directory]::CreateTempSubdirectory('prismestra-recovery-capture-').FullName
 try {
-    $verified = & (Join-Path $PSScriptRoot expand_promotion_archive.ps1) -Archive $CandidateArchive -Directory $directory `
+    $verified = & (Join-Path $PSScriptRoot verify_candidate.ps1) -Archive $CandidateArchive -Directory $directory `
         -ArtifactSha256 $ArtifactSha256 -Commit $Commit -InstallerVersion $InstallerVersion -SumsSha256 $SumsSha256
     $snapshot = Get-ClientRecoverySnapshot $verified $directory $Commit $sid $TrialSalt $Phase
     ConvertTo-Json -InputObject $snapshot

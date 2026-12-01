@@ -251,7 +251,7 @@ class OpenRGBCacheTests(unittest.TestCase):
         paths = (
             ".gitmodules",
             "scripts/build_openrgb_component.py", "scripts/pinned_setup_download.py",
-            "scripts/components/openrgb_cache_key.ps1", "scripts/components/build_openrgb.ps1",
+            "scripts/openrgb_cache.py", "scripts/components/build_openrgb.ps1",
             "scripts/components/test_verify_openrgb_component.py", "scripts/components/test_lighting_only.py",
             "scripts/component_archive.py",
             "components/openrgb/source-lock.json", "components/openrgb/dependency-lock.json",
@@ -264,6 +264,34 @@ class OpenRGBCacheTests(unittest.TestCase):
                 self.write(path, original + b"\n")
                 self.assertNotEqual(key(), baseline)
                 self.write(path, original)
+
+    def test_hosted_key_uses_pinned_visual_studio_and_all_tool_paths(self):
+        vs = self.root / "visual-studio"
+        sdk = self.root / "sdk"
+        crt = self.root / "crt"
+        vsdevcmd = vs / "Common7/Tools/VsDevCmd.bat"
+        env = dict(ImageOS="win22", ImageVersion="image", RUNNER_ARCH="X64", VSDEVCMD=str(vsdevcmd),
+                   PATH="tools", ProgramFiles=str(self.root), SystemRoot=str(self.root))
+        selected = dict(VCTOOLSVERSION="14.44.35207\\", WINDOWSSDKVERSION="10.0.26100.0\\",
+                        VCTOOLSINSTALLDIR=str(vs), WINDOWSSDKDIR=str(sdk), VCTOOLSREDISTDIR=str(crt))
+        lock = builder.read(builder.COMPONENT / "dependency-lock.json")
+        git = self.root / "git.exe"
+        with (
+            patch.object(cache, "read_json", return_value=(lock, b"")),
+            patch.object(cache, "msvc_environment", return_value=selected) as environment,
+            patch.object(cache.shutil, "which", return_value=str(git)),
+            patch.object(cache, "cache_key", return_value=self.key) as hash_inputs,
+        ):
+            self.assertEqual(cache.hosted_cache_key(self.repo, env), self.key)
+        environment.assert_called_once_with(vsdevcmd, lock["files"]["hidapi-hotplug.dll"])
+        repo, image, toolchain, tools = hash_inputs.call_args.args
+        self.assertEqual((repo, image, toolchain), (self.repo, "win22/image", "14.44.35207\\/10.0.26100.0\\"))
+        self.assertEqual(set(tools), {"vsdevcmd", "git", "cl", "link", "lib", "rc", "mt", "cmake", "ninja",
+                                     "msvcp140", "msvcp140_codecvt_ids", "vcruntime140", "vcruntime140_1", "7z",
+                                     "powershell"})
+        self.assertEqual(tools["git"], git)
+        self.assertEqual(tools["rc"], sdk / "bin/10.0.26100.0/x64/rc.exe")
+        self.assertEqual(tools["cmake"], vs / "Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe")
 
     def test_complete_component_round_trip_and_exact_key(self):
         original = self.make_bundle()

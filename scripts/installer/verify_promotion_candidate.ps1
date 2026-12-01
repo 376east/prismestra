@@ -241,7 +241,7 @@ try {
     gh api --hostname github.com --method GET "$artifactRoute/zip" > $archive
     if ($LASTEXITCODE -ne 0) { throw 'Could not download the pinned candidate artifact ZIP.' }
     $candidatePath = (New-Item -ItemType Directory -Path (Join-Path $root candidate)).FullName
-    $verified = & (Join-Path $PSScriptRoot expand_promotion_archive.ps1) -Archive $archive -Directory $candidatePath `
+    $verified = & (Join-Path $PSScriptRoot verify_candidate.ps1) -Archive $archive -Directory $candidatePath `
         -ArtifactSha256 $ArtifactSha256 -Commit $Commit -SumsSha256 $SumsSha256 -InstallerVersion $InstallerVersion
     $verifiedAt = [DateTimeOffset]::UtcNow
     if ($expires -le $verifiedAt) { throw 'Candidate artifact provenance has expired.' }
