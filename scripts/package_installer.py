@@ -1,6 +1,7 @@
 """Stage hash-pinned inputs and build Prismestra-Setup-<version>-x64.exe."""
 
 import argparse
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -212,7 +213,7 @@ def stage_inno_source(stage, version, stem, *, test_namespace, webview_probe_has
         shutil.copyfile(ROOT / "installer" / name, stage / name)
 
 
-def package(args):
+def package(args, *, shared_helpers=None):
     if not re.fullmatch(r"[0-9a-f]{40}", args.expected_commit):
         raise ValueError("Use a full lowercase Git commit SHA")
     if not re.fullmatch(r"\d{1,5}\.\d{1,5}\.\d{1,5}(?:\.\d{1,5})?", args.version):
@@ -259,9 +260,17 @@ def package(args):
     webview_probe_hash = None
     setup_tool_hashes = {}
     if not test_mode:
-        stage_prerequisites(packages, args.prerequisite_dir, stage / "prerequisites")
-        webview_probe_hash = stage_webview_probe(stage / "prerequisites")
-        setup_tool_hashes = stage_setup_tools(payload)
+        prerequisites = stage / "prerequisites"
+        stage_prerequisites(packages, args.prerequisite_dir, prerequisites)
+        if shared_helpers is None:
+            webview_probe_hash = stage_webview_probe(prerequisites)
+            setup_tool_hashes = stage_setup_tools(payload)
+        else:
+            source, webview_probe_hash, setup_tool_hashes = shared_helpers()
+            for name, digest in {**setup_tool_hashes, WEBVIEW_PROBE: webview_probe_hash}.items():
+                destination = (prerequisites if name == WEBVIEW_PROBE else payload) / name
+                shutil.copyfile(source / name, destination)
+                file_pin(destination, digest)
     manifest = {
         "version": 1, "product": "Prismestra", "commit": args.expected_commit,
         "app_sha256": args.app_sha256, "app_release_source": release_source,
@@ -313,6 +322,21 @@ def package(args):
     return receipt
 
 
+def package_both(args, offline_output):
+    with tempfile.TemporaryDirectory(prefix="prismestra-setup-helpers-") as directory:
+        source = Path(directory)
+
+        @cache
+        def build_helpers():
+            return source, stage_webview_probe(source), stage_setup_tools(source)
+
+        light = package(args, shared_helpers=build_helpers)
+        offline = argparse.Namespace(**vars(args))
+        offline.output = offline_output
+        offline.lightweight = False
+        return {"light": light, "offline": package(offline, shared_helpers=build_helpers)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("app-exe", "component-zip", "output"):
@@ -323,10 +347,16 @@ def main():
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--test-namespace", "--data-namespace", dest="test_namespace")
     parser.add_argument("--lightweight", action="store_true")
+    parser.add_argument("--offline-output", type=Path,
+                        help="also build Offline Setup alongside --lightweight, sharing native helper builds")
     parser.add_argument("--stage-only", action="store_true")
     args = parser.parse_args()
+    if args.offline_output is not None:
+        if not args.lightweight or args.test_namespace or args.output.resolve() == args.offline_output.resolve():
+            parser.error("--offline-output requires --lightweight, production inputs and a distinct output directory")
     try:
-        print(json.dumps(package(args), sort_keys=True))
+        result = package(args) if args.offline_output is None else package_both(args, args.offline_output)
+        print(json.dumps(result, sort_keys=True))
     except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         parser.exit(1, f"Installer packaging: {error}\n")
 
