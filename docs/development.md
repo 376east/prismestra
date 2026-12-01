@@ -65,11 +65,11 @@ This starts the default scene with software outputs. Exit from the Prismestra tr
 
 Merge changes to `master` through a pull request with **Required Windows checks**. Use one squash commit with a concise English title. Set the title explicitly to omit the PR number. Quick checks run on every PR and master push. They cover formatting, embedded editor commands, catalog generation tests and packaged launch guides. A parallel Linux job checks the issue template YAML and stages and tests the site, including download, device lookup and catalog generation from release sources. The required check includes that result.
 
-- PRs limited to the scene engine or embedded editor run the Windows software suite and compile the x64 app in the release profile. The required check also verifies that the executable passed the architecture and VC runtime checks.
-- Changes limited to application tests run the software suite. Known prose, issue templates and JSON receipts directly under `docs/validation/` use quick checks. The Linux job validates the receipts and their documentation links.
-- Changes to Setup, OpenRGB, packaging inputs or unknown paths run software checks and build Light, Offline and Sources. The PR keeps build receipts. Compiled installer archives are retained for release candidates and manual Setup diagnostics. This scope includes the OpenRGB verification guide, which is part of the component archive. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
+- Application and application test changes compile the x64 app in the release profile and check its architecture and VC runtime compatibility.
+- Known prose, issue templates and JSON receipts directly under `docs/validation/` use quick checks. The Linux job validates the receipts and their documentation links.
+- Changes to Setup, OpenRGB, packaging inputs or unknown paths build Light, Offline and Sources. The PR keeps build receipts. Compiled installer archives are retained for release candidates and manual Setup diagnostics. This scope includes the OpenRGB verification guide, which is part of the component archive. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
 
-A master push with a release candidate trailer runs the full suite, packages both installers and verifies the three release scenarios on those files. Use `software` or `setup` dispatches for separate diagnostics. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
+A master push with a release candidate trailer packages both installers and verifies the three release scenarios on those files. Use `software` or `setup` dispatches for the full Rust suite and Clippy. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
 
 The manual `openrgb` mode on hosted `master` warms only the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Pull requests can read a matching cache entry from `master`. Restored archives pass the bundle validator before use. A cold build exercises parent-pipe and lighting-only on the executable from the candidate component archive.
 
@@ -83,6 +83,8 @@ cargo build --release --locked --bin pc-control-ui
 ```
 
 The final binary is `target/release/pc-control-ui.exe`. The user-facing product name is Prismestra. CLI preview and activation remain separate; see [portable launch](portable-launch.md). Tests that inspect Windows process/listener tables need ordinary native Windows access. A sandbox denial is recorded separately from a passed native rerun.
+
+For regular edits, use the editor preview above with the checkout's existing Cargo target. For Setup-only edits, use the [local Light build](releasing.md#build-and-verification) with an existing application package and verified OpenRGB component.
 
 ### LCD ACK receipt for installed QA
 

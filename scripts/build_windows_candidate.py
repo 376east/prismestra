@@ -102,16 +102,17 @@ def package_candidate(root, commit, version, component, prerequisites, iscc, paw
               "--component-zip", component, "--component-sha256", evidence["openrgb"]["bundle_sha256"],
               "--expected-commit", commit, "--iscc", iscc]
     production = root / "production"
+    offline = root / "production-offline"
+    run(sys.executable, "scripts/package_installer.py", *common, "--version", version, "--output", production,
+        "--release-dir", binary, "--prerequisite-lock", INSTALLER / "prerequisites.lock.json",
+        "--prerequisite-dir", prerequisites, "--lightweight", "--offline-output", offline, env=env)
     candidate = root / "candidate"
     candidate.mkdir()
     executables = {"Prismestra.exe": manifest["executable_sha256"]}
-    for output, manifest_name, flags in (
-        (production, "install-manifest.json", ("--lightweight",)),
-        (root / "production-offline", "offline-install-manifest.json", ()),
+    for output, manifest_name in (
+        (production, "install-manifest.json"),
+        (offline, "offline-install-manifest.json"),
     ):
-        run(sys.executable, "scripts/package_installer.py", *common, "--version", version, "--output", output,
-            "--release-dir", binary, "--prerequisite-lock", INSTALLER / "prerequisites.lock.json",
-            "--prerequisite-dir", prerequisites, *flags, env=env)
         receipt = read(output / "installer-receipt.json")
         setup = output / receipt["installer"]
         shutil.copyfile(setup, candidate / setup.name)
