@@ -426,9 +426,9 @@ console.log('PASS: device cards select by logical identity and the draft dropdow
  };
  vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
  snapshot([working,blocked,lcd],working,'Отправлено обновлений: 5');
- assert.match(mainMarkup,/<h2>ARGB \(rgb-left\)<\/h2>/);
- assert.match(mainMarkup,/<h2>ARGB \(rgb-right\)<\/h2>/);
- assert.match(mainMarkup,/aria-label="Свойства: ARGB \(rgb-right\)" aria-describedby="device-status-rgb-right"/);
+ assert.match(mainMarkup,/<h2>ARGB · 1<\/h2>/);
+ assert.match(mainMarkup,/<h2>ARGB · 2<\/h2>/);
+ assert.match(mainMarkup,/aria-label="Свойства: ARGB · 2" aria-describedby="device-status-rgb-right"/);
  assert.match(mainMarkup,/aria-label="Свойства: LCD" aria-describedby="device-status-usb-lcd"/);
  const conflictCard=selectCard(blocked);
  snapshot([blocked,working,lcd],blocked,'Ожидает повтора');
@@ -1143,7 +1143,7 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
 
 {
  const entry={id:'night',name:'Ночная',scene:{...scene,brightness:37},preview:{width:1,height:1,colors:[0x123456]}};
- const libraryState={...initial,library:[entry]};
+ const libraryState={...initial,draftScene:null,library:[entry]};
  vm.runInContext('view="library";draft=null;search="";libraryEffect=""',context);
  receiveDeviceState('snapshot',libraryState);
  assert.match(mainMarkup,/<button[^>]+data-apply="night"[^>]*>Применить сцену<\/button>/);
@@ -1156,9 +1156,10 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
  const devices=find('#scene-devices-night');
  const before=commands.length;
  click('preview');
- assert.equal(find('#library-preview-dialog').open,true);
- assert.equal(commands.length,before,'preview uses the cached frame and sends no command');
- assert.equal(viewNow(),'library');
+ assert.equal(viewNow(),'editor','artwork opens the scene editor');
+ assert.equal(vm.runInContext('selectedId',context),entry.id);
+ assert.ok(commands.slice(before).every(command=>['preview_scene','editor_preview_visible'].includes(command.op)));
+ vm.runInContext("draft.brightness=65;changeView('library')",context);
  click('apply');click('apply');
  const apply=commands.at(-1);
  assert.deepEqual(apply,{op:'apply_scene',id:'night',scene:entry.scene,request:apply.request});
@@ -1648,6 +1649,44 @@ console.log('PASS: bilingual effect and scene search across 100 saved scenes wit
 }
 console.log('PASS: LCD source choice preserves staged labels and refreshes the editable assignments');
 
+{
+ const readings=[{key:'gpu',label:'GPU; hot spot'},{key:'cpu',label:'CPU'}];
+ const fields=[
+  {key:'overlay',label:'Overlay',value:'true',choices:[],hint:'',file:false},
+  {key:'sources',label:'Readings',value:'cpu=Legacy',choices:[],hint:'',file:false},
+  {key:'sources_json',label:'Readings',value:JSON.stringify(readings,null,2),choices:[],hint:'',file:false},
+ ];
+ const inputs=readings.map(({key,label})=>Object.assign(new Node(),{dataset:{lcdLabel:key},value:label}));
+ const selectAll=document.querySelectorAll;
+ document.querySelectorAll=selector=>selector==='[data-lcd-label]'?inputs:selectAll(selector);
+ try {
+  vm.runInContext('formStages.clear();view="lcd";pendingView=null',context);
+  receiveDeviceState('snapshot',navFixture([navLcd],{editor:{...lcdBackground,fields}}));
+  assert.match(mainMarkup,/data-lcd-label="gpu"[^>]*value="GPU; hot spot"/);
+  const [gpu,cpu]=inputs;
+  const apply=find('#footer-apply');
+  cpu.value='CPU; edited = Lab';
+  events.input({target:cpu});
+  assert.equal(apply.disabled,false);
+  cpu.value=readings[1].label;
+  events.input({target:cpu});
+  assert.equal(apply.disabled,true,'reverting an edit keeps formatted source JSON clean');
+
+  cpu.value='CPU; edited = Lab';
+  events.input({target:cpu});
+  const beforeApply=commands.length;
+  apply.onclick();
+  assert.deepEqual(commands.slice(beforeApply),[{
+   op:'apply_fields',fields:[{key:'sources_json',value:JSON.stringify([
+    {key:'gpu',label:gpu.value},{key:'cpu',label:'CPU; edited = Lab'},
+   ])}],
+  }]);
+ } finally {
+  document.querySelectorAll=selectAll;
+ }
+}
+console.log('PASS: structured LCD labels preserve punctuation and use only the advertised IPC field');
+
 async function checkOutputStatusCopy() {
  const [selected,neighbor]=['private-output-id','private-neighbor-id'].map(id=>({
   id,label:'Private room',role:'canvas',driver:{type:'open_rgb',endpoint:'192.0.2.42:6742'},
@@ -1752,11 +1791,14 @@ async function checkOutputStatusCopy() {
  context.payload={kind:'snapshot',state:{...draftState,canvasPlacement,draftMapRevision:'7',editor:{page:'devices',dirty:false}}};
  evaluate('window.prismestraReceive(payload)');
  assert.match(evaluate('renderPlacementObjects()'),/Strip &lt;1&gt;/);
- assert.doesNotMatch(evaluate('renderPlacementControls()'),/id="placement-picker"/);
+ assert.match(evaluate('renderPlacementControls()'),/value="strip" selected/);
  canvasPlacement.objects.push({id:'overlap',label:'Strip <1>',bounds:[1,1,2,1]});
  events.change({target:{id:'placement-picker',value:'overlap'}});
- assert.match(evaluate('renderPlacementControls()'),/value="overlap" selected>Strip &lt;1&gt; · overlap/);
- assert.match(evaluate('renderPlacementObjects()'),/aria-label="Strip &lt;1&gt; · strip"/);
+ assert.match(evaluate('renderPlacementControls()'),/value="overlap" selected>Strip &lt;1&gt; · 1/);
+ assert.match(evaluate('renderPlacementObjects()'),/aria-label="Strip &lt;1&gt; · 2"/);
+ canvasPlacement.devicePreview=true;
+ canvasPlacement.objects[0].bounds=[0,0,12,10];
+ assert.match(evaluate('renderPlacementObjects()'),/class="placement-object" id="placement-strip"[^>]+left:50%;top:50%/);
  const delta=(x,y)=>JSON.parse(evaluate(`JSON.stringify(placementDelta({x:100,y:100,cellX:10,cellY:20,minX:-1,maxX:3,minY:-2,maxY:1},${x},${y}))`));
  assert.deepEqual(delta(148,185),{dx:3,dy:1,limited:true});
  assert.deepEqual(delta(78,55),{dx:-1,dy:-2,limited:true});
@@ -2026,6 +2068,22 @@ function checkOutputPageLanguage(target,isEnglish) {
   /Шрифт панели.*Выбран · 12345678.*Показатели и подписи.*ram=RAM; gpu=GPU.*Выберите источник…/s);
  assert.match(mainMarkup,/Помпа &lt;Lab&gt;.*ram=Память &lt;Lab&gt;/s);
  const field=find('#field-0');
+ const footer=find('#footer-apply');
+ assert.equal(footer.textContent,isEnglish?'Apply LCD settings':'Применить настройки LCD');
+ assert.equal(footer.disabled,true,'clean LCD settings keep footer apply disabled');
+ const readings=Object.assign(new Node(),{dataset:{field:'sources'}});
+ readings.value='ram=RAM';
+ target.readings=readings;
+ vm.runInContext('stageText(readings)',target);
+ assert.equal(footer.disabled,false,'staged LCD changes enable the fixed footer');
+ const beforeLcdApply=commands.length;
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.slice(beforeLcdApply),[{op:'apply_fields',fields:[{key:'sources',value:'ram=RAM'}]}]);
+ receive('snapshot',{...base,editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:false,fields:[
+  selectedFont,{key:'sources',label:'Показатели и подписи',value:'ram=RAM',hint:sourcesHint,choices:[]},
+  {key:'add_source',label:'Добавить показатель',value:'',choices:[{label:'gpu',value:'gpu'}]},
+ ]}});
+ assert.equal(footer.disabled,true,'acknowledged LCD changes disable the footer again');
  events.input({target:field});
  assert.equal(vm.runInContext('currentGenericStages().length',target),0,'display-only font text is not staged');
  const source=new Node();
@@ -2067,6 +2125,20 @@ function checkOutputPageLanguage(target,isEnglish) {
  receive('status',{detail:'Источник кадров — монитор'});
  assert.equal(find('#native-runtime-detail').textContent,isEnglish?'Frame source: Monitor':'Источник кадров — монитор');
 
+ selectPage('sources');
+ const providerForm={page:'sources',fields:[
+  {id:1100,label:'Раздел датчиков',kind:'select',value:'2',enabled:true,choices:[{value:'2',label:'Обнаружение'}]},
+  {id:1101,label:'Датчик или результат поиска',kind:'select',value:'',enabled:true,choices:[]},
+ ],actions:[{id:1141,label:'Отменить поиск',enabled:true}],notes:['Provider status <probe>', 'Provider details']};
+ receive('snapshot',{...base,nativeForm:providerForm});
+ assert.doesNotMatch(mainMarkup,/data-native-field="1101"/);
+ assert.match(mainMarkup,/role="status">Provider status &lt;probe&gt;<\/p>[\s\S]*class="native-form"/);
+ assert.match(mainMarkup,isEnglish?/Results will appear after the search finishes/:/Результаты появятся после завершения поиска/);
+ assert.match(mainMarkup,/data-native-action="1141"[\s\S]*Provider details/);
+ receive('status',{nativeForm:{...providerForm,actions:[{...providerForm.actions[0],enabled:false}],notes:['Provider failure <probe>','Provider error details']}});
+ assert.match(mainMarkup,/role="status">Provider failure &lt;probe&gt;<\/p>[\s\S]*class="native-form"/);
+ assert.match(mainMarkup,isEnglish?/No search results. Select Find sensors when available/:/Нет результатов поиска/);
+
  const seeded=[['current','Моя сцена','noise_map'],['noise','Мягкий свет','noise_map'],
   ['rainbow','Радуга','rainbow_wave'],['breathing','Дыхание','breathing']];
  const library=seeded.map(([id,name,effect])=>({id,name,scene:{...scene,effect}}));
@@ -2086,4 +2158,70 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.equal(vm.runInContext('draftOrigin.name',target),'Мягкий свет');
  console.log(`PASS: ${isEnglish?'English':'Russian'} LCD and screen lighting presentation, unchanged IPC values and seeded scene labels`);
 }
-checkOutputStatusCopy().then(checkEnglishApplicationLanguage).catch(error=>{console.error(error);process.exitCode=1;});
+function checkCatalogPosters() {
+ const entries=['visible-one','visible-two','below-fold'].map(id=>({
+  id,name:id,scene,preview:{width:1,height:1,colors:[0]},
+ }));
+ const frame={width:144,height:72,colors:Array(144*72).fill(0x446688)};
+ let intersect, timeout, clock=0;
+ context.performance={now:()=>clock};
+ context.setTimeout=(callback,delay)=>{if(delay===5000)timeout=callback;return 1;};
+ context.window.IntersectionObserver=class {
+  constructor(callback){intersect=callback;}
+  observe(){}
+  disconnect(){}
+ };
+ context.payload={kind:'snapshot',state:{...initial,library:entries,cardPosterVersion:1}};
+ const evaluate=script=>vm.runInContext(script,context);
+ const flushRaf=()=>{while(rafQueue.length)rafQueue.shift()();};
+ const posters=()=>commands.filter(command=>command.op==='card_preview'&&command.poster);
+ const canvas=id=>find('library-canvas-'+id);
+ const receive=(command,data)=>{context.payload={kind:'card_preview',...command,frame:data};evaluate('window.prismestraReceive(payload)');};
+ evaluate('view="library";search="";libraryEffect="";pendingView=null;window.prismestraReceive(payload)');
+ for(const {id} of entries)canvas(id).isConnected=true;
+ const first=canvas('visible-one'),second=canvas('visible-two'),belowFold=canvas('below-fold');
+ intersect([{target:first,isIntersecting:true},{target:second,isIntersecting:true},{target:belowFold,isIntersecting:false}]);
+ flushRaf();
+ let request=posters().at(-1);
+ assert.deepEqual(posters().map(command=>command.id),['visible-one'],'only one visible poster is in flight');
+ assert.equal(request.high_detail,true);
+ assert.equal(first.width,1,'snapshot remains a lightweight fallback');
+ receive({...request,request:request.request-1},frame);
+ assert.equal(first.width,1,'an unrelated reply does not paint');
+ receive(request,frame);flushRaf();
+ assert.equal(first.width,144,'poster paints at full resolution before hover');
+ assert.equal(first.height,72);
+ assert.deepEqual(posters().map(command=>command.id),['visible-one','visible-two']);
+ request=posters().at(-1);
+ const changed={...entries[1],scene:{...scene,brightness:20}};
+ context.payload={kind:'snapshot',state:{...initial,library:[entries[0],changed,entries[2]],cardPosterVersion:1}};
+ for(const {id} of entries)canvas(id).isConnected=false;
+ evaluate('window.prismestraReceive(payload)');
+ for(const {id} of entries)canvas(id).isConnected=true;
+ intersect([{target:canvas('visible-one'),isIntersecting:true},{target:canvas('visible-two'),isIntersecting:true}]);
+ assert.equal(canvas('visible-one').width,144,'unchanged poster survives an unrelated snapshot');
+ receive(request,frame);flushRaf();
+ assert.equal(canvas('visible-two').width,1,'reply for a previous scene revision is discarded');
+ assert.deepEqual(posters().map(command=>command.id),['visible-one','visible-two','visible-two']);
+ receive(posters().at(-1),frame);flushRaf();
+ assert.equal(canvas('visible-two').width,144);
+ const scrolled=canvas('below-fold');
+ intersect([{target:scrolled,isIntersecting:true}]);flushRaf();
+ let count=posters().length;
+ assert.equal(posters().at(-1).id,'below-fold');
+ for(const delay of [5000,10000]){
+  clock+=5000;timeout();flushRaf();
+  assert.equal(posters().length,count,'timeout never immediately retries');
+  intersect([{target:scrolled,isIntersecting:true}]);flushRaf();
+  assert.equal(posters().length,count,'visibility cannot skip the retry backoff');
+  clock+=delay;
+  intersect([{target:scrolled,isIntersecting:true}]);flushRaf();
+  assert.equal(posters().length,++count,'a later intersection retries the timed-out request');
+ }
+ receive(posters().at(-1),null);flushRaf();
+ clock+=20000;
+ intersect([{target:scrolled,isIntersecting:true}]);flushRaf();
+ assert.equal(posters().length,count,'an explicit unsupported reply does not retry');
+ console.log('PASS: visible card posters before hover, one request in flight, cached results and stale scene replies');
+}
+checkOutputStatusCopy().then(checkEnglishApplicationLanguage).then(checkCatalogPosters).catch(error=>{console.error(error);process.exitCode=1;});
