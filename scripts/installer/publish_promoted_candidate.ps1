@@ -62,7 +62,7 @@ try {
             # GitHub provenance. Recovery reuses its exact reserved archive bytes.
             $root = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
             $payload = (New-Item -ItemType Directory -Path (Join-Path $root candidate)).FullName
-            $verified = & (Join-Path $PSScriptRoot expand_promotion_archive.ps1) @pins -Archive $ReserveArchive -Directory $payload
+            $verified = & (Join-Path $PSScriptRoot verify_candidate.ps1) @pins -Archive $ReserveArchive -Directory $payload
             if ($minimum) {
                 $evidence = Read-ReleaseMinimum (Join-Path $payload build-receipt.json) $verified $Commit $candidate.installer_version
                 if ($evidence.baseline_setup_sha256 -cne $candidate.baseline_setup_sha256 -or

@@ -113,7 +113,7 @@ function Confirm-PackageEvidence([string]$Path, $Pins, [hashtable]$HashFields, [
     $archive = Get-EvidenceFile $Path
     $reserve = [IO.Directory]::CreateTempSubdirectory('prismestra-reserve-').FullName
     try {
-        $verified = & (Join-Path $PSScriptRoot expand_promotion_archive.ps1) -Archive $archive.FullName -Directory $reserve `
+        $verified = & (Join-Path $PSScriptRoot verify_candidate.ps1) -Archive $archive.FullName -Directory $reserve `
             -ArtifactSha256 $Pins.artifact_sha256 -Commit $Pins.commit `
             -InstallerVersion $Pins.installer_version -SumsSha256 $Pins.sums_sha256
         foreach ($property in $HashFields.Keys) {

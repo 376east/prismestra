@@ -297,10 +297,9 @@ jobs:
         id: openrgb
         if: github.event.repository.default_branch == 'master' && runner.environment == 'github-hosted'
         continue-on-error: true
-        shell: pwsh
         env:
           VSDEVCMD: ${{ steps.msvc.outputs.vsdevcmd }}
-        run: ./scripts/components/openrgb_cache_key.ps1
+        run: python scripts/openrgb_cache.py --github-actions
       - name: Restore verified OpenRGB component
         id: openrgb-restore
         if: >-

@@ -3,13 +3,15 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import tempfile
 
-from build_openrgb_component import BUNDLE, REPO, verify_openrgb_gitlink
+from build_openrgb_component import BUNDLE, CRT_FILES, REPO, verify_openrgb_gitlink
 from component_archive import extract_component
+from components.build_hidapi import msvc_environment
 from components.package_openrgb_component import LICENSES, RECIPES, checked, hidapi_patch, read_json, safe_name
 from components.verify_openrgb_component import MSVC_RUNTIME, REQUIRED, fingerprint, pe_imports, source_built_pawnio
 from package_installer import read_prerequisite_lock
@@ -36,7 +38,6 @@ def build_input_pins(repo):
         "scripts/pinned_setup_download.py",
         "scripts/component_archive.py",
         "scripts/openrgb_cache.py",
-        "scripts/components/openrgb_cache_key.ps1",
         "scripts/components/package_openrgb_component.py",
         "docs/openrgb-component-verification.md",
         *(f"scripts/components/{name}" for name in RECIPES),
@@ -58,6 +59,34 @@ def cache_key(repo, image, toolchain, tools):
     data = json.dumps([revision, build_input_pins(repo), runtime_floor, image, toolchain, selected_tools],
                       sort_keys=True).encode("utf-8")
     return KEY_PREFIX + hashlib.sha256(data).hexdigest()
+
+
+def hosted_cache_key(repo, env):
+    image_os, image_version = env.get("ImageOS"), env.get("ImageVersion")
+    if not image_os or not image_version or env.get("RUNNER_ARCH") != "X64":
+        raise ValueError("Expected an exact hosted Windows x64 image")
+    vsdevcmd = Path(env["VSDEVCMD"])
+    lock, _ = read_json(repo / "components/openrgb/dependency-lock.json")
+    selected = msvc_environment(vsdevcmd, lock["files"]["hidapi-hotplug.dll"])
+    toolset = selected["VCTOOLSVERSION"]
+    sdk_version = selected["WINDOWSSDKVERSION"]
+    compiler = Path(selected["VCTOOLSINSTALLDIR"]) / "bin/Hostx64/x64"
+    sdk = Path(selected["WINDOWSSDKDIR"]) / "bin" / sdk_version.rstrip("\\/") / "x64"
+    cmake = vsdevcmd.parents[2] / "Common7/IDE/CommonExtensions/Microsoft/CMake"
+    crt = Path(selected["VCTOOLSREDISTDIR"]) / "x64/Microsoft.VC143.CRT"
+    git = shutil.which("git", path=env["PATH"])
+    if git is None:
+        raise ValueError("Git executable could not be established")
+    tools = {
+        "vsdevcmd": vsdevcmd, "git": Path(git),
+        **{name: compiler / f"{name}.exe" for name in ("cl", "link", "lib")},
+        **{name: sdk / f"{name}.exe" for name in ("rc", "mt")},
+        "cmake": cmake / "CMake/bin/cmake.exe", "ninja": cmake / "Ninja/ninja.exe",
+        **{Path(name).stem: crt / name for name in CRT_FILES},
+        "7z": Path(env["ProgramFiles"]) / "7-Zip/7z.exe",
+        "powershell": Path(env["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe",
+    }
+    return cache_key(repo, f"{image_os}/{image_version}", f"{toolset}/{sdk_version}", tools)
 
 
 def verify_members(manifest, repo):
@@ -132,10 +161,18 @@ def save(cache, key, bundle):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", required=True)
-    parser.add_argument("--toolchain", required=True)
-    parser.add_argument("--tool", nargs=2, action="append", required=True, metavar=("NAME", "PATH"))
+    parser.add_argument("--github-actions", action="store_true")
+    parser.add_argument("--image")
+    parser.add_argument("--toolchain")
+    parser.add_argument("--tool", nargs=2, action="append", metavar=("NAME", "PATH"))
     args = parser.parse_args()
+    if args.github_actions:
+        key = hosted_cache_key(REPO, os.environ)
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+            stream.write(f"key={key}\n")
+        return
+    if not (args.image and args.toolchain and args.tool):
+        parser.error("Provide --image, --toolchain and --tool, or use --github-actions.")
     print(cache_key(REPO, args.image, args.toolchain,
                     {name: Path(path) for name, path in args.tool}))
 
