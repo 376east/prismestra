@@ -103,6 +103,9 @@ pub(super) fn schedule_label(id: i32) -> Option<ShellText> {
 }
 
 fn label(app: &App, id: i32, hwnd: HWND, kind: Kind, language: Language) -> String {
+    if let Some(label) = sources::form_label(id, language) {
+        return label.into();
+    }
     if let Some(label) = schedule_label(id) {
         return label.get(language).into();
     }
@@ -153,8 +156,6 @@ fn label(app: &App, id: i32, hwnd: HWND, kind: Kind, language: Language) -> Stri
         return label;
     }
     match id {
-        1100 => "Раздел датчиков",
-        1101 => "Датчик или результат поиска",
         E_PRESET => "Семейство",
         E_LED_COUNT => "Число LED",
         E_ROUTE_DEVICE => "Устройство подсветки",

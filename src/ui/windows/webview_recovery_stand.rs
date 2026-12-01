@@ -920,10 +920,13 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
             == Ok("true")
             && rgb(state).is_some_and(|(_, output, _)| output.submitted >= 3)
     })?;
-    eval(
+    let opened = eval(
         &initial,
-        "openEntry(state.library.find(entry=>entry.id==='current')); draft.brightness=37; editDraft(); flushPreview()",
+        "openEntry(state.library.find(entry=>entry.id==='noise')); draft.brightness=37; editDraft(); flushPreview(); draftOrigin?.id==='noise'",
     )?;
+    if opened != "true" {
+        return Err("WebView did not open the seeded Soft light scene".into());
+    }
     wait(state, "draft IPC write", || draft_brightness() == Some(37))?;
     let committed = std::fs::read(&draft_path).map_err(|error| error.to_string())?;
     let before = rgb(state).ok_or("Software RGB output disappeared")?;
@@ -944,7 +947,7 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
                 browser_pid(&replacement).is_some_and(|pid| pid != old_pid)
                     && eval(
                         &replacement,
-                        "typeof draft !== 'undefined' && draft?.brightness === 37 && draftOrigin?.id === 'current'",
+                        "typeof draft !== 'undefined' && draft?.brightness === 37 && draftOrigin?.id === 'noise'",
                     )
                     .as_deref()
                         == Ok("true")

@@ -18,12 +18,48 @@ pub struct Candidate {
     pub label: String,
     pub draft: Draft,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DiscoveryReason {
+    MetadataUnavailable,
+    AmbiguousIdentity,
+    AmbiguousNativeRoute,
+    VirtualController,
+    NoDirectOutput,
+    InvalidGeometry,
+    UnknownController,
+    NativeRouteAlreadyBound,
+    LogicalIdInUse,
+    MapCapacity,
+    NoFreeMapTile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct DiscoveryDiagnostic {
+    pub(crate) label: String,
+    pub(crate) reason: DiscoveryReason,
+    #[serde(skip)]
+    pub(crate) unknown_controller: bool,
+}
+
+impl DiscoveryDiagnostic {
+    pub(crate) fn new(label: String, reason: DiscoveryReason, unknown_controller: bool) -> Self {
+        Self {
+            label,
+            reason,
+            unknown_controller,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inventory {
     pub target: Target,
     pub candidates: Vec<Candidate>,
     pub issues: Vec<String>,
     pub(crate) unconfigured_argb: Vec<crate::transport::openrgb::UnconfiguredArgb>,
+    pub(crate) diagnostics: Vec<DiscoveryDiagnostic>,
 }
 impl Inventory {
     pub fn empty(target: Target) -> Self {
@@ -32,6 +68,7 @@ impl Inventory {
             candidates: vec![],
             issues: vec![],
             unconfigured_argb: vec![],
+            diagnostics: vec![],
         }
     }
     #[cfg(windows)]
@@ -288,14 +325,29 @@ fn openrgb_inventory_factory(endpoint: std::net::SocketAddr, allow_partial: bool
         let mut inventory = Inventory::empty(target.clone());
         for entry in &controllers {
             let name = entry.diagnostic_name();
+            let identity = entry.identity_fields();
+            let unknown = identity.is_some_and(|fields| fields[4].eq_ignore_ascii_case("unknown"));
+            let mut reject = |reason| {
+                inventory
+                    .diagnostics
+                    .push(DiscoveryDiagnostic::new(name.clone(), reason, unknown));
+            };
             let controller = match &entry.description {
                 Ok(info) => info,
                 Err(error) => {
+                    // Complete identity means the SDK decoded the controller and
+                    // the later geometry conversion failed.
+                    reject(if identity.is_some() {
+                        DiscoveryReason::InvalidGeometry
+                    } else {
+                        DiscoveryReason::MetadataUnavailable
+                    });
                     inventory.issues.push(format!("{name}: {error}"));
                     continue;
                 }
             };
             if inventory_identity_is_ambiguous(&controllers, controller.physical_identity()) {
+                reject(DiscoveryReason::AmbiguousIdentity);
                 inventory.issues.push(format!(
                     "{name}: неоднозначная идентичность; вывод запрещён."
                 ));
@@ -309,31 +361,37 @@ fn openrgb_inventory_factory(endpoint: std::net::SocketAddr, allow_partial: bool
                             == Some(&route)
                 })
             {
+                reject(DiscoveryReason::AmbiguousNativeRoute);
                 inventory.issues.push(format!(
                     "{name}: другое описание того же HID/COM-подключения недоступно."
                 ));
                 continue;
             }
             if controller.kind.eq_ignore_ascii_case("virtual") {
+                reject(DiscoveryReason::VirtualController);
                 inventory.issues.push(format!("{name}: виртуальный контроллер исключён, чтобы не дублировать физические выходы."));
                 continue;
             }
             if let Some(preview) = &entry.unconfigured_argb {
                 inventory.unconfigured_argb.push(preview.clone());
-                inventory
-                    .issues
-                    .push(format!("{name}: в ручных каналах ARGB ещё нет LED."));
+                if !allow_partial {
+                    inventory
+                        .issues
+                        .push(format!("{name}: в ручных каналах ARGB ещё нет LED."));
+                }
                 if controller.leds == 0 || !allow_partial {
                     continue;
                 }
             }
             if controller.leds == 0 || !controller.supports_direct {
+                reject(DiscoveryReason::NoDirectOutput);
                 inventory
                     .issues
                     .push(format!("{name}: нет полного Direct-вывода."));
                 continue;
             }
             if let Err(error) = metadata::positions(controller) {
+                reject(DiscoveryReason::InvalidGeometry);
                 inventory.issues.push(format!("{name}: {error}"));
                 continue;
             }

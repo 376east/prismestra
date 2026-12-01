@@ -432,7 +432,8 @@ fn lcd_power_status_requires_a_matching_ack_even_after_coalescing() {
         matches!(runtime.output_activity(device), OutputActivity::Sent(4))
     });
 
-    clock.fetch_add(60_000, Ordering::SeqCst);
+    // Let another player poll run without reaching the static refresh deadline.
+    clock.fetch_add(100, Ordering::SeqCst);
     runtime.set_group(Target::Door, false).unwrap();
     let revision = runtime.revision;
     wait(|| {
