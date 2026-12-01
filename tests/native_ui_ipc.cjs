@@ -1758,6 +1758,9 @@ async function checkOutputStatusCopy() {
  events.change({target:{id:'placement-picker',value:'overlap'}});
  assert.match(evaluate('renderPlacementControls()'),/value="overlap" selected>Strip &lt;1&gt; · 1/);
  assert.match(evaluate('renderPlacementObjects()'),/aria-label="Strip &lt;1&gt; · 2"/);
+ canvasPlacement.devicePreview=true;
+ canvasPlacement.objects[0].bounds=[0,0,12,10];
+ assert.match(evaluate('renderPlacementObjects()'),/class="placement-object" id="placement-strip"[^>]+left:50%;top:50%/);
  const delta=(x,y)=>JSON.parse(evaluate(`JSON.stringify(placementDelta({x:100,y:100,cellX:10,cellY:20,minX:-1,maxX:3,minY:-2,maxY:1},${x},${y}))`));
  assert.deepEqual(delta(148,185),{dx:3,dy:1,limited:true});
  assert.deepEqual(delta(78,55),{dx:-1,dy:-2,limited:true});

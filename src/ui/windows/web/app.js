@@ -615,10 +615,11 @@ function renderPlacementObjects() {
   const {id,bounds:[x,y,right,bottom]}=object;
   const name=esc(placementLabel(object));
   const mapped=placementCanPreview();
-  const below=y/height<0.17 && bottom/height<0.78;
+  const above=mapped&&y/height>=0.17;
+  const below=mapped&&!above&&(bottom+1)/height<=0.83;
   const left=(x+right+1)*50/width;
-  const top=mapped?(below?bottom+1:y)*100/height:(y+bottom+1)*50/height;
-  const anchor=mapped?(below?' placement-marker-below':' placement-marker-above'):'';
+  const top=above?y*100/height:below?(bottom+1)*100/height:(y+bottom+1)*50/height;
+  const anchor=above?' placement-marker-above':below?' placement-marker-below':'';
   return `<button type="button" class="placement-object${anchor}" id="placement-${esc(id)}" data-placement-device="${esc(id)}" aria-describedby="placement-help" aria-label="${name}" title="${name}" style="left:${left}%;top:${top}%">${name}</button>`;
  }).join('');
 }
