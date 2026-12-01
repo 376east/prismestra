@@ -426,9 +426,9 @@ console.log('PASS: device cards select by logical identity and the draft dropdow
  };
  vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
  snapshot([working,blocked,lcd],working,'Отправлено обновлений: 5');
- assert.match(mainMarkup,/<h2>ARGB \(rgb-left\)<\/h2>/);
- assert.match(mainMarkup,/<h2>ARGB \(rgb-right\)<\/h2>/);
- assert.match(mainMarkup,/aria-label="Свойства: ARGB \(rgb-right\)" aria-describedby="device-status-rgb-right"/);
+ assert.match(mainMarkup,/<h2>ARGB · 1<\/h2>/);
+ assert.match(mainMarkup,/<h2>ARGB · 2<\/h2>/);
+ assert.match(mainMarkup,/aria-label="Свойства: ARGB · 2" aria-describedby="device-status-rgb-right"/);
  assert.match(mainMarkup,/aria-label="Свойства: LCD" aria-describedby="device-status-usb-lcd"/);
  const conflictCard=selectCard(blocked);
  snapshot([blocked,working,lcd],blocked,'Ожидает повтора');
@@ -1143,7 +1143,7 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
 
 {
  const entry={id:'night',name:'Ночная',scene:{...scene,brightness:37},preview:{width:1,height:1,colors:[0x123456]}};
- const libraryState={...initial,library:[entry]};
+ const libraryState={...initial,draftScene:null,library:[entry]};
  vm.runInContext('view="library";draft=null;search="";libraryEffect=""',context);
  receiveDeviceState('snapshot',libraryState);
  assert.match(mainMarkup,/<button[^>]+data-apply="night"[^>]*>Применить сцену<\/button>/);
@@ -1156,9 +1156,10 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
  const devices=find('#scene-devices-night');
  const before=commands.length;
  click('preview');
- assert.equal(find('#library-preview-dialog').open,true);
- assert.equal(commands.length,before,'preview uses the cached frame and sends no command');
- assert.equal(viewNow(),'library');
+ assert.equal(viewNow(),'editor','artwork opens the scene editor');
+ assert.equal(vm.runInContext('selectedId',context),entry.id);
+ assert.ok(commands.slice(before).every(command=>['preview_scene','editor_preview_visible'].includes(command.op)));
+ vm.runInContext("draft.brightness=65;changeView('library')",context);
  click('apply');click('apply');
  const apply=commands.at(-1);
  assert.deepEqual(apply,{op:'apply_scene',id:'night',scene:entry.scene,request:apply.request});
@@ -1752,11 +1753,11 @@ async function checkOutputStatusCopy() {
  context.payload={kind:'snapshot',state:{...draftState,canvasPlacement,draftMapRevision:'7',editor:{page:'devices',dirty:false}}};
  evaluate('window.prismestraReceive(payload)');
  assert.match(evaluate('renderPlacementObjects()'),/Strip &lt;1&gt;/);
- assert.doesNotMatch(evaluate('renderPlacementControls()'),/id="placement-picker"/);
+ assert.match(evaluate('renderPlacementControls()'),/value="strip" selected/);
  canvasPlacement.objects.push({id:'overlap',label:'Strip <1>',bounds:[1,1,2,1]});
  events.change({target:{id:'placement-picker',value:'overlap'}});
- assert.match(evaluate('renderPlacementControls()'),/value="overlap" selected>Strip &lt;1&gt; · overlap/);
- assert.match(evaluate('renderPlacementObjects()'),/aria-label="Strip &lt;1&gt; · strip"/);
+ assert.match(evaluate('renderPlacementControls()'),/value="overlap" selected>Strip &lt;1&gt; · 1/);
+ assert.match(evaluate('renderPlacementObjects()'),/aria-label="Strip &lt;1&gt; · 2"/);
  const delta=(x,y)=>JSON.parse(evaluate(`JSON.stringify(placementDelta({x:100,y:100,cellX:10,cellY:20,minX:-1,maxX:3,minY:-2,maxY:1},${x},${y}))`));
  assert.deepEqual(delta(148,185),{dx:3,dy:1,limited:true});
  assert.deepEqual(delta(78,55),{dx:-1,dy:-2,limited:true});
@@ -1998,6 +1999,22 @@ function checkOutputPageLanguage(target,isEnglish) {
   /Шрифт панели.*Выбран · 12345678.*Показатели и подписи.*ram=RAM; gpu=GPU.*Выберите источник…/s);
  assert.match(mainMarkup,/Помпа &lt;Lab&gt;.*ram=Память &lt;Lab&gt;/s);
  const field=find('#field-0');
+ const footer=find('#footer-apply');
+ assert.equal(footer.textContent,isEnglish?'Apply LCD settings':'Применить настройки LCD');
+ assert.equal(footer.disabled,true,'clean LCD settings keep footer apply disabled');
+ const readings=Object.assign(new Node(),{dataset:{field:'sources'}});
+ readings.value='ram=RAM';
+ target.readings=readings;
+ vm.runInContext('stageText(readings)',target);
+ assert.equal(footer.disabled,false,'staged LCD changes enable the fixed footer');
+ const beforeLcdApply=commands.length;
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.slice(beforeLcdApply),[{op:'apply_fields',fields:[{key:'sources',value:'ram=RAM'}]}]);
+ receive('snapshot',{...base,editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:false,fields:[
+  selectedFont,{key:'sources',label:'Показатели и подписи',value:'ram=RAM',hint:sourcesHint,choices:[]},
+  {key:'add_source',label:'Добавить показатель',value:'',choices:[{label:'gpu',value:'gpu'}]},
+ ]}});
+ assert.equal(footer.disabled,true,'acknowledged LCD changes disable the footer again');
  events.input({target:field});
  assert.equal(vm.runInContext('currentGenericStages().length',target),0,'display-only font text is not staged');
  const source=new Node();
