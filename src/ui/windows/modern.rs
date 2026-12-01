@@ -11,6 +11,7 @@ use std::time::Duration;
 mod argb_channels;
 mod output_preview;
 mod retry_output;
+pub(super) mod sign_in_startup;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +46,10 @@ struct LampSelection {
 enum Command {
     Snapshot,
     RetryStartupDiscovery,
+    ReadSignInStartup,
+    SetSignInStartup {
+        enabled: bool,
+    },
     SetUiLanguage {
         language: locale::Language,
     },
@@ -1020,6 +1025,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
         .collect::<Vec<_>>();
     let mut value = json!({"kind":"snapshot","state":{"scene":app.runtime.project().scene,"draftScene":session.draft.as_ref().map(|draft| &draft.scene),"draftOrigin":session.draft.as_ref().and_then(|draft| draft.origin.as_ref()),"library":library,"devices":app.runtime.document().lighting.setup.devices,"deviceCandidates":device_candidates(app),"deviceActivity":device_activity(app),"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error()),"profilePath":app.path.as_ref().map(|p|p.to_string_lossy()),"editor":editor,"nativeForm":native_forms::snapshot(app, state.language),"nativeAux":native_forms::aux_snapshot(app, state.language),"draftDevices":app.editor.as_ref().filter(|e|e.page==Page::Devices).map(|e|&e.document.lighting.setup.devices)}});
     value["state"]["installedProfile"] = json!(app.installed_profile_root.is_some());
+    value["state"]["signInStartup"] = sign_in_startup::snapshot(state, app);
     value["state"]["preferredUiLanguage"] = json!(locale::Language::load(&app.state_dir));
     value["state"]["startupDiscoveryRetry"] = json!(app.can_retry_startup_discovery());
     value["state"]["startupEmptySearchResult"] = json!(app.startup_empty_search_result());
@@ -1306,6 +1312,10 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                 stage_native(app, &fields)?;
             }
             native_forms::action(state, id)?;
+        }
+        Command::ReadSignInStartup => return Ok(sign_in_startup::request(state, None)),
+        Command::SetSignInStartup { enabled } => {
+            return Ok(sign_in_startup::request(state, Some(enabled)));
         }
         Command::SetUiLanguage { language } => {
             let slot = state.app.try_borrow().map_err(|_| "Editor is busy")?;
@@ -1815,7 +1825,7 @@ pub(super) fn maintain(state: &State) {
             &json!({"kind":"error","message":"Редактор не подтвердил сохранение черновика. Закрытие отменено; повторите попытку."}),
         );
     }
-    let mut snapshot_needed = false;
+    let mut snapshot_needed = sign_in_startup::maintain(state);
     for message in messages {
         let command = serde_json::from_str::<Command>(&message);
         let request = scene_activation_request(command.as_ref().ok(), &message);

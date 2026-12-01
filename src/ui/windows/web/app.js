@@ -919,6 +919,21 @@ function renderNativeForm(form=nativeFormForView()) {
   return `<button class="button" data-native-action="${esc(item.id)}" data-native-control${help} ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(label)}</button>`;
  }).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${form.notes.map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('')}</div></section>`;
 }
+let signInSettingsVisible=false, signInSubmitting=false;
+function renderSignInStartup() {
+ const startup=state.signInStartup;
+ if(!startup)return '';
+ const {enabled,error,pending}=startup;
+ const note=pending
+  ? ui('Ожидание Windows…','Waiting for Windows…')
+  : error ? ui('Не удалось проверить или изменить автозапуск.','Could not check or change sign-in startup.')
+  : enabled===null ? ui('Проверяем автозапуск…','Checking sign-in startup…')
+  : ui('Для изменения Windows запросит подтверждение.','Windows will ask for approval to change this setting.');
+ return `<section class="parameter-panel"><h2>${ui('Автозапуск','Windows startup')}</h2>
+  <label class="native-group" for="sign-in-startup"><input id="sign-in-startup" type="checkbox" aria-describedby="sign-in-startup-status" ${enabled===true?'checked':''} ${enabled===null||pending||signInSubmitting?'disabled':''}>${ui('Запускать Prismestra при входе в Windows','Start Prismestra when I sign in')}</label>
+  <p class="parameter-note" id="sign-in-startup-status" role="status">${note}${error?` ${esc(error)}`:''}</p>
+  ${error&&enabled===null?`<button class="button" data-action="read-sign-in-startup">${ui('Повторить проверку','Check again')}</button>`:''}</section>`;
+}
 function renderSettings() {
  const preference=state.preferredUiLanguage;
  const language=preference==='en'||preference==='ru' ? `<section class="parameter-panel">
@@ -933,8 +948,8 @@ function renderSettings() {
  const schedule = state.schedule?.enabled
   ? (state.schedule.paused ? ui('Расписание на паузе','Schedule paused') : ui('Расписание активно','Schedule active'))
   : ui('Расписание выключено','Schedule off');
- return heading(pages.settings,ui('Настройки локального профиля.','Settings for the local profile.'))
-  + `<div class="settings-sections">${language}
+ return heading(pages.settings,ui('Настройки приложения и профиля.','Application and profile settings.'))
+  + `<div class="settings-sections">${renderSignInStartup()}${language}
     <section class="parameter-panel"><h2>${ui('Диагностика','Diagnostics')}</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources',ui('Источники температур','Temperature sources'))}</div></section>
     <section class="parameter-panel"><h2>${ui('Алиса','Alice')}</h2><div class="settings-links"><button class="button" data-action="alice-open">${ui('Управление лампами','Lamp controls')}</button></div></section>
     <section class="parameter-panel"><h2>${ui('Расписание','Schedule')}</h2><p class="parameter-note">${schedule}</p><div class="settings-links">${pageButton('schedule',ui('Управлять расписанием','Manage schedule'))}</div></section>
@@ -993,6 +1008,9 @@ function render() {
  syncEditorPreview();
  announceDeviceDiscovery(candidates);
  syncDeviceAnnouncement();
+ const signInVisible=view==='settings'&&!!state?.signInStartup;
+ if(signInVisible&&!signInSettingsVisible)send({op:'read_sign_in_startup'});
+ signInSettingsVisible=signInVisible;
 }
 function flushPreview(force=false) {
  clearTimeout(previewTimer);previewTimer=null;
@@ -1331,6 +1349,7 @@ window.prismestraReceive = message => {
    const acknowledged=awaitingCommandAck;awaitingCommandAck=false;completeStageAck();
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
    state=message.state;
+   signInSubmitting=false;
    if(english&&state.editor&&outputPage(state.editor.page)){
     const editor=state.editor;
     const sceneEdges=editor.page==='ambient'&&editor.fields.some(field=>field.key==='source'&&field.value==='@scene_edges');
@@ -1582,6 +1601,7 @@ document.addEventListener('click',event=>{
    'alice-sign-out':ui('Завершаем выход из Алисы…','Signing out of Alice…')
   };
   receiveAlice({state:{...aliceState,busy:true,lamps:[],message:pendingText[b.dataset.action]}});
+  if(b.dataset.action==='read-sign-in-startup'&&view==='settings'&&state?.signInStartup&&!state.signInStartup.pending)send({op:'read_sign_in_startup'});
   if(b.dataset.action==='alice-sign-in')aliceRequest('sign_in',{remember:$('#alice-remember').checked,language:english?'en':'ru'});
   else aliceRequest(b.dataset.action==='alice-retry'?'open':'sign_out');
   break;
@@ -1657,6 +1677,18 @@ document.addEventListener('input',event=>{
 });
 document.addEventListener('change',event=>{
  const input=event.target;
+ if(input.id==='sign-in-startup'){
+  const startup=state?.signInStartup;
+  if(view!=='settings'||!startup)return;
+  const enabled=input.checked;
+  input.checked=startup.enabled===true;
+  if(startup.enabled!==null&&!startup.pending&&!signInSubmitting&&enabled!==startup.enabled
+    &&send({op:'set_sign_in_startup',enabled})){
+   signInSubmitting=true;
+   input.disabled=true;
+  }
+  return;
+ }
  if(input.id==='ui-language'){
   if(view!=='settings'||!state)return;
   if(busy()||!['en','ru'].includes(input.value)){

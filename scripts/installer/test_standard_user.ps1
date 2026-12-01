@@ -890,6 +890,14 @@ try {
                 Assert-Expected ((Assert-ManagedStartupTask $taskName $sid $install) -ceq $proof.managed_startup.definition) (
                     'Enabling the same startup preference changed the existing task definition.')
                 $proof.managed_startup.repeated_enable_same = $true
+                Invoke-StartupFixtureCommand $policy "--startup-disable-future $sid"
+                $disabledTasks = @(Get-ManagedStartupTask $taskName)
+                Assert-Expected ($disabledTasks.Count -eq 1 -and $disabledTasks[0].State -ceq 'Disabled') (
+                    'Changing the in-app preference must disable the owned task without removing it.')
+                Invoke-StartupFixtureCommand $policy "--startup-disable-future $sid"
+                Invoke-StartupFixtureCommand $policy "--startup-enable $sid"
+                Assert-Expected ((Assert-ManagedStartupTask $taskName $sid $install) -ceq $proof.managed_startup.definition) (
+                    'Re-enabling the in-app preference must reuse the existing task definition.')
                 Invoke-StartupFixtureCommand $policy "--startup-disable $sid"
                 Assert-Expected (!(Get-ManagedStartupTask $taskName)) 'Disabling startup left the owned task registered.'
                 $proof.managed_startup.disable_removed_task = $true
