@@ -1,7 +1,7 @@
 const columns = 4;
 const rows = 3;
 const frameCount = columns * rows;
-const flipMs = 300;
+const flipMs = 420;
 
 function shuffleFrames(current) {
   const frames = Array.from({ length: frameCount }, (_, index) => index);
@@ -28,7 +28,7 @@ async function loadAtlas(file) {
 function connectScenePreview() {
   const scene = document.getElementById('scene');
   const frame = scene.querySelector('.scene-frame');
-  const shot = scene.querySelector('.scene-shot');
+  const shots = scene.querySelectorAll('.scene-shot');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   let frames = [];
   let current = 0;
@@ -36,13 +36,16 @@ function connectScenePreview() {
   let onScreen = false;
   let loading = false;
   let atlas;
-  let mounted = false;
+  let visible = 0;
 
   async function prepareMontage() {
     if (loading) return;
     loading = true;
     try {
-      atlas = await Promise.all([loadAtlas('rooms.webp?v=aligned'), loadAtlas('lights.webp?v=aligned')]);
+      const [photo, mask] = await Promise.all([loadAtlas('rooms.webp?v=aligned'), loadAtlas('lights.webp?v=aligned')]);
+      const secondPhoto = photo.cloneNode();
+      await secondPhoto.decode();
+      atlas = { photos: [photo, secondPhoto], mask: mask.src };
     } catch {
       // The poster and its lighting controls stay usable if the atlases fail.
       loading = false;
@@ -52,6 +55,8 @@ function connectScenePreview() {
   }
 
   function showNext() {
+    const next = visible === 0 ? 1 : 0;
+    const shot = shots[next];
     if (!frames.length) frames = shuffleFrames(current);
     current = frames.pop();
     const column = current % columns;
@@ -61,16 +66,19 @@ function connectScenePreview() {
     shot.style.setProperty('--mask-position', `${column / (columns - 1) * 100}% ${row / (rows - 1) * 100}%`);
     shot.dataset.shot = String(current + 1);
 
-    if (!mounted) {
-      const [photo, mask] = atlas;
+    if (!shot.classList.contains('scene-atlas')) {
+      const photo = atlas.photos[next];
       photo.className = 'scene-photo';
       photo.alt = '';
-      shot.querySelector('.scene-photo').replaceWith(photo);
-      shot.style.setProperty('--light-mask', `url("${mask.src}")`);
+      shot.querySelector('.scene-photo')?.remove();
+      shot.prepend(photo);
+      shot.style.setProperty('--light-mask', `url("${atlas.mask}")`);
       shot.classList.add('scene-atlas');
-      mounted = true;
     }
-    // The light layer stays in place, keeping its animation phase across cuts.
+    // Both light layers start together and stay in phase across room changes.
+    shots[visible].classList.remove('is-current');
+    shot.classList.add('is-current');
+    visible = next;
     timer = setTimeout(showNext, flipMs);
   }
 

@@ -192,12 +192,13 @@ function queryTerms(query) {
   }
   const words = query.replace(/(?:^| )материнск[а-я]* плат[а-я]*(?= |$)/g, ' motherboard');
   return words.split(' ').filter(Boolean).map((token) => {
-    if (/^клавиатур[а-я]*$/.test(token)) return 'keyboard';
+    if (token === 'keyboards' || /^клавиатур[а-я]*$/.test(token)) return 'keyboard';
     if (/^мыш[ьи][а-я]*$/.test(token) || token === 'мышка') return 'mouse';
     if (/^контроллер[а-я]*$/.test(token)) return 'controller';
     if (/^лент[а-я]*$/.test(token)) return 'strip';
     if (/^светодиодн[а-я]*$/.test(token)) return 'led';
-    if (/^монитор[а-я]*$/.test(token)) return 'monitor';
+    if (token === 'monitors' || /^монитор[а-я]*$/.test(token)) return 'monitor';
+    if (token === 'motherboards') return 'motherboard';
     if (/^экран[а-я]*$/.test(token)) return 'display';
     return token;
   });
@@ -218,8 +219,11 @@ function termRank(card, entry, query, compact, terms) {
   if (/\b(rival|sensei)\b/i.test(entry.name)) deviceTypes.push('mouse');
   if (entry.capability === 'display' || /\bmonitor\b/i.test(deviceTypes.join(' '))) deviceTypes.push('display');
   const context = fold([...deviceTypes, entry.vendor, entry.connection].join(' ')).split(' ');
+  const spacedModel = /^[a-z]+ \d[a-z0-9]*$/.test(query);
   return names.some((name) => {
-    const words = [...name.split(' '), ...context];
+    const nameWords = name.split(' ');
+    if (spacedModel && nameWords.includes(compact)) return true;
+    const words = [...nameWords, ...context];
     return terms.every((term) => words.some((word) => word.startsWith(term)));
   }) ? 4 : Infinity;
 }

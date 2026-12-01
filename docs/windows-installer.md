@@ -8,11 +8,11 @@ Download Setup from [Get Windows Setup](https://376east.github.io/prismestra/?do
 2. Open **Prismestra** from the Start menu and look in **Devices** to see what connected automatically.
 3. In **Scenes**, pick an effect and click **Apply scene**. Closing the editor leaves the scene running.
 
-If [Windows SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) shows **Windows protected your PC**, [verify the download](#verify-the-download) before continuing. On a managed PC, ask your administrator if policy blocks the installer.
+Prismestra 0.2.4 Light and Offline Setup are unsigned. If [Windows SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) shows **Windows protected your PC**, [verify the download](#verify-the-download) first. If the SHA-256 matches and you trust the download, select **More info**, then **Run anyway** if Windows offers it. If policy blocks Setup on a managed PC, contact your administrator.
 
 ## Verify the download
 
-GitHub shows the SHA-256 digest beside each installer under **Assets** on the [release page](https://github.com/376east/prismestra/releases/latest). With PowerShell open in your Downloads folder, run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\FILE'` with `FILE` replaced by the exact name of the installer you downloaded. Compare the result with the checksum on that installer’s release before running it.
+GitHub shows the SHA-256 digest beside each installer under **Assets** on the [official release page](https://github.com/376east/prismestra/releases/latest). With PowerShell open in your Downloads folder, run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\FILE'` with `FILE` replaced by the exact name of the installer you downloaded. Compare the result with the checksum on that installer’s release before running it.
 
 ## Updates and uninstall
 

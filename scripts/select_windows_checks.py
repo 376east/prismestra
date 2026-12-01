@@ -53,7 +53,6 @@ QUICK_PATHS = {
     "README.md",
     "README.ru.md",
     "SECURITY.md",
-    "docs/assets/prismestra-banner.svg",
     "docs/assets/prismestra-nameplate.png",
     "scripts/build_device_model_catalog.py",
     "scripts/test_build_device_model_catalog.py",

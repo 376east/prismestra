@@ -50,7 +50,7 @@ An existing OpenRGB device can report a different zone layout after a configurat
 
 ### Managed rescan and Skydimo coexistence
 
-The following procedures use the managed recovery and native Skydimo changes in Prismestra 0.2.4. [Changelog](../CHANGELOG.md#024)
+The following procedures use the managed recovery and native Skydimo changes in Prismestra 0.2.4. [Changelog for 0.2.4](../CHANGELOG.md#release-024)
 
 For the installed backend, a missing saved controller after interrupted discovery may require a fresh scan. Once the bus is available, choose **Stop lighting and LCD output** in the Prismestra tray. After output stops, open the editor and choose **Turn lights on**. Prismestra drains its outputs and releases its own backend before resuming the saved scene and starting a fresh scan. Prismestra lighting and LCD output pause during the restart. Cooling and monitoring software keep running. If the controller still does not appear, rediscover it before applying a binding. [Recovery guidance](../src/app/runtime/managed_backend.rs) · [Owned runtime lifecycle](../src/ui/windows/resident.rs)
 
