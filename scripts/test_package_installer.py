@@ -286,6 +286,56 @@ exit 0
             installer.LEGACY_STARTUP_TOOL: fingerprint(legacy),
         })
 
+    def test_light_and_offline_share_one_native_build_and_retain_separate_pins(self):
+        lock = self.root / "prerequisites.json"
+        installer.write_json(lock, self.prerequisite_lock())
+        args = self.arguments(
+            test_namespace=None, prerequisite_lock=lock, prerequisite_dir=self.root, release_dir=self.root,
+            lightweight=True,
+        )
+        offline = self.root / "offline"
+        tools = {
+            installer.POLICY_TOOL: b"fixture policy",
+            installer.LEGACY_STARTUP_TOOL: b"fixture legacy helper",
+        }
+        probe = b"fixture probe"
+
+        def build_tools(path):
+            for name, data in tools.items():
+                (path / name).write_bytes(data)
+            return {name: fingerprint(data) for name, data in tools.items()}
+
+        def build_probe(path):
+            (path / installer.WEBVIEW_PROBE).write_bytes(probe)
+            return fingerprint(probe)
+
+        with (
+            patch.object(installer, "stage_app_notices", return_value="Sources.zip"),
+            patch.object(installer, "stage_prerequisites", side_effect=lambda pins, source, path: path.mkdir()),
+            patch.object(installer, "stage_webview_probe", side_effect=build_probe) as probe_build,
+            patch.object(installer, "stage_setup_tools", side_effect=build_tools) as tool_build,
+        ):
+            receipts = installer.package_both(args, offline)
+        probe_build.assert_called_once()
+        tool_build.assert_called_once()
+        for variant, output, webview in (
+            ("light", args.output, "webview2_bootstrapper"),
+            ("offline", offline, "webview2_x64"),
+        ):
+            stage = output / "stage"
+            manifest = stage / "payload/install-manifest.json"
+            prerequisites = json.loads(manifest.read_bytes())["prerequisites"]
+            self.assertEqual(prerequisites.keys(), {"vc_redist_x64", webview})
+            self.assertEqual(receipts[variant]["manifest_sha256"], installer.sha256(manifest))
+            self.assertEqual(receipts[variant]["webview_probe_sha256"], fingerprint(probe))
+            self.assertEqual((stage / "prerequisites" / installer.WEBVIEW_PROBE).read_bytes(), probe)
+            target = json.loads((stage / "prerequisites" / installer.UPDATE_TARGET).read_bytes())
+            self.assertEqual(target["policy_tool_sha256"], fingerprint(tools[installer.POLICY_TOOL]))
+            self.assertEqual(target["legacy_startup_sha256"], fingerprint(tools[installer.LEGACY_STARTUP_TOOL]))
+            for name, data in tools.items():
+                self.assertEqual((stage / "payload" / name).read_bytes(), data)
+        self.assertNotEqual(receipts["light"]["manifest_sha256"], receipts["offline"]["manifest_sha256"])
+
     def test_production_setup_pins_the_files_required_to_finalize_an_upgrade(self):
         lock = self.root / "prerequisites.json"
         installer.write_json(lock, self.prerequisite_lock())

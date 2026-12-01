@@ -58,7 +58,7 @@ Source: "prerequisites\vc_redist.x64.exe"; Flags: dontcopy solidbreak
 Source: "prerequisites\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy solidbreak
 #define WebViewInstaller "MicrosoftEdgeWebview2Setup.exe"
 #else
-Source: "prerequisites\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: dontcopy solidbreak
+Source: "prerequisites\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: dontcopy solidbreak nocompression
 #define WebViewInstaller "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 #endif
 #ifdef IncludePawnIO

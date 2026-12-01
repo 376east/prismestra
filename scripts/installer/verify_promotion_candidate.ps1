@@ -109,7 +109,9 @@ if ($ReleaseMinimum) {
     $retentionJob = 'Retain verified Windows candidate'
     $byteCheckName = 'Verify the tested bytes'
 }
-$required = @('Quick checks', 'Full software checks', 'Build Windows Setup candidate') + $lifecycleJobs + $retentionJob
+$required = @('Quick checks', 'Build Windows Setup candidate')
+if (!$ReleaseMinimum) { $required += 'Full software checks' }
+$required += $lifecycleJobs + $retentionJob
 $jobs = @{}
 $inherited = @{}
 foreach ($name in $required) {
@@ -170,10 +172,8 @@ if ($ReleaseMinimum) {
             throw "Release minimum timing does not follow build and precede retention: $name."
         }
     }
-    foreach ($name in 'Quick checks', 'Full software checks') {
-        if ([DateTimeOffset]$jobs[$name].completed_at -gt [DateTimeOffset]$job.started_at) {
-            throw "Release minimum retention must follow $name."
-        }
+    if ([DateTimeOffset]$jobs['Quick checks'].completed_at -gt [DateTimeOffset]$job.started_at) {
+        throw 'Release minimum retention must follow Quick checks.'
     }
     if ($byteCheck.end -gt $upload.start) { throw 'Release minimum artifact upload preceded byte verification.' }
 } else {

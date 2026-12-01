@@ -1806,19 +1806,23 @@ fn first_start_lease_contention_exposes_one_manual_openrgb_retry() {
         OutputActivity::Unavailable(Some(_))
     ));
 
+    let wled_frames =
+        |runtime: &Runtime| match runtime.output_activity(&document.lighting.setup.devices[1]) {
+            OutputActivity::Sent(frames) => frames,
+            _ => panic!("the independent WLED output should still send frames"),
+        };
+    // The WLED worker can submit a frame between these status reads.
+    let before = wled_frames(&runtime);
     let activity = crate::ui::windows::device_activity_for(&runtime, true, false, 1);
+    let after = wled_frames(&runtime);
     assert_eq!(
         activity["reasons"],
         serde_json::json!({"a": "endpointLeaseBusy"})
     );
-    let OutputActivity::Sent(frames) = runtime.output_activity(&document.lighting.setup.devices[1])
-    else {
-        panic!("the independent WLED output should still send frames");
-    };
-    assert_eq!(
-        activity["framesSent"],
-        serde_json::json!({"b": frames.to_string()})
-    );
+    let sent = activity["framesSent"].as_object().unwrap();
+    assert_eq!(sent.len(), 1);
+    let frames = sent["b"].as_str().unwrap().parse().unwrap();
+    assert!((before..=after).contains(&frames));
     assert_eq!(activity["retryTickets"].as_object().unwrap().len(), 1);
     assert!(activity["retryTickets"]["a"].is_string());
 
