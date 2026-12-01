@@ -285,44 +285,14 @@ jobs:
         run: git submodule update --init --depth 1 -- components/openrgb/upstream
       - name: Select Visual Studio 2022
         id: msvc
-        shell: pwsh
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vsdevcmd = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find Common7/Tools/VsDevCmd.bat
-          if ($LASTEXITCODE -ne 0 -or -not $vsdevcmd) { throw 'MSVC build tools were not found' }
-          "vsdevcmd=$vsdevcmd" >> $env:GITHUB_OUTPUT
+        run: python scripts/build_windows_candidate.py --github-step toolchain
       - name: Select the Setup candidate version
         id: setup-version
         if: github.event_name == 'pull_request' || inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_INSTALLER_VERSION: ${{ needs.quick.outputs.release_version || inputs.installer_version }}
-        run: |
-          if ($env:GITHUB_EVENT_NAME -ceq 'pull_request') {
-            'version=0.0.0.1' >> $env:GITHUB_OUTPUT
-            return
-          }
-          $pin = Get-Content -LiteralPath scripts/installer/stable-upgrade-baseline.lock.json -Raw | ConvertFrom-Json
-          $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $latest.tag_name -cnotmatch '^v(\d+\.\d+\.\d+)$') {
-            throw 'Could not identify the published stable release.'
-          }
-          $stableCore = $latest.tag_name.Substring(1)
-          $stableVersion = "$stableCore.0"
-          $asset = @($latest.assets | Where-Object name -CEQ $pin.file)
-          if ($pin.version -cne $stableVersion -or $asset.Count -ne 1 -or $asset[0].state -cne 'uploaded' -or
-              $asset[0].digest -cne "sha256:$($pin.sha256)" -or $asset[0].size -ne $pin.size -or
-              $asset[0].browser_download_url -cne $pin.source) {
-            throw 'Update the stable upgrade baseline pin to the current published Setup.'
-          }
-          $version = $env:REQUESTED_INSTALLER_VERSION
-          if ($version -ceq 'auto') { $version = "$stableCore.1" }
-          if ($version -cnotmatch '^\d+\.\d+\.\d+\.\d+$' -or
-              [version]$version -le [version]$stableVersion) {
-            throw "Setup version must be newer than the published stable version $stableVersion."
-          }
-          "version=$version" >> $env:GITHUB_OUTPUT
+        run: python scripts/build_windows_candidate.py --github-step version
       - name: Fingerprint the OpenRGB build environment
         id: openrgb
         if: github.event.repository.default_branch == 'master' && runner.environment == 'github-hosted'
@@ -343,7 +313,6 @@ jobs:
           key: ${{ steps.openrgb.outputs.key }}
       - name: Build the installer and lifecycle inputs
         id: build
-        shell: pwsh
         env:
           INSTALLER_VERSION: ${{ steps.setup-version.outputs.version }}
           VSDEVCMD: ${{ steps.msvc.outputs.vsdevcmd }}
@@ -355,35 +324,7 @@ jobs:
           PR_LIGHT_ONLY: ${{ github.event_name == 'pull_request' && needs.quick.outputs.scope == 'setup_light' }}
           PRISMESTRA_VC_REDIST_X64_URL: ${{ vars.PRISMESTRA_VC_REDIST_X64_URL }}
           PRISMESTRA_WEBVIEW2_X64_URL: ${{ vars.PRISMESTRA_WEBVIEW2_X64_URL }}
-        run: |
-          $output = Join-Path $env:RUNNER_TEMP prismestra-candidate
-          $cacheArgs = @()
-          if ($env:OPENRGB_CACHE_KEY -and ($env:OPENRGB_WRITE -ceq 'true' -or $env:OPENRGB_HIT -ceq 'true')) {
-            $cacheArgs = @('--openrgb-cache', (Join-Path $env:RUNNER_TEMP 'prismestra-openrgb-cache'), '--openrgb-cache-key', $env:OPENRGB_CACHE_KEY)
-            if ($env:OPENRGB_WRITE -ceq 'true') { $cacheArgs += '--write-openrgb-cache' }
-          }
-          if ($env:OPENRGB_ONLY -ceq 'true') {
-            if (!$cacheArgs.Count) { throw 'Warm-up requires a fingerprinted hosted master runner' }
-            python scripts/build_windows_candidate.py --commit $env:GITHUB_SHA --vsdevcmd $env:VSDEVCMD --output $output --openrgb-only @cacheArgs
-            if ($LASTEXITCODE -ne 0) { throw 'OpenRGB cache warm-up failed' }
-            "openrgb_cache_ready=$(Test-Path -LiteralPath (Join-Path $output 'openrgb-cache-ready') -PathType Leaf)" >> $env:GITHUB_OUTPUT
-            return
-          }
-          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
-          if ($LASTEXITCODE) { throw 'Installing the candidate Rust toolchain failed' }
-          $fixtureArgs = @()
-          if ($env:GITHUB_EVENT_NAME -ceq 'pull_request') { $fixtureArgs += '--pr-check' }
-          elseif ($env:PRODUCTION_ONLY -ceq 'true') { $fixtureArgs += '--release-minimum' }
-          if ($env:PR_LIGHT_ONLY -ceq 'true') { $fixtureArgs += '--light-only' }
-          python scripts/build_windows_candidate.py --commit $env:GITHUB_SHA --version $env:INSTALLER_VERSION --vsdevcmd $env:VSDEVCMD --output $output @cacheArgs @fixtureArgs
-          if ($LASTEXITCODE) { throw 'Building the Windows candidate failed' }
-          "openrgb_cache_ready=$(Test-Path -LiteralPath (Join-Path $output 'openrgb-cache-ready') -PathType Leaf)" >> $env:GITHUB_OUTPUT
-          if ($env:PR_LIGHT_ONLY -ceq 'true') { return }
-          "candidate=prismestra-compiled-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
-          if ($env:PRODUCTION_ONLY -cne 'true') {
-            "fixtures=prismestra-lifecycle-inputs-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
-          }
-          "sums_sha256=$((Get-FileHash (Join-Path $output 'candidate/SHA256SUMS.txt')).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+        run: python scripts/build_windows_candidate.py --github-step build
       - name: Save verified OpenRGB component
         if: >-
           github.ref == 'refs/heads/master' && runner.environment == 'github-hosted' &&

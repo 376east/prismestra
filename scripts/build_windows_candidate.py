@@ -1,10 +1,12 @@
 """Build the Windows CI candidate from checked source and pinned distribution inputs."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -19,7 +21,7 @@ from component_archive import sha256
 from package_installer import LEGACY_STARTUP_TOOL, POLICY_TOOL, WEBVIEW_PROBE, write_json
 from package_release import retain_binary_zip
 from pinned_setup_download import fetch
-from windows_build_environment import build_receipt, native_environment
+from windows_build_environment import build_receipt, native_environment, select_vsdevcmd
 
 
 INSTALLER = REPO / "scripts/installer"
@@ -178,12 +180,85 @@ def package_candidate(root, commit, version, component, prerequisites, iscc, paw
     shutil.copyfile(build_receipt_path, candidate / build_receipt_path.name)
 
 
-def main():
+def github_outputs(env, **outputs):
+    with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+        for key, value in outputs.items():
+            if "\n" in str(value) or "\r" in str(value):
+                raise ValueError(f"Invalid multiline GitHub output: {key}")
+            stream.write(f"{key}={value}\n")
+
+
+def github_version(env):
+    if env["GITHUB_EVENT_NAME"] == "pull_request":
+        return "0.0.0.1"
+    pin = read(INSTALLER / "stable-upgrade-baseline.lock.json")
+    latest = json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/{env['GITHUB_REPOSITORY']}/releases/latest"], env=env,
+    ))
+    tag = latest["tag_name"]
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        raise ValueError("Could not identify the published stable release")
+    stable = f"{tag[1:]}.0"
+    assets = [asset for asset in latest["assets"] if asset["name"] == pin["file"]]
+    if stable != pin["version"] or len(assets) != 1 or any(
+        assets[0][key] != expected for key, expected in {
+            "state": "uploaded", "digest": f"sha256:{pin['sha256']}",
+            "size": pin["size"], "browser_download_url": pin["source"],
+        }.items()
+    ):
+        raise ValueError("Update the stable upgrade baseline pin to the current published Setup")
+    version = env["REQUESTED_INSTALLER_VERSION"]
+    if version == "auto":
+        version = f"{tag[1:]}.1"
+    if (not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", version)
+            or tuple(map(int, version.split("."))) <= tuple(map(int, stable.split(".")))):
+        raise ValueError(f"Setup version must be newer than the published stable version {stable}")
+    return version
+
+
+def github_build_args(env):
+    temp = Path(env["RUNNER_TEMP"])
+    args = ["--commit", env["GITHUB_SHA"], "--vsdevcmd", env["VSDEVCMD"],
+            "--output", str(temp / "prismestra-candidate")]
+    key = env.get("OPENRGB_CACHE_KEY")
+    cache_write = env.get("OPENRGB_WRITE") == "true"
+    cache_hit = env.get("OPENRGB_HIT") == "true"
+    if key and (cache_write or cache_hit):
+        args += ["--openrgb-cache", str(temp / "prismestra-openrgb-cache"), "--openrgb-cache-key", key]
+        if cache_write:
+            args.append("--write-openrgb-cache")
+    if env.get("OPENRGB_ONLY") == "true":
+        if not (key and cache_write):
+            raise ValueError("Warm-up requires a fingerprinted hosted master runner")
+        return args + ["--openrgb-only"]
+    args += ["--version", env["INSTALLER_VERSION"]]
+    if env["GITHUB_EVENT_NAME"] == "pull_request":
+        args.append("--pr-check")
+    elif env.get("PRODUCTION_ONLY") == "true":
+        args.append("--release-minimum")
+    if env.get("PR_LIGHT_ONLY") == "true":
+        args.append("--light-only")
+    return args
+
+
+def github_build_outputs(env, args):
+    outputs = {"openrgb_cache_ready": (args.output / openrgb_cache.READY).is_file()}
+    if not (args.openrgb_only or args.light_only):
+        attempt = env["GITHUB_RUN_ATTEMPT"]
+        outputs["candidate"] = f"prismestra-compiled-{attempt}"
+        if not (args.pr_check or args.release_minimum):
+            outputs["fixtures"] = f"prismestra-lifecycle-inputs-{attempt}"
+        outputs["sums_sha256"] = sha256(args.output / "candidate/SHA256SUMS.txt")
+    github_outputs(env, **outputs)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--commit", required=True)
+    parser.add_argument("--github-step", choices=("toolchain", "version", "build"))
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--commit")
     parser.add_argument("--version")
-    parser.add_argument("--vsdevcmd", type=Path, required=True)
+    parser.add_argument("--vsdevcmd", type=Path)
     parser.add_argument("--openrgb-cache", type=Path)
     parser.add_argument("--openrgb-cache-key")
     parser.add_argument("--write-openrgb-cache", action="store_true")
@@ -192,7 +267,18 @@ def main():
     mode.add_argument("--release-minimum", action="store_true")
     mode.add_argument("--pr-check", action="store_true")
     parser.add_argument("--light-only", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    github_step = args.github_step
+    if github_step == "toolchain":
+        github_outputs(os.environ, vsdevcmd=select_vsdevcmd())
+        return
+    if github_step == "version":
+        github_outputs(os.environ, version=github_version(os.environ))
+        return
+    if github_step == "build":
+        args = parser.parse_args(github_build_args(os.environ))
+    if args.output is None or args.commit is None:
+        parser.error("--output and --commit are required to build a candidate")
     if args.light_only and not args.pr_check:
         parser.error("--light-only requires --pr-check")
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
@@ -212,12 +298,21 @@ def main():
         parser.error("OpenRGB warm-up requires an exact cache key and write access")
     if cache is not None and (cache.resolve().is_relative_to(REPO) or cache.resolve().is_relative_to(root)):
         parser.error("OpenRGB cache must be outside both the checkout and candidate output")
+    if github_step == "build" and not args.openrgb_only:
+        run("rustup", "toolchain", "install", os.environ["RUSTUP_TOOLCHAIN"], "--profile", "minimal")
+
+    build(args, root, cache, key)
+    if github_step == "build":
+        github_build_outputs(os.environ, args)
+
+
+def build(args, root, cache, key):
     from package_release import clean_commit
 
     clean_commit(REPO, args.commit)
     verify_openrgb_gitlink(REPO)
+    vsdevcmd = (args.vsdevcmd or select_vsdevcmd()).resolve(strict=True)
     root.mkdir(parents=True)
-    vsdevcmd = args.vsdevcmd.resolve(strict=True)
     if args.openrgb_only:
         component = load_or_build_component(root, vsdevcmd, cache, key, write_cache=True)
         if component != cache / openrgb_cache.BUNDLE:
