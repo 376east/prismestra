@@ -334,17 +334,18 @@ exit 0
         guard = (installer.ROOT / "installer/guard-native.iss").read_text(encoding="utf-8")
         for shell in ("powershell.exe", "pwsh.exe", "cmd.exe", "sh.exe", ".ps1"):
             self.assertNotIn(shell, (source + guard).lower())
-        retirement = source.split("procedure RetireLegacyStartup(", 1)[1].split("procedure ApplyStartupPreference;", 1)[0]
+        retirement = source.split("procedure RetireLegacyStartup(", 1)[1].split("procedure ApplyStartupPreference(", 1)[0]
         self.assertLess(retirement.index("LegacyStartup('Prepare'"), retirement.index("--setup-prepare-installed"))
         self.assertLess(retirement.index("--setup-prepare-installed"), retirement.index("LegacyStartup('Disable'"))
         self.assertIn("RunManagedPolicy('--uninstall'", source)
 
     def test_new_startup_policy_targets_the_original_account_and_precedes_legacy_removal(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
-        apply = source.split("procedure ApplyStartupPreference;", 1)[1].split("#endif", 1)[0]
+        apply = source.split("procedure ApplyStartupPreference(", 1)[1].split("#endif", 1)[0]
         retire_run = "RunOriginalSetupProbe('--retire-startup "
-        self.assertLess(apply.index("if Preference = 'preserve' then Exit;"), apply.index("SID := OriginalStartupSID"))
-        self.assertLess(apply.index("SID := OriginalStartupSID"), apply.index("RunInstalledPolicy(Operation"))
+        self.assertLess(apply.index("if Preference = 'preserve' then Exit;"), apply.index("if SID = ''"))
+        self.assertLess(apply.index("if SID = ''"), apply.index("RunInstalledPolicy(Operation"))
+        self.assertIn("SetupOriginalSID := OriginalStartupSID;\n    ApplyStartupPreference(SetupOriginalSID);", source)
         self.assertLess(apply.index("RunInstalledPolicy(Operation"), apply.index(retire_run))
         self.assertLess(apply.index(retire_run), apply.index("RetireLegacyStartup(SID)"))
         self.assertNotIn("CurrentSID", apply)
@@ -361,7 +362,7 @@ exit 0
             upgrade = [line for line in tasks.splitlines() if f'Name: "{name}";' in line and "Check: IsStartupUpdate" in line]
             self.assertEqual(len(upgrade), 1)
             self.assertIn("Flags: unchecked checkedonce;", upgrade[0])
-        self.assertRegex(tasks, r'Name: "autostart";[^\n]+Check: IsFreshStartupInstall')
+        self.assertRegex(tasks, r'Name: "autostart";[^\n]+Flags: unchecked; Check: IsFreshStartupInstall')
         prepare = source.split("function PrepareToInstall(", 1)[1]
         conflict = "WizardIsTaskSelected('autostart') and WizardIsTaskSelected('disableautostart')"
         self.assertLess(prepare.index(conflict), prepare.index("GuardInstall('Check')"))
@@ -371,30 +372,23 @@ exit 0
         tasks = source.split("[Tasks]", 1)[1].split("[Files]", 1)[0]
         self.assertRegex(tasks, r'Name: "desktopicon";[^\n]*Flags: unchecked')
         icons = source.split("[Icons]", 1)[1].split("[UninstallDelete]", 1)[0]
-        self.assertRegex(icons, r'Name: "\{commonprograms\}[^\n]*Parameters: "--installed"')
-        self.assertRegex(icons, r'Name: "\{commondesktop\}[^\n]*Parameters: "--installed";[^\n]*Tasks: desktopicon')
+        self.assertRegex(icons, r'Name: "\{autoprograms\}[^\n]*Parameters: "--installed"')
+        self.assertRegex(icons, r'Name: "\{autodesktop\}[^\n]*Parameters: "--installed";[^\n]*Tasks: desktopicon')
 
-    def test_fresh_setup_skips_extra_pages_only_when_it_can_continue(self):
+    def test_setup_uses_the_standard_finish_checkbox_without_elevated_launch(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
-        self.assertIn("DisableStartupPrompt=yes", source)
-        self.assertIn("DisableWelcomePage=yes", source)
-        skip = source.split("function ShouldSkipPage(", 1)[1].split("procedure CurPageChanged(", 1)[0]
-        self.assertIn("if WizardSilent or StartupUpdate then Exit;", skip)
-        self.assertIn("if PageID = wpReady then Result := True", skip)
-        self.assertIn("UpdateFinalized and LaunchAfterSetup and not LaunchDeferred", skip)
-        for condition in ("RebootRequired", "StartupPreferenceDeferred", "PawnIODeferred",
-                          "LegacyStartupPermissionsDeferred"):
-            self.assertIn(f"not {condition}", skip)
+        run = source.split("[Run]", 1)[1].split("[UninstallDelete]", 1)[0]
+        self.assertIn('Parameters: "--setup-launch-installed"', run)
+        self.assertIn("Flags: postinstall runasoriginaluser skipifsilent", run)
+        self.assertNotIn("unchecked", run)
+        self.assertIn("Check: OfferLaunch", run)
+        self.assertNotIn("function ShouldSkipPage(", source)
+        offer = source.split("function OfferLaunch:", 1)[1].split("procedure CurPageChanged(", 1)[0]
+        self.assertIn("UpdateFinalized and not RebootRequired", offer)
+        self.assertIn("(SetupOriginalSID <> '') and GuardInstall('Check')", offer)
         page = source.split("procedure CurPageChanged(", 1)[1].split("#endif", 1)[0]
-        self.assertIn("SelectTasksLabel.Caption := 'Install in ' + InstallPath", page)
-        self.assertIn("SetupMessage(msgButtonInstall)", page)
         self.assertIn("Open it from the Start menu", page)
         self.assertIn("double-click Setup from your usual Windows account", page)
-        steps = source.split("procedure CurStepChanged(", 1)[1].split("procedure RemoveLoadedRunEntries;", 1)[0]
-        launch = steps.split("if (Step = ssPostInstall) and not WizardSilent", 1)[1]
-        self.assertIn("UpdateFinalized and WizardIsTaskSelected('launch')", launch)
-        self.assertIn("RunOriginalInstalledCommand('--setup-launch-installed')", launch)
-        self.assertLess(steps.index("ApplyStartupPreference;"), steps.index(launch))
 
     def test_setup_notifies_only_interactive_verified_legacy_deferrals(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
@@ -415,7 +409,6 @@ exit 0
             r"if \(Step = ssDone\) and not WizardSilent and LegacyStartupPermissionsDeferred then"
             r"\s*SuppressibleMsgBox\(",
         )
-        self.assertLess(finish.index("--setup-launch-installed"), finish.index("SuppressibleMsgBox("))
         self.assertIn("old Prismestra sign-in tasks", finish)
         self.assertIn("entries whose actions reference the folder", finish)
         self.assertIn("See the Setup log", finish)
