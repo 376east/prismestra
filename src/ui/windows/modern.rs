@@ -10,6 +10,7 @@ use std::time::Duration;
 
 mod argb_channels;
 mod output_preview;
+mod placement;
 mod retry_output;
 
 #[derive(Deserialize)]
@@ -72,6 +73,13 @@ enum Command {
         #[serde(default)]
         fields: Vec<EditValue>,
     },
+    PreviewCanvasDevice {
+        request: u32,
+        device: String,
+        revision: String,
+        offset: usize,
+        scene: Option<Scene>,
+    },
     NativeField {
         id: i32,
         value: String,
@@ -116,6 +124,8 @@ enum Command {
         id: String,
         request: u32,
         start: bool,
+        #[serde(default)]
+        high_detail: bool,
     },
     SaveScene {
         id: Option<String>,
@@ -156,6 +166,16 @@ enum Command {
         dx: i32,
         dy: i32,
     },
+    ScaleCanvasDevice {
+        device: String,
+        revision: String,
+        percent: u32,
+    },
+    RotateCanvasDevice {
+        device: String,
+        revision: String,
+        quarter_turns: i32,
+    },
     RetryOutput {
         id: String,
         request: u32,
@@ -192,12 +212,17 @@ struct CloseRequest {
 
 mod scene_files;
 
-const CARD_FRAME_INTERVAL: Duration = Duration::from_millis(125);
+const CARD_FRAME_INTERVAL: Duration = Duration::from_millis(42);
+const CARD_PREVIEW_FPS: u32 = 24;
+const CARD_LEGACY_FPS: u32 = 8;
+const CARD_LEGACY_INTERVAL: Duration = Duration::from_millis(125);
+const CARD_PREVIEW_SCALE: u32 = 3;
 
 struct CardMotion {
     id: String,
     renderer: crate::runtime::scene::Renderer,
     frame: u64,
+    high_detail: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -220,8 +245,9 @@ pub(super) struct Session {
     catalog_view: BTreeMap<String, Value>,
     built_in_cards: Vec<Value>,
     card_motion: Option<CardMotion>,
-    card_last_frame: Option<Instant>,
+    card_next_frame: Option<Instant>,
     card_canvas: crate::devices::Canvas,
+    detailed_card_canvas: crate::devices::Canvas,
     catalog_path: PathBuf,
     draft: Option<Draft>,
     draft_path: PathBuf,
@@ -273,8 +299,9 @@ impl Session {
             catalog_view,
             built_in_cards,
             card_motion: None,
-            card_last_frame: None,
+            card_next_frame: None,
             card_canvas: preview_canvas(48, 24),
+            detailed_card_canvas: preview_canvas(48 * CARD_PREVIEW_SCALE, 24 * CARD_PREVIEW_SCALE),
             close_request: None,
             close_id: 0,
             close_ready: None,
@@ -383,14 +410,31 @@ impl Session {
         Ok(())
     }
 
-    fn card_frame(&mut self, id: &str, start: bool) -> Option<Value> {
-        let now = Instant::now();
-        if self
-            .card_last_frame
-            .is_some_and(|last| now.duration_since(last) < CARD_FRAME_INTERVAL)
-        {
+    fn card_frame(
+        &mut self,
+        id: &str,
+        start: bool,
+        high_detail: bool,
+        now: Instant,
+    ) -> Option<Value> {
+        if self.card_next_frame.is_some_and(|next| now < next) {
             return None;
         }
+        let (canvas, scale, fps, interval) = if high_detail {
+            (
+                &self.detailed_card_canvas,
+                1.0 / CARD_PREVIEW_SCALE as f32,
+                CARD_PREVIEW_FPS,
+                CARD_FRAME_INTERVAL,
+            )
+        } else {
+            (
+                &self.card_canvas,
+                1.0,
+                CARD_LEGACY_FPS,
+                CARD_LEGACY_INTERVAL,
+            )
+        };
         if start {
             self.card_motion = None;
             let mut scene =
@@ -406,25 +450,30 @@ impl Session {
             if !card_can_move(&scene) {
                 return None;
             }
-            scene.fps = 8;
+            scene.fps = fps;
             self.card_motion = Some(CardMotion {
                 id: id.into(),
                 renderer: crate::runtime::scene::Renderer::new(scene).ok()?,
                 frame: 0,
+                high_detail,
             });
         }
-        let motion = self.card_motion.as_mut().filter(|motion| motion.id == id)?;
-        self.card_last_frame = Some(now);
-        feed_card_demo_audio(&mut motion.renderer, motion.frame);
-        let pixels = motion.renderer.step(&self.card_canvas).ok()?;
+        let motion = self
+            .card_motion
+            .as_mut()
+            .filter(|motion| motion.id == id && motion.high_detail == high_detail)?;
+        // Carry the deadline across short Win32 timer delays without serving
+        // a catch-up burst after the UI has been blocked or the card was idle.
+        self.card_next_frame =
+            Some((self.card_next_frame.unwrap_or(now) + interval).max(now + interval / 2));
+        feed_card_demo_audio(&mut motion.renderer, motion.frame, fps);
+        let pixels = motion.renderer.step_preview(canvas, scale).ok()?;
         motion.frame += 1;
         let colors = pixels
             .into_iter()
             .map(|pixel| pixel.rrggbb())
             .collect::<Vec<_>>();
-        Some(
-            json!({"width":self.card_canvas.width,"height":self.card_canvas.height,"colors":colors}),
-        )
+        Some(json!({"width":canvas.width,"height":canvas.height,"colors":colors}))
     }
 }
 fn preview_canvas(width: u32, height: u32) -> crate::devices::Canvas {
@@ -448,7 +497,7 @@ fn card_can_move(scene: &Scene) -> bool {
     !(scene.effect.uses_context() || scene.effect.uses_reactive())
 }
 
-fn feed_card_demo_audio(renderer: &mut crate::runtime::scene::Renderer, frame: u64) {
+fn feed_card_demo_audio(renderer: &mut crate::runtime::scene::Renderer, frame: u64, fps: u32) {
     use crate::capture::audio_features::AudioFeatures;
     if !renderer.scene().effect.uses_audio() {
         return;
@@ -456,7 +505,15 @@ fn feed_card_demo_audio(renderer: &mut crate::runtime::scene::Renderer, frame: u
     // Prime the spectrum history for a readable poster without rendering extra pixels.
     let first = if frame == 0 { 0 } else { frame + 31 };
     for sample in first..=frame + 31 {
-        let phase = (sample % 16) as f32 * std::f32::consts::TAU / 16.0;
+        // The pre-roll fills the poster history. Live imagery keeps the same
+        // two-second synthetic phase cycle regardless of the preview FPS.
+        let position = if sample < 31 {
+            sample % 16
+        } else {
+            (sample - 31 + u64::from(fps) * 15 / 8) % (u64::from(fps) * 2)
+        };
+        let samples_per_cycle = if sample < 31 { 16 } else { fps * 2 };
+        let phase = position as f32 * std::f32::consts::TAU / samples_per_cycle as f32;
         let beat = (0.5 + 0.5 * (phase * 2.0).cos()).powi(3);
         let amplitude = 0.35 + 0.45 * beat;
         renderer.set_audio(Some((
@@ -507,7 +564,7 @@ fn scene_card(entry: &crate::ui::catalog::Entry) -> Value {
         8
     };
     if let Ok(mut renderer) = crate::runtime::scene::Renderer::new(thumbnail_scene) {
-        feed_card_demo_audio(&mut renderer, 0);
+        feed_card_demo_audio(&mut renderer, 0, CARD_LEGACY_FPS);
         for _ in 0..steps {
             if let Ok(frame) = renderer.step(&canvas) {
                 colors = frame.iter().map(|c| c.rrggbb()).collect::<Vec<_>>();
@@ -956,6 +1013,44 @@ fn selected_map_device(app: &App) -> Option<&str> {
     app.editor.as_ref()?.selected_device_id()
 }
 
+fn check_placement_revision(
+    app: &App,
+    revisions: &mut output_preview::DraftRevision,
+    requested: &str,
+) -> bool {
+    !busy(app) && revisions.observe(draft_map_input(app)).as_deref() == Some(requested)
+}
+
+fn edit_placement(
+    state: &State,
+    app: &mut App,
+    revision: &str,
+    change: impl FnOnce(&Document) -> Result<Document, String>,
+) -> Result<(), String> {
+    {
+        let mut session = state.modern_session.borrow_mut();
+        let session = session.as_mut().ok_or("Нет интерфейса")?;
+        if !check_placement_revision(app, &mut session.draft_map, revision) {
+            return Err(app
+                .language
+                .text(
+                    "Раскладка изменилась или занята. Повторите правку.",
+                    "The layout changed or is busy. Try editing it again.",
+                )
+                .into());
+        }
+    }
+    let editor = app.editor.as_mut().ok_or("Нет черновика устройств")?;
+    let document = change(&editor.document)?;
+    if editor.document != document {
+        editor.document = document;
+        app.editor_dirty = true;
+        app.dirty = true;
+        app.refresh_editor(false);
+    }
+    Ok(())
+}
+
 fn canvas_placement(setup: &crate::devices::Setup) -> Value {
     let mut bounds = std::collections::BTreeMap::new();
     for p in &setup.canvas.points {
@@ -993,13 +1088,72 @@ fn map_connection(app: &App) -> Value {
     json!({"device":device,"state":connection})
 }
 
+fn editor_field(field: &super::super::editor::Field, page: Page, language: Language) -> Value {
+    let english_temperature = page == Page::Temperatures && language == Language::En;
+    let (label, hint) = if english_temperature {
+        match field.key {
+            "key" => (
+                "Name in profile",
+                "Use up to 64 Latin letters, digits, hyphens or underscores.",
+            ),
+            "kind" => (
+                "Type",
+                "A direct sensor reading or the average of all selected recent readings.",
+            ),
+            "input" => (
+                "Sensor input",
+                "The sensor input name. Readings are available after it is linked to a provider.",
+            ),
+            "members" => (
+                "Sensors to average",
+                "Enter direct sensor names separated by commas. The average requires a recent reading from each sensor.",
+            ),
+            _ => (field.label, field.hint.as_ref()),
+        }
+    } else {
+        (field.label, field.hint.as_ref())
+    };
+    let choices = field
+        .choices
+        .iter()
+        .map(|(label, value)| {
+            let label = match (field.key, value.as_str()) {
+                ("preset", _) if language == Language::En => {
+                    native_forms::english_device_preset_label(value).unwrap_or(label)
+                }
+                ("group", "pc") => "Основной свет",
+                ("group", "door") => "Дополнительный свет",
+                ("kind", "sensor") if english_temperature => "Sensor",
+                ("kind", "mean") if english_temperature => "Average",
+                _ => label.as_str(),
+            };
+            json!({"label":label,"value":value})
+        })
+        .collect::<Vec<_>>();
+    json!({"key":field.key,"label":label,"value":field.value,"hint":hint,"file":field.file,"choices":choices})
+}
+
 fn snapshot(state: &State) -> Result<Value, String> {
     let slot = state.app.try_borrow().map_err(|_| "Редактор занят")?;
     let app = slot.as_ref().ok_or("Нет сессии")?;
     let mut session = state.modern_session.borrow_mut();
     let session = session.as_mut().ok_or("Нет интерфейса")?;
     let draft_map_revision = session.draft_map.observe(draft_map_input(app));
-    let editor=app.editor.as_ref().map(|e|json!({"page":page_name(e.page),"index":e.index,"deviceId":e.selected_connection_device(),"targets":super::super::editor::Editor::targets(&e.document,e.page),"fields":e.fields().iter().map(|f|json!({"key":f.key,"label":f.label,"value":f.value,"hint":f.hint,"file":f.file,"choices":f.choices.iter().map(|(label,value)|json!({"label":if f.key=="preset" && state.language==Language::En {native_forms::english_device_preset_label(value).unwrap_or(label)}else if f.key=="group"{match value.as_str(){"pc"=>"Основной свет","door"=>"Дополнительный свет",_=>label.as_str()}}else{label.as_str()},"value":value})).collect::<Vec<_>>()})).collect::<Vec<_>>(),"dirty":app.editor_dirty}));
+    let editor = app.editor.as_ref().map(|editor| {
+        let fields = editor
+            .fields()
+            .iter()
+            .map(|field| editor_field(field, editor.page, state.language))
+            .collect::<Vec<_>>();
+        json!({
+            "page": page_name(editor.page),
+            "index": editor.index,
+            "deviceId": editor.selected_connection_device(),
+            "targets": super::super::editor::Editor::targets(&editor.document, editor.page),
+            "fields": fields,
+            "dirty": app.editor_dirty
+        })
+    });
     let library = session
         .catalog
         .entries
@@ -1020,12 +1174,14 @@ fn snapshot(state: &State) -> Result<Value, String> {
         .collect::<Vec<_>>();
     let mut value = json!({"kind":"snapshot","state":{"scene":app.runtime.project().scene,"draftScene":session.draft.as_ref().map(|draft| &draft.scene),"draftOrigin":session.draft.as_ref().and_then(|draft| draft.origin.as_ref()),"library":library,"devices":app.runtime.document().lighting.setup.devices,"deviceCandidates":device_candidates(app),"deviceActivity":device_activity(app),"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error()),"profilePath":app.path.as_ref().map(|p|p.to_string_lossy()),"editor":editor,"nativeForm":native_forms::snapshot(app, state.language),"nativeAux":native_forms::aux_snapshot(app, state.language),"draftDevices":app.editor.as_ref().filter(|e|e.page==Page::Devices).map(|e|&e.document.lighting.setup.devices)}});
     value["state"]["installedProfile"] = json!(app.installed_profile_root.is_some());
+    value["state"]["cardPreviewIntervalMs"] = json!(CARD_FRAME_INTERVAL.as_millis());
     value["state"]["preferredUiLanguage"] = json!(locale::Language::load(&app.state_dir));
     value["state"]["startupDiscoveryRetry"] = json!(app.can_retry_startup_discovery());
     value["state"]["startupEmptySearchResult"] = json!(app.startup_empty_search_result());
     value["state"]["startupStatus"] = json!(app.first_run_status_label());
     value["state"]["startupDiscoveryUnknownController"] =
         json!(app.startup_discovery_unknown_controller());
+    value["state"]["discoveryDiagnostics"] = json!(app.startup_discovery_diagnostics());
     value["state"]["lastSceneApplyRequest"] = json!(session.manual_apply.last());
     value["state"]["profileRevision"] = json!(app.profile_revision.to_string());
     let effects = Effect::ALL
@@ -1155,6 +1311,7 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
         &command,
         Command::Snapshot
             | Command::PreviewOutput { .. }
+            | Command::PreviewCanvasDevice { .. }
             | Command::PreviewScene { .. }
             | Command::EditorPreviewVisible { .. }
             | Command::CardPreview { .. }
@@ -1325,6 +1482,52 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                 .ok_or("Нет сессии")?
                 .retry_startup_discovery()?;
         }
+        Command::PreviewCanvasDevice {
+            request,
+            device,
+            revision,
+            offset,
+            scene,
+        } => {
+            let result = {
+                let slot = state.app.try_borrow().map_err(|_| "Редактор занят")?;
+                let app = slot.as_ref().ok_or("Нет сессии")?;
+                let mut session = state.modern_session.borrow_mut();
+                let session = session.as_mut().ok_or("Нет интерфейса")?;
+                if check_placement_revision(app, &mut session.draft_map, &revision)
+                    && let Some((_, setup, active)) = draft_map_input(app)
+                {
+                    let scene = scene
+                        .as_ref()
+                        .or_else(|| session.draft.as_ref().map(|draft| &draft.scene))
+                        .unwrap_or(active);
+                    placement::draft_snapshot(setup, scene, &device, offset)
+                } else {
+                    Err((
+                        "stale",
+                        app.language
+                            .text(
+                                "Раскладка изменилась или занята. Повторите просмотр.",
+                                "The layout changed or is busy. Request its preview again.",
+                            )
+                            .into(),
+                    ))
+                }
+            };
+            let mut reply = json!({"kind":"canvas_device_preview","request":request,"device":device,"revision":revision});
+            match result {
+                Ok(preview) => {
+                    reply["availability"] = json!("ready");
+                    reply["preview"] = json!(preview);
+                }
+                Err((availability, error)) => {
+                    reply["availability"] = json!(availability);
+                    reply["error"] = json!(error);
+                }
+            }
+            send(state, &reply)?;
+            return Ok(false);
+        }
         Command::PreviewOutput {
             request,
             device,
@@ -1463,12 +1666,17 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                 app.status = "Настройки локального входа экспортированы.".into();
             }
         }
-        Command::CardPreview { id, request, start } => {
+        Command::CardPreview {
+            id,
+            request,
+            start,
+            high_detail,
+        } => {
             let frame = {
                 let mut slot = state.modern_session.borrow_mut();
                 slot.as_mut()
                     .filter(|session| session.close_request.is_none())
-                    .and_then(|session| session.card_frame(&id, start))
+                    .and_then(|session| session.card_frame(&id, start, high_detail, Instant::now()))
             };
             send(
                 state,
@@ -1673,30 +1881,33 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     revision,
                     dx,
                     dy,
-                } => {
-                    if busy(a) {
-                        return Err("Дождитесь завершения операции".into());
-                    }
-                    let mut session = state.modern_session.borrow_mut();
-                    let session = session.as_mut().ok_or("Нет интерфейса")?;
-                    let current = session.draft_map.observe(draft_map_input(a));
-                    if current.as_deref() != Some(&revision) {
-                        return Err("Раскладка изменилась. Повторите перемещение.".into());
-                    }
-                    let editor = a.editor.as_mut().ok_or("Нет черновика устройств")?;
-                    let document = crate::app::device_setup::translate_canvas_device(
-                        &editor.document,
+                } => edit_placement(state, a, &revision, |document| {
+                    crate::app::device_setup::translate_canvas_device(document, &device, dx, dy)
+                })?,
+                Command::ScaleCanvasDevice {
+                    device,
+                    revision,
+                    percent,
+                } => edit_placement(state, a, &revision, |document| {
+                    use crate::app::device_setup::{CanvasTransform, transform_canvas_device};
+                    transform_canvas_device(
+                        document,
                         &device,
-                        dx,
-                        dy,
-                    )?;
-                    if dx != 0 || dy != 0 {
-                        editor.document = document;
-                        a.editor_dirty = true;
-                        a.dirty = true;
-                        a.refresh_editor(false);
-                    }
-                }
+                        CanvasTransform::ScalePercent(percent),
+                    )
+                })?,
+                Command::RotateCanvasDevice {
+                    device,
+                    revision,
+                    quarter_turns,
+                } => edit_placement(state, a, &revision, |document| {
+                    use crate::app::device_setup::{CanvasTransform, transform_canvas_device};
+                    transform_canvas_device(
+                        document,
+                        &device,
+                        CanvasTransform::QuarterTurns(quarter_turns),
+                    )
+                })?,
                 Command::SetField {
                     key,
                     value,
@@ -1955,6 +2166,7 @@ pub(super) fn maintain(state: &State) {
             if app.page == Page::Devices {
                 value["state"]["startupDiscoveryUnknownController"] =
                     json!(app.startup_discovery_unknown_controller());
+                value["state"]["discoveryDiagnostics"] = json!(app.startup_discovery_diagnostics());
                 value["state"]["deviceActivity"] = device_activity(app);
                 value["state"]["argbDevice"] = json!(argb_channels::available(app));
                 value["state"]["unconfiguredArgb"] = json!(app.startup_unconfigured_argb());
@@ -2003,6 +2215,94 @@ pub(super) fn return_to_editor(state: &State) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn card_preview_keeps_legacy_and_reports_dense_frames_at_win32_timer_cadence() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("prismestra-card-test-{}", std::process::id()));
+        let scene = crate::ui::catalog::plum_dawn().scene;
+        let start = Instant::now();
+        let mut legacy = Session::load(&path, &scene).unwrap();
+        let legacy_frame = legacy.card_frame("noise", true, false, start).unwrap();
+        assert_eq!(legacy_frame["width"], 48);
+        assert_eq!(legacy_frame["height"], 24);
+        assert!(
+            legacy
+                .card_frame("noise", false, false, start + Duration::from_millis(124))
+                .is_none()
+        );
+        assert!(
+            legacy
+                .card_frame("noise", false, false, start + Duration::from_millis(125))
+                .is_some()
+        );
+
+        let mut dense = Session::load(&path, &scene).unwrap();
+        let dense_frame = dense.card_frame("noise", true, true, start).unwrap();
+        let dense_colors = dense_frame["colors"].as_array().unwrap();
+        let legacy_colors = legacy_frame["colors"].as_array().unwrap();
+        for y in 0..24 {
+            for x in 0..48 {
+                assert_eq!(dense_colors[y * 3 * 144 + x * 3], legacy_colors[y * 48 + x]);
+            }
+        }
+        assert_eq!(dense_frame["width"], 144);
+        assert_eq!(dense_frame["height"], 72);
+        let delivered = (1..=62)
+            .filter(|tick| {
+                dense
+                    .card_frame(
+                        "noise",
+                        false,
+                        true,
+                        start + Duration::from_millis(tick * 16),
+                    )
+                    .is_some()
+            })
+            .count()
+            + 1;
+        assert_eq!(delivered, 24);
+        let resumed = start + Duration::from_secs(30);
+        assert!(dense.card_frame("noise", false, true, resumed).is_some());
+        assert!(
+            dense
+                .card_frame("noise", false, true, resumed + Duration::from_millis(1))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn card_preview_render_and_serialization_sample() {
+        let path = std::env::temp_dir().join(format!(
+            "prismestra-card-measurement-{}",
+            std::process::id()
+        ));
+        let mut scene = crate::ui::catalog::plum_dawn().scene;
+        scene.noise.octaves = 20;
+        let mut session = Session::load(&path, &scene).unwrap();
+        for id in ["noise", "builtin:lightning", "builtin:audio-spectrum"] {
+            let start = Instant::now();
+            let mut timings = Vec::new();
+            let mut maximum_bytes = 0;
+            for frame in 0..24 {
+                let before = Instant::now();
+                let value = session
+                    .card_frame(id, frame == 0, true, start + CARD_FRAME_INTERVAL * frame)
+                    .unwrap();
+                let reply = json!({"kind":"card_preview","id":id,"request":frame,"frame":value})
+                    .to_string();
+                timings.push(before.elapsed().as_micros());
+                maximum_bytes = maximum_bytes.max(reply.len());
+            }
+            timings.sort_unstable();
+            println!(
+                "{id}: p50={} us, p95={} us, max={} bytes JSON",
+                timings[11], timings[22], maximum_bytes
+            );
+            assert!(maximum_bytes < 90_000);
+            session.card_next_frame = None;
+        }
+    }
+
+    #[test]
     fn canvas_device_move_requires_explicit_id_revision_and_integer_delta() {
         use super::Command;
         let valid = r#"{"op":"move_canvas_device","device":"left","revision":"7","dx":-1,"dy":0}"#;
@@ -2019,6 +2319,80 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Command>(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn canvas_device_preview_and_transforms_require_revision_and_typed_values() {
+        use super::Command;
+        let preview = r#"{"op":"preview_canvas_device","request":3,"device":"left","revision":"7","offset":0}"#;
+        assert!(matches!(
+            serde_json::from_str::<Command>(preview).unwrap(),
+            Command::PreviewCanvasDevice {
+                request: 3,
+                offset: 0,
+                scene: None,
+                ..
+            }
+        ));
+        let scale = r#"{"op":"scale_canvas_device","device":"left","revision":"7","percent":125}"#;
+        assert!(matches!(
+            serde_json::from_str::<Command>(scale).unwrap(),
+            Command::ScaleCanvasDevice { percent: 125, .. }
+        ));
+        assert!(serde_json::from_str::<Command>(&scale.replace("125", "1.25")).is_err());
+        let rotation =
+            r#"{"op":"rotate_canvas_device","device":"left","revision":"7","quarter_turns":-1}"#;
+        assert!(matches!(
+            serde_json::from_str::<Command>(rotation).unwrap(),
+            Command::RotateCanvasDevice {
+                quarter_turns: -1,
+                ..
+            }
+        ));
+        for request in [preview, scale, rotation] {
+            assert!(
+                serde_json::from_str::<Command>(&request.replace(r#","revision":"7""#, ""))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn temperature_fields_follow_language_without_changing_provider_values() {
+        use super::super::super::editor::Field;
+        let field = Field {
+            key: "kind",
+            label: "Тип",
+            value: "sensor".into(),
+            hint: "Прямое показание".into(),
+            file: false,
+            choices: vec![
+                ("Датчик".into(), "sensor".into()),
+                ("Среднее".into(), "mean".into()),
+            ],
+        };
+        let en = editor_field(&field, Page::Temperatures, Language::En);
+        let ru = editor_field(&field, Page::Temperatures, Language::Ru);
+        assert_eq!(en["label"], "Type");
+        assert_eq!(en["choices"][1], json!({"label":"Average","value":"mean"}));
+        assert_eq!(ru["choices"][1], json!({"label":"Среднее","value":"mean"}));
+        assert_eq!(en["value"], ru["value"]);
+        let input = Field {
+            key: "input",
+            label: "Вход показаний",
+            value: "Датчик CPU".into(),
+            choices: vec![],
+            ..field
+        };
+        assert_eq!(
+            editor_field(&input, Page::Temperatures, Language::En)["value"],
+            "Датчик CPU"
+        );
+        assert_eq!(
+            temperature_detail(Language::En, "cpu", Some(48.5)),
+            "cpu: 48.5°C · temperature source"
+        );
+        assert!(temperature_detail(Language::Ru, "cpu", None).contains("нет свежих"));
     }
 
     #[test]
@@ -2047,9 +2421,9 @@ mod tests {
             assert!(!posters.contains(colors), "{id}");
             posters.push(colors.clone());
             let mut renderer = crate::runtime::scene::Renderer::new(entry.scene).unwrap();
-            super::feed_card_demo_audio(&mut renderer, 0);
+            super::feed_card_demo_audio(&mut renderer, 0, CARD_PREVIEW_FPS);
             let first = renderer.step(&canvas).unwrap();
-            super::feed_card_demo_audio(&mut renderer, 1);
+            super::feed_card_demo_audio(&mut renderer, 1, CARD_PREVIEW_FPS);
             assert_ne!(first, renderer.step(&canvas).unwrap(), "{id}");
         }
     }
@@ -2088,6 +2462,14 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let scene = crate::ui::catalog::plum_dawn().scene;
+        // Existing catalogs can contain an edited or bound original entry.
+        let mut catalog = Catalog::seeded(&scene);
+        catalog.entries.push(crate::ui::catalog::Entry {
+            id: "current".into(),
+            name: "Моя сцена".into(),
+            scene: scene.clone(),
+        });
+        catalog.persist(&dir.join("scene-library.json")).unwrap();
         let mut editor = Session::load(&dir, &scene).unwrap();
         editor.alice.synthetic_login();
         let configure = json!({"op":"configure_scene_lamp","id":"current","selection":{

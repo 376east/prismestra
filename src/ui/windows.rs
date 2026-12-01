@@ -54,6 +54,7 @@ mod shell_text;
 mod update_schedule;
 mod updates;
 mod web_shell;
+mod window_placement;
 const MODERN_RETURN: i32 = 109;
 mod sources;
 mod startup_ack;
@@ -2625,7 +2626,7 @@ impl App {
                 .and_then(|e| e.document.temperatures.sources.get(e.index))
         {
             let now = crate::clock::monotonic_ms();
-            self.detail = self
+            let celsius = self
                 .runtime
                 .temperature_samples()
                 .iter()
@@ -2635,15 +2636,8 @@ impl App {
                             .checked_sub(s.observed_ms)
                             .is_some_and(|age| age <= 5000)
                 })
-                .map_or_else(
-                    || {
-                        format!(
-                            "{}: нет свежих показаний. Тестовая кнопка задаёт 40°C на 5 секунд.",
-                            source.key
-                        )
-                    },
-                    |s| format!("{}: {:.1}°C · источник температуры", source.key, s.celsius),
-                );
+                .map(|s| s.celsius);
+            self.detail = temperature_detail(self.language, &source.key, celsius);
         }
         if self.page == Page::Devices
             && self.last_status.elapsed() >= std::time::Duration::from_millis(500)
@@ -2681,6 +2675,19 @@ impl App {
             return Err(last("Present UI frame"));
         }
         Ok(())
+    }
+}
+
+fn temperature_detail(language: Language, key: &str, celsius: Option<f64>) -> String {
+    match (language, celsius) {
+        (Language::En, Some(celsius)) => format!("{key}: {celsius:.1}°C · temperature source"),
+        (Language::En, None) => {
+            format!("{key}: no recent reading. The test applies 40°C for 5 seconds.")
+        }
+        (_, Some(celsius)) => format!("{key}: {celsius:.1}°C · источник температуры"),
+        (_, None) => {
+            format!("{key}: нет свежих показаний. Тестовая кнопка задаёт 40°C на 5 секунд.")
+        }
     }
 }
 fn parse_time(s: &str) -> Result<u16, String> {
@@ -3262,30 +3269,41 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             return unsafe { DefWindowProcW(hwnd, msg, w, l) };
         }
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let content_dpi = state
-            .app
-            .try_borrow()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|a| a.dpi))
-            .unwrap_or(dpi);
         let info = unsafe { &mut *(l as *mut MINMAXINFO) };
         // The minimum describes usable content, not the outer frame. Otherwise
         // resizing below the editor's required client height clips its actions.
         let mut minimum = RECT {
             left: 0,
             top: 0,
-            right: px(MIN_WIDTH, content_dpi),
-            bottom: px(MIN_HEIGHT, content_dpi),
+            right: px(MIN_WIDTH, dpi),
+            bottom: px(MIN_HEIGHT, dpi),
         };
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
         let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
         if unsafe { AdjustWindowRectExForDpi(&mut minimum, style, 0, ex_style, dpi) } != 0 {
-            info.ptMinTrackSize = POINT {
+            let mut size = POINT {
                 x: minimum.right - minimum.left,
                 y: minimum.bottom - minimum.top,
             };
+            if let Some(work) = window_placement::work_area(unsafe {
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            }) {
+                size.x = size.x.min(work.right - work.left);
+                size.y = size.y.min(work.bottom - work.top);
+            }
+            info.ptMinTrackSize = size;
         }
         return 0;
+    }
+    if !state.snapshot
+        && (msg == WM_EXITSIZEMOVE
+            || msg == WM_DISPLAYCHANGE
+            || (msg == WM_SETTINGCHANGE && w as u32 == SPI_SETWORKAREA)
+            || (msg == WM_SYSCOMMAND && w as u32 & 0xfff0 == SC_RESTORE))
+    {
+        let result = unsafe { DefWindowProcW(hwnd, msg, w, l) };
+        window_placement::fit_current(hwnd);
+        return result;
     }
     if msg == WM_ERASEBKGND {
         return 1;
@@ -3382,7 +3400,38 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // Snapshot fixtures deliberately render an explicit logical DPI. Moving
     // their owned window off-screen must not replace it with the host monitor's
     // DPI. Interactive windows still follow WM_DPICHANGED normally below.
-    if msg == WM_DPICHANGED && state.snapshot {
+    if msg == WM_DPICHANGED {
+        if !state.snapshot {
+            let dpi = (w & 0xffff) as u32;
+            if let Ok(mut slot) = state.app.try_borrow_mut()
+                && let Some(a) = slot.as_mut()
+            {
+                match Painter::new(dpi) {
+                    Ok(painter) => {
+                        let old = std::mem::replace(&mut a.painter, painter);
+                        a.dpi = dpi;
+                        for h in a.widgets.values() {
+                            unsafe {
+                                SendMessageW(*h, WM_SETFONT, a.painter.body_font() as usize, 1);
+                            }
+                        }
+                        drop(old);
+                    }
+                    Err(e) => a.status = e,
+                }
+            }
+            // SetWindowPos delivers WM_SIZE synchronously. Release the app
+            // borrow first so both the native widgets and WebView can relayout.
+            window_placement::apply_dpi_rect(hwnd, unsafe { *(l as *const RECT) });
+            let mut client = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut client) } != 0
+                && let Ok(mut slot) = state.app.try_borrow_mut()
+                && let Some(a) = slot.as_mut()
+            {
+                a.layout(client.right, client.bottom);
+            }
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+        }
         return 0;
     }
     if let Ok(mut slot) = state.app.try_borrow_mut()
@@ -3420,38 +3469,6 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                         .notify_power(w as u32 == PBT_APMSUSPEND, crate::clock::monotonic_us())
                 } else {
                     Ok(())
-                }
-            }
-            WM_DPICHANGED => {
-                let dpi = (w & 0xffff) as u32;
-                match Painter::new(dpi) {
-                    Ok(painter) => {
-                        let old = std::mem::replace(&mut a.painter, painter);
-                        a.dpi = dpi;
-                        for h in a.widgets.values() {
-                            unsafe {
-                                SendMessageW(*h, WM_SETFONT, a.painter.body_font() as usize, 1);
-                            }
-                        }
-                        drop(old);
-                        let r = unsafe { &*(l as *const RECT) };
-                        unsafe {
-                            SetWindowPos(
-                                hwnd,
-                                null_mut(),
-                                r.left,
-                                r.top,
-                                r.right - r.left,
-                                r.bottom - r.top,
-                                SWP_NOACTIVATE | SWP_NOZORDER,
-                            );
-                            let mut client = RECT::default();
-                            GetClientRect(hwnd, &mut client);
-                            a.layout(client.right, client.bottom);
-                        }
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
                 }
             }
             _ => {
@@ -3838,6 +3855,9 @@ fn run_inner_with_language(
     if raw.is_null() {
         return Err(last("Create preview window"));
     }
+    if !diagnostic {
+        window_placement::fit_current(raw);
+    }
     state.editor_window.set(raw);
     let window = Window(state.editor_window.clone());
     let mut app = App {
@@ -3916,11 +3936,6 @@ fn run_inner_with_language(
         app.sources.native_allowed = native_sources;
         app.sources.scan_factory = (native_sources || o.allow_sensor_discovery)
             .then(crate::app::sensor_discovery_windows::native_factory);
-        if app.sources.scan_factory.is_some() {
-            app.sources.scan_message =
-                "Поиск выполняется только по кнопке; vendor API и HID metadata не опрашивались."
-                    .into();
-        }
         if o.source_discovery_page {
             app.select_source_discovery();
         }

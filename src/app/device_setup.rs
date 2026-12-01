@@ -612,3 +612,237 @@ pub fn translate_canvas_device(
     next.validate()?;
     Ok(next)
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasTransform {
+    ScalePercent(u32),
+    QuarterTurns(i32),
+}
+
+pub fn transform_canvas_device(
+    document: &Document,
+    id: &str,
+    transform: CanvasTransform,
+) -> Result<Document, String> {
+    document.validate()?;
+    let canvas = &document.lighting.setup.canvas;
+    let mut points = canvas.points.iter().filter(|point| point.device == id);
+    let first = points.next().ok_or("У устройства нет точек на холсте")?;
+    let (xmin, ymin, xmax, ymax) = points.fold(
+        (first.x, first.y, first.x, first.y),
+        |(xmin, ymin, xmax, ymax), point| {
+            (
+                xmin.min(point.x),
+                ymin.min(point.y),
+                xmax.max(point.x),
+                ymax.max(point.y),
+            )
+        },
+    );
+    // Work in doubled coordinates so a half-cell pivot remains exact.
+    let (cx, cy) = (i64::from(xmin + xmax), i64::from(ymin + ymax));
+    let transform = match transform {
+        CanvasTransform::ScalePercent(1..=800) | CanvasTransform::QuarterTurns(-3..=3) => transform,
+        CanvasTransform::ScalePercent(_) => return Err("Масштаб должен быть от 1 до 800 %".into()),
+        CanvasTransform::QuarterTurns(_) => {
+            return Err("Допустим поворот до трёх четвертей оборота".into());
+        }
+    };
+    let mut next = document.clone();
+    let mut occupied = std::collections::BTreeMap::new();
+    for point in next
+        .lighting
+        .setup
+        .canvas
+        .points
+        .iter_mut()
+        .filter(|point| point.device == id)
+    {
+        let (dx, dy) = (2 * i64::from(point.x) - cx, 2 * i64::from(point.y) - cy);
+        let (x, y, denominator) = match transform {
+            CanvasTransform::ScalePercent(percent) => {
+                let percent = i64::from(percent);
+                (cx * 100 + dx * percent, cy * 100 + dy * percent, 200)
+            }
+            CanvasTransform::QuarterTurns(turns) => {
+                let turns = turns.rem_euclid(4);
+                let (dx, dy) = match turns {
+                    0 => (dx, dy),
+                    1 => (-dy, dx),
+                    2 => (-dx, -dy),
+                    _ => (dy, -dx),
+                };
+                // A 90° turn swaps axis parity. Move the center half a cell
+                // when needed, with a matching opposite offset on the return turn.
+                let offset = if turns % 2 == 1 { cx % 2 - cy % 2 } else { 0 };
+                (cx + dx + offset, cy + dy + offset, 2)
+            }
+        };
+        let destination = (
+            canvas_coordinate(x, denominator, canvas.width)?,
+            canvas_coordinate(y, denominator, canvas.height)?,
+        );
+        let original = (point.x, point.y);
+        // Existing shared cells are a valid profile geometry. Do not merge distinct cells.
+        if occupied
+            .insert(destination, original)
+            .is_some_and(|previous| previous != original)
+        {
+            return Err("Преобразование совмещает разные точки LED".into());
+        }
+        (point.x, point.y) = destination;
+    }
+    next.validate()?;
+    Ok(next)
+}
+
+fn canvas_coordinate(value: i64, denominator: i64, limit: u32) -> Result<u32, String> {
+    if value < 0 || value > i64::from(limit - 1) * denominator {
+        return Err("Преобразование выходит за границы холста".into());
+    }
+    Ok(((value + denominator / 2) / denominator) as u32)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::{
+        app::config::{Groups, Project},
+        devices::{Canvas, Setup},
+        runtime::scene::example,
+    };
+
+    fn document(width: u32, height: u32, coordinates: &[(u32, u32)]) -> Document {
+        fn device(id: &str, leds: usize) -> Device {
+            preset("openrgb-controller")
+                .unwrap()
+                .device_with_leds(id, leds)
+                .unwrap()
+        }
+        let points = coordinates
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(led, &(x, y))| Point {
+                device: "test".into(),
+                led,
+                x,
+                y,
+            })
+            .chain(std::iter::once(Point {
+                device: "other".into(),
+                led: 0,
+                x: 0,
+                y: 0,
+            }))
+            .collect();
+        Document::from_lighting(Project {
+            version: 1,
+            setup: Setup {
+                version: 1,
+                devices: vec![device("test", coordinates.len()), device("other", 1)],
+                canvas: Canvas {
+                    width,
+                    height,
+                    points,
+                },
+            },
+            scene: example(),
+            schedule: Default::default(),
+            groups: Groups {
+                pc: vec!["test".into(), "other".into()],
+                door: vec![],
+            },
+        })
+        .unwrap()
+    }
+
+    fn coordinates(document: &Document) -> Vec<(&str, usize, u32, u32)> {
+        document
+            .lighting
+            .setup
+            .canvas
+            .points
+            .iter()
+            .map(|point| (point.device.as_str(), point.led, point.x, point.y))
+            .collect()
+    }
+
+    #[test]
+    fn move_rotate_and_scale_preserve_led_ids_and_other_devices() {
+        let source = document(9, 9, &[(2, 2), (4, 2), (4, 4), (4, 4)]);
+        let moved = translate_canvas_device(&source, "test", 1, 0).unwrap();
+        assert_eq!(
+            coordinates(&moved),
+            [
+                ("test", 3, 5, 4),
+                ("test", 2, 5, 4),
+                ("test", 1, 5, 2),
+                ("test", 0, 3, 2),
+                ("other", 0, 0, 0)
+            ]
+        );
+        let rotated =
+            transform_canvas_device(&moved, "test", CanvasTransform::QuarterTurns(1)).unwrap();
+        let scaled =
+            transform_canvas_device(&rotated, "test", CanvasTransform::ScalePercent(200)).unwrap();
+        assert_eq!(
+            coordinates(&scaled),
+            [
+                ("test", 3, 2, 5),
+                ("test", 2, 2, 5),
+                ("test", 1, 6, 5),
+                ("test", 0, 6, 1),
+                ("other", 0, 0, 0)
+            ]
+        );
+        let restored =
+            transform_canvas_device(&rotated, "test", CanvasTransform::QuarterTurns(-1)).unwrap();
+        assert_eq!(restored, moved);
+        assert_eq!(Document::decode(&scaled.encode().unwrap()).unwrap(), scaled);
+        assert!(translate_canvas_device(&source, "test", i32::MIN, 0).is_err());
+    }
+
+    #[test]
+    fn transform_rejects_edges_new_collisions_and_unknown_devices() {
+        let edge = document(8, 8, &[(0, 0), (2, 0)]);
+        assert!(transform_canvas_device(&edge, "test", CanvasTransform::QuarterTurns(1)).is_err());
+        assert!(
+            transform_canvas_device(&edge, "test", CanvasTransform::ScalePercent(101)).is_err()
+        );
+        assert!(
+            transform_canvas_device(&edge, "missing", CanvasTransform::ScalePercent(100)).is_err()
+        );
+        assert!(transform_canvas_device(&edge, "test", CanvasTransform::ScalePercent(0)).is_err());
+        assert!(
+            transform_canvas_device(&edge, "test", CanvasTransform::QuarterTurns(i32::MIN))
+                .is_err()
+        );
+        assert_eq!(
+            coordinates(&edge),
+            [("test", 1, 2, 0), ("test", 0, 0, 0), ("other", 0, 0, 0)]
+        );
+
+        let half_cell = document(8, 8, &[(2, 2), (3, 2)]);
+        let rotated =
+            transform_canvas_device(&half_cell, "test", CanvasTransform::QuarterTurns(1)).unwrap();
+        assert_eq!(
+            coordinates(&rotated),
+            [("test", 1, 3, 3), ("test", 0, 3, 2), ("other", 0, 0, 0)]
+        );
+        assert_eq!(
+            transform_canvas_device(&rotated, "test", CanvasTransform::QuarterTurns(-1)).unwrap(),
+            half_cell
+        );
+        let collisions = document(8, 8, &[(2, 2), (3, 2), (4, 2)]);
+        assert!(
+            transform_canvas_device(&collisions, "test", CanvasTransform::ScalePercent(49))
+                .is_err()
+        );
+        assert_eq!(
+            transform_canvas_device(&collisions, "test", CanvasTransform::ScalePercent(100))
+                .unwrap(),
+            collisions
+        );
+    }
+}

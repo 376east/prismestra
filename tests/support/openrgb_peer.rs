@@ -21,6 +21,13 @@ pub struct Peer {
     inventory_hidden: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
+#[derive(Clone, Copy)]
+enum Neighbor {
+    Invalid(&'static str),
+    UnknownWithoutDirect,
+    Late,
+}
+
 fn word(out: &mut Vec<u8>, n: u16) {
     out.extend(n.to_le_bytes());
 }
@@ -32,11 +39,18 @@ fn text(out: &mut Vec<u8>, s: &str) {
     out.extend(s.as_bytes());
     out.push(0);
 }
-fn controller(kind: u32, zone_name: &str, serial: &str, zone_size: u32) -> Vec<u8> {
+fn controller(
+    kind: u32,
+    name: &str,
+    zone_name: &str,
+    serial: &str,
+    zone_size: u32,
+    direct: bool,
+) -> Vec<u8> {
     let mut out = vec![0; 4];
     dword(&mut out, kind);
     for value in [
-        "Fixture",
+        name,
         "Prismestra",
         "Loopback only",
         "v1",
@@ -47,7 +61,7 @@ fn controller(kind: u32, zone_name: &str, serial: &str, zone_size: u32) -> Vec<u
     }
     word(&mut out, 1);
     dword(&mut out, u32::MAX);
-    text(&mut out, "Direct");
+    text(&mut out, if direct { "Direct" } else { "Static" });
     for value in [0x30, 0, 0, 0, 100, 7, 0, 0, 0, 0, 1] {
         dword(&mut out, value);
     }
@@ -116,7 +130,21 @@ impl Peer {
         Self::start(false, Some(14), true, None, 0)
     }
     pub fn with_invalid_neighbor(serial: &'static str) -> Self {
-        Self::start(false, Some(14), false, Some(serial), 0)
+        Self::start(false, Some(14), false, Some(Neighbor::Invalid(serial)), 0)
+    }
+    #[allow(dead_code)]
+    pub fn with_unknown_neighbor_without_direct() -> Self {
+        Self::start(
+            false,
+            Some(14),
+            false,
+            Some(Neighbor::UnknownWithoutDirect),
+            0,
+        )
+    }
+    #[allow(dead_code)]
+    pub fn with_late_neighbor() -> Self {
+        Self::start(false, Some(14), false, Some(Neighbor::Late), 0)
     }
     #[allow(dead_code)]
     pub fn disconnect_inventory(sessions: usize) -> Self {
@@ -126,7 +154,7 @@ impl Peer {
         duplicate: bool,
         controller_kind: Option<u32>,
         late_duplicate: bool,
-        invalid_neighbor: Option<&'static str>,
+        neighbor: Option<Neighbor>,
         disconnect_inventory: usize,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -191,23 +219,41 @@ impl Peer {
                                 break;
                             }
                             inventory_requests += 1;
-                            let duplicate = duplicate
-                                || invalid_neighbor.is_some()
+                            let neighbor_visible = match neighbor {
+                                Some(Neighbor::Late) => connections > 1,
+                                Some(_) => true,
+                                None => false,
+                            };
+                            let second = duplicate
+                                || neighbor_visible
                                 || (late_duplicate && connections == 2 && inventory_requests > 1);
                             let mut ids = vec![];
-                            dword(&mut ids, if duplicate { 2 } else { 1 });
+                            dword(&mut ids, if second { 2 } else { 1 });
                             dword(&mut ids, if connections == 1 { 7 } else { 8 });
-                            if duplicate {
+                            if second {
                                 dword(&mut ids, 9);
                             }
                             packet(&mut stream, device, kind, &ids)
                         }
-                        1 if device == 9 && invalid_neighbor.is_some() => packet(
-                            &mut stream,
-                            device,
-                            kind,
-                            &controller(14, "Broken zone", invalid_neighbor.unwrap(), 3),
-                        ),
+                        1 if device == 9 && neighbor.is_some() => {
+                            let description = match neighbor.unwrap() {
+                                Neighbor::Invalid(serial) => {
+                                    controller(14, "Fixture", "Broken zone", serial, 3, true)
+                                }
+                                Neighbor::UnknownWithoutDirect => controller(
+                                    21,
+                                    "Unknown fixture",
+                                    "Zone",
+                                    "PRIVATE-SERIAL",
+                                    2,
+                                    false,
+                                ),
+                                Neighbor::Late => {
+                                    controller(14, "Late fixture", "Zone", "LATE-SERIAL", 2, true)
+                                }
+                            };
+                            packet(&mut stream, device, kind, &description)
+                        }
                         1 => packet(
                             &mut stream,
                             device,
@@ -215,6 +261,7 @@ impl Peer {
                             &controller(
                                 controller_kind
                                     .expect("requested a controller from an empty fixture"),
+                                "Fixture",
                                 if late_duplicate && device == 9 {
                                     "Different zone"
                                 } else {
@@ -226,6 +273,7 @@ impl Peer {
                                     "FAKE-SERIAL"
                                 },
                                 2,
+                                true,
                             ),
                         ),
                         1101 | 1050 => Ok(()),

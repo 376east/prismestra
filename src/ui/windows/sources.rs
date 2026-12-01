@@ -33,6 +33,92 @@ const ROUTE_LABEL: i32 = 1116;
 const FIELD: i32 = 1120;
 const LABEL: i32 = 1130;
 
+pub(super) fn form_label(id: i32, language: Language) -> Option<&'static str> {
+    match id {
+        MODE => Some(language.text("Раздел датчиков", "Sensor section")),
+        LIST => Some(language.text("Датчик или результат поиска", "Sensor or search result")),
+        _ => None,
+    }
+}
+
+fn family_label(family: Family, language: Language) -> &'static str {
+    if language == Language::Ru {
+        return family.label();
+    }
+    match family {
+        Family::Nvidia => "NVIDIA — GPU core",
+        Family::Amd => "AMD — CPU Tctl",
+        Family::Ddr5 => "DDR5 — SPD temperature",
+        Family::Liquid => "Coolant — HID MI00",
+        Family::FanControl => "FanControl — cached temperatures",
+    }
+}
+
+fn draft_labels(draft: &Draft, language: Language) -> [&'static str; 6] {
+    if language == Language::Ru {
+        return draft.labels();
+    }
+    match draft.family {
+        Family::Nvidia => draft.labels(),
+        Family::Amd => [
+            "CPUID vendor (12 ASCII)",
+            "CPUID signature (hex32)",
+            "CPU sockets (decimal)",
+            "AMD module (absolute path)",
+            "",
+            "",
+        ],
+        Family::Ddr5 => [
+            "Controller word 0 (hex64)",
+            "Controller word 1 (hex64)",
+            "Controller word 2 (hex64)",
+            "SMBus port (decimal)",
+            "SPD address (hex, 50–57)",
+            "DDR5 module (absolute path)",
+        ],
+        Family::Liquid => ["TT 264A:233C MI00 HID path", "", "", "", "", ""],
+        Family::FanControl => [
+            r"Local pipe (\\.\pipe\name)",
+            "Path to running FanControl.exe",
+            "Exact temperature sensor ID",
+            "",
+            "",
+            "",
+        ],
+    }
+}
+
+fn binding_row(language: Language, input: &str, source: Option<&str>) -> String {
+    let source = source.unwrap_or_else(|| language.text("не привязан", "unbound"));
+    format!("{input} · {source}")
+}
+
+fn reading_label(
+    language: Language,
+    reading: Option<crate::sensors::Reading>,
+    now_ms: u64,
+) -> String {
+    let Some(reading) = reading else {
+        return language.text("нет показания", "no reading").into();
+    };
+    let age = now_ms.saturating_sub(reading.observed_ms);
+    match language {
+        Language::En => format!("{:.1} °C · age {age} ms", reading.celsius),
+        Language::Ru => format!("{:.1} °C · возраст {age} мс", reading.celsius),
+    }
+}
+
+fn reading_phase(language: Language, phase: crate::app::sensor_worker::Phase) -> &'static str {
+    use crate::app::sensor_worker::Phase;
+    match phase {
+        Phase::Connecting => language.text("Подключение", "Connecting"),
+        Phase::Ready => language.text("Чтение запущено", "Reading"),
+        Phase::Stopping => language.text("Остановка", "Stopping"),
+        Phase::Stopped => language.text("Чтение остановлено", "Stopped"),
+        Phase::Failed => language.text("Ошибка чтения", "Reading failed"),
+    }
+}
+
 pub(super) struct Editor {
     catalog: Catalog,
     load_error: Option<String>,
@@ -47,7 +133,7 @@ pub(super) struct Editor {
     pub(super) scan: crate::app::sensor_discovery::Worker,
     pub(super) scan_factory: Option<crate::app::sensor_discovery::Factory>,
     inventory: Option<crate::app::sensor_discovery::Inventory>,
-    pub(super) scan_message: String,
+    scan_status: discovery::ScanStatus,
     resolver: Option<Box<dyn crate::app::sensor_sessions::Resolver>>,
     pub(super) native_allowed: bool,
     lighting_active: Option<bindings::Active>,
@@ -83,15 +169,22 @@ impl Editor {
             scan: Default::default(),
             scan_factory: None,
             inventory: None,
-            scan_message: "Поиск оборудования недоступен в режиме предпросмотра. Можно добавить датчик вручную.".into(),
-            resolver:None,native_allowed:false,lighting_active:None,
+            scan_status: discovery::ScanStatus::Idle,
+            resolver: None,
+            native_allowed: false,
+            lighting_active: None,
         }
     }
-    fn save(&mut self, next: Catalog) -> Result<(), String> {
+    fn save(&mut self, next: Catalog, language: Language) -> Result<(), String> {
         if let Some(error) = &self.load_error {
-            return Err(format!(
-                "Каталог не загружен: {error}. Исходный файл сохранён; исправьте его и откройте приложение заново."
-            ));
+            return Err(match language {
+                Language::En => format!(
+                    "The catalog failed to load: {error}. Fix the original file and reopen the app."
+                ),
+                Language::Ru => format!(
+                    "Каталог не загружен: {error}. Исходный файл сохранён. Исправьте его и откройте приложение заново."
+                ),
+            });
         }
         next.save(&self.path)?;
         self.catalog = next;
@@ -142,6 +235,7 @@ pub(super) fn is_control(id: i32) -> bool {
 }
 impl App {
     pub(super) fn build_sources(&mut self, parent: HWND) -> Result<(), String> {
+        let language = self.language;
         for (id, class, text, style) in [
             (MODE, "COMBOBOX", "", CBS_DROPDOWNLIST as u32),
             (
@@ -150,25 +244,70 @@ impl App {
                 "",
                 LBS_NOTIFY as u32 | WS_VSCROLL | WS_BORDER,
             ),
-            (ID_LABEL, "STATIC", "Имя датчика", 0),
+            (
+                ID_LABEL,
+                "STATIC",
+                language.text("Имя датчика", "Sensor name"),
+                0,
+            ),
             (ID, "EDIT", "", ES_AUTOHSCROLL as u32 | WS_BORDER),
-            (FAMILY_LABEL, "STATIC", "Семейство", 0),
+            (
+                FAMILY_LABEL,
+                "STATIC",
+                language.text("Семейство", "Sensor family"),
+                0,
+            ),
             (FAMILY, "COMBOBOX", "", CBS_DROPDOWNLIST as u32),
-            (SCOPE_LABEL, "STATIC", "Профиль", 0),
+            (
+                SCOPE_LABEL,
+                "STATIC",
+                language.text("Профиль", "Profile"),
+                0,
+            ),
             (SCOPE, "COMBOBOX", "", CBS_DROPDOWNLIST as u32),
-            (ROUTE_LABEL, "STATIC", "Физический датчик", 0),
+            (
+                ROUTE_LABEL,
+                "STATIC",
+                language.text("Физический датчик", "Physical sensor"),
+                0,
+            ),
             (ROUTE, "COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL),
             (
                 SAVE_SOURCE,
                 "BUTTON",
-                "Сохранить датчик",
+                language.text("Сохранить датчик", "Save sensor"),
                 BS_PUSHBUTTON as u32,
             ),
-            (NEW, "BUTTON", "Новый", BS_PUSHBUTTON as u32),
-            (REMOVE, "BUTTON", "Удалить", BS_PUSHBUTTON as u32),
-            (RESET, "BUTTON", "Сбросить правки", BS_PUSHBUTTON as u32),
-            (BIND, "BUTTON", "Привязать", BS_PUSHBUTTON as u32),
-            (RELEASE, "BUTTON", "Снять привязку", BS_PUSHBUTTON as u32),
+            (
+                NEW,
+                "BUTTON",
+                language.text("Новый", "New sensor"),
+                BS_PUSHBUTTON as u32,
+            ),
+            (
+                REMOVE,
+                "BUTTON",
+                language.text("Удалить", "Remove"),
+                BS_PUSHBUTTON as u32,
+            ),
+            (
+                RESET,
+                "BUTTON",
+                language.text("Сбросить правки", "Discard changes"),
+                BS_PUSHBUTTON as u32,
+            ),
+            (
+                BIND,
+                "BUTTON",
+                language.text("Привязать", "Bind"),
+                BS_PUSHBUTTON as u32,
+            ),
+            (
+                RELEASE,
+                "BUTTON",
+                language.text("Снять привязку", "Remove binding"),
+                BS_PUSHBUTTON as u32,
+            ),
             (INFO, "STATIC", "", 0),
         ] {
             self.control(parent, id, class, text, style)?;
@@ -189,13 +328,17 @@ impl App {
         unsafe {
             SendMessageW(self.h(ID), EM_SETLIMITTEXT, 2048, 0);
         }
-        for text in ["Датчики", "Привязки", "Обнаружение"] {
+        for text in [
+            language.text("Датчики", "Sensors"),
+            language.text("Привязки", "Bindings"),
+            language.text("Обнаружение", "Discovery"),
+        ] {
             self.add(MODE, text);
         }
         for family in Family::ALL {
-            self.add(FAMILY, family.label());
+            self.add(FAMILY, family_label(family, language));
         }
-        self.add(SCOPE, "Подсветка и LCD");
+        self.add(SCOPE, language.text("Подсветка и LCD", "Lighting and LCD"));
         for id in [MODE, FAMILY, SCOPE] {
             unsafe {
                 SendMessageW(self.h(id), CB_SETCURSEL, 0, 0);
@@ -279,7 +422,13 @@ impl App {
                 || current.family != saved.family
                 || current.values != saved.values
             {
-                return Err("Сначала сохраните датчик или нажмите «Сбросить правки».".into());
+                return Err(self
+                    .language
+                    .text(
+                        "Сначала сохраните датчик или нажмите «Сбросить правки».",
+                        "Save the sensor or discard your changes first.",
+                    )
+                    .into());
             }
         }
         Ok(())
@@ -298,7 +447,7 @@ impl App {
                 0,
             );
         }
-        for (i, label) in draft.labels().iter().enumerate() {
+        for (i, label) in draft_labels(draft, self.language).iter().enumerate() {
             self.set_text(LABEL + i as i32, label);
             self.set_text(FIELD + i as i32, &draft.values[i]);
         }
@@ -335,14 +484,13 @@ impl App {
                             .iter()
                             .find(|r| r.scope == scope && r.input == *input)
                     })
-                    .map(|r| r.source.as_str())
-                    .unwrap_or("не привязан");
+                    .map(|r| r.source.as_str());
                 unsafe {
                     SendMessageW(
                         self.h(LIST),
                         LB_ADDSTRING,
                         0,
-                        wide(&format!("{input} · {source}")).as_ptr() as isize,
+                        wide(&binding_row(self.language, input, source)).as_ptr() as isize,
                     );
                 }
             }
@@ -382,15 +530,31 @@ impl App {
             return;
         }
         self.refresh_source_binding_state();
+        let language = self.language;
         let text = if let Some(error) = &self.sources.load_error {
-            format!("Каталог недоступен: {error}. Файл не перезаписывается.")
+            match language {
+                Language::En => {
+                    format!("The catalog is unavailable: {error}. The original file is preserved.")
+                }
+                Language::Ru => format!("Каталог недоступен: {error}. Исходный файл сохранён."),
+            }
         } else if self.source_routes_mode() {
             match self.source_scope_inputs() {
-                Err(error)=>error,
-                Ok((scope,inputs))=>match self.sources.catalog.prepare(&scope,&inputs) {
-                    Ok(_)=>format!("Все {} входов привязаны к текущей версии профиля. Сохранение привязок не запускает оборудование.",inputs.len()),
-                    Err(_)=>"Привяжите каждый вход этого профиля. После изменения профиля старые привязки автоматически не переносятся.".into(),
+                Err(error) => error,
+                Ok((_, inputs)) if inputs.is_empty() => language.text(
+                    "В этом профиле нет внешних температурных входов.",
+                    "This profile has no external temperature inputs.",
+                ).into(),
+                Ok((scope, inputs)) if self.sources.catalog.prepare(&scope, &inputs).is_ok() => {
+                    language.text(
+                        "Все входы привязаны к текущей версии профиля. Чтение запускается отдельно.",
+                        "All inputs are bound to this version of the profile. Start readings separately.",
+                    ).into()
                 }
+                Ok(_) => language.text(
+                    "Привяжите каждый вход этого профиля. После изменения профиля старые привязки автоматически не переносятся.",
+                    "Bind each input for this profile. If the profile changes, review and save its bindings again.",
+                ).into(),
             }
         } else if let Some(source) = self
             .sources
@@ -402,15 +566,24 @@ impl App {
                 .registry
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match registry.status().into_iter().find(|s|s.target==source.target) {
-                Some(status)=> {
-                    let value=status.worker.reading.map(|r|format!("{:.1} °C · возраст {} мс",r.celsius,crate::clock::monotonic_ms().saturating_sub(r.observed_ms))).unwrap_or("нет показания".into());
-                    format!("{:?} · {value} · потребителей {}{}",status.worker.phase,status.consumers,status.worker.error.as_ref().map(|e|format!(" · {e}")).unwrap_or_default())
+            match registry.status().into_iter().find(|s| s.target == source.target) {
+                Some(status) => {
+                    let value = reading_label(language, status.worker.reading, crate::clock::monotonic_ms());
+                    let phase = reading_phase(language, status.worker.phase);
+                    let consumers = language.text("потребителей", "consumers");
+                    let error = status.worker.error.as_ref().map(|e| format!(" · {e}")).unwrap_or_default();
+                    format!("{phase} · {value} · {consumers} {}{error}", status.consumers)
                 }
-                None=>"Чтение не запущено. Физическая совместимость этого датчика пока не подтверждена.".into(),
+                None => language.text(
+                    "Чтение не запущено. Физическая совместимость этого датчика пока не подтверждена.",
+                    "Readings are stopped. Confirm sensor compatibility by starting readings.",
+                ).into(),
             }
         } else {
-            "Укажите точную идентичность датчика. Автопоиск и загрузка драйверов здесь не выполняются.".into()
+            language.text(
+                "Укажите точную идентичность датчика. Автопоиск и загрузка драйверов здесь не выполняются.",
+                "Enter the sensor’s exact identifiers. Use Discovery to search for sensors.",
+            ).into()
         };
         let width_dip = (i64::from(self.width) * 96 / i64::from(self.dpi)) as i32;
         let text = self.wrap_control_text(
@@ -515,6 +688,7 @@ impl App {
         if self.source_bindings_command(id, notice)? {
             return Ok(true);
         }
+        let language = self.language;
         match id {
             MODE if notice == CBN_SELCHANGE as u16 => {
                 // The old mode may contain an unsaved source form.
@@ -598,17 +772,23 @@ impl App {
                 if self.sources.selected.is_none()
                     && catalog.sources.iter().any(|s| s.id == draft.id)
                 {
-                    return Err("Это имя уже занято. Выберите существующий датчик для изменения или задайте новое имя.".into());
+                    return Err(language.text(
+                        "Это имя уже занято. Выберите существующий датчик для изменения или задайте новое имя.",
+                        "This name is already in use. Select the existing sensor to edit it or enter a new name.",
+                    ).into());
                 }
                 if self
                     .sources
                     .selected
                     .is_some_and(|i| catalog.sources[i].id != draft.id)
                 {
-                    return Err("Имя существующего датчика не меняется. Для нового имени создайте новый датчик.".into());
+                    return Err(language.text(
+                        "Имя существующего датчика не меняется. Для нового имени создайте новый датчик.",
+                        "Create a new sensor to use a different name.",
+                    ).into());
                 }
                 catalog.set_source(&draft.id, draft.target()?)?;
-                self.sources.save(catalog)?;
+                self.sources.save(catalog, language)?;
                 self.sources.selected = self
                     .sources
                     .catalog
@@ -618,15 +798,23 @@ impl App {
                 self.sources.draft = draft;
                 self.sources.baseline = self.sources.draft.clone();
                 self.refresh_sources();
-                self.status = "Датчик сохранён локально. Оборудование не запускалось.".into();
+                self.status = language
+                    .text(
+                        "Датчик сохранён локально. Оборудование не запускалось.",
+                        "Sensor saved locally. Start readings separately.",
+                    )
+                    .into();
             }
             REMOVE if notice == BN_CLICKED as u16 => {
                 self.guard_source_form()?;
-                let index = self.sources.selected.ok_or("Выберите датчик.")?;
+                let index = self
+                    .sources
+                    .selected
+                    .ok_or(language.text("Выберите датчик.", "Select a sensor."))?;
                 let mut catalog = self.sources.catalog.clone();
                 let id = catalog.sources[index].id.clone();
                 catalog.remove_source(&id)?;
-                self.sources.save(catalog)?;
+                self.sources.save(catalog, language)?;
                 self.sources.selected = None;
                 self.sources.draft = Draft::new(Family::Nvidia);
                 self.sources.baseline = self.sources.draft.clone();
@@ -635,20 +823,19 @@ impl App {
             }
             BIND | RELEASE if notice == BN_CLICKED as u16 => {
                 let (scope, current_inputs) = self.source_scope_inputs()?;
+                let select_input =
+                    language.text("Выберите логический вход.", "Select a logical input.");
                 let index =
                     usize::try_from(unsafe { SendMessageW(self.h(LIST), LB_GETCURSEL, 0, 0) })
-                        .map_err(|_| "Выберите логический вход.")?;
-                let input = self
-                    .sources
-                    .inputs
-                    .get(index)
-                    .ok_or("Выберите логический вход.")?
-                    .clone();
+                        .map_err(|_| select_input)?;
+                let input = self.sources.inputs.get(index).ok_or(select_input)?.clone();
                 if !current_inputs.contains(&input) {
-                    return Err(
-                        "Профиль изменился. Заново откройте список привязок перед сохранением."
-                            .into(),
-                    );
+                    return Err(language
+                        .text(
+                            "Профиль изменился. Заново откройте список привязок перед сохранением.",
+                            "The profile changed. Reopen Bindings before saving.",
+                        )
+                        .into());
                 }
                 let mut routes = self
                     .sources
@@ -662,14 +849,22 @@ impl App {
                     let source = self
                         .combo_index(ROUTE)
                         .and_then(|i| self.sources.catalog.sources.get(i))
-                        .ok_or("Добавьте и выберите физический датчик.")?;
+                        .ok_or(language.text(
+                            "Добавьте и выберите физический датчик.",
+                            "Add and select a physical sensor.",
+                        ))?;
                     routes.push((input, source.id.clone()));
                 }
                 let mut catalog = self.sources.catalog.clone();
                 catalog.set_routes(&scope, &routes)?;
-                self.sources.save(catalog)?;
+                self.sources.save(catalog, language)?;
                 self.refresh_sources();
-                self.status = "Привязки сохранены. Действующие подписки не изменялись.".into();
+                self.status = language
+                    .text(
+                        "Привязки сохранены. Действующие подписки не изменялись.",
+                        "Bindings saved. Restart readings to use the new bindings.",
+                    )
+                    .into();
             }
             _ => {}
         }
@@ -682,7 +877,13 @@ impl App {
             || current.family != saved.family
             || current.values != saved.values
         {
-            return Err("Сохраните датчик или сбросьте правки перед переходом.".into());
+            return Err(self
+                .language
+                .text(
+                    "Сохраните датчик или сбросьте правки перед переходом.",
+                    "Save the sensor or discard your changes before leaving.",
+                )
+                .into());
         }
         Ok(())
     }
@@ -738,7 +939,8 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
     a.sources.draft = Draft::new(Family::Nvidia);
     a.sources.baseline = a.sources.draft.clone();
     a.refresh_sources();
-    a.set_text(ID, "selftest/gpu");
+    let sensor_name = "selftest/датчик";
+    a.set_text(ID, sensor_name);
     for (i, value) in ["123410de", "7", "1", "9"].iter().enumerate() {
         a.set_text(FIELD + i as i32, value);
     }
@@ -754,6 +956,38 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
         .selected
         .ok_or("Source selection missing after save")?;
     let source = a.sources.catalog.sources[selected].clone();
+    let snapshot = native_forms::snapshot(a, a.language).ok_or("Missing source form snapshot")?;
+    let fields = snapshot["fields"]
+        .as_array()
+        .ok_or("Missing source fields")?;
+    let modes = fields
+        .iter()
+        .find(|field| field["id"] == MODE)
+        .ok_or("Missing source modes")?;
+    let sensors = fields
+        .iter()
+        .find(|field| field["id"] == LIST)
+        .ok_or("Missing sensor list")?;
+    let name = fields
+        .iter()
+        .find(|field| field["id"] == ID)
+        .ok_or("Missing sensor name")?;
+    let saved_choice = sensors["choices"]
+        .as_array()
+        .and_then(|choices| choices.get(selected));
+    if modes["choices"][1]["value"] != "1"
+        || modes["choices"][1]["label"] != a.language.text("Привязки", "Bindings")
+        || sensors["value"] != selected.to_string().as_str()
+        || sensors["label"]
+            != a.language
+                .text("Датчик или результат поиска", "Sensor or search result")
+        || name["value"] != sensor_name
+        || !saved_choice
+            .and_then(|choice| choice["label"].as_str())
+            .is_some_and(|label| label.starts_with(sensor_name))
+    {
+        return Err("Source form snapshot changed language, choice values or sensor name".into());
+    }
     let stored = std::fs::read(&a.sources.path).map_err(|e| e.to_string())?;
     a.sources_command(NEW, BN_CLICKED as u16)?;
     a.set_text(ID, &source.id);
@@ -958,7 +1192,7 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
     }
     a.sources_command(SAVE_SOURCE, BN_CLICKED as u16)?;
     if !Catalog::load(&a.sources.path)?.sources.iter().any(|s|matches!(&s.target,crate::app::sensor_bindings::Target::FanControl{sensor_id,..} if sensor_id=="/cpu/package")) || !a.sources.registry.lock().unwrap().status().is_empty() {return Err("FanControl GUI descriptor save did not roundtrip or started a reader".into());}
-    a.sources.save(original)?;
+    a.sources.save(original, a.language)?;
     a.sources.selected = None;
     a.sources.draft = Draft::new(Family::Nvidia);
     a.sources.baseline = a.sources.draft.clone();
@@ -971,7 +1205,7 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
     let corrupt = a.state_dir.join("source-invalid-selftest.json");
     std::fs::write(&corrupt, b"{invalid").map_err(|e| e.to_string())?;
     let mut failed = Editor::load(corrupt.clone());
-    if failed.save(Catalog::default()).is_ok()
+    if failed.save(Catalog::default(), a.language).is_ok()
         || std::fs::read(&corrupt).map_err(|e| e.to_string())? != b"{invalid"
     {
         return Err("Corrupt source catalog was overwritten".into());
@@ -983,4 +1217,42 @@ pub(super) fn exercise(state: &State) -> Result<(), String> {
     }
     a.refresh_sources();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensor_list_caption_and_binding_rows_match_application_language() {
+        for (language, caption, missing) in [
+            (Language::En, "Sensor or search result", "unbound"),
+            (Language::Ru, "Датчик или результат поиска", "не привязан"),
+        ] {
+            assert_eq!(form_label(LIST, language), Some(caption));
+            assert_eq!(
+                binding_row(language, "Процессор", None),
+                format!("Процессор · {missing}")
+            );
+            assert_eq!(
+                binding_row(language, "Процессор", Some("Core 🖥")),
+                "Процессор · Core 🖥"
+            );
+        }
+    }
+
+    #[test]
+    fn sensor_family_translations_preserve_descriptor_slot_visibility() {
+        for family in Family::ALL {
+            let draft = Draft::new(family);
+            assert_ne!(
+                family_label(family, Language::En),
+                family_label(family, Language::Ru)
+            );
+            let english = draft_labels(&draft, Language::En);
+            let russian = draft_labels(&draft, Language::Ru);
+            assert_eq!(russian, draft.labels());
+            assert_eq!(english.map(str::is_empty), russian.map(str::is_empty));
+        }
+    }
 }

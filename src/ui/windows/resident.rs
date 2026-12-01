@@ -820,6 +820,7 @@ pub(super) fn activate_editor_window(hwnd: HWND) -> Result<(), String> {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
+        super::window_placement::fit_current(hwnd);
         // The first ShowWindow can inherit SW_HIDE from the resident's
         // STARTUPINFO. An explicit editor request must make the window visible.
         if IsWindowVisible(hwnd) == 0
