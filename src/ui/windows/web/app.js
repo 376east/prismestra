@@ -476,7 +476,9 @@ function renderLibrary() {
  const library=state.library.filter(item=>!item.seededCurrent||!state.library.some(saved=>
   saved.id!==item.id&&!saved.builtIn&&!saved.seededCurrent&&same(saved.scene,item.scene)));
  const matching=library.filter(item=>same(item.scene,state.scene));
- const inferredActive=matching.find(item=>item.id!=='current'&&!item.builtIn)?.id??matching[0]?.id;
+ const appliedHere=sceneActivation?.applied&&sceneActivation.profileRevision===state.profileRevision
+  ? matching.find(item=>item.id===sceneActivation.id&&same(item.scene,sceneActivation.scene)) : null;
+ const inferredActive=appliedHere?.id??matching.find(item=>item.id!=='current'&&!item.builtIn)?.id??matching[0]?.id;
  const activeId=Object.hasOwn(state,'activeSceneId')
   ? state.activeSceneId==='current'&&!library.some(item=>item.id==='current')?inferredActive:state.activeSceneId
   : inferredActive;
@@ -1486,7 +1488,8 @@ function receiveSceneActivation({request,status,output,message,lamp}) {
  sceneActivation.pending=false;
  sceneActivation.applied=status==='applied';
  if(sceneActivation.applied&&sceneActivation.binding)sceneActivation.lampMessage=aliceStatusText(lamp);
- syncControls();
+ if(sceneActivation.applied&&view==='library'&&!Object.hasOwn(state,'activeSceneId'))render();
+ else syncControls();
 }
 const englishAliceStatus=new Map([
  ['Яндекс подтвердил команду лампе.','Yandex confirmed the lamp command.'],
