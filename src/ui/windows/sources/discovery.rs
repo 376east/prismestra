@@ -49,33 +49,6 @@ impl ScanStatus {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sensor_discovery_localizes_state_and_preserves_provider_error() {
-        assert_eq!(
-            ScanStatus::Idle.caption(Language::En, true),
-            "Select Find sensors to get device metadata."
-        );
-        assert_eq!(
-            ScanStatus::Cancelled.caption(Language::Ru, true),
-            "Поиск отменён."
-        );
-        let provider_error = "NVAPI: GPU «Тест», status -6";
-        let failed = ScanStatus::Failed(provider_error.into());
-        assert_eq!(
-            failed.caption(Language::En, true),
-            format!("Discovery failed: {provider_error}")
-        );
-        assert_eq!(
-            failed.caption(Language::Ru, true),
-            format!("Поиск не завершён: {provider_error}")
-        );
-    }
-}
-
 pub(super) fn is_control(id: i32) -> bool {
     (SCAN..=DETAIL).contains(&id)
 }
@@ -529,4 +502,31 @@ pub(super) fn exercise(a: &mut App) -> Result<(), String> {
     a.sources.scan_factory = old_factory;
     a.refresh_sources();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensor_discovery_localizes_state_and_preserves_provider_error() {
+        assert_eq!(
+            ScanStatus::Idle.caption(Language::En, true),
+            "Select Find sensors to get device metadata."
+        );
+        assert_eq!(
+            ScanStatus::Cancelled.caption(Language::Ru, true),
+            "Поиск отменён."
+        );
+        let provider_error = "NVAPI: GPU «Тест», status -6";
+        let failed = ScanStatus::Failed(provider_error.into());
+        assert_eq!(
+            failed.caption(Language::En, true),
+            format!("Discovery failed: {provider_error}")
+        );
+        assert_eq!(
+            failed.caption(Language::Ru, true),
+            format!("Поиск не завершён: {provider_error}")
+        );
+    }
 }
