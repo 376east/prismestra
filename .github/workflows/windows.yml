@@ -114,6 +114,12 @@ jobs:
       - name: Check clean client Setup evidence rules
         shell: pwsh
         run: ./scripts/installer/test_client_setup_evidence.ps1
+      - name: Test release installation routing
+        run: python scripts/test_release_minimum.py
+      - name: Test release installation evidence retention
+        run: python scripts/installer/test_verify_promotion_candidate.py PromotionCandidate.test_record_release_minimum_binds_installer_and_upgrade_reports
+      - name: Test the protected publication entry point
+        run: python scripts/test_promote_stable.py
       - name: Check Inno source when installer inputs change
         if: github.event_name == 'pull_request' && steps.scope.outputs.inno == 'true'
         run: python scripts/check_inno_source.py
@@ -464,32 +470,11 @@ jobs:
           name: ${{ needs.package.outputs.candidate }}
           path: ${{ runner.temp }}/candidate
       - name: Verify exact release installation
-        shell: pwsh
         env:
           SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
           RELEASE_TEST: ${{ matrix.test }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Expected a disposable hosted runner.' }
-          $candidate = ./scripts/installer/verify_candidate.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256
-          $setup = @{
-            Installer = $candidate.Setup; ManifestSha256 = $candidate.ManifestSha256
-            Commit = $env:GITHUB_SHA; ReportDirectory = 'evidence'; DisposableRunner = $true
-          }
-          if ($env:RELEASE_TEST -ceq 'stable-upgrade') {
-            $baseline = Get-Content -LiteralPath scripts/installer/stable-upgrade-baseline.lock.json -Raw | ConvertFrom-Json
-            $previous = Join-Path $env:RUNNER_TEMP $baseline.file
-            Invoke-WebRequest -Uri $baseline.source -OutFile $previous -TimeoutSec 180
-            ./scripts/installer/test_offline_setup.ps1 @setup -Sha256 $candidate.SetupSha256 -PreviousInstaller $previous -Lightweight -MinimumUpgrade
-          } else {
-            $digest = $candidate.SetupSha256
-            if ($env:RELEASE_TEST -ceq 'offline-launch') {
-              $setup.Installer = $candidate.OfflineSetup
-              $setup.ManifestSha256 = $candidate.OfflineManifestSha256
-              $digest = $candidate.OfflineSetupSha256
-            }
-            ./scripts/installer/test_standard_user.ps1 @setup -InstallerSha256 $digest
-          }
+        run: python scripts/release_minimum.py ci-install
       - name: Retain the scenario evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -503,7 +488,7 @@ jobs:
     name: Retain verified release minimum
     needs: [quick, package, release-minimum]
     if: needs.quick.outputs.release_version != ''
-    runs-on: windows-2025
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -518,16 +503,9 @@ jobs:
           pattern: release-minimum-*
           path: ${{ runner.temp }}/minimum-reports
       - name: Verify tested bytes and release minimum
-        shell: pwsh
         env:
           SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
-        run: |
-          $reports = Join-Path $env:RUNNER_TEMP minimum-reports
-          ./scripts/installer/record_release_minimum.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256 `
-            -LightReport (Join-Path $reports 'release-minimum-light-launch/standard-user.json') `
-            -OfflineReport (Join-Path $reports 'release-minimum-offline-launch/standard-user.json') `
-            -UpgradeReport (Join-Path $reports 'release-minimum-stable-upgrade/production-upgrade-minimum.json')
-          "SHA256SUMS.txt SHA-256: $env:SUMS_SHA256" >> $env:GITHUB_STEP_SUMMARY
+        run: python3 scripts/release_minimum.py ci-retain
       - name: Archive the exact verified candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
