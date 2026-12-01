@@ -25,6 +25,22 @@ pub struct OverlaySource {
     pub key: String,
     pub label: String,
 }
+
+pub(crate) fn validate_overlay_sources(sources: &[OverlaySource]) -> Result<(), String> {
+    if sources.len() > MAX_SOURCES {
+        return Err("LCD requires at most 32 overlay sources".into());
+    }
+    let mut selected = BTreeSet::new();
+    for source in sources {
+        if !key(&source.key) || !label(&source.label) || !selected.insert(source.key.as_str()) {
+            return Err(
+                "LCD overlay sources require unique portable logical keys and bounded labels"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -67,15 +83,7 @@ impl Config {
                 "LCD requires interval 2..60 seconds and at most 32 overlay sources".into(),
             );
         }
-        let mut selected = BTreeSet::new();
-        for source in &self.sources {
-            if !key(&source.key) || !label(&source.label) || !selected.insert(source.key.as_str()) {
-                return Err(
-                    "LCD overlay sources require unique portable logical keys and bounded labels"
-                        .into(),
-                );
-            }
-        }
+        validate_overlay_sources(&self.sources)?;
         if self.enabled && !self.has_content() {
             return Err("Для LCD выберите фон или включите панель температур.".into());
         }

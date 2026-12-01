@@ -123,9 +123,12 @@ enum Command {
     CardPreview {
         id: String,
         request: u32,
+        #[serde(default)]
         start: bool,
         #[serde(default)]
         high_detail: bool,
+        #[serde(default)]
+        poster: bool,
     },
     SaveScene {
         id: Option<String>,
@@ -410,6 +413,29 @@ impl Session {
         Ok(())
     }
 
+    fn card_scene(&self, id: &str) -> Option<Scene> {
+        if let Some(entry) = self.catalog.entries.iter().find(|entry| entry.id == id) {
+            return Some(entry.scene.clone());
+        }
+        let card = self
+            .built_in_cards
+            .iter()
+            .find(|card| card["id"].as_str() == Some(id))?;
+        Scene::deserialize(&card["scene"]).ok()
+    }
+
+    fn card_poster(&self, id: &str) -> Option<Value> {
+        let scene = self.card_scene(id)?;
+        if !card_can_move(&scene) {
+            return None;
+        }
+        render_card_poster(
+            &scene,
+            &self.detailed_card_canvas,
+            1.0 / CARD_PREVIEW_SCALE as f32,
+        )
+    }
+
     fn card_frame(
         &mut self,
         id: &str,
@@ -437,16 +463,7 @@ impl Session {
         };
         if start {
             self.card_motion = None;
-            let mut scene =
-                if let Some(entry) = self.catalog.entries.iter().find(|entry| entry.id == id) {
-                    entry.scene.clone()
-                } else {
-                    let card = self
-                        .built_in_cards
-                        .iter()
-                        .find(|card| card["id"].as_str() == Some(id))?;
-                    Scene::deserialize(&card["scene"]).ok()?
-                };
+            let mut scene = self.card_scene(id)?;
             if !card_can_move(&scene) {
                 return None;
             }
@@ -544,9 +561,13 @@ fn scene_card(entry: &crate::ui::catalog::Entry) -> Value {
     } else {
         (24, 12)
     };
-    let canvas = preview_canvas(width, height);
-    let mut colors = Vec::new();
-    let mut thumbnail_scene = entry.scene.clone();
+    let preview = render_card_poster(&entry.scene, &preview_canvas(width, height), 1.0);
+    json!({"id":entry.id,"name":entry.name,"scene":entry.scene,"audioDemo":audio_demo,"preview":preview})
+}
+
+fn render_card_poster(scene: &Scene, canvas: &crate::devices::Canvas, scale: f32) -> Option<Value> {
+    let audio_demo = scene.effect.uses_audio();
+    let mut thumbnail_scene = scene.clone();
     let steps = if audio_demo {
         1
     } else if thumbnail_scene.effect.uses_normalized_canvas() {
@@ -563,15 +584,22 @@ fn scene_card(entry: &crate::ui::catalog::Entry) -> Value {
     } else {
         8
     };
-    if let Ok(mut renderer) = crate::runtime::scene::Renderer::new(thumbnail_scene) {
-        feed_card_demo_audio(&mut renderer, 0, CARD_LEGACY_FPS);
-        for _ in 0..steps {
-            if let Ok(frame) = renderer.step(&canvas) {
-                colors = frame.iter().map(|c| c.rrggbb()).collect::<Vec<_>>();
-            }
+    let mut renderer = crate::runtime::scene::Renderer::new(thumbnail_scene).ok()?;
+    feed_card_demo_audio(&mut renderer, 0, CARD_LEGACY_FPS);
+    if steps > 1 {
+        // Noise and rainbow advance their clocks independently of the canvas.
+        // Warm up on one point, then render the representative frame at full detail.
+        let warmup = preview_canvas(1, 1);
+        for _ in 1..steps {
+            renderer.step(&warmup).ok()?;
         }
     }
-    json!({"id":entry.id,"name":entry.name,"scene":entry.scene,"audioDemo":audio_demo,"preview":{"width":width,"height":height,"colors":colors}})
+    let frame = renderer.step_preview(canvas, scale).ok()?;
+    let colors = frame
+        .into_iter()
+        .map(|color| color.rrggbb())
+        .collect::<Vec<_>>();
+    Some(json!({"width":canvas.width,"height":canvas.height,"colors":colors}))
 }
 fn assets(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
@@ -1190,7 +1218,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
     let draft_map_revision = session.draft_map.observe(draft_map_input(app));
     let editor = app.editor.as_ref().map(|editor| {
         let fields = editor
-            .fields()
+            .web_fields()
             .iter()
             .map(|field| editor_field(field, editor.page, state.language))
             .collect::<Vec<_>>();
@@ -1232,6 +1260,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
         selected_library_scene(app)
     ));
     value["state"]["cardPreviewIntervalMs"] = json!(CARD_FRAME_INTERVAL.as_millis());
+    value["state"]["cardPosterVersion"] = json!(1);
     value["state"]["preferredUiLanguage"] = json!(locale::Language::load(&app.state_dir));
     value["state"]["startupDiscoveryRetry"] = json!(app.can_retry_startup_discovery());
     value["state"]["startupEmptySearchResult"] = json!(app.startup_empty_search_result());
@@ -1300,15 +1329,26 @@ fn edited_fields(
     };
     let mut keys = std::collections::BTreeSet::new();
     for field in fields {
+        let field_limit = if field.key == "sources_json" {
+            // Up to 32 entries with a portable key and a 128-character UTF-8 label.
+            24 * 1024
+        } else {
+            4096
+        };
+        let uniqueness_key = if field.key == "sources_json" {
+            "sources"
+        } else {
+            &field.key
+        };
         if field.key.len() > 64
-            || field.value.len() > 4096
+            || field.value.len() > field_limit
             || field.value.contains('\0')
-            || !keys.insert(&field.key)
+            || !keys.insert(uniqueness_key)
         {
             return Err("Некорректный набор полей".into());
         }
         if !next
-            .fields()
+            .web_fields()
             .iter()
             .any(|item| item.key == field.key && !item.file)
         {
@@ -1728,17 +1768,25 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             request,
             start,
             high_detail,
+            poster,
         } => {
             let frame = {
                 let mut slot = state.modern_session.borrow_mut();
                 slot.as_mut()
                     .filter(|session| session.close_request.is_none())
-                    .and_then(|session| session.card_frame(&id, start, high_detail, Instant::now()))
+                    .and_then(|session| {
+                        if poster {
+                            session.card_poster(&id)
+                        } else {
+                            session.card_frame(&id, start, high_detail, Instant::now())
+                        }
+                    })
             };
-            send(
-                state,
-                &json!({"kind":"card_preview","id":id,"request":request,"frame":frame}),
-            )?;
+            let mut reply = json!({"kind":"card_preview","id":id,"request":request,"frame":frame});
+            if poster {
+                reply["poster"] = json!(true);
+            }
+            send(state, &reply)?;
             return Ok(false);
         }
         Command::EditorPreviewVisible { visible } => {
@@ -2377,6 +2425,70 @@ mod tests {
             dense
                 .card_frame("noise", false, true, resumed + Duration::from_millis(1))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn dense_card_poster_is_available_before_hover_and_keeps_animation_clock() {
+        let path = std::env::temp_dir().join(format!(
+            "prismestra-card-poster-test-{}",
+            std::process::id()
+        ));
+        let scene = crate::ui::catalog::plum_dawn().scene;
+        let mut session = Session::load(&path, &scene).unwrap();
+        let measured = Instant::now();
+        let noise_poster = session.card_poster("noise").unwrap();
+        eprintln!(
+            "dense noise poster: {} us, {} bytes JSON",
+            measured.elapsed().as_micros(),
+            noise_poster.to_string().len(),
+        );
+        let mut reference =
+            crate::runtime::scene::Renderer::new(session.card_scene("noise").unwrap()).unwrap();
+        let mut dense_frame = Vec::new();
+        for _ in 0..8 {
+            dense_frame = reference
+                .step_preview(
+                    &session.detailed_card_canvas,
+                    1.0 / CARD_PREVIEW_SCALE as f32,
+                )
+                .unwrap();
+        }
+        let expected = dense_frame
+            .into_iter()
+            .map(|color| color.rrggbb())
+            .collect::<Vec<_>>();
+        assert_eq!(noise_poster["colors"], json!(expected));
+        let poster = session.card_poster("breathing").unwrap();
+        assert_eq!(poster["width"], 144);
+        assert_eq!(poster["height"], 72);
+        let pixels = poster["colors"].as_array().unwrap();
+        assert_eq!(pixels.len(), 144 * 72);
+        assert!(pixels.iter().all(|pixel| pixel.as_u64().unwrap() != 0));
+        assert!(session.card_motion.is_none());
+        assert!(session.card_next_frame.is_none());
+        assert!(session.card_poster("unknown").is_none());
+        assert!(session.card_poster("builtin:thermal-tint").is_none());
+        assert!(session.card_poster("builtin:camera-motion").is_none());
+        assert_eq!(
+            session.card_poster("builtin:blue-hour").unwrap()["width"],
+            144
+        );
+
+        let mut uninterrupted = Session::load(&path, &scene).unwrap();
+        let start = Instant::now();
+        let next = start + CARD_FRAME_INTERVAL;
+        assert_eq!(
+            session.card_frame("noise", true, true, start),
+            uninterrupted.card_frame("noise", true, true, start)
+        );
+        assert_eq!(session.card_poster("breathing"), Some(poster));
+        assert_eq!(session.card_next_frame, uninterrupted.card_next_frame);
+        assert_eq!(
+            session.card_frame("noise", false, true, next).unwrap(),
+            uninterrupted
+                .card_frame("noise", false, true, next)
+                .unwrap()
         );
     }
 

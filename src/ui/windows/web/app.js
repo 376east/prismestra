@@ -1336,8 +1336,79 @@ function syncEditorPreview() {
   if(!visible)frame=null;
  }
 }
+const cardPosters=new Map(), visibleCardCanvases=new Set();
+let cardPosterObserver=null, pendingCardPoster=null, cardPosterTimeout=null, cardPosterRaf=null;
+function cardStill(entry) {
+ const poster=cardPosters.get(entry?.id);
+ return (poster&&same(poster.scene,entry.scene)?poster.frame:null)??entry?.preview;
+}
 function paintLibraryPreviews() {
- document.querySelectorAll('[data-library-preview]').forEach(canvas=>paintPixels(canvas,state?.library.find(item=>String(item.id)===canvas.dataset.libraryPreview)?.preview));
+ cardPosterObserver?.disconnect();
+ visibleCardCanvases.clear();
+ const entries=new Map(state?.library.map(entry=>[entry.id,entry]));
+ for(const [id,poster] of cardPosters){
+  if(!same(entries.get(id)?.scene,poster.scene))cardPosters.delete(id);
+ }
+ const canvases=document.querySelectorAll('[data-library-preview]');
+ canvases.forEach(canvas=>paintPixels(canvas,cardStill(entries.get(canvas.dataset.libraryPreview))));
+ if(state?.cardPosterVersion!==1||!window.IntersectionObserver||!canvases.length)return;
+ cardPosterObserver??=new window.IntersectionObserver(changes=>{
+  for(const {target,isIntersecting} of changes){
+   if(isIntersecting&&target.isConnected)visibleCardCanvases.add(target);
+   else visibleCardCanvases.delete(target);
+  }
+  queueCardPoster();
+ });
+ canvases.forEach(canvas=>cardPosterObserver.observe(canvas));
+}
+function queueCardPoster() {
+ if(cardPosterRaf===null&&pendingCardPoster===null&&visibleCardCanvases.size&&view==='library'&&!closing&&!document.hidden)
+  cardPosterRaf=requestAnimationFrame(requestCardPoster);
+}
+function requestCardPoster() {
+ cardPosterRaf=null;
+ if(view!=='library'||closing||document.hidden||state?.cardPosterVersion!==1)return;
+ const now=performance.now();
+ for(const canvas of visibleCardCanvases){
+  const id=canvas.dataset.libraryPreview;
+  const entry=state.library.find(item=>item.id===id);
+  const cached=cardPosters.get(id);
+  if(!canvas.isConnected||!entry||(cached&&(cached.retryAfter===undefined||now<cached.retryAfter)))continue;
+  const request=++cardRequest;
+  if(!send({op:'card_preview',id,request,high_detail:true,poster:true}))return;
+  const poster={scene:entry.scene,frame:null,attempts:(cached?.attempts??0)+1};
+  cardPosters.set(id,poster);
+  pendingCardPoster={id,request,poster};
+  cardPosterTimeout=setTimeout(()=>{
+   if(poster.attempts<3)poster.retryAfter=performance.now()+5000*poster.attempts;
+   finishCardPoster();
+  },5000);
+  if(cardPosters.size>64){
+   const visible=new Set([...visibleCardCanvases].map(canvas=>canvas.dataset.libraryPreview));
+   for(const cached of cardPosters.keys()){
+    if(!visible.has(cached)){cardPosters.delete(cached);break;}
+   }
+  }
+  return;
+ }
+}
+function finishCardPoster() {
+ clearTimeout(cardPosterTimeout);
+ pendingCardPoster=null;
+ queueCardPoster();
+}
+function receiveCardPoster(message) {
+ if(!pendingCardPoster||message.id!==pendingCardPoster.id||message.request!==pendingCardPoster.request)return;
+ const {id,poster}=pendingCardPoster;
+ const current=state?.library.find(entry=>entry.id===id);
+ if(cardPosters.get(id)===poster&&same(current?.scene,poster.scene)){
+  poster.frame=message.frame;
+  for(const canvas of visibleCardCanvases){
+   if(canvas.isConnected&&canvas.dataset.libraryPreview===id&&canvas!==cardMotion?.canvas)
+    paintPixels(canvas,poster.frame);
+  }
+ }
+ finishCardPoster();
 }
 const reducedCardMotion=window.matchMedia?.('(prefers-reduced-motion: reduce)');
 let cardMotion=null, cardMotionTimer=null, cardMotionRaf=null, cardRequest=0, lastCardRequest=-Infinity, nextCardFrame=-Infinity;
@@ -1351,7 +1422,7 @@ function stopCardMotion() {
  if(!cardMotion)return;
  const {canvas,id}=cardMotion;
  cardMotion=null;
- if(canvas.isConnected)paintPixels(canvas,state?.library.find(item=>item.id===id)?.preview);
+ if(canvas.isConnected)paintPixels(canvas,cardStill(state?.library.find(item=>item.id===id)));
 }
 function syncCardMotion() {
  const button=view==='library'&&!closing&&!document.hidden&&document.hasFocus?.()!==false&&!reducedCardMotion?.matches
@@ -1639,7 +1710,11 @@ window.prismestraReceive = message => {
   if(message.kind==='argb_channels'||message.kind==='argb_channel_saved'){window.argbChannel?.receive(message);return;}
   if(message.kind==='output_retry'){receiveOutputRetry(message);return;}
   if(message.kind==='scene_activation'){receiveSceneActivation(message);return;}
-  if(message.kind==='card_preview'){receiveCardFrame(message);return;}
+  if(message.kind==='card_preview'){
+   if(message.poster===true)receiveCardPoster(message);
+   else receiveCardFrame(message);
+   return;
+  }
   if(message.kind==='flush'){
    if(!Number.isSafeInteger(message.id)||message.id<0)throw Error('Некорректный запрос закрытия');
    if(window.sceneFile?.blockClose()||window.argbChannel?.blockClose?.()){
@@ -1648,7 +1723,7 @@ window.prismestraReceive = message => {
    stageText(document.activeElement);closing=true;clearTimeout(previewTimer);previewTimer=null;previewQueued=false;syncControls();
    window.ipc.postMessage(JSON.stringify({op:'close_ready',id:message.id,scene:draft,origin:draftOrigin,form_dirty:stagedDirty()}));return;
   }
-  if(message.kind==='close_cancelled'){closing=false;syncControls();return;}
+  if(message.kind==='close_cancelled'){closing=false;syncControls();queueCardPoster();return;}
   if(message.kind==='draft_error'){showRuntimeError(message.message,true);syncControls();return;}
   if(message.kind==='error'){
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
@@ -2139,7 +2214,7 @@ document.addEventListener('focusin',event=>{
 });
 for(const name of ['pointerover','pointerout','focusout','visibilitychange']){
  document.addEventListener(name,()=>{
-  if(name==='visibilitychange')syncEditorPreview();
+  if(name==='visibilitychange'){syncEditorPreview();queueCardPoster();}
   requestAnimationFrame(syncCardMotion);
  });
 }

@@ -2130,4 +2130,70 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.equal(vm.runInContext('draftOrigin.name',target),'Мягкий свет');
  console.log(`PASS: ${isEnglish?'English':'Russian'} LCD and screen lighting presentation, unchanged IPC values and seeded scene labels`);
 }
-checkOutputStatusCopy().then(checkEnglishApplicationLanguage).catch(error=>{console.error(error);process.exitCode=1;});
+function checkCatalogPosters() {
+ const entries=['visible-one','visible-two','below-fold'].map(id=>({
+  id,name:id,scene,preview:{width:1,height:1,colors:[0]},
+ }));
+ const frame={width:144,height:72,colors:Array(144*72).fill(0x446688)};
+ let intersect, timeout, clock=0;
+ context.performance={now:()=>clock};
+ context.setTimeout=(callback,delay)=>{if(delay===5000)timeout=callback;return 1;};
+ context.window.IntersectionObserver=class {
+  constructor(callback){intersect=callback;}
+  observe(){}
+  disconnect(){}
+ };
+ context.payload={kind:'snapshot',state:{...initial,library:entries,cardPosterVersion:1}};
+ const evaluate=script=>vm.runInContext(script,context);
+ const flushRaf=()=>{while(rafQueue.length)rafQueue.shift()();};
+ const posters=()=>commands.filter(command=>command.op==='card_preview'&&command.poster);
+ const canvas=id=>find('library-canvas-'+id);
+ const receive=(command,data)=>{context.payload={kind:'card_preview',...command,frame:data};evaluate('window.prismestraReceive(payload)');};
+ evaluate('view="library";search="";libraryEffect="";pendingView=null;window.prismestraReceive(payload)');
+ for(const {id} of entries)canvas(id).isConnected=true;
+ const first=canvas('visible-one'),second=canvas('visible-two'),belowFold=canvas('below-fold');
+ intersect([{target:first,isIntersecting:true},{target:second,isIntersecting:true},{target:belowFold,isIntersecting:false}]);
+ flushRaf();
+ let request=posters().at(-1);
+ assert.deepEqual(posters().map(command=>command.id),['visible-one'],'only one visible poster is in flight');
+ assert.equal(request.high_detail,true);
+ assert.equal(first.width,1,'snapshot remains a lightweight fallback');
+ receive({...request,request:request.request-1},frame);
+ assert.equal(first.width,1,'an unrelated reply does not paint');
+ receive(request,frame);flushRaf();
+ assert.equal(first.width,144,'poster paints at full resolution before hover');
+ assert.equal(first.height,72);
+ assert.deepEqual(posters().map(command=>command.id),['visible-one','visible-two']);
+ request=posters().at(-1);
+ const changed={...entries[1],scene:{...scene,brightness:20}};
+ context.payload={kind:'snapshot',state:{...initial,library:[entries[0],changed,entries[2]],cardPosterVersion:1}};
+ for(const {id} of entries)canvas(id).isConnected=false;
+ evaluate('window.prismestraReceive(payload)');
+ for(const {id} of entries)canvas(id).isConnected=true;
+ intersect([{target:canvas('visible-one'),isIntersecting:true},{target:canvas('visible-two'),isIntersecting:true}]);
+ assert.equal(canvas('visible-one').width,144,'unchanged poster survives an unrelated snapshot');
+ receive(request,frame);flushRaf();
+ assert.equal(canvas('visible-two').width,1,'reply for a previous scene revision is discarded');
+ assert.deepEqual(posters().map(command=>command.id),['visible-one','visible-two','visible-two']);
+ receive(posters().at(-1),frame);flushRaf();
+ assert.equal(canvas('visible-two').width,144);
+ const scrolled=canvas('below-fold');
+ intersect([{target:scrolled,isIntersecting:true}]);flushRaf();
+ let count=posters().length;
+ assert.equal(posters().at(-1).id,'below-fold');
+ for(const delay of [5000,10000]){
+  clock+=5000;timeout();flushRaf();
+  assert.equal(posters().length,count,'timeout never immediately retries');
+  intersect([{target:scrolled,isIntersecting:true}]);flushRaf();
+  assert.equal(posters().length,count,'visibility cannot skip the retry backoff');
+  clock+=delay;
+  intersect([{target:scrolled,isIntersecting:true}]);flushRaf();
+  assert.equal(posters().length,++count,'a later intersection retries the timed-out request');
+ }
+ receive(posters().at(-1),null);flushRaf();
+ clock+=20000;
+ intersect([{target:scrolled,isIntersecting:true}]);flushRaf();
+ assert.equal(posters().length,count,'an explicit unsupported reply does not retry');
+ console.log('PASS: visible card posters before hover, one request in flight, cached results and stale scene replies');
+}
+checkOutputStatusCopy().then(checkEnglishApplicationLanguage).then(checkCatalogPosters).catch(error=>{console.error(error);process.exitCode=1;});
