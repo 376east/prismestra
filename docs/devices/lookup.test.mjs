@@ -195,7 +195,7 @@ test('matches USB pairs and interface IDs exactly across supported formats', () 
   assert.equal(find('046d:c539', '', 'openrgb')[0].name, 'Logitech Lightspeed Receiver');
 });
 
-test('search respects word boundaries and recognizes common Russian device types', () => {
+test('search respects word boundaries and recognizes common device types', () => {
   const wled = named('WLED');
   const howl = named('SteelSeries Rival 310 CS:GO Howl Edition');
   assert.deepEqual(find('wled'), [wled]);
@@ -211,6 +211,11 @@ test('search respects word boundaries and recognizes common Russian device types
   const names = (query, category) => find(query, category).map((card) => card.name);
   assert.ok(names('controller').includes('Skydimo SK0121'));
   assert.deepEqual(names('контроллер'), names('controller'));
+  for (const [singular, plural] of [['monitor', 'monitors'], ['motherboard', 'motherboards'], ['keyboard', 'keyboards']]) {
+    const expected = new Set(find(singular));
+    assert.ok(expected.size, singular);
+    assert.deepEqual(new Set(find(plural)), expected, plural);
+  }
   assert.deepEqual(names('Skydimo контроллеры', 'strips'), names('Skydimo controller', 'strips'));
   assert.ok(!find('материнская плата').includes(wled));
   assert.deepEqual(find('WLED', 'peripherals'), []);
@@ -336,8 +341,16 @@ test('connects each supported lighting route to its setup guidance', () => {
 
 test('keeps the generic Skydimo serial detector distinct from cataloged models', () => {
   assert.deepEqual(find('1A86:7523').map((card) => card.name), ['Skydimo Serial']);
-  assert.equal(named('Skydimo SK0121').entries.length, 1);
-  assert.equal(named('Skydimo SK0121').entries[0].route, 'native');
+  const model = named('Skydimo SK0121');
+  for (const query of ['SK0121', 'SK 0121', 'SK-0121', 'Skydimo SK 0121', 'SK 0121 rev. 1.0']) {
+    assert.deepEqual(find(query), [model], query);
+    assert.deepEqual(find(query, 'strips', 'native'), [model], query);
+    assert.deepEqual(find(query, 'strips', 'openrgb'), [], query);
+  }
+  assert.deepEqual(find('SK 012'), []);
+  assert.equal(model.entries.length, 1);
+  assert.equal(model.entries[0].route, 'native');
+  assert.equal(model.entries[0].status, 'implemented');
   assert.deepEqual(find('1A86:E316').map((card) => card.name), ['Skydimo SK0902']);
 });
 

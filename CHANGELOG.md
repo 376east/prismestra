@@ -4,6 +4,8 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 
 [Download for Windows](https://376east.github.io/prismestra/?download=1) · [Device compatibility](docs/compatibility.md)
 
+<a name="release-024"></a>
+
 ## 0.2.4 - 2026-11-30
 
 ### Changed
@@ -17,6 +19,8 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 - **OpenRGB.** ENE SMBus transfers stop when register selection fails. If a managed scan was interrupted, use the tray to stop Prismestra's outputs and the editor to turn them back on and start a fresh scan. [Managed OpenRGB](docs/managed-openrgb.md#managed-rescan-and-skydimo-coexistence)
 - **Windows Setup.** Repair and uninstall work for a registered installation even when the Prismestra executable is missing. [Upgrade recovery](docs/releasing.md#upgrade-recovery)
 
+<a name="release-023"></a>
+
 ## 0.2.3 - 2026-11-30
 
 ### Changed
@@ -27,7 +31,7 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 
 ## 0.2.2
 
-Light and Offline Setup launched on hosted Windows. Updating from 0.2.1 preserved the profile and device connections. The 0.2.2 Light installer served as the baseline for the [0.2.3 upgrade check](#023).
+Light and Offline Setup launched on hosted Windows. Updating from 0.2.1 preserved the profile and device connections. The 0.2.2 Light installer served as the baseline for the [0.2.3 upgrade check](#release-023).
 
 ## 0.2.1 - 2026-11-28
 

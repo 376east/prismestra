@@ -1,4 +1,4 @@
-import { buildCatalog, deviceCategories, findCards, modelWithoutRevision } from './catalog.mjs?v=filter-recovery';
+import { buildCatalog, deviceCategories, findCards, modelWithoutRevision } from './catalog.mjs?v=device-search';
 
 const pageSize = 24;
 const categories = Object.keys(deviceCategories);
