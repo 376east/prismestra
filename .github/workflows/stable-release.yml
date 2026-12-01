@@ -92,7 +92,6 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Verify the protected record and promote its exact files
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -101,53 +100,7 @@ jobs:
           PROMOTION_RECORD: ${{ secrets.STABLE_PROMOTION_RECORD }}
           USE_RESERVE: ${{ inputs.recover_from_reserve == true }}
           RESERVE_ARCHIVE_URL: ${{ inputs.recover_from_reserve == true && secrets.STABLE_RESERVE_ARCHIVE_URL || '' }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:PROMOTION_RECORD)) {
-            throw 'Missing the protected stable promotion record.'
-          }
-          if (($env:PROMOTION_RECORD | ConvertFrom-Json -AsHashtable).schema -ne 2) {
-            throw 'The current Stable workflow requires a minimum acceptance record from master.'
-          }
-          $record = Join-Path $env:RUNNER_TEMP stable-promotion-record.json
-          $reserveUrl = $env:RESERVE_ARCHIVE_URL
-          Remove-Item Env:RESERVE_ARCHIVE_URL -ErrorAction SilentlyContinue
-          [IO.File]::WriteAllText($record, $env:PROMOTION_RECORD)
-          Remove-Item Env:PROMOTION_RECORD
-          $releaseCheckout = Join-Path $env:RUNNER_TEMP release-checkout
-          try {
-            $trustedCommit = git rev-parse HEAD
-            if ($LASTEXITCODE -ne 0 -or $trustedCommit -cne $env:GITHUB_SHA) {
-              throw 'The publication scripts must come from the selected master commit.'
-            }
-            $tagRef = "refs/tags/$env:RELEASE_TAG"
-            $tagObject = git rev-parse --verify $tagRef
-            if ($LASTEXITCODE -ne 0 -or $tagObject -cne $env:RELEASE_TAG_OBJECT) {
-              throw 'The checked-out release tag differs from the verified request.'
-            }
-            $tagCommit = git rev-parse --verify "${tagRef}^{commit}"
-            if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:RELEASE_COMMIT) {
-              throw 'The checked-out release commit differs from the verified request.'
-            }
-            git worktree add --detach $releaseCheckout $tagCommit
-            if ($LASTEXITCODE -ne 0) { throw 'Could not check out the verified release commit.' }
-            $tagInputs = @{ Tag = $env:RELEASE_TAG; Commit = $tagCommit; TagObject = $tagObject }
-            $candidateInputs = @{}
-            if ($env:USE_RESERVE -ceq 'true') {
-              $candidateInputs.ReserveUrl = $reserveUrl
-            }
-            $publisher = Join-Path $env:GITHUB_WORKSPACE scripts/installer/publish_promoted_candidate.ps1
-            Push-Location -LiteralPath $releaseCheckout
-            try {
-              & $publisher @tagInputs @candidateInputs `
-                -PromotionRecordPath $record -OutputDirectory (Join-Path $env:RUNNER_TEMP stable-candidate)
-            }
-            finally {
-              Pop-Location
-            }
-          }
-          finally {
-            Remove-Item -LiteralPath $record -Force
-          }
+        run: python scripts/promote_stable.py
 
   refresh-site:
     name: Deploy and verify website downloads

@@ -344,15 +344,14 @@ class PromotionCandidate(unittest.TestCase):
             "previous": {"installer_sha256": pin["sha256"]},
             "saved_data_before": saved, "saved_data_after": saved,
         }
-        command = ["pwsh", "-NoProfile", "-NonInteractive", "-File",
-                   str(VERIFIER.with_name("record_release_minimum.ps1")), "-Directory", str(candidate),
-                   "-Commit", COMMIT, "-SumsSha256", build["sums_sha256"]]
+        command = [sys.executable, "-B", str(VERIFIER.parent.parent / "release_minimum.py"), "record",
+                   "--directory", str(candidate), "--commit", COMMIT, "--sums-sha256", build["sums_sha256"]]
         paths = {}
         for name, report in (("Light", light), ("Offline", offline), ("Upgrade", upgrade)):
             path = self.root / f"{name}.json"
             path.write_text(json.dumps(report))
             paths[name] = path
-            command += [f"-{name}Report", str(path)]
+            command += [f"--{name.lower()}-report", str(path)]
 
         receipt = candidate / "build-receipt.json"
         for name, replaced, error in (
