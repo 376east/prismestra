@@ -2059,6 +2059,20 @@ function checkOutputPageLanguage(target,isEnglish) {
  receive('status',{detail:'Источник кадров — монитор'});
  assert.equal(find('#native-runtime-detail').textContent,isEnglish?'Frame source: Monitor':'Источник кадров — монитор');
 
+ selectPage('sources');
+ const providerForm={page:'sources',fields:[
+  {id:1100,label:'Раздел датчиков',kind:'select',value:'2',enabled:true,choices:[{value:'2',label:'Обнаружение'}]},
+  {id:1101,label:'Датчик или результат поиска',kind:'select',value:'',enabled:true,choices:[]},
+ ],actions:[{id:1141,label:'Отменить поиск',enabled:true}],notes:['Provider status <probe>', 'Provider details']};
+ receive('snapshot',{...base,nativeForm:providerForm});
+ assert.doesNotMatch(mainMarkup,/data-native-field="1101"/);
+ assert.match(mainMarkup,/role="status">Provider status &lt;probe&gt;<\/p>[\s\S]*class="native-form"/);
+ assert.match(mainMarkup,isEnglish?/Results will appear after the search finishes/:/Результаты появятся после завершения поиска/);
+ assert.match(mainMarkup,/data-native-action="1141"[\s\S]*Provider details/);
+ receive('status',{nativeForm:{...providerForm,actions:[{...providerForm.actions[0],enabled:false}],notes:['Provider failure <probe>','Provider error details']}});
+ assert.match(mainMarkup,/role="status">Provider failure &lt;probe&gt;<\/p>[\s\S]*class="native-form"/);
+ assert.match(mainMarkup,isEnglish?/No search results. Select Find sensors when available/:/Нет результатов поиска/);
+
  const seeded=[['current','Моя сцена','noise_map'],['noise','Мягкий свет','noise_map'],
   ['rainbow','Радуга','rainbow_wave'],['breathing','Дыхание','breathing']];
  const library=seeded.map(([id,name,effect])=>({id,name,scene:{...scene,effect}}));

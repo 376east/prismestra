@@ -1132,23 +1132,35 @@ function renderDevices(candidates) {
   + `<div class="device-list">${entries}</div>`
   + (firstSetup?'':`<div id="device-properties" style="margin-top:24px">${nativeProperties()}</div>`);
 }
+function emptySourceChoices(id, mode, searching) {
+ if(id===1109)return ui('Добавьте датчик в разделе «Датчики».','Add a sensor under Sensors.');
+ if(id!==1101)return ui('Нет доступных вариантов.','No options available.');
+ if(searching)return ui('Результаты появятся после завершения поиска.','Results will appear after the search finishes.');
+ if(mode==='2')return ui('Нет результатов поиска. Нажмите «Найти датчики», когда кнопка доступна.','No search results. Select Find sensors when available.');
+ if(mode==='1')return ui('Добавьте температурный вход в разделе «Температуры».','Add a temperature input in Temperatures.');
+ return ui('Нет сохранённых датчиков. Добавьте датчик или запустите поиск в разделе «Обнаружение».','No saved sensors. Add a sensor or search under Discovery.');
+}
 function renderNativeForm(form=nativeFormForView()) {
  if(!form||form.page!==view)return `<div class="native-wait" role="status">${ui('Загрузка настроек…','Loading settings…')}</div>`;
  const notice=form.notice?`<p class="parameter-note" role="status">${esc(form.notice)}</p>`:'';
- const searching=form.page==='sources'&&(state.temperatureStatus?.kind==='searching'||
+ const sources=form.page==='sources';
+ const sourceMode=sources?String(form.fields.find(field=>Number(field.id)===1100)?.value):null;
+ const searching=sources&&(state.temperatureStatus?.kind==='searching'||
   (!state.temperatureStatus&&form.actions.some(action=>Number(action.id)===1141&&action.enabled)));
- const emptyChoices=searching
-  ? ui('Результаты появятся после завершения поиска.','Results will appear after the search finishes.')
-  : ui('Нет доступных вариантов. Добавьте датчик или запустите поиск в разделе «Обнаружение».','No options available. Add a sensor or search under Discovery.');
+ const [sourceNote]=sources?form.notes:[];
+ const notes=form.notes.slice(sourceNote?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
+ const sourceStatus=sources?temperatureNotice(sourceNote||
+  (searching?ui('Ищем датчики…','Searching for sensors…'):'')):'';
  const installedConnections=form.page==='connections'&&state.installedProfile;
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note" id="connection-save-help">${ui('Сначала сохраните привязку, затем нажмите «Применить», чтобы переключить подключения.','Save the binding first, then select Apply to switch connections.')}</p>`
   : '';
- return `<section class="native-properties"><div class="parameter-panel">${notice}${form.page==='sources'?temperatureNotice(searching?ui('Ищем датчики…','Searching for sensors…'):''):''}<div class="native-form">${form.fields.map((field,index)=>{
+ return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
   const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''}`;
   const label=english&&form.page==='sources'?englishSourceFields[field.id]??field.label:field.label;
-  if(form.page==='sources'&&field.kind==='select'&&!field.choices.some(choice=>
+  if(sources&&field.kind==='select'&&!field.choices.some(choice=>
    !['','Выберите…','Choose…'].includes(choice.label.trim()))) {
+   const emptyChoices=emptySourceChoices(Number(field.id),sourceMode,searching);
    return `<div class="native-field"><span>${esc(label)}</span><small>${emptyChoices}</small></div>`;
   }
   if(field.kind==='checkbox')return `<label class="native-group" for="${id}"><input type="checkbox" ${common} ${field.value==='true'?'checked':''}>${esc(field.label)}</label>`;
@@ -1164,7 +1176,7 @@ function renderNativeForm(form=nativeFormForView()) {
    :english&&form.page==='sources'?englishSourceActions[item.id]??item.label:item.label;
   const help=bindingHelp&&[saveConnectionBinding,applySavedConnections].includes(item.id)?' aria-describedby="connection-save-help"':'';
   return `<button class="button" data-native-action="${esc(item.id)}" data-native-control${help} ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(label)}</button>`;
- }).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${form.notes.map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('')}</div></section>`;
+ }).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
 }
 function renderSettings() {
  const preference=state.preferredUiLanguage;
