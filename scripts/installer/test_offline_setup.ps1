@@ -809,7 +809,7 @@ try {
         Assert-Expected ((Read-Startup -ExactString) -ceq $legacyStartupCommand) 'Expected the exact owned legacy startup entry.'
         $loadedStartupFixture = $true
         # Leave startup tasks to Setup defaults while suppressing the other options.
-        $options = '/SP- /MERGETASKS="!launch,!pawnio" /RESTARTEXITCODE=3010'
+        $options = '/SP- /MERGETASKS="!pawnio" /RESTARTEXITCODE=3010'
         $recoveryEvidence.previous_setup_sha256 = $baseline.sha256
         [void][IO.Directory]::CreateDirectory((Join-Path $userRoot 'state/assets'))
         Invoke-UpgradeRouteProbe seed
