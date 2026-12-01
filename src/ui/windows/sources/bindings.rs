@@ -20,10 +20,11 @@ impl Active {
 }
 impl App {
     pub(super) fn build_source_bindings(&mut self, parent: HWND) -> Result<(), String> {
+        let language = self.language;
         for (id, text) in [
-            (START, "Запустить чтение"),
-            (STOP, "Остановить"),
-            (MODULE, "Файл…"),
+            (START, language.text("Читать для LCD", "Start readings")),
+            (STOP, language.text("Остановить", "Stop readings")),
+            (MODULE, language.text("Файл…", "Browse…")),
         ] {
             self.control(parent, id, "BUTTON", text, BS_PUSHBUTTON as u32)?;
         }
@@ -60,8 +61,9 @@ impl App {
         let active = self.sources.lighting_active.as_ref();
         let running = self.sources.lighting.is_some();
         let previewing = self.preview_owner.is_some();
+        let language = self.language;
         let mut text = if previewing {
-            self.language.text(
+            language.text(
                 "Предыдущий профиль продолжает работу. Примените подключения, чтобы управлять чтением для нового профиля.",
                 "The previous profile is still active. Apply Connections to control sensor readings for the new profile.",
             ).into()
@@ -70,18 +72,31 @@ impl App {
                 active.matches(&self.sources.catalog, &scope, &inputs)
             });
             if same {
-                format!(
-                    "Активных входов: {}. Привязки совпадают с сохранёнными. {}",
-                    active.routes.len(),
-                    "Чтение обслуживает LCD и логические температуры."
-                )
+                let count = active.routes.len();
+                match language {
+                    Language::En => format!(
+                        "Active inputs: {count}. Readings use the saved bindings and supply LCD panels and logical temperatures."
+                    ),
+                    Language::Ru => format!(
+                        "Активных входов: {count}. Чтение использует сохранённые привязки и передаёт показания на LCD и в логические температуры."
+                    ),
+                }
             } else {
-                "Активные привязки отличаются от сохранённых. Для применения остановите эту задачу и запустите её снова.".into()
+                language.text(
+                    "Активные привязки отличаются от сохранённых. Чтобы применить изменения, перезапустите чтение.",
+                    "Restart readings to use the latest saved bindings.",
+                ).into()
             }
         } else if self.sources.resolver.is_none() && !self.sources.native_allowed {
-            "Чтение не разрешено в режиме предпросмотра. Сохранение профиля и привязок не включает оборудование.".into()
+            language.text(
+                "Чтение датчиков недоступно в режиме предпросмотра. Профиль и привязки можно сохранить.",
+                "Sensor readings are unavailable in preview. You can still save the profile and bindings.",
+            ).into()
         } else {
-            "Чтение не запущено. Будут использованы только явные привязки текущего профиля; недостающие показания не подставляются.".into()
+            language.text(
+                "Чтение не запущено. Будут использованы только явные привязки текущего профиля.",
+                "Readings are stopped. Start readings to use the sensors bound to this profile.",
+            ).into()
         };
         let visible_active = active.filter(|_| !previewing);
         if visible_active.is_some_and(|a| {
@@ -92,7 +107,10 @@ impl App {
                 )
             })
         }) {
-            text.push_str("\r\nFanControl возвращает кэш; возраст ответа не подтверждает время физического замера.");
+            text.push_str(language.text(
+                "\r\nFanControl возвращает данные из кэша. Время физического замера неизвестно.",
+                "\r\nFanControl returns cached values. The physical measurement time is unknown.",
+            ));
         }
         if let Some(active) = visible_active {
             let selected =
@@ -115,24 +133,15 @@ impl App {
                 let label = route.input.chars().take(80).collect::<String>();
                 let details = status
                     .map(|s| {
-                        let value = s
-                            .worker
-                            .reading
-                            .map(|r| {
-                                format!(
-                                    "{:.1} °C, возраст {} мс",
-                                    r.celsius,
-                                    crate::clock::monotonic_ms().saturating_sub(r.observed_ms)
-                                )
-                            })
-                            .unwrap_or("нет показания".into());
+                        let value =
+                            reading_label(language, s.worker.reading, crate::clock::monotonic_ms());
                         let error = s
                             .worker
                             .error
                             .as_deref()
                             .map(|e| {
                                 format!(
-                                    "; {}",
+                                    " · {}",
                                     e.chars()
                                         .filter(|c| !c.is_control())
                                         .take(160)
@@ -140,9 +149,14 @@ impl App {
                                 )
                             })
                             .unwrap_or_default();
-                        format!("{label}: {value}; потребителей {}{error}", s.consumers)
+                        let consumers = language.text("потребителей", "consumers");
+                        format!("{label}: {value} · {consumers} {}{error}", s.consumers)
                     })
-                    .unwrap_or(format!("{label}: reader ещё не доступен."));
+                    .unwrap_or_else(|| {
+                        let unavailable =
+                            language.text("чтение ещё недоступно", "readings are unavailable");
+                        format!("{label}: {unavailable}")
+                    });
                 text.push_str("\r\n");
                 text.push_str(&details);
             }
@@ -181,8 +195,6 @@ impl App {
                 SendMessageW(self.h(STATE), EM_LINESCROLL, 0, first - current);
             }
         }
-        self.set_text(START, "Читать для LCD");
-        self.set_text(STOP, "Остановить");
         unsafe {
             EnableWindow(
                 self.h(START),
@@ -201,32 +213,47 @@ impl App {
         }
     }
     pub(in crate::ui::windows) fn start_bound_sources(&mut self) -> Result<(), String> {
+        let language = self.language;
         if self.shutdown.active()
             || self.pending_open.is_some()
             || self.preview_owner.is_some()
             || !self.runtime.temperature_input_ready()
         {
-            return Err("Дождитесь завершения перехода профиля или обновления устройств.".into());
+            return Err(language
+                .text(
+                    "Дождитесь завершения перехода профиля или обновления устройств.",
+                    "Wait for the profile change or device refresh to finish.",
+                )
+                .into());
         }
         let (scope, inputs) = self.source_scope_inputs()?;
         if inputs.is_empty() {
-            return Err("В этом профиле нет внешних температурных входов.".into());
+            return Err(language
+                .text(
+                    "В этом профиле нет внешних температурных входов.",
+                    "This profile has no external temperature inputs.",
+                )
+                .into());
         }
         let routes = self.sources.catalog.prepare(&scope, &inputs)?;
 
         if self.sources.lighting.is_some() {
-            return Err("Чтение этого профиля уже запущено.".into());
+            return Err(language
+                .text(
+                    "Чтение этого профиля уже запущено.",
+                    "Readings are already running for this profile.",
+                )
+                .into());
         }
         if self.sources.resolver.is_none() && self.sources.native_allowed {
             self.sources.resolver = Some(Box::new(
                 crate::app::sensor_sessions::NativeResolver::explicit_user_start(),
             ));
         }
-        let resolver = self
-            .sources
-            .resolver
-            .as_deref_mut()
-            .ok_or("Чтение датчиков не разрешено.")?;
+        let resolver = self.sources.resolver.as_deref_mut().ok_or(language.text(
+            "Чтение датчиков не разрешено.",
+            "Sensor readings are unavailable.",
+        ))?;
         let registry = self.sources.registry.clone();
         let subscription = self.runtime.with(|r, now| {
             r.validate_registry_input(&scope, &routes.iter().map(|r| r.input.clone()).collect())?;
@@ -245,8 +272,12 @@ impl App {
         })?;
         self.sources.lighting = Some(subscription);
         self.sources.lighting_active = Some(Active { scope, routes });
-        self.status =
-            "Чтение привязанных источников запущено; привязки зафиксированы до остановки.".into();
+        self.status = language
+            .text(
+                "Чтение привязанных источников запущено. Для смены привязок перезапустите чтение.",
+                "Readings started. Restart readings to switch bindings.",
+            )
+            .into();
 
         Ok(())
     }
@@ -272,9 +303,10 @@ impl App {
                 self.sources.release_lighting();
                 self.runtime.with(|r, _| self.sources.poll(r))?;
 
-                self.status =
-                    "Остановка запрошена. Другие подписчики общего reader продолжают работу."
-                        .into();
+                self.status = self.language.text(
+                    "Остановка запрошена. Другие подписчики продолжают получать показания.",
+                    "Stopping readings for this profile. Other subscribers continue receiving readings.",
+                ).into();
             }
             _ => unreachable!(),
         }
@@ -283,9 +315,15 @@ impl App {
     }
 }
 pub(super) fn module_dialog(hwnd: HWND, state: &State) -> Result<(), String> {
+    let language = state.language;
     let draft = {
-        let slot = state.app.try_borrow().map_err(|_| "UI занято")?;
-        let a = slot.as_ref().ok_or("UI не создан")?;
+        let slot = state
+            .app
+            .try_borrow()
+            .map_err(|_| language.text("Редактор занят", "The editor is busy"))?;
+        let a = slot
+            .as_ref()
+            .ok_or(language.text("Редактор не открыт", "The editor is closed"))?;
         if a.shutdown.active()
             || a.page != Page::Sources
             || a.source_routes_mode()
@@ -295,7 +333,12 @@ pub(super) fn module_dialog(hwnd: HWND, state: &State) -> Result<(), String> {
                 Family::Amd | Family::Ddr5 | Family::FanControl
             )
         {
-            return Err("Откройте форму AMD, DDR5 или FanControl.".into());
+            return Err(language
+                .text(
+                    "Откройте форму AMD, DDR5 или FanControl.",
+                    "Open an AMD, DDR5, or FanControl sensor form.",
+                )
+                .into());
         }
         a.read_source_draft()
     };
@@ -303,9 +346,15 @@ pub(super) fn module_dialog(hwnd: HWND, state: &State) -> Result<(), String> {
         hwnd,
         false,
         if draft.family == Family::FanControl {
-            "Приложения (*.exe)\0*.exe\0Все файлы\0*.*\0\0"
+            language.text(
+                "Приложения (*.exe)\0*.exe\0Все файлы\0*.*\0\0",
+                "Applications (*.exe)\0*.exe\0All files\0*.*\0\0",
+            )
         } else {
-            "Модули PawnIO (*.bin)\0*.bin\0Все файлы\0*.*\0\0"
+            language.text(
+                "Модули PawnIO (*.bin)\0*.bin\0Все файлы\0*.*\0\0",
+                "PawnIO modules (*.bin)\0*.bin\0All files\0*.*\0\0",
+            )
         },
         if draft.family == Family::FanControl {
             "exe"
@@ -320,28 +369,50 @@ pub(super) fn module_dialog(hwnd: HWND, state: &State) -> Result<(), String> {
         let mut next = draft.clone();
         next.values[1] = path
             .to_str()
-            .ok_or("Путь FanControl не поддерживается")?
+            .ok_or(language.text(
+                "Путь FanControl не поддерживается",
+                "The FanControl path is unsupported",
+            ))?
             .into();
         next
     } else {
         crate::app::sensor_modules::select(&draft, &path)?
     };
-    let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
-    let a = slot.as_mut().ok_or("UI не создан")?;
+    let mut slot = state
+        .app
+        .try_borrow_mut()
+        .map_err(|_| language.text("Редактор занят", "The editor is busy"))?;
+    let a = slot
+        .as_mut()
+        .ok_or(language.text("Редактор не открыт", "The editor is closed"))?;
     if a.shutdown.active()
         || a.page != Page::Sources
         || a.source_routes_mode()
         || a.source_discovery_mode()
         || a.read_source_draft() != draft
     {
-        return Err("Форма изменилась, выбранный модуль не применён.".into());
+        return Err(language
+            .text(
+                "Форма изменилась. Выберите модуль для текущей формы.",
+                "The form changed. Select a module for the current form.",
+            )
+            .into());
     }
     a.sources.draft = edited;
     a.fill_source_draft();
     a.status = if draft.family == Family::FanControl {
-        "Путь сервера выбран. Он будет сверяться при чтении; программа и RPC не запускались.".into()
+        language
+            .text(
+                "Путь сервера выбран. Он будет проверен при запуске чтения.",
+                "Server path selected. Prismestra verifies it when readings start.",
+            )
+            .into()
     } else {
-        "Размер и SHA-256 модуля проверены. Сохраните датчик; драйвер и модуль не запускались."
+        language
+            .text(
+                "Размер и SHA-256 модуля проверены. Сохраните датчик.",
+                "Module size and SHA-256 verified. Save the sensor.",
+            )
             .into()
     };
     Ok(())

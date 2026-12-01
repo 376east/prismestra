@@ -66,11 +66,7 @@ fn valid_id(id: &str) -> bool {
 }
 impl Catalog {
     pub fn seeded(current: &Scene) -> Self {
-        let mut entries = vec![Entry {
-            id: "current".into(),
-            name: "Моя сцена".into(),
-            scene: current.clone(),
-        }];
+        let mut entries = Vec::new();
         for (id, name, effect) in [
             ("noise", "Мягкий свет", Effect::NoiseMap),
             ("breathing", "Дыхание", Effect::Breathing),
@@ -188,6 +184,19 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_catalog_has_no_current_placeholder() {
+        let scene = plum_dawn().scene;
+        assert_eq!(
+            Catalog::seeded(&scene)
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["noise", "breathing", "rainbow"]
+        );
+    }
 
     #[test]
     fn plum_dawn_is_a_valid_template_with_stable_previews() {

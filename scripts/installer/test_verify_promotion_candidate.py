@@ -381,6 +381,13 @@ class PromotionCandidate(unittest.TestCase):
         for name, path in paths.items():
             self.assertEqual(proof[f"{name.lower()}_report_sha256"], sha256(path.read_bytes()).hexdigest())
 
+    def test_release_minimum_accepts_exact_candidate_without_full_software(self):
+        replies, proof = self.release_minimum_fixture()
+        software = next(job for job in replies[JOBS_ROUTE]["jobs"] if job["name"] == "Full software checks")
+        software["conclusion"] = "skipped"
+        result = self.verify_release_minimum(replies, proof)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_release_minimum_retains_exact_push_candidate_and_normalized_proof(self):
         replies, proof = self.release_minimum_fixture()
         result = self.verify_release_minimum(replies, proof)

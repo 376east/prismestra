@@ -285,16 +285,33 @@ impl Renderer {
         Ok(())
     }
     pub fn step(&mut self, canvas: &Canvas) -> Result<Vec<Rgb>, String> {
+        self.step_preview(canvas, 1.0)
+    }
+
+    pub(crate) fn step_preview(
+        &mut self,
+        canvas: &Canvas,
+        coordinate_scale: f32,
+    ) -> Result<Vec<Rgb>, String> {
         if canvas.points.len() > crate::devices::MAX_POINTS {
             return Err("Invalid render canvas".into());
         }
-        self.step_after_skips(canvas, 0)
+        self.step_scaled(canvas, 0, coordinate_scale)
     }
 
     pub(super) fn step_after_skips(
         &mut self,
         canvas: &Canvas,
         skipped: u64,
+    ) -> Result<Vec<Rgb>, String> {
+        self.step_scaled(canvas, skipped, 1.0)
+    }
+
+    fn step_scaled(
+        &mut self,
+        canvas: &Canvas,
+        skipped: u64,
+        coordinate_scale: f32,
     ) -> Result<Vec<Rgb>, String> {
         if canvas.width == 0
             || canvas.height == 0
@@ -310,9 +327,10 @@ impl Renderer {
         let p = self.scene.playback();
         match &mut self.state {
             State::Noise(noise) => noise
-                .step(
+                .step_scaled(
                     p,
                     &canvas.points.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(),
+                    coordinate_scale,
                 )
                 .map_err(str::to_owned),
             State::Breathing(breathing) => {
@@ -324,12 +342,13 @@ impl Renderer {
             State::Rainbow(rainbow) => {
                 rainbow.advance_frames(p, skipped);
                 let columns = rainbow
-                    .step(
+                    .step_scaled(
                         p,
                         self.scene.rainbow_width,
                         canvas.width as usize,
                         false,
                         false,
+                        coordinate_scale,
                     )
                     .map_err(str::to_owned)?;
                 Ok(canvas

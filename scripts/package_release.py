@@ -116,6 +116,7 @@ def main():
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--include-upgrade-route-probe", action="store_true")
+    parser.add_argument("--profile", default="release", choices=("release", "ci"))
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     clean_commit(repo, args.expected_commit)
@@ -151,14 +152,14 @@ def main():
     targets = ["--bin", "pc-control-ui"]
     if args.include_upgrade_route_probe:
         targets += ["--example", "setup_upgrade_routes"]
-    subprocess.run(["cargo", "build", "--release", "--locked", "--offline",
+    subprocess.run(["cargo", "build", "--profile", args.profile, "--locked", "--offline",
                     "--target", target, "--target-dir", str(build), *targets],
                    cwd=source, env=build_env, check=True)
     clean_commit(repo, args.expected_commit)
     binary = stage / "binary" / "Prismestra"
     binary.mkdir(parents=True)
     executable = binary / "Prismestra.exe"
-    shutil.copy2(build / target / "release" / "pc-control-ui.exe", executable)
+    shutil.copy2(build / target / args.profile / "pc-control-ui.exe", executable)
     check_build_paths(executable, source)
     shutil.copy2(source / "LICENSE", binary / "LICENSE")
     launch_files = copy_launch_files(source, binary)
@@ -200,6 +201,8 @@ def main():
         "launch_files_sha256": launch_files,
         "packages": packages,
     }
+    if args.profile != "release":
+        manifest["cargo_profile"] = args.profile
     for folder in (source, binary):
         (folder / "release-manifest.json").write_text(
             json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

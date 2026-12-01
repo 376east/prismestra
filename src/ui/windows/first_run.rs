@@ -2,7 +2,7 @@
 use super::*;
 use crate::app::{
     first_run::{
-        self, Plan, Worker,
+        self, DiscoveryDiagnostic, Plan, Worker,
         startup::{
             CancellationChecks, Coordinator, EmptySearchResult, Phase, progressive_discovery,
         },
@@ -58,6 +58,7 @@ pub(super) struct Startup {
     process_creation_filetime: Option<String>,
     status_label: Option<(&'static str, String)>,
     discovery_issues: Vec<String>,
+    discovery_diagnostics: Vec<DiscoveryDiagnostic>,
     unconfigured_argb: Vec<crate::transport::openrgb::UnconfiguredArgb>,
     unknown_openrgb_controller: bool,
     handover: Option<JoinHandle<Result<(), String>>>,
@@ -79,6 +80,7 @@ impl Startup {
                 .map(|time| time.to_string()),
             status_label: None,
             discovery_issues: Vec::new(),
+            discovery_diagnostics: Vec::new(),
             unconfigured_argb: Vec::new(),
             unknown_openrgb_controller: false,
             handover: None,
@@ -99,6 +101,7 @@ impl Startup {
     }
 
     fn cancel_work(&mut self) {
+        self.discovery_diagnostics.clear();
         self.unconfigured_argb.clear();
         self.unknown_openrgb_controller = false;
         self.worker.cancel();
@@ -201,6 +204,17 @@ impl App {
                 .matches_context(self.path.as_deref(), self.context_revision)
     }
 
+    pub(super) fn startup_discovery_diagnostics(&self) -> &[DiscoveryDiagnostic] {
+        if !self
+            .first_run
+            .coordinator
+            .matches_context(self.path.as_deref(), self.context_revision)
+        {
+            return &[];
+        }
+        &self.first_run.discovery_diagnostics
+    }
+
     pub(super) fn can_retry_startup_discovery(&self) -> bool {
         self.first_run.coordinator.can_retry_current_profile(
             self.path.as_deref(),
@@ -228,6 +242,7 @@ impl App {
             Instant::now(),
         );
         self.first_run.discovery_issues.clear();
+        self.first_run.discovery_diagnostics.clear();
         self.first_run.unknown_openrgb_controller = false;
         self.set_first_run_status("searching", "Ищу поддерживаемые устройства…");
         Ok(())
@@ -567,8 +582,9 @@ impl App {
             return Ok(true);
         }
         if let Some(result) = self.first_run.worker.poll() {
-            let plan = result?;
+            let mut plan = result?;
             self.first_run.discovery_issues = plan.issues.clone();
+            self.first_run.discovery_diagnostics = std::mem::take(&mut plan.diagnostics);
             self.first_run.unknown_openrgb_controller = plan.unknown_openrgb_controller;
             if !plan.changed {
                 if !self.first_run.worker.is_idle() {

@@ -6,9 +6,9 @@ from pathlib import Path
 import subprocess
 
 from build_openrgb_component import COMPONENT, REPO, read
-from component_archive import sha256
+from component_archive import check_amd64_executable, sha256
 from components.build_hidapi import msvc_environment
-from package_installer import write_json
+from package_installer import read_prerequisite_lock, write_json
 
 
 TARGET = "x86_64-pc-windows-msvc"
@@ -68,12 +68,42 @@ def build_receipt(env, commit, *, native_build_scope):
     }
 
 
+def select_vsdevcmd():
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    location = subprocess.check_output(
+        [vswhere, "-latest", "-version", "[17.0,18.0)", "-products", "*",
+         "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+         "-find", "Common7/Tools/VsDevCmd.bat"], text=True,
+    ).strip()
+    if not location:
+        raise ValueError("Visual Studio 2022 x64 build tools were not found")
+    return Path(location)
+
+
+def build_app(env, target_dir):
+    profile = "ci"
+    subprocess.run(["cargo", "build", "--locked", "--profile", profile, "--target", TARGET,
+                    "--target-dir", target_dir, "--bin", "pc-control-ui"], cwd=REPO, env=env, check=True)
+    executable = target_dir / TARGET / profile / "pc-control-ui.exe"
+    _, runtime_floor = read_prerequisite_lock(REPO / "scripts/installer/prerequisites.lock.json")
+    with executable.open("rb") as stream:
+        check_amd64_executable(stream, executable.name, runtime_floor)
+    print(f"Verified Windows executable: {executable}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vsdevcmd", type=Path, required=True)
-    parser.add_argument("--receipt", type=Path, required=True)
+    parser.add_argument("--vsdevcmd", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--receipt", type=Path)
+    mode.add_argument("--build-app", action="store_true")
+    parser.add_argument("--target-dir", type=Path, default=REPO / "target")
     args = parser.parse_args()
-    env = native_environment(args.vsdevcmd.resolve(strict=True))
+    vsdevcmd = args.vsdevcmd or select_vsdevcmd()
+    env = native_environment(vsdevcmd.resolve(strict=True))
+    if args.build_app:
+        build_app(env, args.target_dir.resolve())
+        return
     receipt = build_receipt(env, os.environ["GITHUB_SHA"], native_build_scope=["app", "setup_policy_tools"])
     write_json(args.receipt, receipt)
     # Only export variables needed by the compiler, linker and SDK tools.
