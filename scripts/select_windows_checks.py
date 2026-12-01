@@ -154,7 +154,7 @@ def path_scope(path, old_mode, new_mode, status):
 
     if path in SOFTWARE_PATHS:
         return Scope.SOFTWARE
-    if path.startswith(("src/lighting/", "src/runtime/")) and path.endswith(".rs"):
+    if path.startswith("src/") and not path.startswith("src/bin/prismestra-legacy-startup/") and path.endswith(".rs"):
         return Scope.APP
     # An added editor asset may introduce a new packaging input.
     if status != b"A" and path.startswith("src/ui/windows/web/") and path.endswith((".css", ".html", ".js", ".svg")):

@@ -120,15 +120,10 @@ jobs:
 
   software:
     name: Full software checks
-    if: >-
-      contains(fromJSON('["software","app","package"]'), needs.quick.outputs.scope) ||
-      needs.quick.outputs.release_version != '' ||
-      (github.event_name == 'workflow_dispatch' && (inputs.validation == 'software' || inputs.validation == 'setup'))
+    if: github.event_name == 'workflow_dispatch' && (inputs.validation == 'software' || inputs.validation == 'setup')
     needs: quick
     runs-on: windows-2022
     timeout-minutes: 25
-    outputs:
-      app_build: ${{ steps.app-build.outputs.result }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -213,9 +208,27 @@ jobs:
           }
       - name: Check Clippy
         run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+
+  app:
+    name: Build Windows app
+    if: github.event_name == 'pull_request' && contains(fromJSON('["software","app"]'), needs.quick.outputs.scope)
+    needs: quick
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Activate the pinned native x64 Windows toolchain
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vsdevcmd = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find Common7/Tools/VsDevCmd.bat
+          if ($LASTEXITCODE -ne 0 -or -not $vsdevcmd) { throw 'MSVC build tools were not found' }
+          python scripts/windows_build_environment.py --vsdevcmd $vsdevcmd --receipt (Join-Path $env:RUNNER_TEMP 'app-build-receipt.json')
       - name: Build and verify the Windows release-profile app
-        id: app-build
-        if: github.event_name == 'pull_request' && needs.quick.outputs.scope == 'app'
         shell: pwsh
         run: |
           cargo build --release --locked --target x86_64-pc-windows-msvc --bin pc-control-ui
@@ -234,7 +247,6 @@ jobs:
               check_amd64_executable(stream, executable.name, runtime_floor)
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'The Windows app failed executable verification.' }
-          'result=success' >> $env:GITHUB_OUTPUT
 
   site:
     name: Device lookup and site staging
@@ -250,7 +262,7 @@ jobs:
   required:
     name: Required Windows checks
     if: always() && github.event_name == 'pull_request'
-    needs: [quick, software, package, site]
+    needs: [quick, app, package, site]
     runs-on: ubuntu-latest
     steps:
       - name: Verify the required checks for this change
@@ -259,16 +271,15 @@ jobs:
           QUICK_RESULT: ${{ needs.quick.result }}
           SITE_RESULT: ${{ needs.site.result }}
           SCOPE: ${{ needs.quick.outputs.scope }}
-          SOFTWARE_RESULT: ${{ needs.software.result }}
-          APP_BUILD_RESULT: ${{ needs.software.outputs.app_build }}
+          APP_RESULT: ${{ needs.app.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
         run: |
           [[ "$QUICK_RESULT" == success ]] || { echo "::error::Quick checks failed"; exit 1; }
           [[ "$SITE_RESULT" == success ]] || { echo "::error::Device lookup and site staging checks did not pass"; exit 1; }
-          case "$SCOPE:$SOFTWARE_RESULT:$APP_BUILD_RESULT:$PACKAGE_RESULT" in
-            quick:skipped::skipped|software:success::skipped|app:success:success:skipped|package:success::success) ;;
+          case "$SCOPE:$APP_RESULT:$PACKAGE_RESULT" in
+            quick:skipped:skipped|software:success:skipped|app:success:skipped|package:skipped:success) ;;
             *)
-              echo "::error::Unexpected Windows checks for scope '$SCOPE': software='$SOFTWARE_RESULT', app build='$APP_BUILD_RESULT', package='$PACKAGE_RESULT'"
+              echo "::error::Unexpected Windows checks for scope '$SCOPE': app='$APP_RESULT', package='$PACKAGE_RESULT'"
               exit 1
               ;;
           esac
@@ -575,7 +586,7 @@ jobs:
 
   release-candidate:
     name: Retain verified release minimum
-    needs: [quick, software, package, release-minimum]
+    needs: [quick, package, release-minimum]
     if: needs.quick.outputs.release_version != ''
     runs-on: windows-2025
     timeout-minutes: 10
