@@ -300,9 +300,18 @@ function stageText(input) {
   const field=nativeFormForView()?.fields.find(field=>String(field.id)===input.dataset.nativeField);if(!field)return false;
   key=stageKey('native',field.id);baseline=field.kind==='secret'?'':String(field.value??'');record={kind:'native',page:view,id:field.id,value:input.value,secret:field.kind==='secret'};
  }else if(input.dataset?.lcdLabel!==undefined&&view==='lcd'){
-  const entries=[...document.querySelectorAll('[data-lcd-label]')];
-  return stageText({tagName:'INPUT',dataset:{field:'sources'},value:entries.map(entry=>
-   `${entry.dataset.lcdLabel}=${entry.value}`).join('; ')});
+  const field=lcdReadingField(renderedOutputEditor);
+  if(!field)return false;
+  const entries=[...document.querySelectorAll('[data-lcd-label]')].map(entry=>({key:entry.dataset.lcdLabel,label:entry.value}));
+  let value;
+  if(field.key==='sources_json'){
+   const original=String(field.value??'');
+   const serialized=JSON.stringify(entries);
+   value=serialized===JSON.stringify(parseLcdReadings(field,original))?original:serialized;
+  }else{
+   value=entries.map(({key,label})=>`${key}=${label}`).join('; ');
+  }
+  return stageText({tagName:'INPUT',dataset:{field:field.key},value});
  }else if(input.dataset?.field&&input.tagName==='INPUT'){
   const editor=outputPage(view)?renderedOutputEditor:state?.editor;
   const field=editor?.fields.find(field=>field.key===input.dataset.field);if(!field)return false;
@@ -915,9 +924,31 @@ function renderGenericField(field,index) {
  const hint=translation?.[1]??deviceFieldHint(field);
  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${hint?`<small>${esc(hint)}</small>`:''}</div>`;
 }
+function lcdReadingField(editor) {
+ const fields=editor?.fields??[];
+ return fields.find(field=>field.key==='sources_json')??fields.find(field=>field.key==='sources');
+}
+function parseLcdReadings(field,value) {
+ if(field.key==='sources_json'){
+  try{
+   const entries=JSON.parse(value);
+   if(Array.isArray(entries)&&entries.every(entry=>entry&&typeof entry.key==='string'&&typeof entry.label==='string')){
+    return entries.map(({key,label})=>({key,label}));
+   }
+  }catch{}
+  return null;
+ }
+ const segments=value.split(';').map(part=>part.trim()).filter(Boolean);
+ if(segments.some(part=>!part.includes('=')))return null;
+ return segments.map(part=>{
+  const separator=part.indexOf('=');
+  return {key:part.slice(0,separator).trim(),label:part.slice(separator+1).trim()};
+ });
+}
 function invalidLcdReadings() {
+ const legacy=lcdReadingField(renderedOutputEditor)?.key!=='sources_json';
  return [...document.querySelectorAll('[data-lcd-label]')].some(input=>
-  input.dataset.lcdLabel!==undefined&&(!input.value.trim()||input.value.includes(';')));
+  input.dataset.lcdLabel!==undefined&&(!input.value.trim()||(legacy&&input.value.includes(';'))));
 }
 function renderLcdFields(editor) {
  const byKey=new Map(editor.fields.map((field,i)=>[field.key,{field,i}]));
@@ -926,7 +957,7 @@ function renderLcdFields(editor) {
   return item?renderGenericField(item.field,item.i):'';
  };
  const overlay=byKey.get('overlay').field;
- const sources=byKey.get('sources')?.field;
+ const sources=lcdReadingField(editor);
  const add=byKey.get('add_source')?.field;
  const background=['enabled','media','rotation'].map(renderField).join('');
  const enabled=overlay.value==='true';
@@ -942,16 +973,14 @@ function renderLcdFields(editor) {
   :`<p class="parameter-note">${ui('Включите панель, чтобы добавить показания и настроить их оформление.','Enable the panel to add readings and customize their appearance.')}</p>`}</div></section>`;
 }
 function renderLcdReadings(field) {
- const segments=genericValue(field).split(';').map(part=>part.trim()).filter(Boolean);
- if(segments.some(part=>!part.includes('=')))return `<p class="parameter-note">${ui('Не удалось прочитать список сохранённых показаний.','The saved readings could not be displayed.')}</p>`;
- const rows=segments.map((part,i)=>{
-  const separator=part.indexOf('='),key=part.slice(0,separator).trim(),label=part.slice(separator+1).trim();
-  return `<label class="native-field" for="lcd-label-${i}">${ui('Подпись','Label')} · ${esc(key)}
-   <input id="lcd-label-${i}" data-lcd-label="${esc(key)}" maxlength="128" pattern="[^;]*" required aria-describedby="lcd-label-help" value="${esc(label)}" data-mutation ${disabled()}>
-  </label>`;
- }).join('');
+ const entries=parseLcdReadings(field,genericValue(field));
+ if(!entries)return `<p class="parameter-note">${ui('Не удалось прочитать список сохранённых показаний.','The saved readings could not be displayed.')}</p>`;
+ const legacy=field.key!=='sources_json';
+ const rows=entries.map(({key,label},i)=>`<label class="native-field" for="lcd-label-${i}">${ui('Подпись','Label')} · ${esc(key)}
+   <input id="lcd-label-${i}" data-lcd-label="${esc(key)}" maxlength="128" ${legacy?'pattern="[^;]*" aria-describedby="lcd-label-help"':''} required value="${esc(label)}" data-mutation ${disabled()}>
+  </label>`).join('');
  return `<div class="lcd-readings"><h3>${ui('Показания и подписи','Readings and labels')}</h3>${rows?
-  rows+`<small id="lcd-label-help">${ui('Введите непустую подпись без точки с запятой.','Enter a label without semicolons.')}</small>`:
+  rows+(legacy?`<small id="lcd-label-help">${ui('Введите непустую подпись без точки с запятой.','Enter a label without semicolons.')}</small>`:''):
   `<p class="muted">${ui('Показаний пока нет. Выберите источник ниже.','No readings yet. Choose a source below.')}</p>`}</div>`;
 }
 function temperatureNotice(fallback='') {
