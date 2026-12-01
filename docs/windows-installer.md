@@ -40,7 +40,7 @@ During the existing installation elevation, Setup can also recognize the pinned 
 
 ## Sign-in startup
 
-After installation, open **Settings → Windows startup** and change **Start Prismestra when I sign in**. Windows requests administrator approval, and Prismestra shows the task's actual setting after the request completes. Turning off sign-in startup leaves the current session and lighting running.
+After installation, open **Settings → Windows startup** and change **Start Prismestra when I sign in**. Windows requests administrator approval. Prismestra then checks both the scheduled task and any remaining startup entry for the installed copy. Turning off sign-in startup clears that old entry and leaves the current session and lighting running.
 
 Setup installs Prismestra under Program Files and registers it in Windows Settings. If you enable sign-in startup, the task runs as the account that opened Setup, even when another administrator approves installation. At sign-in, Prismestra restores saved outputs and looks for supported new devices. It preserves existing placement and disabled outputs.
 

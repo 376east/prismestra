@@ -3,12 +3,17 @@ use std::{os::windows::ffi::OsStrExt, path::Path};
 #[path = "setup_run_key.rs"]
 mod setup_run_key;
 
+const RUN_VALUE_NAME: &str = "Prismestra";
+
 pub(super) fn set(executable: &Path, namespace: Option<&str>, enable: bool) -> Result<i32, String> {
     if enable && namespace.is_none() {
         // Production Setup registers startup through its installed task policy.
         return Ok(2);
     }
-    let name = namespace.map_or_else(|| "Prismestra".into(), |ns| format!("Prismestra-Test-{ns}"));
+    let name = namespace.map_or_else(
+        || RUN_VALUE_NAME.into(),
+        |ns| format!("Prismestra-Test-{ns}"),
+    );
     let path: Vec<_> = executable.as_os_str().encode_wide().collect();
     let command = setup_run_key::command(&path);
     crate::app::installed_policy::with_setup_user(|sid| {
@@ -50,14 +55,29 @@ fn preference_inner(
     }
     let tool = super::super::installed_policy::startup_policy_tool(&executable)?;
     let sid = super::super::installed_policy::process_user_sid(unsafe { GetCurrentProcess() })?;
+    let legacy_sid: Vec<_> = sid.encode_utf16().collect();
+    let path: Vec<_> = executable.as_os_str().encode_wide().collect();
+    let legacy_command = setup_run_key::command(&path);
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
         .ok()
         .map_err(|error| error.to_string())?;
     let _apartment = Apartment;
 
-    let change_error =
-        enable.and_then(|enabled| run_startup_policy(window, &tool, &sid, enabled).err());
-    match reported_preference(&executable, &sid) {
+    let change = |enabled| -> Result<(), String> {
+        run_startup_policy(window, &tool, &sid, enabled)?;
+        if !enabled {
+            setup_run_key::set(&legacy_sid, RUN_VALUE_NAME, &legacy_command, false)
+                .map_err(|error| format!("Sign-in startup registry: {error}"))?;
+        }
+        Ok(())
+    };
+    let change_error = enable.and_then(|enabled| change(enabled).err());
+    let reported = reported_task_preference(&executable, &sid).and_then(|task_enabled| {
+        setup_run_key::contains(&legacy_sid, RUN_VALUE_NAME, &legacy_command)
+            .map(|legacy_enabled| task_enabled || legacy_enabled)
+            .map_err(|error| format!("Sign-in startup registry: {error}"))
+    });
+    match reported {
         Ok(enabled) => {
             let mismatch = enable.is_some_and(|requested| requested != enabled);
             Ok((
@@ -71,7 +91,7 @@ fn preference_inner(
     }
 }
 
-fn reported_preference(executable: &Path, sid: &str) -> Result<bool, String> {
+fn reported_task_preference(executable: &Path, sid: &str) -> Result<bool, String> {
     use windows::{
         Win32::{
             Foundation::VARIANT_TRUE,
