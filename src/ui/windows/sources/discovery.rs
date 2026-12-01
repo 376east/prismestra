@@ -5,15 +5,63 @@ pub(super) const SCAN: i32 = 1140;
 pub(super) const CANCEL: i32 = 1141;
 pub(super) const ADOPT: i32 = 1142;
 pub(super) const DETAIL: i32 = 1143;
+
+pub(super) enum ScanStatus {
+    Idle,
+    Pending,
+    Cancelling,
+    Ready(usize),
+    Failed(String),
+    Cancelled,
+    Fixture,
+}
+
+impl ScanStatus {
+    fn caption(&self, language: Language, available: bool) -> String {
+        match self {
+            Self::Idle if available => language.text(
+                "Нажмите «Найти датчики», чтобы получить метаданные устройств.",
+                "Select Find sensors to get device metadata.",
+            ).into(),
+            Self::Idle => language.text(
+                "Поиск оборудования недоступен в режиме предпросмотра. Можно добавить датчик вручную.",
+                "Sensor discovery is unavailable in preview. Add a sensor manually.",
+            ).into(),
+            Self::Pending => language.text("Поиск метаданных устройств…", "Searching for device metadata…").into(),
+            Self::Cancelling => language.text(
+                "Отмена: ожидаю завершения уже начатого запроса…",
+                "Cancelling after the current query finishes…",
+            ).into(),
+            Self::Ready(count) => match language {
+                Language::En => format!("Candidates found: {count}. Discovery checks device metadata only."),
+                Language::Ru => format!("Найдено кандидатов: {count}. Поиск проверяет только метаданные устройств."),
+            },
+            Self::Failed(error) => {
+                let caption = language.text("Поиск не завершён", "Discovery failed");
+                format!("{caption}: {error}")
+            }
+            Self::Cancelled => language.text("Поиск отменён.", "Discovery cancelled.").into(),
+            Self::Fixture => language.text(
+                "Стенд: метаданные четырёх тестовых кандидатов.",
+                "Test fixture: metadata for four simulated candidates.",
+            ).into(),
+        }
+    }
+}
+
 pub(super) fn is_control(id: i32) -> bool {
     (SCAN..=DETAIL).contains(&id)
 }
 impl App {
     pub(super) fn build_source_discovery(&mut self, parent: HWND) -> Result<(), String> {
+        let language = self.language;
         for (id, text) in [
-            (SCAN, "Найти датчики"),
-            (CANCEL, "Отменить поиск"),
-            (ADOPT, "Настроить выбранный"),
+            (SCAN, language.text("Найти датчики", "Find sensors")),
+            (CANCEL, language.text("Отменить поиск", "Cancel discovery")),
+            (
+                ADOPT,
+                language.text("Настроить выбранный", "Configure selected sensor"),
+            ),
         ] {
             self.control(parent, id, "BUTTON", text, BS_PUSHBUTTON as u32)?;
         }
@@ -54,12 +102,15 @@ impl App {
         self.show_page();
     }
     pub(super) fn refresh_source_discovery(&self) {
+        let language = self.language;
         if let Some(inventory) = &self.sources.inventory {
             for candidate in &inventory.candidates {
                 let state = match candidate.draft.as_ref() {
-                    None => "Не поддержан",
-                    Some(d) if d.target().is_err() => "Нужен модуль",
-                    Some(_) => "Точный ID",
+                    None => language.text("Не поддержан", "Unsupported"),
+                    Some(d) if d.target().is_err() => {
+                        language.text("Нужен модуль", "Module required")
+                    }
+                    Some(_) => language.text("Точный ID", "Exact match"),
                 };
                 unsafe {
                     SendMessageW(
@@ -77,9 +128,14 @@ impl App {
         self.refresh_source_discovery_details();
     }
     pub(super) fn refresh_source_discovery_details(&self) {
+        let language = self.language;
+        let scan_message = self
+            .sources
+            .scan_status
+            .caption(language, self.sources.scan_factory.is_some());
         let caption = self.wrap_control_text(
             INFO,
-            &self.sources.scan_message,
+            &scan_message,
             px(
                 ((i64::from(self.width) * 96 / i64::from(self.dpi)) as i32 - CONTENT_LEFT - 282)
                     .max(1),
@@ -99,30 +155,42 @@ impl App {
         if let Some(candidate) = candidate {
             detail.push_str(&format!("{}\r\n{}\r\n", candidate.label, candidate.detail));
             if let Some(draft) = &candidate.draft {
-                for (label, value) in draft.labels().iter().zip(&draft.values) {
+                for (label, value) in draft_labels(draft, language).iter().zip(&draft.values) {
                     if !label.is_empty() {
                         detail.push_str(&format!(
                             "\r\n{label}: {}",
                             if value.is_empty() {
-                                "не выбран"
+                                language.text("не выбран", "not selected")
                             } else {
                                 value
                             }
                         ));
                     }
                 }
-                detail.push_str("\r\n\r\n«Настроить» перенесёт метаданные в форму. Сохранение и чтение выполняются отдельно.");
+                detail.push_str(language.text(
+                    "\r\n\r\n«Настроить выбранный» перенесёт метаданные в форму. Сохранение и чтение выполняются отдельно.",
+                    "\r\n\r\nConfigure selected sensor copies metadata into the form. Save the sensor and start readings separately.",
+                ));
             }
         } else if self.sources.inventory.is_none() {
-            detail.push_str(&format!("{}\r\n\r\n", self.sources.scan_message));
-            detail.push_str("Поиск получает идентичность устройства, а не температуру.\r\n\r\nNVIDIA: требуется vendor API.\r\nCPU: CPUID и топология Windows; Tctl поддержан только для одного AMD package, family 17h–1Ah.\r\nTT Liquid: точный MI00 и полные HID caps.\r\nDDR5: автоматическая проба SMBus не входит в этот поиск; адреса не подставляются.\r\n\r\nЧужие программы, охлаждение и подсветка не переключаются.");
+            detail.push_str(&format!("{scan_message}\r\n\r\n"));
+            detail.push_str(language.text(
+                "Поиск получает метаданные устройств.\r\n\r\nNVIDIA: требуется API производителя.\r\nCPU: CPUID и топология Windows. Для Tctl нужен один процессор AMD семейства 17h–1Ah.\r\nTT Liquid: точный MI00 и полные сведения о возможностях HID.\r\nDDR5: укажите адрес SMBus вручную.",
+                "Discovery reads device metadata.\r\n\r\nNVIDIA: requires the vendor API.\r\nCPU: uses CPUID and Windows topology. Tctl requires one AMD CPU package from families 17h–1Ah.\r\nTT Liquid: requires the exact MI00 interface and complete HID capabilities.\r\nDDR5: enter the SMBus address manually.",
+            ));
         } else {
-            detail.push_str("В этом поиске нет подходящих кандидатов.");
+            detail.push_str(language.text(
+                "В этом поиске нет подходящих кандидатов.",
+                "Discovery found no suitable candidates.",
+            ));
         }
         if let Some(inventory) = &self.sources.inventory
             && !inventory.issues.is_empty()
         {
-            detail.push_str("\r\n\r\nОграничения и ошибки поиска:");
+            detail.push_str(language.text(
+                "\r\n\r\nОграничения и ошибки поиска:",
+                "\r\n\r\nDiscovery limitations and errors:",
+            ));
             for issue in &inventory.issues {
                 detail.push_str(&format!("\r\n• {issue}"));
             }
@@ -169,10 +237,7 @@ impl App {
                 generation: _,
                 inventory,
             } => {
-                self.sources.scan_message = format!(
-                    "Найдено кандидатов: {}. Это метаданные; чтение температур не проверялось.",
-                    inventory.candidates.len()
-                );
+                self.sources.scan_status = ScanStatus::Ready(inventory.candidates.len());
                 self.sources.inventory = Some(inventory);
             }
             Outcome::Failed {
@@ -180,12 +245,11 @@ impl App {
                 error,
             } => {
                 self.sources.inventory = None;
-                self.sources.scan_message = format!("Поиск не завершён: {error}");
+                self.sources.scan_status = ScanStatus::Failed(error);
             }
             Outcome::Cancelled { generation: _ } => {
                 self.sources.inventory = None;
-                self.sources.scan_message =
-                    "Поиск отменён. Устройства и настройки не изменялись.".into();
+                self.sources.scan_status = ScanStatus::Cancelled;
             }
         }
         if self.page == Page::Sources && self.source_discovery_mode() {
@@ -202,38 +266,46 @@ impl App {
         if !self.source_discovery_mode() {
             return Ok(false);
         }
+        let language = self.language;
         match id {
             LIST if notice == LBN_SELCHANGE as u16 => self.refresh_source_discovery_details(),
             SCAN if notice == BN_CLICKED as u16 => {
-                let factory =
-                    self.sources.scan_factory.clone().ok_or(
-                        "Поиск недоступен в режиме предпросмотра. Добавьте датчик вручную.",
-                    )?;
+                let factory = self.sources.scan_factory.clone().ok_or(language.text(
+                    "Поиск недоступен в режиме предпросмотра. Добавьте датчик вручную.",
+                    "Discovery is unavailable in preview. Add a sensor manually.",
+                ))?;
                 self.sources.scan.start(factory)?;
                 self.sources.inventory = None;
-                self.sources.scan_message = "Ищу метаданные устройств…".into();
+                self.sources.scan_status = ScanStatus::Pending;
                 self.refresh_sources();
             }
             CANCEL if notice == BN_CLICKED as u16 => {
                 self.sources.scan.cancel();
-                self.sources.scan_message =
-                    "Отмена: ожидаю завершения уже начатого запроса…".into();
+                self.sources.scan_status = ScanStatus::Cancelling;
                 self.refresh_source_discovery_details();
             }
             ADOPT if notice == BN_CLICKED as u16 => {
                 if !self.sources.scan.is_idle() {
-                    return Err("Дождитесь завершения поиска.".into());
+                    return Err(language
+                        .text(
+                            "Дождитесь завершения поиска.",
+                            "Wait for discovery to finish.",
+                        )
+                        .into());
                 }
                 let index =
                     usize::try_from(unsafe { SendMessageW(self.h(LIST), LB_GETCURSEL, 0, 0) })
-                        .map_err(|_| "Выберите устройство.")?;
+                        .map_err(|_| language.text("Выберите устройство.", "Select a device."))?;
                 let draft = self
                     .sources
                     .inventory
                     .as_ref()
                     .and_then(|i| i.candidates.get(index))
                     .and_then(|c| c.draft.clone())
-                    .ok_or("Этот кандидат не поддерживается или неоднозначен.")?;
+                    .ok_or(language.text(
+                        "Этот кандидат не поддерживается или неоднозначен.",
+                        "The selected candidate is unsupported or ambiguous.",
+                    ))?;
                 if self
                     .sources
                     .catalog
@@ -241,7 +313,12 @@ impl App {
                     .iter()
                     .any(|s| s.id == draft.id)
                 {
-                    return Err("Такой идентификатор уже сохранён. Выберите его в разделе «Датчики»; поиск не заменяет сохранённые настройки.".into());
+                    return Err(language
+                        .text(
+                            "Такой идентификатор уже сохранён. Выберите его в разделе «Датчики».",
+                            "This sensor is already saved. Select it in Sensors.",
+                        )
+                        .into());
                 }
                 self.sources.selected = None;
                 self.sources.baseline = Draft::new(draft.family);
@@ -251,7 +328,12 @@ impl App {
                 }
                 self.refresh_sources();
                 self.layout(self.width, self.height);
-                self.status="Метаданные перенесены в форму. Проверьте поля и сохраните датчик; чтение не запускалось.".into();
+                self.status = language
+                    .text(
+                        "Метаданные перенесены в форму. Проверьте поля и сохраните датчик.",
+                        "Device metadata copied. Review the fields and save the sensor.",
+                    )
+                    .into();
             }
             _ => return Ok(false),
         }
@@ -407,16 +489,44 @@ pub(super) fn exercise(a: &mut App) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    if !rejected || a.sources.inventory.is_some() || !a.sources.scan_message.contains("отменён")
+    if !rejected
+        || a.sources.inventory.is_some()
+        || !matches!(a.sources.scan_status, ScanStatus::Cancelled)
     {
         return Err(
             "Cancelled source scan released its barrier or published stale inventory".into(),
         );
     }
     a.sources.inventory = Some(fixture()?);
-    a.sources.scan_message =
-        "Стенд: метаданные четырёх кандидатов. Реальное оборудование не опрашивалось.".into();
+    a.sources.scan_status = ScanStatus::Fixture;
     a.sources.scan_factory = old_factory;
     a.refresh_sources();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensor_discovery_localizes_state_and_preserves_provider_error() {
+        assert_eq!(
+            ScanStatus::Idle.caption(Language::En, true),
+            "Select Find sensors to get device metadata."
+        );
+        assert_eq!(
+            ScanStatus::Cancelled.caption(Language::Ru, true),
+            "Поиск отменён."
+        );
+        let provider_error = "NVAPI: GPU «Тест», status -6";
+        let failed = ScanStatus::Failed(provider_error.into());
+        assert_eq!(
+            failed.caption(Language::En, true),
+            format!("Discovery failed: {provider_error}")
+        );
+        assert_eq!(
+            failed.caption(Language::Ru, true),
+            format!("Поиск не завершён: {provider_error}")
+        );
+    }
 }

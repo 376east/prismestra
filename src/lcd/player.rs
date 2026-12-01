@@ -17,6 +17,8 @@ use std::{
 const STOP: u8 = 1;
 const BLANK: u8 = 2;
 const CLOSED: u8 = 128;
+// Keep unchanged content on the same acknowledged path as animated frames.
+const STATIC_REFRESH_MS: u64 = 1000;
 #[derive(Clone)]
 pub struct Requests(Arc<AtomicU8>);
 impl Default for Requests {
@@ -150,6 +152,7 @@ pub struct Player {
     state: State,
     started_ms: Option<u64>,
     last_seen_ms: Option<u64>,
+    last_content_ack_ms: Option<u64>,
     next_due: Option<u64>,
     frame_index: usize,
     source_aligned: bool,
@@ -186,6 +189,7 @@ impl Player {
             state: State::Stopped,
             started_ms: None,
             last_seen_ms: None,
+            last_content_ack_ms: None,
             next_due: None,
             frame_index: 0,
             source_aligned: true,
@@ -240,6 +244,7 @@ impl Player {
         self.state = State::Running;
         self.started_ms = None;
         self.last_seen_ms = None;
+        self.last_content_ack_ms = None;
         self.next_due = None;
         self.frame_index = 0;
         self.source_aligned = true;
@@ -352,12 +357,15 @@ impl Player {
             self.source_aligned = false;
             jpeg
         };
-        // Compare the composed bytes with the last acknowledged frame in this
-        // run. Keep polling for readings and expiry; leave animation cadence
-        // and the explicit blank transfer unchanged.
+        // Deduplicate unchanged static content until its next refresh. Changed
+        // overlays, animation and explicit blanking still send on their own schedules.
+        let single_frame = self.media.frames.len() == 1;
         let sent = self.refresh_content
-            || self.media.frames.len() != 1
-            || jpeg.as_ref() != self.sender.latest_frame();
+            || !single_frame
+            || jpeg.as_ref() != self.sender.latest_frame()
+            || self
+                .last_content_ack_ms
+                .is_none_or(|last| now - last >= STATIC_REFRESH_MS);
         if sent {
             if let Err(error) = self.sender.send_frame(&jpeg, false, now, transport) {
                 return self.failure(error);
@@ -371,6 +379,9 @@ impl Player {
         let Some(work_ms) = finished.checked_sub(now) else {
             return self.failure("Invalid monotonic LCD completion clock");
         };
+        if single_frame && sent {
+            self.last_content_ack_ms = Some(finished);
+        }
         self.last_seen_ms = Some(finished);
         self.counters.work_max_ms = self.counters.work_max_ms.max(work_ms);
         if work_ms > u64::from(delay) {
@@ -382,7 +393,10 @@ impl Player {
             self.source_aligned = true;
             self.compositor.begin_loop();
         }
-        self.next_due = Some(due);
+        self.next_due = Some(
+            self.last_content_ack_ms
+                .map_or(due, |last| due.min(last.saturating_add(STATIC_REFRESH_MS))),
+        );
         self.process_requests();
         Ok(sent.then_some(Sent {
             frame_index: Some(index),
@@ -472,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn static_png_and_jpeg_only_send_one_frame_across_repeated_polls() {
+    fn static_png_and_jpeg_refresh_unchanged_content_after_each_ack() {
         for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg] {
             let media = static_media(format, [32, 128, 200]);
             let mut player = Player::without_overlay(media.clone()).unwrap();
@@ -482,15 +496,23 @@ mod tests {
             assert!(player.poll(&off, &mut transport).unwrap().is_some());
             let writes = transport.writes;
             assert!(writes > 0);
-            for step in 1..=20 {
-                transport.now = 1000 + step * 50;
+            for expected_acks in 2..=6 {
+                let refresh = transport.now + STATIC_REFRESH_MS;
+                let writes_before_refresh = transport.writes;
+                while player.next_due_ms().unwrap() < refresh {
+                    transport.now = player.next_due_ms().unwrap();
+                    assert!(player.poll(&off, &mut transport).unwrap().is_none());
+                }
+                transport.now = refresh - 1;
                 assert!(player.poll(&off, &mut transport).unwrap().is_none());
-                assert_eq!(player.next_due_ms(), Some(transport.now + 50));
+                assert_eq!(transport.writes, writes_before_refresh);
+                transport.now = refresh;
+                assert!(player.poll(&off, &mut transport).unwrap().is_some());
+                assert_eq!(transport.acks, expected_acks);
+                assert_eq!(player.preview(), media.frames[0].jpeg.as_ref());
             }
-            assert_eq!(transport.writes, writes);
-            assert_eq!(transport.acks, 1);
-            assert_eq!(player.frames_sent(), 1);
-            assert_eq!(player.preview(), media.frames[0].jpeg.as_ref());
+            assert_eq!(transport.writes, writes * 6);
+            assert_eq!(player.frames_sent(), 6);
         }
     }
 
@@ -545,7 +567,13 @@ mod tests {
         assert_eq!(transport.acks, 2);
 
         transport.now = 6100;
-        assert!(player.poll(&changed, &mut transport).unwrap().is_none());
+        assert!(
+            player
+                .poll(&changed, &mut transport)
+                .unwrap()
+                .unwrap()
+                .overlay_applied
+        );
         transport.now = 6150;
         assert!(
             !player
@@ -557,7 +585,7 @@ mod tests {
         assert_eq!(player.preview(), media.frames[0].jpeg.as_ref());
         transport.now = 6200;
         assert!(player.poll(&changed, &mut transport).unwrap().is_none());
-        assert_eq!(transport.acks, 3);
+        assert_eq!(transport.acks, 4);
 
         transport.now = 6250;
         assert!(
@@ -568,8 +596,8 @@ mod tests {
                 .overlay_applied
         );
         assert_eq!(player.preview(), first_jpeg.as_slice());
-        assert_eq!(transport.acks, 4);
-        assert_eq!(player.counters().overlay_frames, 3);
+        assert_eq!(transport.acks, 5);
+        assert_eq!(player.counters().overlay_frames, 4);
     }
 
     #[test]

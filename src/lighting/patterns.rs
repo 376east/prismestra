@@ -81,6 +81,18 @@ impl RainbowWave {
         reverse: bool,
         single: bool,
     ) -> Result<Vec<Rgb>, &'static str> {
+        self.step_scaled(p, width, positions, reverse, single, 1.0)
+    }
+
+    pub(crate) fn step_scaled(
+        &mut self,
+        p: Playback,
+        width: i32,
+        positions: usize,
+        reverse: bool,
+        single: bool,
+        coordinate_scale: f32,
+    ) -> Result<Vec<Rgb>, &'static str> {
         p.validate(1, 100)?;
         if !(1..=50).contains(&width) || positions > 1_000_000 {
             return Err("invalid rainbow geometry");
@@ -94,7 +106,7 @@ impl RainbowWave {
             } else {
                 i
             };
-            let hue = ((self.progress + pos as f32) * width as f32) as u32;
+            let hue = ((self.progress + pos as f32 * coordinate_scale) * width as f32) as u32;
             out.push(p.adjust(hsv::to_rgb(Hsv {
                 hue,
                 saturation: 255,
@@ -226,6 +238,15 @@ impl NoiseMap {
         p: Playback,
         coordinates: &[(u32, u32)],
     ) -> Result<Vec<Rgb>, &'static str> {
+        self.step_scaled(p, coordinates, 1.0)
+    }
+
+    pub(crate) fn step_scaled(
+        &mut self,
+        p: Playback,
+        coordinates: &[(u32, u32)],
+        coordinate_scale: f32,
+    ) -> Result<Vec<Rgb>, &'static str> {
         p.validate(1, 100)?;
         if coordinates.len() > 1_000_000 {
             return Err("oversized noise frame");
@@ -239,9 +260,11 @@ impl NoiseMap {
         };
         let mut out = Vec::with_capacity(coordinates.len());
         for &(x, y) in coordinates {
-            let value = self
-                .noise
-                .value(x as f32 + xs, y as f32 + ys, self.progress as f32);
+            let value = self.noise.value(
+                x as f32 * coordinate_scale + xs,
+                y as f32 * coordinate_scale + ys,
+                self.progress as f32,
+            );
             if !value.is_finite() {
                 return Err("noise coordinate exceeds supported arithmetic range");
             }

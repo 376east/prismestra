@@ -1,6 +1,7 @@
 //! First launch discovery and journaled persistence for installed profiles.
 pub(crate) mod startup;
 
+pub(crate) use super::lighting_bindings::discovery::DiscoveryDiagnostic;
 #[cfg(test)]
 use super::lighting_bindings::discovery::openrgb_factory;
 use super::{
@@ -9,7 +10,7 @@ use super::{
     document::{Document, Lcd},
     lcd,
     lighting_bindings::discovery::{
-        Inventory, Target, native_factory, openrgb_autodiscovery_factory,
+        DiscoveryReason, Inventory, Target, native_factory, openrgb_autodiscovery_factory,
     },
     lighting_outputs::Local,
 };
@@ -29,6 +30,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -37,11 +39,15 @@ use std::{
 const BACKEND_WAIT: Duration = Duration::from_secs(35);
 const DISCOVERY_LIMIT: Duration = Duration::from_secs(42);
 const INVENTORY_WAIT: Duration = Duration::from_secs(6);
+const INVENTORY_POLL_DELAY: Duration = Duration::from_millis(250);
+const INVENTORY_FINAL_READ_BUDGET: Duration = Duration::from_secs(2);
+const OPENRGB_PROBE: &str = "OpenRGB";
 
 pub(crate) struct Plan {
     pub(crate) document: Document,
     pub(crate) local: Local,
     pub(crate) issues: Vec<String>,
+    pub(crate) diagnostics: Vec<DiscoveryDiagnostic>,
     pub(crate) unknown_openrgb_controller: bool,
     pub(crate) changed: bool,
     baseline: Option<Baseline>,
@@ -58,12 +64,27 @@ struct Scan {
     cancel: Cancellation,
     probes: Vec<(&'static str, Probe)>,
     inventory: Discovery,
+    rgb_inventory: Discovery,
+    rgb_update: Option<mpsc::Receiver<Discovery>>,
     updated: bool,
     progressive: bool,
     empty_sdk: Arc<AtomicBool>,
 }
 
 impl Scan {
+    fn new(cancel: Cancellation, progressive: bool) -> Self {
+        Self {
+            cancel,
+            probes: Vec::new(),
+            inventory: Discovery::default(),
+            rgb_inventory: Discovery::default(),
+            rgb_update: None,
+            updated: false,
+            progressive,
+            empty_sdk: Arc::default(),
+        }
+    }
+
     fn spawn(
         &mut self,
         name: &'static str,
@@ -82,6 +103,14 @@ impl Scan {
     }
 
     fn poll(&mut self) -> Option<Discovery> {
+        if let Some(inventory) = self
+            .rgb_update
+            .as_ref()
+            .and_then(|updates| updates.try_recv().ok())
+        {
+            self.rgb_inventory = inventory;
+            self.updated = true;
+        }
         let mut index = 0;
         while index < self.probes.len() {
             if !self.probes[index].1.is_finished() {
@@ -89,32 +118,35 @@ impl Scan {
                 continue;
             }
             let (name, probe) = self.probes.swap_remove(index);
-            match probe.join() {
-                Ok(Ok(inventory)) => {
-                    self.inventory.controllers.extend(inventory.controllers);
-                    self.inventory
-                        .unconfigured_argb
-                        .extend(inventory.unconfigured_argb);
-                    self.inventory.lcd_paths.extend(inventory.lcd_paths);
-                    self.inventory.ble_pixels.extend(inventory.ble_pixels);
-                    self.inventory.issues.extend(inventory.issues);
-                }
-                Ok(Err(error)) => self.inventory.issues.push(format!("{name}: {error}")),
-                Err(_) => self
-                    .inventory
-                    .issues
-                    .push(format!("{name}: поиск завершился с ошибкой.")),
+            let result = probe
+                .join()
+                .unwrap_or_else(|_| Err("поиск завершился с ошибкой.".into()));
+            let inventory = result.unwrap_or_else(|error| Discovery {
+                issues: vec![format!("{name}: {error}")],
+                ..Default::default()
+            });
+            if name == OPENRGB_PROBE {
+                self.rgb_inventory = inventory;
+                self.rgb_update = None;
+            } else {
+                self.inventory.merge(inventory);
             }
             self.updated = true;
         }
         // Empty intermediate inventories cannot add an output. Accumulate their
         // issues, but leave the planner free for the first candidate or completion.
         if self.cancel.cancelled()
-            || (!self.probes.is_empty() && (!self.progressive || !self.inventory.has_candidates()))
+            || (!self.probes.is_empty()
+                && (!self.progressive
+                    || !(self.inventory.has_candidates() || self.rgb_inventory.has_candidates())))
         {
             return None;
         }
-        std::mem::take(&mut self.updated).then(|| self.inventory.clone())
+        std::mem::take(&mut self.updated).then(|| {
+            let mut inventory = self.inventory.clone();
+            inventory.merge(self.rgb_inventory.clone());
+            inventory
+        })
     }
 }
 
@@ -245,11 +277,37 @@ pub(crate) struct Discovery {
     lcd_paths: Vec<String>,
     ble_pixels: Vec<(u64, usize)>,
     issues: Vec<String>,
+    diagnostics: Vec<DiscoveryDiagnostic>,
 }
 
 impl Discovery {
     fn has_candidates(&self) -> bool {
         !(self.controllers.is_empty() && self.lcd_paths.is_empty() && self.ble_pixels.is_empty())
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.controllers.extend(other.controllers);
+        self.unconfigured_argb.extend(other.unconfigured_argb);
+        self.lcd_paths.extend(other.lcd_paths);
+        self.ble_pixels.extend(other.ble_pixels);
+        self.issues.extend(other.issues);
+        self.diagnostics.extend(other.diagnostics);
+    }
+}
+
+impl From<Inventory> for Discovery {
+    fn from(inventory: Inventory) -> Self {
+        Self {
+            controllers: inventory
+                .candidates
+                .into_iter()
+                .filter_map(|c| c.controller)
+                .collect(),
+            issues: inventory.issues,
+            unconfigured_argb: inventory.unconfigured_argb,
+            diagnostics: inventory.diagnostics,
+            ..Default::default()
+        }
     }
 }
 
@@ -276,14 +334,7 @@ fn discover(
             _ => None,
         })
         .collect();
-    let mut scan = Scan {
-        cancel,
-        probes: Vec::new(),
-        inventory: Discovery::default(),
-        updated: false,
-        progressive,
-        empty_sdk: Arc::default(),
-    };
+    let mut scan = Scan::new(cancel, progressive);
     let ble_cancel = deadline.clone();
     scan.spawn("Surplife E1", move || {
         let mut control = crate::runtime::adapters::Control::new(ble_cancel);
@@ -317,11 +368,20 @@ fn discover(
             ..Default::default()
         })
     });
+    let (publish_rgb, receive_rgb) = mpsc::channel();
+    scan.rgb_update = Some(receive_rgb);
     let empty_sdk = scan.empty_sdk.clone();
-    scan.spawn("OpenRGB", move || {
-        discover_rgb(endpoint, guard, deadline, started, || {
-            empty_sdk.store(true, Ordering::Release);
-        })
+    scan.spawn(OPENRGB_PROBE, move || {
+        discover_rgb(
+            endpoint,
+            guard,
+            deadline,
+            started,
+            || empty_sdk.store(true, Ordering::Release),
+            |first| {
+                let _ = publish_rgb.send(first);
+            },
+        )
     });
     scan
 }
@@ -332,6 +392,7 @@ fn discover_rgb(
     deadline: Cancellation,
     started: Instant,
     observe_empty: impl FnOnce(),
+    publish_first: impl FnOnce(Discovery),
 ) -> Result<Discovery, String> {
     let guard = guard?.ok_or("Управляемый backend недоступен для первичного поиска.")?;
     if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
@@ -348,17 +409,66 @@ fn discover_rgb(
         }
     }
     let until = (Instant::now() + INVENTORY_WAIT).min(started + DISCOVERY_LIMIT);
-    let inventory = discover_openrgb_inventory(endpoint, guard, deadline, until, observe_empty)?;
-    Ok(Discovery {
-        controllers: inventory
-            .candidates
-            .into_iter()
-            .filter_map(|c| c.controller)
-            .collect(),
-        issues: inventory.issues,
-        unconfigured_argb: inventory.unconfigured_argb,
-        ..Default::default()
-    })
+    settle_openrgb_inventory(
+        endpoint,
+        guard,
+        deadline,
+        until,
+        observe_empty,
+        publish_first,
+    )
+}
+
+fn settle_openrgb_inventory(
+    endpoint: SocketAddr,
+    guard: SocketGuard,
+    deadline: Cancellation,
+    until: Instant,
+    observe_empty: impl FnOnce(),
+    publish_first: impl FnOnce(Discovery),
+) -> Result<Discovery, String> {
+    let first = discover_openrgb_inventory(
+        endpoint,
+        guard.clone(),
+        deadline.clone(),
+        until,
+        observe_empty,
+    )?;
+    let Some(read_at) = until.checked_sub(INVENTORY_FINAL_READ_BUDGET) else {
+        return Ok(first.into());
+    };
+    if first.candidates.is_empty() || read_at <= Instant::now() {
+        return Ok(first.into());
+    }
+    // Let the first supported devices light while the backend can finish
+    // enumerating its remaining controllers. Replace this snapshot on success.
+    let mut first = Discovery::from(first);
+    publish_first(first.clone());
+    while let Some(remaining) = read_at.checked_duration_since(Instant::now()) {
+        if deadline.cancelled() {
+            return Err(cancelled());
+        }
+        thread::sleep(remaining.min(INVENTORY_POLL_DELAY));
+    }
+    let cancel = deadline
+        .with_guard(Arc::new(move || {
+            if Instant::now() >= until {
+                Err("Поиск OpenRGB превысил лимит времени.".into())
+            } else {
+                Ok(())
+            }
+        }))
+        .with_socket_guard(guard);
+    let target = Target::Device(device_setup::preset("openrgb-controller")?.device("rgb-search")?);
+    match openrgb_autodiscovery_factory(endpoint)(target, cancel) {
+        Ok(final_inventory) => Ok(final_inventory.into()),
+        Err(error) => {
+            first
+                .issues
+                .push(format!("Повторное чтение списка OpenRGB: {error}"));
+            Ok(first)
+        }
+    }
 }
 
 fn discover_openrgb_inventory(
@@ -371,7 +481,7 @@ fn discover_openrgb_inventory(
     let target = Target::Device(device_setup::preset("openrgb-controller")?.device("rgb-search")?);
     let factory = openrgb_autodiscovery_factory(endpoint);
     let scan_cancel = deadline.with_socket_guard(guard.clone());
-    let poll_delay = Duration::from_millis(250);
+    let poll_delay = INVENTORY_POLL_DELAY;
     let mut retried = false;
     let mut observe_empty = Some(observe_empty);
     loop {
@@ -405,6 +515,7 @@ fn discover_openrgb_inventory(
         // Only a successful SDK inventory with no controllers emits this signal.
         if inventory.issues.is_empty()
             && inventory.unconfigured_argb.is_empty()
+            && inventory.diagnostics.is_empty()
             && let Some(observe_empty) = observe_empty.take()
         {
             observe_empty();
@@ -434,6 +545,17 @@ fn controller_label(controller: &ControllerInfo) -> String {
     } else {
         name
     }
+}
+
+fn controller_diagnostic(
+    controller: &ControllerInfo,
+    reason: DiscoveryReason,
+) -> DiscoveryDiagnostic {
+    DiscoveryDiagnostic::new(
+        controller_label(controller),
+        reason,
+        controller.kind.eq_ignore_ascii_case("unknown"),
+    )
 }
 
 fn native_route(controller: &ControllerInfo) -> Option<String> {
@@ -512,6 +634,7 @@ fn assemble(
         lcd_paths,
         ble_pixels,
         mut issues,
+        mut diagnostics,
         ..
     } = inventory;
     let initial_devices = document.lighting.setup.devices.len();
@@ -541,7 +664,6 @@ fn assemble(
     let setup = &mut document.lighting.setup;
     let mut reconciled = false;
     let mut mapped = Vec::new();
-    let mut unknown_openrgb_controller = false;
     let mut remaining_points = MAX_POINTS.saturating_sub(setup.canvas.points.len());
     for (identity, rows) in by_identity {
         if local_routes.contains(&format!("openrgb:{identity}")) {
@@ -549,6 +671,9 @@ fn assemble(
             continue;
         }
         if rows.len() != 1 {
+            diagnostics.extend(rows.iter().map(|controller| {
+                controller_diagnostic(controller, DiscoveryReason::AmbiguousIdentity)
+            }));
             issues.push(
                 "Пропущен OpenRGB-контроллер с неоднозначной физической идентичностью.".into(),
             );
@@ -556,18 +681,36 @@ fn assemble(
         }
         let controller = rows.into_iter().next().unwrap();
         if controller.kind.eq_ignore_ascii_case("unknown") {
-            unknown_openrgb_controller = true;
+            diagnostics.push(controller_diagnostic(
+                &controller,
+                DiscoveryReason::UnknownController,
+            ));
             issues.push(format!(
                 "{}: OpenRGB не определил тип устройства. Проверьте доступные типы через «Добавить устройство».",
                 controller_label(&controller),
             ));
             continue;
         }
-        if !controller.supports_direct || controller.kind.eq_ignore_ascii_case("virtual") {
+        if controller.kind.eq_ignore_ascii_case("virtual") {
+            diagnostics.push(controller_diagnostic(
+                &controller,
+                DiscoveryReason::VirtualController,
+            ));
+            continue;
+        }
+        if !controller.supports_direct {
+            diagnostics.push(controller_diagnostic(
+                &controller,
+                DiscoveryReason::NoDirectOutput,
+            ));
             continue;
         }
         let route = native_route(&controller);
         if route.as_ref().is_some_and(|route| route_counts[route] > 1) {
+            diagnostics.push(controller_diagnostic(
+                &controller,
+                DiscoveryReason::AmbiguousNativeRoute,
+            ));
             issues.push("Пропущен OpenRGB-контроллер с неоднозначным HID/COM-подключением.".into());
             continue;
         }
@@ -590,25 +733,45 @@ fn assemble(
             {
                 let current = local.devices.get_mut(&device.id).unwrap();
                 match reconcile_skydimo(device, current, &controller, port, sdk_binding()) {
-                    Ok(changed) => reconciled |= changed,
+                    Ok(true) => {
+                        reconciled = true;
+                        continue;
+                    }
+                    Ok(false) => {}
                     Err(error) => issues.push(error),
                 }
             }
+            diagnostics.push(controller_diagnostic(
+                &controller,
+                DiscoveryReason::NativeRouteAlreadyBound,
+            ));
             continue;
         }
         let label = controller_label(&controller);
         let id = logical_id("auto-rgb", &identity);
         if ids.contains(&id) {
+            diagnostics.push(controller_diagnostic(
+                &controller,
+                DiscoveryReason::LogicalIdInUse,
+            ));
             issues.push(format!(
                 "{label}: логический идентификатор уже используется."
             ));
             continue;
         }
         if mapped.len() + setup.devices.len() >= MAX_DEVICES || controller.leds > remaining_points {
+            diagnostics.push(controller_diagnostic(
+                &controller,
+                DiscoveryReason::MapCapacity,
+            ));
             issues.push(format!("{label}: превышена вместимость карты."));
             continue;
         }
         let Ok(points) = devices::openrgb::positions(&controller) else {
+            diagnostics.push(controller_diagnostic(
+                &controller,
+                DiscoveryReason::InvalidGeometry,
+            ));
             issues.push(format!(
                 "{label}: геометрия контроллера не прошла проверку."
             ));
@@ -684,6 +847,18 @@ fn assemble(
     let tiles = free_tiles(&setup.canvas, mapped.len());
     if tiles.len() < mapped.len() {
         issues.push("Для части новых устройств нет свободного места на сохранённой карте.".into());
+        diagnostics.extend(
+            mapped[tiles.len()..]
+                .iter()
+                .filter(|item| matches!(item.binding, Binding::OpenRgb { .. }))
+                .map(|item| {
+                    DiscoveryDiagnostic::new(
+                        item.device.label.clone(),
+                        DiscoveryReason::NoFreeMapTile,
+                        false,
+                    )
+                }),
+        );
     }
     for (item, tile) in mapped.into_iter().zip(tiles) {
         local_routes.extend(item.native_route);
@@ -760,7 +935,8 @@ fn assemble(
         document,
         local,
         issues,
-        unknown_openrgb_controller,
+        unknown_openrgb_controller: diagnostics.iter().any(|row| row.unknown_controller),
+        diagnostics,
         changed,
         baseline: None,
     })
@@ -1518,17 +1694,156 @@ mod tests {
     };
 
     #[test]
+    fn sdk_discovery_preserves_rejected_unknown_and_binds_healthy_controller() {
+        let peer = openrgb_peer::Peer::with_unknown_neighbor_without_direct();
+        let inventory = discover_openrgb_inventory(
+            peer.endpoint,
+            Arc::new(|_| Ok(())),
+            Cancellation::default(),
+            Instant::now() + INVENTORY_WAIT,
+            || panic!("a rejected device is not an empty SDK inventory"),
+        )
+        .unwrap();
+        assert_eq!(inventory.candidates.len(), 1);
+        assert_eq!(
+            inventory.candidates[0].controller.as_ref().unwrap().name,
+            "Fixture"
+        );
+        let inventory = scan_fixture(
+            false,
+            Ok(inventory.into()),
+            Ok(Discovery::default()),
+            Ok(Discovery::default()),
+        );
+        let (_fixture, profile, state, _) = crate::app::installed::tests::fresh_profile();
+        let document = Document::load(&profile).unwrap();
+        let local = Local::read(&state.join(LOCAL_NAME), &document).unwrap();
+        let original = baseline(&state, &profile, &document, &local).unwrap();
+        let mut plan =
+            assemble(document, local, peer.endpoint, inventory, || unreachable!()).unwrap();
+        assert!(plan.unknown_openrgb_controller);
+        assert_eq!(
+            serde_json::to_value(&plan.diagnostics).unwrap(),
+            serde_json::json!([{"label": "Unknown fixture", "reason": "noDirectOutput"}])
+        );
+        plan.baseline = Some(original);
+        persist(&state, &profile, &plan).unwrap();
+        let saved = Document::load(&profile).unwrap();
+        assert_eq!(saved.lighting.setup.devices.len(), 1);
+        let device = &saved.lighting.setup.devices[0];
+        assert_eq!(device.label, "Fixture");
+        let local = Local::read(&state.join(LOCAL_NAME), &saved).unwrap();
+        assert_eq!(local.devices.len(), 1);
+        assert!(matches!(local.devices[&device.id], Binding::OpenRgb { .. }));
+        assert!(
+            peer.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| !matches!(call.1, 1050 | 1101))
+        );
+    }
+
+    #[test]
+    fn sdk_discovery_keeps_geometry_and_identity_rejections_distinct() {
+        for (serial, expected_candidates) in [("INVALID-SERIAL", 1), ("FAKE-SERIAL", 0)] {
+            let peer = openrgb_peer::Peer::with_invalid_neighbor(serial);
+            let target = Target::Device(
+                device_setup::preset("openrgb-controller")
+                    .unwrap()
+                    .device("rgb-search")
+                    .unwrap(),
+            );
+            let inventory =
+                openrgb_autodiscovery_factory(peer.endpoint)(target, Cancellation::default())
+                    .unwrap();
+            assert_eq!(inventory.candidates.len(), expected_candidates);
+            let reasons: Vec<_> = inventory.diagnostics.iter().map(|row| row.reason).collect();
+            if expected_candidates == 0 {
+                assert_eq!(
+                    reasons,
+                    [
+                        DiscoveryReason::AmbiguousIdentity,
+                        DiscoveryReason::InvalidGeometry
+                    ]
+                );
+            } else {
+                assert_eq!(reasons, [DiscoveryReason::InvalidGeometry]);
+            }
+        }
+    }
+
+    #[test]
+    fn sdk_inventory_observes_late_controller_after_first_light() {
+        let peer = openrgb_peer::Peer::with_late_neighbor();
+        let (send, receive) = mpsc::channel();
+        let cancel = Cancellation::default();
+        let mut scan = Scan::new(cancel.clone(), true);
+        scan.rgb_update = Some(receive);
+        let endpoint = peer.endpoint;
+        let start = Instant::now();
+        let until = start + Duration::from_secs(3);
+        scan.spawn(OPENRGB_PROBE, move || {
+            settle_openrgb_inventory(
+                endpoint,
+                Arc::new(|_| Ok(())),
+                cancel,
+                until,
+                || panic!("inventory starts with a healthy controller"),
+                |inventory| send.send(inventory).unwrap(),
+            )
+        });
+        let mut worker = Worker {
+            scan: Some(scan),
+            task: None,
+        };
+        let first = loop {
+            if let Some(inventory) = worker.poll_inventory() {
+                break inventory;
+            }
+            assert!(
+                Instant::now() < until,
+                "the first inventory was not published"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!worker.is_idle(), "first light waited for the settle read");
+        assert_eq!(first.controllers.len(), 1);
+        let (document, local) = empty();
+        let first = assemble(document, local, endpoint, first, || unreachable!()).unwrap();
+        assert!(first.changed);
+        assert_eq!(first.document.lighting.setup.devices.len(), 1);
+        let first_device = first.document.lighting.setup.devices[0].clone();
+        let first_binding = first.local.devices[&first_device.id].clone();
+
+        let final_inventory = finish_scan(&mut worker);
+        assert_eq!(final_inventory.controllers.len(), 2);
+        let final_plan = assemble(
+            first.document,
+            first.local,
+            endpoint,
+            final_inventory,
+            || unreachable!(),
+        )
+        .unwrap();
+        assert!(final_plan.changed);
+        assert_eq!(final_plan.document.lighting.setup.devices.len(), 2);
+        assert_eq!(final_plan.document.lighting.setup.devices[0], first_device);
+        assert_eq!(final_plan.local.devices[&first_device.id], first_binding);
+        assert_eq!(
+            final_plan.document.lighting.setup.devices[1].label,
+            "Late fixture"
+        );
+        let calls = peer.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|call| call.1 == 0).count(), 2);
+        assert!(calls.iter().all(|call| !matches!(call.1, 1050 | 1101)));
+    }
+
+    #[test]
     fn sdk_signals_empty_while_scan_can_still_find_a_late_controller() {
         let peer = openrgb_peer::Peer::new(false);
         peer.hide_inventory(true);
-        let mut scan = Scan {
-            cancel: Cancellation::default(),
-            probes: Vec::new(),
-            inventory: Discovery::default(),
-            updated: false,
-            progressive: true,
-            empty_sdk: Arc::default(),
-        };
+        let mut scan = Scan::new(Cancellation::default(), true);
         let empty_sdk = scan.empty_sdk.clone();
         let endpoint = peer.endpoint;
         let cancel = scan.cancel.clone();
@@ -1541,6 +1856,7 @@ mod tests {
                 || {
                     empty_sdk.store(true, Ordering::Release);
                 },
+                |_| {},
             )
         });
         let mut worker = Worker {
@@ -1729,14 +2045,7 @@ mod tests {
         lcd: Result<Discovery, String>,
         ble: Result<Discovery, String>,
     ) -> Discovery {
-        let mut scan = Scan {
-            cancel: Cancellation::default(),
-            probes: Vec::new(),
-            inventory: Discovery::default(),
-            updated: false,
-            progressive,
-            empty_sdk: Arc::default(),
-        };
+        let mut scan = Scan::new(Cancellation::default(), progressive);
         scan.spawn("OpenRGB", move || openrgb);
         scan.spawn("TT LCD", move || lcd);
         scan.spawn("Surplife E1", move || ble);
@@ -1771,14 +2080,7 @@ mod tests {
             let mut local = Local::read(&state.join(LOCAL_NAME), &document).unwrap();
             let (send_lcd, wait_lcd) = std::sync::mpsc::channel();
             let (send_rgb, wait_rgb) = std::sync::mpsc::channel();
-            let mut scan = Scan {
-                cancel: Cancellation::default(),
-                probes: Vec::new(),
-                inventory: Discovery::default(),
-                updated: false,
-                progressive: true,
-                empty_sdk: Arc::default(),
-            };
+            let mut scan = Scan::new(Cancellation::default(), true);
             scan.spawn("Surplife E1", || Err("fixture: radio unavailable".into()));
             scan.spawn("TT LCD", move || {
                 wait_lcd.recv().map_err(|error| error.to_string())
@@ -1899,12 +2201,8 @@ mod tests {
             }),
         };
         let mut scan = Scan {
-            cancel: Cancellation::default(),
-            probes: Vec::new(),
             inventory: initial,
-            updated: false,
-            progressive: true,
-            empty_sdk: Arc::default(),
+            ..Scan::new(Cancellation::default(), true)
         };
         scan.spawn("OpenRGB", || {
             Ok(Discovery {
@@ -2142,14 +2440,7 @@ mod tests {
         let asset_root = state.join("assets");
         let (release, waiting) = std::sync::mpsc::channel();
         let address = 0x1234_5678_9abc;
-        let mut scan = Scan {
-            cancel: Cancellation::default(),
-            probes: Vec::new(),
-            inventory: Discovery::default(),
-            updated: false,
-            progressive: true,
-            empty_sdk: Arc::default(),
-        };
+        let mut scan = Scan::new(Cancellation::default(), true);
         scan.spawn("OpenRGB", move || {
             waiting.recv().map_err(|error| error.to_string())?;
             Ok(Discovery {
