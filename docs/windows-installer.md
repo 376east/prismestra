@@ -4,15 +4,19 @@ Download Setup from [Get Windows Setup](https://376east.github.io/prismestra/?do
 
 ## Install and use
 
-1. Run Setup from the Windows account you use for Prismestra. Approve the Windows elevation prompt to install the application.
-2. Open **Prismestra** from the Start menu and look in **Devices** to see what connected automatically.
-3. In **Scenes**, pick an effect and click **Apply scene**. Closing the editor leaves the scene running.
+1. Double-click Setup in the Windows account you use for Prismestra. Approve the Windows prompt and click **Install**.
+2. Prismestra opens when Setup completes with the default options. If Setup asks you to restart, restart Windows and open Prismestra from Start. If you opted to open it later, use Start.
+3. Check what connected under **Devices**. To change the effect, select a scene and click **Apply scene**. Closing the editor leaves the scene running.
+
+If Setup says it could not change sign-in startup, run the same downloaded file again by double-clicking it from your usual Windows account. Choose **Turn on sign-in startup for this account** to enable it. Opening Setup already elevated can prevent Windows from identifying the ordinary account.
 
 Prismestra 0.2.4 Light and Offline Setup are unsigned. If [Windows SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) shows **Windows protected your PC**, [verify the download](#verify-the-download) first. If the SHA-256 matches and you trust the download, select **More info**, then **Run anyway** if Windows offers it. If policy blocks Setup on a managed PC, contact your administrator.
 
 ## Verify the download
 
 GitHub shows the SHA-256 digest beside each installer under **Assets** on the [official release page](https://github.com/376east/prismestra/releases/latest). With PowerShell open in your Downloads folder, run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\FILE'` with `FILE` replaced by the exact name of the installer you downloaded. Compare the result with the checksum on that installer’s release before running it.
+
+Setup installs Prismestra in Program Files and adds it to the Start menu. On the first screen you can turn off sign-in startup, open the editor later, or add a desktop shortcut. The desktop shortcut is off by default.
 
 ## Updates and uninstall
 

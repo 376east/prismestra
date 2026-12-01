@@ -4,6 +4,13 @@ This file records notable changes to Prismestra. The format follows [Keep a Chan
 
 [Download for Windows](https://376east.github.io/prismestra/?download=1) · [Device compatibility](docs/compatibility.md)
 
+## Unreleased
+
+### Changed
+
+- **Windows Setup.** A fresh install shows one options page, then opens Prismestra when setup completes. A desktop shortcut is optional.
+- **Editor language.** Prismestra defaults to Russian on Russian Windows accounts and keeps any saved language choice.
+
 <a name="release-024"></a>
 
 ## 0.2.4 - 2026-11-30

@@ -366,6 +366,36 @@ exit 0
         conflict = "WizardIsTaskSelected('autostart') and WizardIsTaskSelected('disableautostart')"
         self.assertLess(prepare.index(conflict), prepare.index("GuardInstall('Check')"))
 
+    def test_desktop_shortcut_is_optional_and_starts_the_installed_session(self):
+        source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
+        tasks = source.split("[Tasks]", 1)[1].split("[Files]", 1)[0]
+        self.assertRegex(tasks, r'Name: "desktopicon";[^\n]*Flags: unchecked')
+        icons = source.split("[Icons]", 1)[1].split("[UninstallDelete]", 1)[0]
+        self.assertRegex(icons, r'Name: "\{commonprograms\}[^\n]*Parameters: "--installed"')
+        self.assertRegex(icons, r'Name: "\{commondesktop\}[^\n]*Parameters: "--installed";[^\n]*Tasks: desktopicon')
+
+    def test_fresh_setup_skips_extra_pages_only_when_it_can_continue(self):
+        source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
+        self.assertIn("DisableStartupPrompt=yes", source)
+        self.assertIn("DisableWelcomePage=yes", source)
+        skip = source.split("function ShouldSkipPage(", 1)[1].split("procedure CurPageChanged(", 1)[0]
+        self.assertIn("if WizardSilent or StartupUpdate then Exit;", skip)
+        self.assertIn("if PageID = wpReady then Result := True", skip)
+        self.assertIn("UpdateFinalized and LaunchAfterSetup and not LaunchDeferred", skip)
+        for condition in ("RebootRequired", "StartupPreferenceDeferred", "PawnIODeferred",
+                          "LegacyStartupPermissionsDeferred"):
+            self.assertIn(f"not {condition}", skip)
+        page = source.split("procedure CurPageChanged(", 1)[1].split("#endif", 1)[0]
+        self.assertIn("SelectTasksLabel.Caption := 'Install in ' + InstallPath", page)
+        self.assertIn("SetupMessage(msgButtonInstall)", page)
+        self.assertIn("Open it from the Start menu", page)
+        self.assertIn("double-click Setup from your usual Windows account", page)
+        steps = source.split("procedure CurStepChanged(", 1)[1].split("procedure RemoveLoadedRunEntries;", 1)[0]
+        launch = steps.split("if (Step = ssPostInstall) and not WizardSilent", 1)[1]
+        self.assertIn("UpdateFinalized and WizardIsTaskSelected('launch')", launch)
+        self.assertIn("RunOriginalInstalledCommand('--setup-launch-installed')", launch)
+        self.assertLess(steps.index("ApplyStartupPreference;"), steps.index(launch))
+
     def test_setup_notifies_only_interactive_verified_legacy_deferrals(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
         legacy = source.split("function LegacyStartup(", 1)[1].split("#endif", 1)[0]

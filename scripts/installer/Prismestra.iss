@@ -8,6 +8,8 @@ VersionInfoVersion={#InstallerVersion}
 AppPublisher=Prismestra
 AppPublisherURL=https://github.com/376east/prismestra
 DefaultDirName={autopf}\{#ProductDirectory}
+DisableStartupPrompt=yes
+DisableWelcomePage=yes
 DisableDirPage=yes
 UsePreviousAppDir=no
 DisableProgramGroupPage=yes
@@ -37,8 +39,11 @@ Name: "autostart"; Description: "Turn on sign-in startup for this account"; Grou
 Name: "disableautostart"; Description: "Turn off sign-in startup for this account"; GroupDescription: "Leave both startup options clear to keep the current setting"; Flags: unchecked checkedonce; Check: IsStartupUpdate
 #endif
 Name: "launch"; Description: "Open Prismestra after installation"
+#ifndef LifecycleTest
+Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+#endif
 #ifdef IncludePawnIO
-Name: "pawnio"; Description: "Install the shared PawnIO driver if missing (for supported PC lighting)"
+Name: "pawnio"; Description: "Enable supported RAM and motherboard lighting (installs PawnIO)"; Check: OfferPawnIO
 #endif
 
 [Files]
@@ -64,6 +69,9 @@ Source: "prerequisites\PawnIO_setup.exe"; Flags: dontcopy solidbreak
 
 [Icons]
 Name: "{commonprograms}\{#ShortcutName}"; Filename: "{app}\Prismestra.exe"; Parameters: "--installed"; WorkingDir: "{app}"
+#ifndef LifecycleTest
+Name: "{commondesktop}\{#ShortcutName}"; Filename: "{app}\Prismestra.exe"; Parameters: "--installed"; WorkingDir: "{app}"; Tasks: desktopicon
+#endif
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
@@ -91,6 +99,9 @@ var
   ManagedUpdate: Boolean;
   UpdateFinalized: Boolean;
   PawnIODeferred: Boolean;
+  StartupPreferenceDeferred: Boolean;
+  LaunchAfterSetup: Boolean;
+  LaunchDeferred: Boolean;
   StartupUpdate: Boolean;
 #endif
 
@@ -300,6 +311,13 @@ begin
   if Result then Log(FileName + ' exit code ' + IntToStr(Code))
   else Log(FileName + ' could not start: ' + IntToStr(Code));
 end;
+
+#ifdef IncludePawnIO
+function OfferPawnIO: Boolean;
+begin
+  Result := not PawnIOPresent;
+end;
+#endif
 
 function ValidSID(const Value: String): Boolean;
 var
@@ -537,11 +555,13 @@ begin
 
   SID := OriginalStartupSID;
   if SID = '' then begin
+    StartupPreferenceDeferred := StartupUpdate or (Preference = 'enable');
     Log('Could not verify the original ordinary user. Previous sign-in startup was preserved.');
     Exit;
   end;
   Operation := '--startup-' + Preference;
   if not RunInstalledPolicy(Operation + ' ' + SID) then begin
+    StartupPreferenceDeferred := True;
     Log('Could not apply the original ordinary user''s sign-in startup preference. Previous startup entries were preserved.');
     Exit;
   end;
@@ -668,15 +688,47 @@ begin
   else if RebootRequired then Result := StrToIntDef(ExpandConstant('{param:RESTARTEXITCODE|3010}'), 3010);
 end;
 
-procedure CurPageChanged(CurPageID: Integer);
+function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  if (CurPageID = wpFinished) and not UpdateFinalized then begin
+  Result := False;
+  if WizardSilent or StartupUpdate then Exit;
+  if PageID = wpReady then Result := True
+  else if PageID = wpFinished then
+    Result := UpdateFinalized and LaunchAfterSetup and not LaunchDeferred and
+      not RebootRequired and not StartupPreferenceDeferred and
+      not PawnIODeferred and not LegacyStartupPermissionsDeferred;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  Message: String;
+begin
+  if (CurPageID = wpSelectTasks) and not StartupUpdate then begin
+    WizardForm.SelectTasksLabel.Caption := 'Install in ' + InstallPath;
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+    Exit;
+  end;
+  if CurPageID <> wpFinished then Exit;
+  if not UpdateFinalized then begin
     WizardForm.FinishedLabel.Caption := UnfinishedUpdateMessage;
     if WizardForm.NoRadio.Visible then WizardForm.NoRadio.Checked := True;
-  end else if (CurPageID = wpFinished) and RebootRequired then begin
-    WizardForm.FinishedLabel.Caption := 'Restart Windows to complete the installation of shared runtimes.'#13#10#13#10 +
-      WizardForm.FinishedLabel.Caption;
+    Exit;
   end;
+  if RebootRequired then
+    Message := 'Restart Windows to finish installing the required runtimes. Then open Prismestra from Start.'
+  else if LaunchDeferred then
+    Message := 'Prismestra is installed. Open it from the Start menu in your usual Windows account.'
+  else if LaunchAfterSetup then
+    Message := 'Prismestra is installed and opening.'
+  else
+    Message := 'Prismestra is installed. Open it from the Start menu when you are ready.';
+  if StartupPreferenceDeferred then
+    Message := Message + #13#10#13#10 +
+      'Setup could not change sign-in startup. To try again, double-click Setup from your usual Windows account.';
+  if PawnIODeferred then
+    Message := Message + #13#10#13#10 +
+      'Setup could not install PawnIO. Some RAM and motherboard lights may be unavailable.';
+  WizardForm.FinishedLabel.Caption := Message;
 end;
 #endif
 
@@ -709,13 +761,18 @@ begin
     end;
 #endif
   end;
+#ifdef LifecycleTest
   if (Step = ssDone) and not WizardSilent and not RebootRequired and
-#ifndef LifecycleTest
-    UpdateFinalized and
-#endif
     WizardIsTaskSelected('launch') and not RunOriginalInstalledCommand('--setup-launch-installed') then
     Log('Setup could not open Prismestra. Open Prismestra from the Start menu in your usual Windows account.');
-#ifndef LifecycleTest
+#else
+  if (Step = ssPostInstall) and not WizardSilent and not RebootRequired and
+    UpdateFinalized and WizardIsTaskSelected('launch') then begin
+    LaunchAfterSetup := True;
+    LaunchDeferred := not RunOriginalInstalledCommand('--setup-launch-installed');
+    if LaunchDeferred then
+      Log('Setup could not open Prismestra. Open Prismestra from the Start menu in your usual Windows account.');
+  end;
   if (Step = ssDone) and not WizardSilent and LegacyStartupPermissionsDeferred then
     SuppressibleMsgBox(
       'Your Prismestra profile was imported. Setup kept the old Prismestra sign-in tasks enabled because it could not verify Task Scheduler permissions.'#13#10#13#10 +
