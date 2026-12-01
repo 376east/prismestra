@@ -545,6 +545,7 @@ struct App {
     was_pending: bool,
     context_revision: u64,
     profile_revision: u64,
+    active_library_scene: Option<(u64, String)>,
     scene_lamp_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     lcd_image: Vec<u8>,
     lcd_image_size: (u32, u32),
@@ -2254,6 +2255,7 @@ impl App {
         } else {
             self.runtime.set_scene(scene)?;
         }
+        self.active_library_scene = None;
         self.dirty = true;
         self.status = "Сцена изменена и ещё не сохранена.".into();
         self.sync();
@@ -3898,6 +3900,7 @@ fn run_inner_with_language(
         was_pending: false,
         context_revision: 1,
         profile_revision: 1,
+        active_library_scene: None,
         scene_lamp_cancel: None,
         lcd_image: vec![],
         lcd_image_size: (0, 0),

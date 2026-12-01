@@ -1133,6 +1133,55 @@ fn editor_field(field: &super::super::editor::Field, page: Page, language: Langu
     json!({"key":field.key,"label":label,"value":field.value,"hint":hint,"file":field.file,"choices":choices})
 }
 
+fn default_legacy_scene(
+    entry: &crate::ui::catalog::Entry,
+    bindings: &Result<super::alice::Bindings, String>,
+) -> bool {
+    entry.id == "current"
+        && entry.name == "Моя сцена"
+        && bindings
+            .as_ref()
+            .is_ok_and(|bindings| bindings.lookup(entry).is_none())
+}
+
+fn active_scene_id<'a>(
+    session: &'a Session,
+    scene: &Scene,
+    selected: Option<&str>,
+) -> Option<&'a str> {
+    let matching = || {
+        session
+            .catalog
+            .entries
+            .iter()
+            .filter(|entry| entry.scene == *scene)
+    };
+    if let Some(selected) = selected
+        && let Some(entry) = matching().find(|entry| entry.id == selected)
+    {
+        return Some(&entry.id);
+    }
+    if let Some(entry) = matching()
+        .find(|entry| entry.id != "current")
+        .or_else(|| matching().next())
+    {
+        return Some(&entry.id);
+    }
+    let scene = json!(scene);
+    session
+        .built_in_cards
+        .iter()
+        .find(|card| card["scene"] == scene)
+        .and_then(|card| card["id"].as_str())
+}
+
+fn selected_library_scene(app: &App) -> Option<&str> {
+    app.active_library_scene
+        .as_ref()
+        .filter(|(profile, _)| *profile == app.profile_revision)
+        .map(|(_, id)| id.as_str())
+}
+
 fn snapshot(state: &State) -> Result<Value, String> {
     let slot = state.app.try_borrow().map_err(|_| "Редактор занят")?;
     let app = slot.as_ref().ok_or("Нет сессии")?;
@@ -1161,6 +1210,9 @@ fn snapshot(state: &State) -> Result<Value, String> {
         .filter_map(|entry| {
             let card = session.catalog_view.get(&entry.id)?;
             let mut card = card.clone();
+            if default_legacy_scene(entry, &session.alice_bindings) {
+                card["seededCurrent"] = json!(true);
+            }
             match session.alice_bindings.as_ref().ok().and_then(|bindings| bindings.lookup(entry)) {
                 Some((binding, true)) => {
                     card["aliceLamp"] = json!({"label":binding.label(),"brightness":binding.brightness,"allowPowerOn":binding.allow_power_on});
@@ -1174,6 +1226,11 @@ fn snapshot(state: &State) -> Result<Value, String> {
         .collect::<Vec<_>>();
     let mut value = json!({"kind":"snapshot","state":{"scene":app.runtime.project().scene,"draftScene":session.draft.as_ref().map(|draft| &draft.scene),"draftOrigin":session.draft.as_ref().and_then(|draft| draft.origin.as_ref()),"library":library,"devices":app.runtime.document().lighting.setup.devices,"deviceCandidates":device_candidates(app),"deviceActivity":device_activity(app),"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error()),"profilePath":app.path.as_ref().map(|p|p.to_string_lossy()),"editor":editor,"nativeForm":native_forms::snapshot(app, state.language),"nativeAux":native_forms::aux_snapshot(app, state.language),"draftDevices":app.editor.as_ref().filter(|e|e.page==Page::Devices).map(|e|&e.document.lighting.setup.devices)}});
     value["state"]["installedProfile"] = json!(app.installed_profile_root.is_some());
+    value["state"]["activeSceneId"] = json!(active_scene_id(
+        session,
+        &app.runtime.project().scene,
+        selected_library_scene(app)
+    ));
     value["state"]["cardPreviewIntervalMs"] = json!(CARD_FRAME_INTERVAL.as_millis());
     value["state"]["preferredUiLanguage"] = json!(locale::Language::load(&app.state_dir));
     value["state"]["startupDiscoveryRetry"] = json!(app.can_retry_startup_discovery());
@@ -1796,6 +1853,7 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     else {
                         return Ok(false);
                     };
+                    a.active_library_scene = id.map(|id| (a.profile_revision, id));
                     if let Some(request) = request {
                         let output = if !native {
                             "preview_only"
@@ -2146,6 +2204,11 @@ pub(super) fn maintain(state: &State) {
         };
         let mut value = json!({"kind":"status","state":{"scene":app.runtime.project().scene,"profileRevision":app.profile_revision.to_string(),"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error())}});
         value["state"]["startupStatus"] = json!(app.first_run_status_label());
+        value["state"]["activeSceneId"] = json!(active_scene_id(
+            session,
+            &app.runtime.project().scene,
+            selected_library_scene(app)
+        ));
         if let Some(preview) = preview {
             value["state"]["preview"] = preview;
         }
@@ -2214,6 +2277,54 @@ pub(super) fn return_to_editor(state: &State) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_library_identity_prefers_the_applied_entry_among_identical_scenes() {
+        let path = std::env::temp_dir().join(format!(
+            "prismestra-active-library-test-{}",
+            std::process::id()
+        ));
+        let scene = crate::ui::catalog::plum_dawn().scene;
+        let mut session = Session::load(&path, &scene).unwrap();
+        let legacy = crate::ui::catalog::Entry {
+            id: "current".into(),
+            name: "Моя сцена".into(),
+            scene: scene.clone(),
+        };
+        assert!(default_legacy_scene(&legacy, &session.alice_bindings));
+        let renamed = crate::ui::catalog::Entry {
+            name: "My edited scene".into(),
+            ..legacy.clone()
+        };
+        assert!(!default_legacy_scene(&renamed, &session.alice_bindings));
+        assert!(!default_legacy_scene(
+            &legacy,
+            &Err("bindings unavailable".into())
+        ));
+        session.catalog.entries = vec![
+            legacy,
+            crate::ui::catalog::Entry {
+                id: "desk-a".into(),
+                name: "Desk A".into(),
+                scene: scene.clone(),
+            },
+            crate::ui::catalog::Entry {
+                id: "desk-b".into(),
+                name: "Desk B".into(),
+                scene: scene.clone(),
+            },
+        ];
+        assert_eq!(active_scene_id(&session, &scene, None), Some("desk-a"));
+        assert_eq!(
+            active_scene_id(&session, &scene, Some("desk-b")),
+            Some("desk-b")
+        );
+        session.catalog.entries.pop();
+        assert_eq!(
+            active_scene_id(&session, &scene, Some("desk-b")),
+            Some("desk-a")
+        );
+    }
+
     #[test]
     fn card_preview_keeps_legacy_and_reports_dense_frames_at_win32_timer_cadence() {
         let dir = std::env::temp_dir();
@@ -2480,6 +2591,15 @@ mod tests {
             panic!("expected scene lamp configuration");
         };
         editor.configure_scene_lamp(&id, selection).unwrap();
+        assert!(!default_legacy_scene(
+            editor
+                .catalog
+                .entries
+                .iter()
+                .find(|entry| entry.id == "current")
+                .unwrap(),
+            &editor.alice_bindings
+        ));
         let modal_closed = editor
             .alice
             .handle(super::super::alice::Action::Cancel)
