@@ -62,6 +62,30 @@ impl Drop for Key {
     }
 }
 
+fn open_key(root: Hkey, name: &[u16], access: u32) -> io::Result<Option<Key>> {
+    let mut key = null_mut();
+    let status = unsafe { RegOpenKeyExW(root, name.as_ptr(), 0, access, &mut key) };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    checked(status)?;
+    Ok(Some(Key(key)))
+}
+
+fn open_user_hive(sid: &[u16], access: u32) -> io::Result<Key> {
+    let sid: Vec<_> = sid.iter().copied().chain([0]).collect();
+    // Open the verified, already loaded user hive. Never fall back to .DEFAULT.
+    open_key(HKEY_USERS, &sid, access)?
+        .ok_or_else(|| io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND))
+}
+
+fn run_path() -> Vec<u16> {
+    r"Software\Microsoft\Windows\CurrentVersion\Run"
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
 fn checked(status: i32) -> io::Result<()> {
     if status == 0 {
         Ok(())
@@ -110,25 +134,29 @@ fn run_value(key: &Key, name: &[u16], command: &[u16]) -> io::Result<RunValue> {
     }
 }
 
-pub(super) fn set(sid: &[u16], name: &str, command: &[u16], enable: bool) -> io::Result<i32> {
-    let sid: Vec<_> = sid.iter().copied().chain([0]).collect();
+// The standalone Setup helper imports this module but only calls set().
+#[allow(dead_code)]
+pub(super) fn contains(sid: &[u16], name: &str, command: &[u16]) -> io::Result<bool> {
+    let hive = open_user_hive(sid, KEY_QUERY_VALUE)?;
+    let Some(key) = open_key(hive.0, &run_path(), KEY_QUERY_VALUE)? else {
+        return Ok(false);
+    };
     let name: Vec<_> = name.encode_utf16().chain([0]).collect();
-    let run: Vec<_> = r"Software\Microsoft\Windows\CurrentVersion\Run"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let mut hive = null_mut();
-    // Open the verified, already loaded user hive. Never fall back to .DEFAULT.
+    Ok(run_value(&key, &name, command)? == RunValue::Owned)
+}
+
+pub(super) fn set(sid: &[u16], name: &str, command: &[u16], enable: bool) -> io::Result<i32> {
+    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let run = run_path();
     let hive_access = if enable {
         KEY_CREATE_SUB_KEY
     } else {
         KEY_QUERY_VALUE
     };
-    checked(unsafe { RegOpenKeyExW(HKEY_USERS, sid.as_ptr(), 0, hive_access, &mut hive) })?;
-    let hive = Key(hive);
-    let mut key = null_mut();
+    let hive = open_user_hive(sid, hive_access)?;
     let access = KEY_QUERY_VALUE | KEY_SET_VALUE;
-    if enable {
+    let key = if enable {
+        let mut key = null_mut();
         checked(unsafe {
             RegCreateKeyExW(
                 hive.0,
@@ -142,14 +170,13 @@ pub(super) fn set(sid: &[u16], name: &str, command: &[u16], enable: bool) -> io:
                 null_mut(),
             )
         })?;
+        Key(key)
     } else {
-        let status = unsafe { RegOpenKeyExW(hive.0, run.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) };
-        if status == ERROR_FILE_NOT_FOUND {
+        let Some(key) = open_key(hive.0, &run, KEY_QUERY_VALUE)? else {
             return Ok(0);
-        }
-        checked(status)?;
-    }
-    let key = Key(key);
+        };
+        key
+    };
     let value = run_value(&key, &name, command)?;
     if enable {
         if value == RunValue::Other {
@@ -167,13 +194,9 @@ pub(super) fn set(sid: &[u16], name: &str, command: &[u16], enable: bool) -> io:
             )
         })?;
     } else if value == RunValue::Owned {
-        let mut writable = null_mut();
-        let status = unsafe { RegOpenKeyExW(hive.0, run.as_ptr(), 0, access, &mut writable) };
-        if status == ERROR_FILE_NOT_FOUND {
+        let Some(writable) = open_key(hive.0, &run, access)? else {
             return Ok(0);
-        }
-        checked(status)?;
-        let writable = Key(writable);
+        };
         if run_value(&writable, &name, command)? == RunValue::Owned {
             let deleted = unsafe { RegDeleteValueW(writable.0, name.as_ptr()) };
             if deleted != ERROR_FILE_NOT_FOUND {

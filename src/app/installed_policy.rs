@@ -61,6 +61,18 @@ use windows_protected_path::{
     protected_chain, protected_entry, sid_string,
 };
 
+pub(super) fn startup_policy_tool(executable: &Path) -> Result<PathBuf, String> {
+    let program_files = known_folder(&FOLDERID_ProgramFiles)?;
+    let install = program_files.join("Prismestra");
+    if checked_disk_path(executable)? != install.join("Prismestra.exe") {
+        return Err("Sign-in startup is available for installed Prismestra.".into());
+    }
+    let tool = install.join("Prismestra-Setup-Policy.exe");
+    protected_chain(executable, &program_files, false)?;
+    protected_chain(&tool, &program_files, false)?;
+    Ok(tool)
+}
+
 const POLICY_LIMIT: usize = 128 * 1024;
 const MAX_FILES: usize = 1024;
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;

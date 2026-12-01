@@ -1,6 +1,7 @@
 //! Installed frontend entrypoints. The legacy and portable arguments pass through.
 #[path = "installed_startup.rs"]
 mod startup;
+pub(crate) use startup::preference as sign_in_startup_preference;
 
 use super::{
     config::{Groups, Project},

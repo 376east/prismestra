@@ -563,6 +563,9 @@ fn run() -> Result<(), String> {
         [operation, sid] if operation == "--startup-disable" => {
             Some(startup::Operation::Disable(checked_account_sid(sid)?))
         }
+        [operation, sid] if operation == "--startup-disable-future" => {
+            Some(startup::Operation::DisableFuture(checked_account_sid(sid)?))
+        }
         [operation] if operation == "--startup-remove-all" => Some(startup::Operation::RemoveAll),
         _ => None,
     };
