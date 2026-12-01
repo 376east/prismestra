@@ -244,9 +244,18 @@ impl Editor {
         match self.page {
             Page::Devices => self.device_fields(),
             Page::Ambient => self.ambient_fields(),
-            Page::Lcd => self.lcd_fields(),
+            Page::Lcd => self.lcd_fields(false),
             Page::Temperatures => self.temperature_fields(),
             _ => vec![],
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn web_fields(&self) -> Vec<Field> {
+        if self.page == Page::Lcd {
+            self.lcd_fields(true)
+        } else {
+            self.fields()
         }
     }
     fn device_fields(&self) -> Vec<Field> {
@@ -982,7 +991,7 @@ impl Editor {
         }
         fields
     }
-    fn lcd_fields(&self) -> Vec<Field> {
+    fn lcd_fields(&self, structured_sources: bool) -> Vec<Field> {
         let Some(entry) = self.document.lcd.get(self.index) else {
             return vec![];
         };
@@ -1090,6 +1099,14 @@ impl Editor {
                 source_hint,
             ),
         ];
+        if structured_sources {
+            fields.push(field(
+                "sources_json",
+                "Показатели и подписи",
+                serde_json::json!(&c.sources).to_string(),
+                "Измените подпись каждого показания на LCD.",
+            ));
+        }
         if !sources.is_empty() {
             let mut add = field(
                 "add_source",
@@ -1320,6 +1337,22 @@ impl Editor {
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
+                c.sources = sources;
+            }
+            "sources_json" => {
+                let sources: Vec<lcd::OverlaySource> = serde_json::from_str(value)
+                    .map_err(|_| "Некорректный список показаний LCD.")?;
+                lcd::validate_overlay_sources(&sources)?;
+                if sources.iter().any(|entry| {
+                    !self
+                        .document
+                        .temperatures
+                        .sources
+                        .iter()
+                        .any(|source| source.key == entry.key)
+                }) {
+                    return Err("Температурный источник отсутствует в профиле.".into());
+                }
                 c.sources = sources;
             }
             _ => return Err("Выберите файл кнопкой или известный параметр".into()),
@@ -2057,6 +2090,62 @@ mod tests {
             source_hint(&editor),
             "Сначала добавьте источник в разделе «Температуры»."
         );
+    }
+
+    #[test]
+    fn structured_lcd_sources_preserve_existing_punctuation_after_reopen() {
+        let mut current = document();
+        current.lcd[0].config.sources = vec![
+            lcd::OverlaySource {
+                key: "b".into(),
+                label: "GPU; hot spot".into(),
+            },
+            lcd::OverlaySource {
+                key: "a".into(),
+                label: "CPU".into(),
+            },
+        ];
+        let mut editor = Editor {
+            document: Document::decode(&current.encode().unwrap()).unwrap(),
+            page: Page::Lcd,
+            index: 0,
+        };
+        assert!(
+            editor
+                .fields()
+                .iter()
+                .all(|field| field.key != "sources_json")
+        );
+        let structured_field = editor
+            .web_fields()
+            .into_iter()
+            .find(|field| field.key == "sources_json")
+            .unwrap();
+        let mut readings: Vec<lcd::OverlaySource> =
+            serde_json::from_str(&structured_field.value).unwrap();
+        assert_eq!(readings[0].label, "GPU; hot spot");
+        readings[1].label = "CPU; кабинет = «Lab»".into();
+        editor
+            .set("sources_json", &serde_json::to_string(&readings).unwrap())
+            .unwrap();
+
+        for invalid in [
+            "null",
+            r#"[{"key":"a","label":"Edited"},{"key":"a","label":"Duplicate"}]"#,
+            r#"[{"key":"a","label":"Edited"},{"key":"b","label":" "}]"#,
+            r#"[{"key":"a","label":"Edited"},{"key":"other","label":"Missing"}]"#,
+        ] {
+            assert!(editor.set("sources_json", invalid).is_err());
+            assert_eq!(editor.document.lcd[0].config.sources, readings);
+        }
+        editor.set("add_source", "ram").unwrap();
+        readings.push(lcd::OverlaySource {
+            key: "ram".into(),
+            label: "RAM".into(),
+        });
+        let saved = editor.merged(&current).unwrap().encode().unwrap();
+        let reopened = Document::decode(&saved).unwrap();
+        assert_eq!(reopened.lcd[0].config.sources, readings);
     }
 
     #[test]

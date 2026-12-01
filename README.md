@@ -8,8 +8,8 @@ Windows 10 / 11 (x64) · [Installation help](docs/windows-installer.md) · [Rele
 
 ## Get started
 
-1. Run Setup from the Windows account you use for Prismestra.
-2. Open **Prismestra** from the Start menu. On first launch, Prismestra looks for compatible lights and starts a scene on the ones it can set up. Check **Devices** for anything that needs manual setup.
+1. Double-click the downloaded Setup file. Approve Windows' request and click **Install** when prompted.
+2. Leave **Launch Prismestra** selected and click **Finish**. Use **Devices** to see what connected or what needs setup. You can also open Prismestra from Start.
 3. Open **Scenes** and click **Apply scene** on the scene you want.
 
 You can keep FanControl running for cooling. If another app controls the same lights, turn off lighting control for those devices in one of the apps. [Connect smart lights](docs/universal-connections.md#connect-a-device)

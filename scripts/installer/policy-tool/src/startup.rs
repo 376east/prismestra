@@ -55,6 +55,7 @@ const DESCRIPTION_PREFIX: &str = "Prismestra installed sign-in startup: ";
 pub(super) enum Operation<'a> {
     Enable(&'a str),
     Disable(&'a str),
+    DisableFuture(&'a str),
     RemoveAll,
 }
 
@@ -633,7 +634,7 @@ pub(super) fn run(
             };
             scheduler.create(&record, install)
         }
-        Operation::Disable(sid) => {
+        Operation::Disable(sid) | Operation::DisableFuture(sid) => {
             let scheduler = Scheduler::connect()?;
             let path = home.join(format!("{sid}.json"));
             let record = if exists {
@@ -641,7 +642,18 @@ pub(super) fn run(
             } else {
                 None
             };
-            if let Some(record) = record {
+            if matches!(operation, Operation::DisableFuture(_)) {
+                if let Some(task) = scheduler.owned(sid, record.as_ref(), install)? {
+                    // The running resident can belong to this task. Disable its
+                    // next trigger without stopping or deleting that instance.
+                    unsafe {
+                        task.SetEnabled(VARIANT_FALSE).map_err(display_error)?;
+                        if task.Enabled().map_err(display_error)? != VARIANT_FALSE {
+                            return Err("Could not disable future Prismestra launches.".into());
+                        }
+                    }
+                }
+            } else if let Some(record) = record {
                 scheduler.remove(&path, &record, install)?;
             } else {
                 scheduler.owned(sid, None, install)?;

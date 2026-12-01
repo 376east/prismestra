@@ -108,6 +108,9 @@ const outputErrors=new Map([
  ['Показатель: имя=подпись','Use key=label for each reading.'],
 ]);
 function outputDetail(text) {
+ if(english&&view==='temperatures'&&text&&/[А-Яа-яЁё]/u.test(text)){
+  return state?.temperatureStatus?.message || 'Open Temperature sources for provider diagnostics.';
+ }
  if(view==='ambient'&&text==='Базовая сцена · кадр монитора устарел')
   return ui('Используем цвета сцены, пока с экрана не поступает новое изображение.','Using scene colors while screen capture is delayed.');
  if(english&&view==='devices'){
@@ -225,9 +228,20 @@ const savedDraft = () => selectedId && state?.library.find(item=>item.id===selec
 const applyNeeded = () => changed() || sourceNeedsApply() || Boolean(state?.native && savedDraft()?.aliceLamp);
 let placementOpen=false, placementDrag=null, placementSelection=null;
 let placementLimited=false;
+let placementPreview=null, placementRequest=0;
+const placementCanPreview=()=>state?.canvasPlacement?.devicePreview===true||state?.cardPreviewIntervalMs>0;
+const selectedPlacement=()=>state?.canvasPlacement?.objects.find(object=>object.id===placementSelection);
+const currentPlacementPreview=()=>placementPreview?.device===placementSelection&&
+ placementPreview?.revision===state?.draftMapRevision?placementPreview:null;
 const placementHelp=()=>placementLimited
  ? ui('Край холста. Все LED устройства должны оставаться внутри.','Canvas edge. Keep every LED on the canvas.')
- : ui('Перетащите устройство или выберите его клавишей Tab и сдвиньте стрелками.','Drag the device, or select it with Tab and move it with the arrow keys.');
+ : !selectedPlacement()?.bounds
+  ? ui('Геометрия LED этого устройства неизвестна. Проверьте раскладку в свойствах устройства.','LED geometry for this device is unavailable. Check the layout in device properties.')
+  : currentPlacementPreview()?.availability==='pending'
+   ? ui('Загружаем точки LED…','Loading LED points…')
+   : !currentPlacementPreview()?.entries.length
+    ? ui('Доступна только позиция устройства. Точки LED и их цвета не получены.','Only the device position is available. LED points and colors are unavailable.')
+    : ui('Перетащите устройство или выберите его клавишей Tab и сдвиньте стрелками. Цвета точек берутся из черновика сцены.','Drag the device, or select it with Tab and move it with the arrow keys. LED colors come from the scene draft.');
 const placementDirty=()=>view==='editor' && placementOpen && state?.editor?.page==='devices' && state.editor.dirty;
 const unsavedDraft = () => !!draft && (!draftOrigin || !same(draft,draftOrigin.scene));
 const deviceFocusKey = id => `[data-device-id="${CSS.escape(id)}"]`;
@@ -251,6 +265,8 @@ function controlDisabled(node) {
  const code=node.dataset.action;
  if(code==='classic')return !state;
  if(code==='apply-scene'&&placementDirty())return true;
+ if(node.dataset.placementTransform!==undefined)return busy()||!state?.draftMapRevision||
+  currentPlacementPreview()?.availability!=='ready'||!(placementPreview.entries.length>1);
  if(code==='retry-startup-discovery')return !state?.startupDiscoveryRetry||busy()||stagedDirty();
  if(code==='revert-document')return !state || !(busy()||state.editor?.dirty||stagedDirty());
  if(code==='retry-document')return !state || !(busy()||error||state.error);
@@ -264,6 +280,12 @@ function controlDisabled(node) {
 const advancedPage = () => ['connections','sources','schedule'].includes(view);
 function nativeFormForView() {return advancedPage()?state?.nativeForm:state?.nativeAux;}
 const outputPage = page => page==='lcd' || page==='ambient';
+const lcdApplyLabel = () => ui('Применить настройки LCD','Apply LCD settings');
+const canApplyLcd = () => !busy() && !pendingView && renderedOutputEditor?.page==='lcd'
+ && state?.editor?.page==='lcd' && state.editor.targets.length>0 && !detachedOutputEdits()
+ && !invalidLcdReadings()
+ && fieldTarget(renderedOutputEditor)===fieldTarget(state.editor)
+ && (state.editor.dirty || currentGenericStages().length>0);
 const fieldTarget = editor => editor?.deviceId ?? editor?.index;
 let renderedOutputEditor = null;
 function stageKey(kind,key,editor=state?.editor) {return JSON.stringify(kind==='generic'?[kind,editor?.page,fieldTarget(editor),key]:[kind,view,String(key)]);}
@@ -277,6 +299,19 @@ function stageText(input) {
  if(input.dataset?.nativeField!==undefined&&['text','secret'].includes(input.dataset.nativeKind)){
   const field=nativeFormForView()?.fields.find(field=>String(field.id)===input.dataset.nativeField);if(!field)return false;
   key=stageKey('native',field.id);baseline=field.kind==='secret'?'':String(field.value??'');record={kind:'native',page:view,id:field.id,value:input.value,secret:field.kind==='secret'};
+ }else if(input.dataset?.lcdLabel!==undefined&&view==='lcd'){
+  const field=lcdReadingField(renderedOutputEditor);
+  if(!field)return false;
+  const entries=[...document.querySelectorAll('[data-lcd-label]')].map(entry=>({key:entry.dataset.lcdLabel,label:entry.value}));
+  let value;
+  if(field.key==='sources_json'){
+   const original=String(field.value??'');
+   const serialized=JSON.stringify(entries);
+   value=serialized===JSON.stringify(parseLcdReadings(field,original))?original:serialized;
+  }else{
+   value=entries.map(({key,label})=>`${key}=${label}`).join('; ');
+  }
+  return stageText({tagName:'INPUT',dataset:{field:field.key},value});
  }else if(input.dataset?.field&&input.tagName==='INPUT'){
   const editor=outputPage(view)?renderedOutputEditor:state?.editor;
   const field=editor?.fields.find(field=>field.key===input.dataset.field);if(!field)return false;
@@ -328,6 +363,7 @@ function showRuntimeError(message,fromCommand=false) {
 }
 function send(command, mutation=false) {
  if(closing)return false;
+ if(view==='lcd'&&['apply_fields','set_field','asset'].includes(command.op)&&invalidLcdReadings())return false;
  if(outputPage(view)&&['apply_fields','set_field','asset'].includes(command.op)&&
   (detachedOutputEdits() || fieldTarget(renderedOutputEditor)!==fieldTarget(state?.editor)))return false;
  const nativeCommand=['native_field','native_action'].includes(command.op);
@@ -344,7 +380,7 @@ function send(command, mutation=false) {
 }
 function syncControls(keepRetryFocus) {
  document.querySelectorAll('[data-mutation]').forEach(node=>{
-  const disabled=controlDisabled(node);
+  const disabled=controlDisabled(node) || (view==='lcd'&&node.dataset.field==='add_source'&&invalidLcdReadings());
   // Keep the row focusable across the command acknowledgement and list updates.
   if(node.dataset.deviceId!==undefined||node.dataset.apply!==undefined||node.id==='ui-language')node.setAttribute('aria-disabled',String(disabled));
   else node.disabled=disabled;
@@ -353,7 +389,10 @@ function syncControls(keepRetryFocus) {
  const copyOutput=$('[data-copy-output]');if(copyOutput)copyOutput.disabled=closing||!!pendingView||commandPending;
  document.querySelectorAll('[data-local-discard]').forEach(node=>{node.hidden=!currentPageStaged();node.disabled=closing||commandPending;});
  $('#master-brightness').disabled=busy()||!draft;
- $('#footer-apply').disabled=busy()||placementDirty()||!applyNeeded();
+ const footerApply=$('#footer-apply');
+ footerApply.textContent=view==='lcd'?lcdApplyLabel():ui('Применить сцену','Apply scene');
+ footerApply.title=view==='lcd'?lcdApplyLabel():ui('Обновляет активную сцену.','Updates the active scene.');
+ footerApply.disabled=view==='lcd'?!canApplyLcd():busy()||placementDirty()||!applyNeeded();
  $('#play').disabled=busy();
  const light=!!(state?.groups?.pc||state?.groups?.door);$('#play').textContent=light?ui('Выключить свет','Turn lights off'):ui('Включить свет','Turn lights on');
  $('#player-name').textContent=state?effectLabel(state.scene.effect):'Prismestra';
@@ -443,8 +482,17 @@ function searchText(text) {
 function renderLibrary() {
  const lcdOnly=state.devices.length>0&&state.devices.every(device=>device.role==='lcd');
  const words=searchText(search).match(/[\p{L}\p{N}]+/gu)??[];
- const available=new Set(state.library.map(item=>item.scene.effect));
- const list=state.library.filter(item=>{
+ const library=state.library.filter(item=>!item.seededCurrent||!state.library.some(saved=>
+  saved.id!==item.id&&!saved.builtIn&&!saved.seededCurrent&&same(saved.scene,item.scene)));
+ const matching=library.filter(item=>same(item.scene,state.scene));
+ const appliedHere=sceneActivation?.applied&&sceneActivation.profileRevision===state.profileRevision
+  ? matching.find(item=>item.id===sceneActivation.id&&same(item.scene,sceneActivation.scene)) : null;
+ const inferredActive=appliedHere?.id??matching.find(item=>item.id!=='current'&&!item.builtIn)?.id??matching[0]?.id;
+ const activeId=Object.hasOwn(state,'activeSceneId')
+  ? state.activeSceneId==='current'&&!library.some(item=>item.id==='current')?inferredActive:state.activeSceneId
+  : inferredActive;
+ const available=new Set(library.map(item=>item.scene.effect));
+ const list=library.filter(item=>{
   const effect=item.scene.effect;
   if(libraryEffect&&effect!==libraryEffect)return false;
   if(!words.length)return true;
@@ -453,12 +501,12 @@ function renderLibrary() {
  });
  const effectIds=[...Object.keys(effects).filter(id=>available.has(id)),...Array.from(available).filter(id=>!Object.hasOwn(effects,id))];
  const options=effectIds.map(id=>effectOption(id,libraryEffect)).join('');
- const cards=list.slice(0,libraryLimit).map(item=>`<article class="scene-card ${same(item.scene,state.scene)?'selected':''}">
-   <div class="art-wrap"><button class="scene-preview" data-preview="${esc(item.id)}" aria-label="${ui('Предпросмотр','Preview')}: ${esc(sceneLabel(item))}">
+ const cards=list.slice(0,libraryLimit).map(item=>`<article class="scene-card ${item.id===activeId?'selected':''}">
+   <div class="art-wrap"><button class="scene-preview" data-preview="${esc(item.id)}" aria-label="${ui('Открыть в редакторе','Open in editor')}: ${esc(sceneLabel(item))}">
     ${item.preview?`<canvas data-library-preview="${esc(item.id)}" aria-hidden="true"></canvas>`:palette(item.scene)}
-    <span class="scene-preview-label">${ui('Предпросмотр','Preview')}</span>
+    <span class="scene-preview-label">${ui('Открыть в редакторе','Open in editor')}</span>
    </button></div>
-   <div class="scene-body"><div class="scene-title"><h2>${esc(sceneLabel(item))}</h2><small class="muted">${item.builtIn?ui('Шаблон · ','Preset · '):''}${esc(effectLabel(item.scene.effect))}${item.audioDemo?ui(' · Тестовый сигнал',' · Test signal'):''}</small></div>
+   <div class="scene-body"><div class="scene-title"><h2>${esc(sceneLabel(item))}</h2><small class="muted">${item.id===activeId?ui('Активна · ','Active · '):''}${item.builtIn?ui('Шаблон · ','Preset · '):''}${esc(effectLabel(item.scene.effect))}${item.audioDemo?ui(' · Тестовый сигнал',' · Test signal'):''}</small></div>
     <div class="card-actions"><button class="button primary" data-apply="${esc(item.id)}" aria-label="${ui('Применить сцену','Apply scene')}: ${esc(sceneLabel(item))}" aria-disabled="${!!busy()}" data-mutation>${ui('Применить сцену','Apply scene')}</button>
      <button class="icon-button" data-edit="${esc(item.id)}" aria-label="${ui('Редактировать','Edit')}: ${esc(sceneLabel(item))}" title="${ui('Редактировать','Edit')}" data-mutation ${disabled()}>${icon('edit')}</button>
      ${item.builtIn?'':`<button class="icon-button" data-remove="${esc(item.id)}" aria-label="${ui('Удалить','Delete')}: ${esc(sceneLabel(item))}" data-mutation ${disabled()}>${icon('trash')}</button>`}
@@ -474,12 +522,14 @@ function renderLibrary() {
  const showStartupSearch=!state.devices.length&&state.startupDiscoveryRetry;
  const outputAction=lcdOnly?pageButton('lcd',ui('Настроить LCD','Set up LCD'),true):showStartupSearch?startupDiscoveryAction():'';
  return heading(pages.library,description,outputAction+action(icon('plus')+' '+ui('Новая сцена','New scene'),'new',!lcdOnly&&!showStartupSearch))+startupSearchSummary+`
-  <div class="toolbar">
+  ${library.length?`<div class="toolbar">
    <select id="library-effect" aria-label="${ui('Тип эффекта','Effect type')}"><option value="">${ui('Все эффекты','All effects')}</option>${options}</select>
    <output class="muted" aria-live="polite">${ui('Показано','Showing')} ${Math.min(libraryLimit,list.length)} ${ui('из','of')} ${list.length}</output>
    <label class="search"><input id="search" placeholder="${ui('Название сцены или эффект','Scene name or effect')}" aria-label="${ui('Поиск по названию сцены или эффекту','Search by scene name or effect')}" value="${esc(search)}"></label>
-  </div>
-  <div class="library-grid">${cards||`<div class="empty"><h2>${ui('Сцен не найдено','No scenes found')}</h2><p>${ui('Измените запрос или выберите другой тип эффекта.','Change your search or select another effect type.')}</p></div>`}</div>
+  </div>`:''}
+  <div class="library-grid">${cards||(library.length
+   ?`<div class="empty"><h2>${ui('Сцен не найдено','No scenes found')}</h2><p>${ui('Измените запрос или выберите другой тип эффекта.','Change your search or select another effect type.')}</p><button class="button" data-action="clear-library-filter">${ui('Сбросить фильтр','Clear filter')}</button></div>`
+   :`<div class="empty"><h2>${ui('Библиотека пуста','Your library is empty')}</h2><p>${window.sceneFile?ui('Создайте сцену или откройте файл сцены.','Create a scene or open a scene file.'):ui('Создайте свою первую сцену.','Create your first scene.')}</p></div>`)}</div>
   ${list.length>libraryLimit?`<button class="button" id="library-more">${ui('Показать ещё','Show more')}</button>`:''}`;
 }
 function range(key,label,min,max,step=1,suffix='') {
@@ -557,36 +607,58 @@ function renderScene() {
  if(!Object.hasOwn(effects,draft.effect))effectIds.unshift(draft.effect);
  return heading(draftDisplayName,ui('«Применить сцену» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply scene updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):'')+action(ui('Применить сцену','Apply scene'),'apply-scene',true,'data-needs-change="scene"'))+`<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
 }
-function placementLabel(object,objects) {
- return objects.some(other=>other.id!==object.id&&other.label===object.label)
-  ? `${object.label} · ${object.id}` : object.label;
+function deviceLabel(device,devices) {
+ const ids=[...new Set(devices.filter(item=>item.label===device.label).map(item=>item.id))].sort();
+ return ids.length>1 ? `${device.label} · ${ids.indexOf(device.id)+1}` : device.label;
+}
+function placementDevices() {
+ const mapped=state.canvasPlacement?.objects??[];
+ return [...mapped,...(state.draftDevices??state.devices??[]).filter(device=>device.role==='canvas'
+  && !mapped.some(object=>object.id===device.id))];
+}
+function placementLabel(object) {
+ return deviceLabel(object,[...placementDevices(),...(state.draftDevices??state.devices)]);
 }
 function renderPlacementObjects() {
- if(!placementOpen||!state.draftMapRevision)return '';
+ if(!placementOpen||!state.draftMapRevision||!state.canvasPlacement)return '';
  const {width,height,objects}=state.canvasPlacement;
- return objects.map(object=>{
-  const {id,label,bounds:[x,y,right,bottom]}=object;
-  const name=esc(placementLabel(object,objects));
-  const left=(x+right+1)*50/width, top=(y+bottom+1)*50/height;
-  return `<button type="button" class="placement-object" id="placement-${esc(id)}" data-placement-device="${esc(id)}" aria-describedby="placement-help" aria-label="${name}" title="${name}" style="left:${left}%;top:${top}%">${esc(label)}</button>`;
+ return '<canvas id="placement-leds" aria-hidden="true"></canvas>'+objects.filter(object=>object.bounds).map(object=>{
+  const {id,bounds:[x,y,right,bottom]}=object;
+  const name=esc(placementLabel(object));
+  const mapped=placementCanPreview();
+  const above=mapped&&y/height>=0.17;
+  const below=mapped&&!above&&(bottom+1)/height<=0.83;
+  const left=(x+right+1)*50/width;
+  const top=above?y*100/height:below?(bottom+1)*100/height:(y+bottom+1)*50/height;
+  const anchor=above?' placement-marker-above':below?' placement-marker-below':'';
+  return `<button type="button" class="placement-object${anchor}" id="placement-${esc(id)}" data-placement-device="${esc(id)}" aria-describedby="placement-help" aria-label="${name}" title="${name}" style="left:${left}%;top:${top}%">${name}</button>`;
  }).join('');
 }
 function renderPlacementControls() {
- const objects=state.canvasPlacement?.objects;
- if(!objects?.length)return '';
+ const objects=placementDevices();
+ if(!objects.length)return '';
  if(!placementOpen)return action(ui('Разместить RGB','Position RGB devices'),'open-placement',false,'id="open-placement"');
- const picker=objects.length>1&&state.draftMapRevision ? `<label class="native-field placement-picker" for="placement-picker">${ui('RGB-устройство','RGB device')}
-  <select id="placement-picker">${objects.map(object=>`<option value="${esc(object.id)}" ${object.id===placementSelection?'selected':''}>${esc(placementLabel(object,objects))}</option>`).join('')}</select>
- </label><button type="button" id="focus-placement" class="button" data-action="focus-placement">${ui('К метке','Go to marker')}</button>` : '';
+ if(!objects.some(object=>object.id===placementSelection))placementSelection=objects[0].id;
+ const picker=`<label class="native-field placement-picker" for="placement-picker">${ui('RGB-устройство','RGB device')}
+  <select id="placement-picker">${objects.map(object=>`<option value="${esc(object.id)}" ${object.id===placementSelection?'selected':''}>${esc(placementLabel(object))}</option>`).join('')}</select>
+ </label>`;
+ const transforms=placementCanPreview()?[
+  ['rotate-left',ui('Повернуть влево','Rotate left')],
+  ['rotate-right',ui('Повернуть вправо','Rotate right')],
+  ['shrink',ui('Уменьшить','Scale down')],
+  ['grow',ui('Увеличить','Scale up')],
+ ].map(([kind,label])=>action(label,'transform-placement',false,`id="placement-${kind}" data-placement-transform="${kind}"`)).join(''):'';
  return `<div class="placement-actions" aria-label="${ui('Раскладка RGB','RGB layout')}">
-  <p id="placement-help" role="status">${placementHelp()}</p>
   ${picker}
+  <button type="button" id="focus-placement" class="button" data-action="focus-placement" ${selectedPlacement()?.bounds?'':'disabled'}>${ui('К метке','Go to marker')}</button>
+  <div class="placement-transforms">${transforms}</div>
+  <p id="placement-help" role="status">${placementHelp()}</p>
   <span role="status">${placementDirty()?ui('Раскладка не применена','Layout not applied'):''}</span>
   ${action(ui('Применить раскладку','Apply layout'),'apply-placement',true,'data-needs-change="document"')}${action(ui('Отменить изменения','Discard changes'),'revert-document')}
  </div>`;
 }
 function openPlacement() {
- if(busy()||!state.canvasPlacement?.objects.length)return;
+ if(busy()||!state.canvasPlacement)return;
  placementOpen=true;
  if(state.editor?.page==='devices'){render();return;}
  if(send({op:'page',page:'devices'},true))pendingView={previous:view,next:view};
@@ -594,6 +666,69 @@ function openPlacement() {
 }
 function movePlacement(device,revision,dx,dy) {
  if(placementOpen&&revision&&(dx||dy))send({op:'move_canvas_device',device,revision,dx,dy},true);
+}
+function transformPlacement(kind) {
+ const target={device:placementSelection,revision:state.draftMapRevision};
+ if(kind==='rotate-left'||kind==='rotate-right'){
+  send({op:'rotate_canvas_device',...target,quarter_turns:kind==='rotate-left'?-1:1},true);
+ }else if(kind==='shrink'||kind==='grow'){
+  send({op:'scale_canvas_device',...target,percent:kind==='shrink'?80:125},true);
+ }
+}
+function selectPlacement(device) {
+ if(device===placementSelection)return;
+ placementSelection=device;
+ const picker=$('#placement-picker');
+ if(picker)picker.value=device;
+ const focus=$('#focus-placement');
+ if(focus)focus.disabled=!selectedPlacement()?.bounds;
+ placementLimited=false;
+ syncPlacementPreview();
+ updatePlacementPreview();
+}
+function syncPlacementPreview() {
+ if(!placementOpen||!placementCanPreview()||!state.draftMapRevision||!selectedPlacement()?.bounds){
+  placementPreview=null;
+  return;
+ }
+ if(busy()||placementDrag)return;
+ const device=placementSelection,revision=state.draftMapRevision;
+ if(placementPreview?.device===device&&placementPreview.revision===revision&&same(placementPreview.scene,draft))return;
+ placementPreview={device,revision,scene:clone(draft),entries:[],availability:'pending'};
+ requestPlacementPage(0);
+}
+function requestPlacementPage(offset) {
+ const {device,revision,scene}=placementPreview;
+ const request=++placementRequest;
+ placementPreview.request=request;
+ placementPreview.offset=offset;
+ if(!send({op:'preview_canvas_device',request,device,revision,offset,scene})){
+  placementPreview.availability='unavailable';
+ }
+}
+function receivePlacementPreview(message) {
+ const result=placementPreview;
+ if(!placementOpen||!result||message.request!==result.request||message.device!==placementSelection||
+  message.revision!==state.draftMapRevision||!same(result.scene,draft))return;
+ const data=message.preview;
+ if(message.availability==='ready'&&data?.offset===result.offset&&Array.isArray(data.entries)&&
+  Number.isInteger(data.total)&&data.total>0&&data.total<=65536&&result.entries.length+data.entries.length<=data.total){
+  result.entries.push(...data.entries);
+  if(Number.isInteger(data.next_offset)&&data.next_offset>result.offset&&data.next_offset===result.entries.length&&data.next_offset<data.total){
+   requestPlacementPage(data.next_offset);
+   return;
+  }else result.availability='ready';
+ }else {
+  result.entries=[];
+  result.availability='unavailable';
+ }
+ updatePlacementPreview();
+}
+function updatePlacementPreview() {
+ const help=$('#placement-help');
+ if(help)help.textContent=placementHelp();
+ syncControls();
+ if(!placementDrag)paintPlacement();
 }
 function showPlacementLimit(limited) {
  if(placementLimited===limited)return;
@@ -655,14 +790,14 @@ function deviceFieldHint(field) {
 }
 const outputFieldText = {
  lcd: {
-  enabled:['Playback','Choose a background or enable the temperature panel.'],
+  enabled:['LCD playback','Turns on LCD output. Choose a background, enable temperature readings, or use both.'],
   media:['LCD background','Choose an image or animation up to 32 MiB. Clear this field for temperatures on a black background.'],
   rotation:['Rotation, °','Rotates the display while keeping the temperature panel readable.'],
-  overlay:['Temperature panel','Readings appear while they are current.'],
+  overlay:['Temperature panel','Enable this panel, then add a reading to display it on the LCD.'],
   gauge_style:['Gauge style','The scale, bar and flame change with the temperature.'],
   card_position:['Card position','Enter X (0–292) and Y (0–404), separated by a comma. Leave blank for the default position.'],
   font:['Panel font','Choose a TTF or OTF file up to 8 MiB. The built-in font is used by default.'],
-  interval:['Reading rotation interval, s','2–60 seconds.'],
+  interval:['Reading rotation interval, s','How long each reading stays on screen before the next one. Enter 2–60 seconds.'],
   sources:['Readings and labels','Add a temperature source in Temperatures first.'],
   add_source:['Add a reading','Adds the selected source to the draft. Edit its display label in the list above.'],
  },
@@ -724,7 +859,6 @@ function outputField(page,field,sceneEdges) {
 }
 function nativeProperties() {
  const applyLabel=({
-  lcd:ui('Применить настройки LCD','Apply LCD settings'),
   ambient:ui('Применить настройки подсветки экрана','Apply screen lighting settings'),
   temperatures:ui('Применить настройки температур','Apply temperature settings'),
  })[view]??ui('Применить настройки устройств','Apply device settings');
@@ -736,8 +870,136 @@ function nativeProperties() {
   ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${ui('Открыть подключение устройства','Open device connection')}</button>` : '';
  const copy=view==='devices'&&repair
   ? `<button class="button" data-action="copy-output-status" data-copy-output="${esc(editor.deviceId)}">${ui('Скопировать статус','Copy status')}</button><span id="output-copy-result" class="muted" role="status"></span>` : '';
- return `<section class="native-properties"><div class="native-inline"><label for="native-target">${ui('Объект','Item')}</label><select id="native-target" class="native-target" data-target data-mutation ${disabled()}>${view==='devices'&&editor.index>=editor.targets.length?`<option value="" disabled selected>${ui('Выберите устройство…','Choose a device…')}</option>`:''}${editor.targets.map((name,i)=>`<option value="${i}" ${i===editor.index?'selected':''}>${esc(name)}</option>`).join('')}</select>${repair}${argb}${copy}</div><div class="parameter-panel">${english&&!outputPage(view)?`<details id="native-runtime-diagnostics" ${state.detail?'':'hidden'}><summary>Technical details</summary><p id="native-runtime-detail">${esc(state.detail||'')}</p></details>`:`<p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(outputDetail(state.detail||''))}</p>`}<div class="native-form">${editor.fields.map((field,i)=>`<div class="native-field"><label for="field-${i}">${esc(english&&view==='devices'?deviceFieldLabels.get(field.key)??field.label:field.label)}</label>${field.choices?.length?`<select id="field-${i}" data-field="${esc(field.key)}" data-mutation ${disabled()}>${field.choices.map(choice=>`<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}>${esc(english&&view==='devices'?deviceFieldChoices.get(field.key+':'+choice.value)??choice.label:choice.label)}</option>`).join('')}</select>`:`<div class="native-field-file"><input id="field-${i}" data-field="${esc(field.key)}" value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>${ui('Выбрать…','Choose…')}</button>`:''}</div>`}${field.hint?`<small>${esc(deviceFieldHint(field))}</small>`:''}</div>`).join('')||`<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`}</div><div class="native-property-actions">${action(applyLabel,'apply-document',true,'data-needs-change="document"')}${action(ui('Отменить изменения','Discard changes'),'revert-document')}${action(ui('Повторить','Retry'),'retry-document')}</div></div></section>${state.nativeAux?.page===view?renderNativeForm(state.nativeAux):''}`;
+ const target = view==='temperatures'&&!editor.targets.length
+  ? `<p class="parameter-note" role="status">${ui('В профиле нет источников температур. Добавьте источник ниже.','There are no temperature sources in this profile. Add a source below.')}</p>`
+  : renderDocumentTarget(editor);
+ const fields=view==='lcd'&&editor.fields.some(field=>field.key==='overlay')?renderLcdFields(editor):
+  editor.fields.map(renderGenericField).join('');
+ const technicalId=editor.deviceId&&['devices','lcd'].includes(view)
+  ? `<details class="device-id-details"><summary>${ui('Идентификатор устройства','Device identifier')}</summary><code>${esc(editor.deviceId)}</code></details>` : '';
+ const diagnostics=english&&!outputPage(view)
+  ? `<details id="native-runtime-diagnostics" ${state.detail?'':'hidden'}><summary>Technical details</summary><p id="native-runtime-detail">${esc(outputDetail(state.detail||''))}</p></details>`
+  : `<p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(outputDetail(state.detail||''))}</p>`;
+ const empty=view==='temperatures'?'' : `<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`;
+ return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}</div>
+  <div class="parameter-panel">${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
+  <div class="native-property-actions">${view==='lcd'?'':action(applyLabel,'apply-document',true,'data-needs-change="document"')}${action(ui('Отменить изменения','Discard changes'),'revert-document')}${action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
+ </section>${state.nativeAux?.page===view?renderNativeForm(state.nativeAux):''}`;
 }
+function renderDocumentTarget(editor) {
+ const devices=view==='devices'?(state.draftDevices??state.devices):state.devices;
+ const matches=view==='lcd'?devices.filter(item=>item.role==='lcd'):view==='devices'?devices:[];
+ const options=editor.targets.map((name,i)=>{
+  const id=editor.targetIds?.[i]??(view==='devices'?matches[i]?.id:null);
+  const device=id?matches.find(item=>item.id===id):matches.find(item=>
+   name===`${item.label} (${item.id})`||(i===editor.index&&item.id===editor.deviceId));
+  const occurrences=editor.targets.filter(target=>target===name);
+  const position=editor.targets.slice(0,i+1).filter(target=>target===name).length;
+  const label=view==='lcd'&&occurrences.length>1&&!editor.targetIds?`${name} · ${position}`:
+   device?deviceLabel(device,devices):name;
+  return `<option value="${i}" ${i===editor.index?'selected':''}>${esc(label)}</option>`;
+ }).join('');
+ const placeholder=view==='devices'&&editor.index>=editor.targets.length
+  ? `<option value="" disabled selected>${ui('Выберите устройство…','Choose a device…')}</option>` : '';
+ return `<label for="native-target">${ui('Объект','Item')}</label><select id="native-target" class="native-target" data-target data-mutation ${disabled()}>${placeholder}${options}</select>`;
+}
+const temperatureFields={
+ key:['Profile name','Use up to 64 Latin letters, digits, hyphens or underscores.'],
+ kind:['Type','A direct reading or the average of all selected fresh readings.'],
+ input:['Reading input','The input must be connected to a provider to receive readings.'],
+ members:['Sensors to average','Enter direct sensor names separated by commas. The average requires every reading to be fresh.'],
+};
+function renderGenericField(field,index) {
+ const id='field-'+index;
+ const translation=english&&view==='temperatures'?temperatureFields[field.key]:null;
+ const label=translation?.[0]??(english&&view==='devices'?deviceFieldLabels.get(field.key)??field.label:field.label);
+ const common=`id="${id}" data-field="${esc(field.key)}"`;
+ const control=field.choices?.length
+  ? `<select ${common} data-mutation ${disabled()}>${field.choices.map(choice=>{
+   const localized=english&&view==='devices'?deviceFieldChoices.get(field.key+':'+choice.value):
+    translation&&field.key==='kind'?{sensor:'Sensor',mean:'Average'}[choice.value]:null;
+   return `<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}>${esc(localized??choice.label)}</option>`;
+  }).join('')}</select>`
+  : `<div class="native-field-file"><input ${common} value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>${ui('Выбрать…','Choose…')}</button>`:''}</div>`;
+ const hint=translation?.[1]??deviceFieldHint(field);
+ return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${hint?`<small>${esc(hint)}</small>`:''}</div>`;
+}
+function lcdReadingField(editor) {
+ const fields=editor?.fields??[];
+ return fields.find(field=>field.key==='sources_json')??fields.find(field=>field.key==='sources');
+}
+function parseLcdReadings(field,value) {
+ if(field.key==='sources_json'){
+  try{
+   const entries=JSON.parse(value);
+   if(Array.isArray(entries)&&entries.every(entry=>entry&&typeof entry.key==='string'&&typeof entry.label==='string')){
+    return entries.map(({key,label})=>({key,label}));
+   }
+  }catch{}
+  return null;
+ }
+ const segments=value.split(';').map(part=>part.trim()).filter(Boolean);
+ if(segments.some(part=>!part.includes('=')))return null;
+ return segments.map(part=>{
+  const separator=part.indexOf('=');
+  return {key:part.slice(0,separator).trim(),label:part.slice(separator+1).trim()};
+ });
+}
+function invalidLcdReadings() {
+ const legacy=lcdReadingField(renderedOutputEditor)?.key!=='sources_json';
+ return [...document.querySelectorAll('[data-lcd-label]')].some(input=>
+  input.dataset.lcdLabel!==undefined&&(!input.value.trim()||(legacy&&input.value.includes(';'))));
+}
+function renderLcdFields(editor) {
+ const byKey=new Map(editor.fields.map((field,i)=>[field.key,{field,i}]));
+ const renderField=key=>{
+  const item=byKey.get(key);
+  return item?renderGenericField(item.field,item.i):'';
+ };
+ const overlay=byKey.get('overlay').field;
+ const sources=lcdReadingField(editor);
+ const add=byKey.get('add_source')?.field;
+ const background=['enabled','media','rotation'].map(renderField).join('');
+ const enabled=overlay.value==='true';
+ const readings=enabled&&sources?renderLcdReadings(sources):'';
+ const choice=add?.choices.some(choice=>choice.value)
+  ? renderField('add_source')
+  : add?`<p class="parameter-note">${esc(add.choices[0]?.label||ui('Нет доступных источников.','No sources available.'))}</p>`
+   :`<p class="parameter-note">${ui('Сначала добавьте источник в разделе «Температуры».','Add a temperature source in Temperatures first.')}</p>`;
+ const settings=['gauge_style','card_position','font','interval'].map(renderField).join('');
+ return `<section class="lcd-section"><h2>${ui('Воспроизведение и фон','Playback and background')}</h2><div class="native-form">${background}</div></section>
+  <section class="lcd-section"><h2>${ui('Показания температуры','Temperature readings')}</h2><div class="native-form">${renderField('overlay')}
+  ${enabled?`${readings}${choice}${settings}`
+  :`<p class="parameter-note">${ui('Включите панель, чтобы добавить показания и настроить их оформление.','Enable the panel to add readings and customize their appearance.')}</p>`}</div></section>`;
+}
+function renderLcdReadings(field) {
+ const entries=parseLcdReadings(field,genericValue(field));
+ if(!entries)return `<p class="parameter-note">${ui('Не удалось прочитать список сохранённых показаний.','The saved readings could not be displayed.')}</p>`;
+ const legacy=field.key!=='sources_json';
+ const rows=entries.map(({key,label},i)=>`<label class="native-field" for="lcd-label-${i}">${ui('Подпись','Label')} · ${esc(key)}
+   <input id="lcd-label-${i}" data-lcd-label="${esc(key)}" maxlength="128" ${legacy?'pattern="[^;]*" aria-describedby="lcd-label-help"':''} required value="${esc(label)}" data-mutation ${disabled()}>
+  </label>`).join('');
+ return `<div class="lcd-readings"><h3>${ui('Показания и подписи','Readings and labels')}</h3>${rows?
+  rows+(legacy?`<small id="lcd-label-help">${ui('Введите непустую подпись без точки с запятой.','Enter a label without semicolons.')}</small>`:''):
+  `<p class="muted">${ui('Показаний пока нет. Выберите источник ниже.','No readings yet. Choose a source below.')}</p>`}</div>`;
+}
+function temperatureNotice(fallback='') {
+ const status=state.temperatureStatus;
+ const text=status?.message??({
+  searching:ui('Ищем датчики…','Searching for sensors…'),
+  stale:ui('Свежих показаний нет. Проверьте подключение датчика.','No fresh readings. Check the sensor connection.'),
+  error:ui('Провайдер температур недоступен. Проверьте подключение или повторите поиск.','The temperature provider is unavailable. Check the connection or try searching again.'),
+ })[status?.kind]??fallback;
+ return text?`<p class="parameter-note" role="status">${esc(text)}</p>`:'';
+}
+const englishSourceFields={
+ 1100:'Sensor section',1101:'Sensor or search result',1102:'Sensor name',1103:'Family',
+ 1108:'Profile',1109:'Physical sensor',
+};
+const englishSourceActions={
+ 1104:'Save sensor',1105:'New sensor',1106:'Remove',1107:'Discard changes',1110:'Bind',1111:'Unbind',
+ 1140:'Find sensors',1141:'Cancel search',1142:'Set up selected sensor',
+};
 function deviceStatus(device) {
  const raw=rawDeviceStatus(device);
  const status=outputStatusLabel(raw,device);
@@ -853,11 +1115,9 @@ const startupSearchSummary='<p id="startup-empty-search" class="device-summary" 
 
 function renderDevices(candidates) {
  const firstSetup=state.pending===true && !state.devices.length && candidates.length>0 && !pageHasEdits();
- const labelCounts=new Map();
- for(const {label} of state.devices)labelCounts.set(label,(labelCounts.get(label)??0)+1);
  const devices=state.devices.map(d=>{
   const statusId=`device-status-${encodeURIComponent(d.id)}`;
-  const label=labelCounts.get(d.label)>1?`${d.label} (${d.id})`:d.label;
+  const label=deviceLabel(d,state.devices);
   const type=d.driver?.type;
   const pixelOutput=d.role!=='lcd'&&type!=='home_assistant'&&type!=='unsupported';
   const capability=type==='unsupported'?''
@@ -901,23 +1161,66 @@ function renderDevices(candidates) {
   + `<div class="device-list">${entries}</div>`
   + (firstSetup?'':`<div id="device-properties" style="margin-top:24px">${nativeProperties()}</div>`);
 }
+function emptySourceChoices(id, mode, searching) {
+ if(id===1109)return ui('Добавьте датчик в разделе «Датчики».','Add a sensor under Sensors.');
+ if(id!==1101)return ui('Нет доступных вариантов.','No options available.');
+ if(searching)return ui('Результаты появятся после завершения поиска.','Results will appear after the search finishes.');
+ if(mode==='2')return ui('Нет результатов поиска. Нажмите «Найти датчики», когда кнопка доступна.','No search results. Select Find sensors when available.');
+ if(mode==='1')return ui('Добавьте температурный вход в разделе «Температуры».','Add a temperature input in Temperatures.');
+ return ui('Нет сохранённых датчиков. Добавьте датчик или запустите поиск в разделе «Обнаружение».','No saved sensors. Add a sensor or search under Discovery.');
+}
 function renderNativeForm(form=nativeFormForView()) {
  if(!form||form.page!==view)return `<div class="native-wait" role="status">${ui('Загрузка настроек…','Loading settings…')}</div>`;
  const notice=form.notice?`<p class="parameter-note" role="status">${esc(form.notice)}</p>`:'';
+ const sources=form.page==='sources';
+ const sourceMode=sources?String(form.fields.find(field=>Number(field.id)===1100)?.value):null;
+ const searching=sources&&(state.temperatureStatus?.kind==='searching'||
+  (!state.temperatureStatus&&form.actions.some(action=>Number(action.id)===1141&&action.enabled)));
+ const [sourceNote]=sources?form.notes:[];
+ const notes=form.notes.slice(sourceNote?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
+ const sourceStatus=sources?temperatureNotice(sourceNote||
+  (searching?ui('Ищем датчики…','Searching for sensors…'):'')):'';
  const installedConnections=form.page==='connections'&&state.installedProfile;
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note" id="connection-save-help">${ui('Сначала сохраните привязку, затем нажмите «Применить», чтобы переключить подключения.','Save the binding first, then select Apply to switch connections.')}</p>`
   : '';
- return `<section class="native-properties"><div class="parameter-panel">${notice}<div class="native-form">${form.fields.map((field,index)=>{
+ return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
   const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''}`;
+  const label=english&&form.page==='sources'?englishSourceFields[field.id]??field.label:field.label;
+  if(sources&&field.kind==='select'&&!field.choices.some(choice=>
+   !['','Выберите…','Choose…'].includes(choice.label.trim()))) {
+   const emptyChoices=emptySourceChoices(Number(field.id),sourceMode,searching);
+   return `<div class="native-field"><span>${esc(label)}</span><small>${emptyChoices}</small></div>`;
+  }
   if(field.kind==='checkbox')return `<label class="native-group" for="${id}"><input type="checkbox" ${common} ${field.value==='true'?'checked':''}>${esc(field.label)}</label>`;
-  const control=field.kind==='select'?`<select ${common}>${!field.choices.some(choice=>String(choice.value)===String(field.value))?`<option value="" disabled selected>${ui('Выберите…','Choose…')}</option>`:''}${field.choices.map(choice=>`<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(choice.label)}</option>`).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
-  return `<div class="native-field"><label for="${id}">${esc(field.label)}</label>${control}</div>`;
+  const control=field.kind==='select'?`<select ${common}>${!field.choices.some(choice=>String(choice.value)===String(field.value))?`<option value="" disabled selected>${ui('Выберите…','Choose…')}</option>`:''}${field.choices.map(choice=>{
+   const label=english&&form.page==='sources'
+    ? ({1100:['Sensors','Bindings','Discovery'],1108:['Lighting and LCD']}[field.id]?.[choice.value]??choice.label)
+    : choice.label;
+   return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
+  }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
+  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.map(item=>{
-  const label=form.page==='connections'&&item.id===saveConnectionBinding?(installedConnections?ui('Сохранить черновик','Save draft'):ui('Сохранить привязку','Save binding')):item.label;
+  const label=form.page==='connections'&&item.id===saveConnectionBinding?(installedConnections?ui('Сохранить черновик','Save draft'):ui('Сохранить привязку','Save binding'))
+   :english&&form.page==='sources'?englishSourceActions[item.id]??item.label:item.label;
   const help=bindingHelp&&[saveConnectionBinding,applySavedConnections].includes(item.id)?' aria-describedby="connection-save-help"':'';
   return `<button class="button" data-native-action="${esc(item.id)}" data-native-control${help} ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(label)}</button>`;
- }).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${form.notes.map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('')}</div></section>`;
+ }).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
+}
+let signInSettingsVisible=false, signInSubmitting=false;
+function renderSignInStartup() {
+ const startup=state.signInStartup;
+ if(!startup)return '';
+ const {enabled,error,pending}=startup;
+ const note=pending
+  ? ui('Ожидание Windows…','Waiting for Windows…')
+  : error ? ui('Не удалось проверить или изменить автозапуск.','Could not check or change sign-in startup.')
+  : enabled===null ? ui('Проверяем автозапуск…','Checking sign-in startup…')
+  : ui('Для изменения Windows запросит подтверждение.','Windows will ask for approval to change this setting.');
+ return `<section class="parameter-panel"><h2>${ui('Автозапуск','Windows startup')}</h2>
+  <label class="native-group" for="sign-in-startup"><input id="sign-in-startup" type="checkbox" aria-describedby="sign-in-startup-status" ${enabled===true?'checked':''} ${enabled===null||pending||signInSubmitting?'disabled':''}>${ui('Запускать Prismestra при входе в Windows','Start Prismestra when I sign in')}</label>
+  <p class="parameter-note" id="sign-in-startup-status" role="status">${note}${error?` ${esc(error)}`:''}</p>
+  ${error&&enabled===null?`<button class="button" data-action="read-sign-in-startup">${ui('Повторить проверку','Check again')}</button>`:''}</section>`;
 }
 function renderSettings() {
  const preference=state.preferredUiLanguage;
@@ -933,8 +1236,8 @@ function renderSettings() {
  const schedule = state.schedule?.enabled
   ? (state.schedule.paused ? ui('Расписание на паузе','Schedule paused') : ui('Расписание активно','Schedule active'))
   : ui('Расписание выключено','Schedule off');
- return heading(pages.settings,ui('Настройки локального профиля.','Settings for the local profile.'))
-  + `<div class="settings-sections">${language}
+ return heading(pages.settings,ui('Настройки приложения и профиля.','Application and profile settings.'))
+  + `<div class="settings-sections">${renderSignInStartup()}${language}
     <section class="parameter-panel"><h2>${ui('Диагностика','Diagnostics')}</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources',ui('Источники температур','Temperature sources'))}</div></section>
     <section class="parameter-panel"><h2>${ui('Алиса','Alice')}</h2><div class="settings-links"><button class="button" data-action="alice-open">${ui('Управление лампами','Lamp controls')}</button></div></section>
     <section class="parameter-panel"><h2>${ui('Расписание','Schedule')}</h2><p class="parameter-note">${schedule}</p><div class="settings-links">${pageButton('schedule',ui('Управлять расписанием','Manage schedule'))}</div></section>
@@ -984,7 +1287,8 @@ function render() {
  else {$('#main').innerHTML=view==='library'?renderLibrary():view==='editor'?renderScene():view==='devices'?renderDevices(candidates):renderProfilePage();$('.project-context').innerHTML=`<span>${ui('Локальный профиль','Local profile')}</span><small title="${esc(state.profilePath||'')}">${esc(state.profilePath?.split(/[\\/]/).pop()||ui('Не сохранён','Not saved'))}</small>`;}
  document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{const staged=formStages.get(stageKey('native',input.dataset.nativeField));if(staged)input.value=staged.value;});
  if(view==='devices')window.outputMap?.mount(state,send,currentGenericStages);
- stopCardMotion();syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
+ stopCardMotion();syncPlacementPreview();syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
+ if(placementOpen)paintPlacement();
  if(returnKey)restoreFocus(returnKey);
  else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
  else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
@@ -993,22 +1297,54 @@ function render() {
  syncEditorPreview();
  announceDeviceDiscovery(candidates);
  syncDeviceAnnouncement();
+ const signInVisible=view==='settings'&&!!state?.signInStartup;
+ if(signInVisible&&!signInSettingsVisible)send({op:'read_sign_in_startup'});
+ signInSettingsVisible=signInVisible;
 }
 function flushPreview(force=false) {
  clearTimeout(previewTimer);previewTimer=null;
  if(!draft||(!previewQueued&&!force))return;
  previewQueued=true;
  if(send({op:'preview_scene',scene:draft,origin:draftOrigin}))previewQueued=false;
+ if(placementOpen){syncPlacementPreview();updatePlacementPreview();}
 }
 function requestPreview() {if(closing)return;previewQueued=true;clearTimeout(previewTimer);previewTimer=setTimeout(()=>flushPreview(),90);}
 function editDraft() {syncControls();requestPreview();}
 function paintPixels(canvas,pixelsFrame) {
  if(!canvas || !pixelsFrame || !Number.isInteger(pixelsFrame.width)||!Number.isInteger(pixelsFrame.height)||pixelsFrame.width<1||pixelsFrame.height<1||pixelsFrame.width*pixelsFrame.height>1048576||!Array.isArray(pixelsFrame.colors)||pixelsFrame.colors.length!==pixelsFrame.width*pixelsFrame.height)return;
- canvas.width=pixelsFrame.width;canvas.height=pixelsFrame.height;
+ if(canvas.width!==pixelsFrame.width)canvas.width=pixelsFrame.width;
+ if(canvas.height!==pixelsFrame.height)canvas.height=pixelsFrame.height;
  const ctx=canvas.getContext('2d'),pixels=ctx.createImageData(pixelsFrame.width,pixelsFrame.height);
  pixelsFrame.colors.forEach((c,i)=>{pixels.data[i*4]=(c>>>16)&255;pixels.data[i*4+1]=(c>>>8)&255;pixels.data[i*4+2]=c&255;pixels.data[i*4+3]=255;});ctx.putImageData(pixels,0,0);
 }
 function paintPreview() {paintPixels($('#stage'),frame);}
+function paintPlacement(dx=0,dy=0) {
+ const overlay=$('#placement-leds'),object=selectedPlacement();
+ if(!overlay)return;
+ const cssWidth=overlay.clientWidth,cssHeight=overlay.clientHeight;
+ if(!cssWidth||!cssHeight)return;
+ const dpr=window.devicePixelRatio||1;
+ overlay.width=Math.round(cssWidth*dpr);overlay.height=Math.round(cssHeight*dpr);
+ const preview=currentPlacementPreview();
+ if(!object||!preview?.entries.length)return;
+ const ctx=overlay.getContext('2d');
+ const {width,height}=state.canvasPlacement;
+ ctx.scale(overlay.width/width,overlay.height/height);
+ const [left,top,right,bottom]=object.bounds;
+ ctx.lineWidth=width/cssWidth;
+ ctx.strokeStyle='#ffffff';
+ ctx.strokeRect(left+dx,top+dy,right-left+1,bottom-top+1);
+ for(const {x,y,color} of preview.entries){
+  const u=(x+dx+0.5)/width,v=(y+dy+0.5)/height;
+  const sampled=frame?.colors?.[Math.floor(v*frame.height)*frame.width+Math.floor(u*frame.width)];
+  const pixel=(dx||dy)?sampled??color:color;
+  ctx.beginPath();
+  ctx.ellipse(x+dx+0.5,y+dy+0.5,4*width/cssWidth,4*height/cssHeight,0,0,2*Math.PI);
+  ctx.fillStyle=Number.isInteger(pixel)?hex(pixel):'#657184';
+  ctx.fill();
+  ctx.stroke();
+ }
+}
 let editorPreviewVisible=false;
 function syncEditorPreview() {
  const visible=!!state&&view==='editor'&&!document.hidden;
@@ -1018,51 +1354,144 @@ function syncEditorPreview() {
   if(!visible)frame=null;
  }
 }
+const cardPosters=new Map(), visibleCardCanvases=new Set();
+let cardPosterObserver=null, pendingCardPoster=null, cardPosterTimeout=null, cardPosterRaf=null;
+function cardStill(entry) {
+ const poster=cardPosters.get(entry?.id);
+ return (poster&&same(poster.scene,entry.scene)?poster.frame:null)??entry?.preview;
+}
 function paintLibraryPreviews() {
- document.querySelectorAll('[data-library-preview]').forEach(canvas=>paintPixels(canvas,state?.library.find(item=>String(item.id)===canvas.dataset.libraryPreview)?.preview));
+ cardPosterObserver?.disconnect();
+ visibleCardCanvases.clear();
+ const entries=new Map(state?.library.map(entry=>[entry.id,entry]));
+ for(const [id,poster] of cardPosters){
+  if(!same(entries.get(id)?.scene,poster.scene))cardPosters.delete(id);
+ }
+ const canvases=document.querySelectorAll('[data-library-preview]');
+ canvases.forEach(canvas=>paintPixels(canvas,cardStill(entries.get(canvas.dataset.libraryPreview))));
+ if(state?.cardPosterVersion!==1||!window.IntersectionObserver||!canvases.length)return;
+ cardPosterObserver??=new window.IntersectionObserver(changes=>{
+  for(const {target,isIntersecting} of changes){
+   if(isIntersecting&&target.isConnected)visibleCardCanvases.add(target);
+   else visibleCardCanvases.delete(target);
+  }
+  queueCardPoster();
+ });
+ canvases.forEach(canvas=>cardPosterObserver.observe(canvas));
+}
+function queueCardPoster() {
+ if(cardPosterRaf===null&&pendingCardPoster===null&&visibleCardCanvases.size&&view==='library'&&!closing&&!document.hidden)
+  cardPosterRaf=requestAnimationFrame(requestCardPoster);
+}
+function requestCardPoster() {
+ cardPosterRaf=null;
+ if(view!=='library'||closing||document.hidden||state?.cardPosterVersion!==1)return;
+ const now=performance.now();
+ for(const canvas of visibleCardCanvases){
+  const id=canvas.dataset.libraryPreview;
+  const entry=state.library.find(item=>item.id===id);
+  const cached=cardPosters.get(id);
+  if(!canvas.isConnected||!entry||(cached&&(cached.retryAfter===undefined||now<cached.retryAfter)))continue;
+  const request=++cardRequest;
+  if(!send({op:'card_preview',id,request,high_detail:true,poster:true}))return;
+  const poster={scene:entry.scene,frame:null,attempts:(cached?.attempts??0)+1};
+  cardPosters.set(id,poster);
+  pendingCardPoster={id,request,poster};
+  cardPosterTimeout=setTimeout(()=>{
+   if(poster.attempts<3)poster.retryAfter=performance.now()+5000*poster.attempts;
+   finishCardPoster();
+  },5000);
+  if(cardPosters.size>64){
+   const visible=new Set([...visibleCardCanvases].map(canvas=>canvas.dataset.libraryPreview));
+   for(const cached of cardPosters.keys()){
+    if(!visible.has(cached)){cardPosters.delete(cached);break;}
+   }
+  }
+  return;
+ }
+}
+function finishCardPoster() {
+ clearTimeout(cardPosterTimeout);
+ pendingCardPoster=null;
+ queueCardPoster();
+}
+function receiveCardPoster(message) {
+ if(!pendingCardPoster||message.id!==pendingCardPoster.id||message.request!==pendingCardPoster.request)return;
+ const {id,poster}=pendingCardPoster;
+ const current=state?.library.find(entry=>entry.id===id);
+ if(cardPosters.get(id)===poster&&same(current?.scene,poster.scene)){
+  poster.frame=message.frame;
+  for(const canvas of visibleCardCanvases){
+   if(canvas.isConnected&&canvas.dataset.libraryPreview===id&&canvas!==cardMotion?.canvas)
+    paintPixels(canvas,poster.frame);
+  }
+ }
+ finishCardPoster();
 }
 const reducedCardMotion=window.matchMedia?.('(prefers-reduced-motion: reduce)');
-let cardMotion=null, cardMotionTimer=null, cardRequest=0, lastCardRequest=-Infinity;
-function stopCardMotion() {
+let cardMotion=null, cardMotionTimer=null, cardMotionRaf=null, cardRequest=0, lastCardRequest=-Infinity, nextCardFrame=-Infinity;
+function cancelCardCallbacks() {
  clearTimeout(cardMotionTimer);cardMotionTimer=null;
+ if(cardMotionRaf!==null)window.cancelAnimationFrame(cardMotionRaf);
+ cardMotionRaf=null;
+}
+function stopCardMotion() {
+ cancelCardCallbacks();
  if(!cardMotion)return;
  const {canvas,id}=cardMotion;
  cardMotion=null;
- if(canvas.isConnected)paintPixels(canvas,state?.library.find(item=>item.id===id)?.preview);
+ if(canvas.isConnected)paintPixels(canvas,cardStill(state?.library.find(item=>item.id===id)));
 }
 function syncCardMotion() {
  const button=view==='library'&&!closing&&!document.hidden&&document.hasFocus?.()!==false&&!reducedCardMotion?.matches
   ? $('.scene-card:hover .scene-preview')||$('.scene-card:focus-within .scene-preview')
   : null;
  const canvas=button?.querySelector?.('[data-library-preview]');
+ const entry=canvas&&state.library.find(item=>item.id===button.dataset.preview);
  if(canvas===cardMotion?.canvas)return;
  stopCardMotion();
- if(!canvas)return;
+ if(!canvas||entry?.animated===false||contextEffects.has(entry?.scene.effect)||reactiveEffects.has(entry?.scene.effect))return;
  cardMotion={canvas,id:button.dataset.preview,first:true,pending:null};
  requestCardFrame();
 }
 function requestCardFrame() {
+ cardMotionRaf=null;
  if(!cardMotion)return;
  if(!cardMotion.canvas.isConnected||closing||document.hidden){stopCardMotion();return;}
  const now=performance.now();
+ const highDetail=state.cardPreviewIntervalMs>0;
+ const interval=highDetail?state.cardPreviewIntervalMs:125;
+ const deadline=highDetail?nextCardFrame:lastCardRequest+interval;
  if(cardMotion.pending!==null&&now-lastCardRequest>=1000){
   cardMotion.pending=null;cardMotion.first=true;
  }
- if(cardMotion.pending===null&&now-lastCardRequest>=125){
+ if(cardMotion.pending===null&&now>=deadline){
   const request=++cardRequest;
-  if(!send({op:'card_preview',id:cardMotion.id,request,start:cardMotion.first})){
+  const command={op:'card_preview',id:cardMotion.id,request,start:cardMotion.first};
+  if(highDetail)command.high_detail=true;
+  if(!send(command)){
    stopCardMotion();return;
   }
   cardMotion.pending=request;lastCardRequest=now;
+  nextCardFrame=Number.isFinite(deadline)?Math.max(now-interval,deadline)+interval:now+interval;
  }
- cardMotionTimer=setTimeout(requestCardFrame,125);
+ if(cardMotion.pending===null&&highDetail){
+  cardMotionRaf=requestAnimationFrame(requestCardFrame);
+  return;
+ }
+ const next=cardMotion.pending===null?deadline:lastCardRequest+1000;
+ cardMotionTimer=setTimeout(requestCardFrame,Math.max(1,Math.ceil(next-now)));
 }
 function receiveCardFrame(message) {
  if(!cardMotion||message.id!==cardMotion.id||message.request!==cardMotion.pending)return;
  cardMotion.pending=null;
- if(!message.frame)return;
- cardMotion.first=false;
- paintPixels(cardMotion.canvas,message.frame);
+ if(message.frame){
+  cardMotion.first=false;
+  paintPixels(cardMotion.canvas,message.frame);
+ }else if(state.cardPreviewIntervalMs>0){
+  nextCardFrame=Math.min(nextCardFrame,performance.now()+4);
+ }
+ cancelCardCallbacks();requestCardFrame();
 }
 function changeView(next, source) {
  if(!Object.hasOwn(pages,next)||!outputPageAvailable(next)||next===view||closing||pendingView)return;
@@ -1073,6 +1502,7 @@ function changeView(next, source) {
   : null;
  placementOpen=false;
  placementSelection=null;
+ placementPreview=null;
  placementLimited=false;
  view=next;render();focusHeading();
  if(!['library','editor'].includes(next)){
@@ -1115,12 +1545,6 @@ function openEntry(entry) {
  $('#draft-switch-description').textContent=ui(`Сохранить изменения в сцене «${draftName}» перед открытием «${entry.name}»?`,`Save changes to “${draftDisplayName}” before opening “${sceneLabel(entry)}”?`);
  $('#draft-switch').showModal();
  $('#draft-stay').focus();
-}
-function previewLibraryEntry(entry) {
- $('#library-preview-title').textContent=entry.audioDemo?sceneLabel(entry)+ui(' · Тестовый сигнал',' · Test signal'):sceneLabel(entry);
- $('#library-preview-art').innerHTML=entry.preview?'<canvas aria-hidden="true"></canvas>':palette(entry.scene);
- if(entry.preview)paintPixels($('#library-preview-art canvas'),entry.preview);
- $('#library-preview-dialog').showModal();
 }
 function activateScene(scene,entry=null,editor=false) {
  if(busy())return;
@@ -1194,7 +1618,8 @@ function receiveSceneActivation({request,status,output,message,lamp}) {
  sceneActivation.pending=false;
  sceneActivation.applied=status==='applied';
  if(sceneActivation.applied&&sceneActivation.binding)sceneActivation.lampMessage=aliceStatusText(lamp);
- syncControls();
+ if(sceneActivation.applied&&view==='library'&&!Object.hasOwn(state,'activeSceneId'))render();
+ else syncControls();
 }
 const englishAliceStatus=new Map([
  ['Яндекс подтвердил команду лампе.','Yandex confirmed the lamp command.'],
@@ -1299,10 +1724,15 @@ window.prismestraReceive = message => {
   if(message.kind==='alice_binding'){receiveAliceBinding(message);return;}
   if(message.kind==='scene_lamp'){receiveSceneLamp(message);return;}
   if(message.kind==='output_preview'){window.outputMap?.receive(message);return;}
+  if(message.kind==='canvas_device_preview'){receivePlacementPreview(message);return;}
   if(message.kind==='argb_channels'||message.kind==='argb_channel_saved'){window.argbChannel?.receive(message);return;}
   if(message.kind==='output_retry'){receiveOutputRetry(message);return;}
   if(message.kind==='scene_activation'){receiveSceneActivation(message);return;}
-  if(message.kind==='card_preview'){receiveCardFrame(message);return;}
+  if(message.kind==='card_preview'){
+   if(message.poster===true)receiveCardPoster(message);
+   else receiveCardFrame(message);
+   return;
+  }
   if(message.kind==='flush'){
    if(!Number.isSafeInteger(message.id)||message.id<0)throw Error('Некорректный запрос закрытия');
    if(window.sceneFile?.blockClose()||window.argbChannel?.blockClose?.()){
@@ -1311,7 +1741,7 @@ window.prismestraReceive = message => {
    stageText(document.activeElement);closing=true;clearTimeout(previewTimer);previewTimer=null;previewQueued=false;syncControls();
    window.ipc.postMessage(JSON.stringify({op:'close_ready',id:message.id,scene:draft,origin:draftOrigin,form_dirty:stagedDirty()}));return;
   }
-  if(message.kind==='close_cancelled'){closing=false;syncControls();return;}
+  if(message.kind==='close_cancelled'){closing=false;syncControls();queueCardPoster();return;}
   if(message.kind==='draft_error'){showRuntimeError(message.message,true);syncControls();return;}
   if(message.kind==='error'){
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
@@ -1331,6 +1761,7 @@ window.prismestraReceive = message => {
    const acknowledged=awaitingCommandAck;awaitingCommandAck=false;completeStageAck();
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
    state=message.state;
+   signInSubmitting=false;
    if(english&&state.editor&&outputPage(state.editor.page)){
     const editor=state.editor;
     const sceneEdges=editor.page==='ambient'&&editor.fields.some(field=>field.key==='source'&&field.value==='@scene_edges');
@@ -1391,6 +1822,11 @@ window.prismestraReceive = message => {
     (Object.hasOwn(message.state,'argbDevice')&&state.argbDevice!==message.state.argbDevice)
    );
    const nativeFormChanged=(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
+   const temperatureChanged=['temperatures','sources'].includes(view)&&Object.hasOwn(message.state,'temperatureStatus')
+    && !same(state.temperatureStatus,message.state.temperatureStatus);
+   const activeChanged=view==='library'&&(
+    (Object.hasOwn(message.state,'activeSceneId')&&state.activeSceneId!==message.state.activeSceneId)||
+    (message.state.scene&&!same(state.scene,message.state.scene)));
    if(message.state.deviceActivity&&retryScope()!==message.state.deviceActivity.retryScope)outputRetries.clear();
    Object.assign(state,message.state);
    reconcileSceneLamp();
@@ -1400,7 +1836,7 @@ window.prismestraReceive = message => {
    followActiveScene();
    if(!state.pending&&!nativeAwaitingAck&&!savedSceneRequest)commandPending=false;
    if(editorPreviewVisible&&message.state.preview)frame=message.state.preview;
-   if(nativeFormChanged||foundChanged||searchChanged||firstSetupPendingChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
+   if(nativeFormChanged||foundChanged||searchChanged||firstSetupPendingChanged||temperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
   }
  }catch(e){
   awaitingCommandAck=false;closing=false;commandPending=false;
@@ -1542,7 +1978,7 @@ document.addEventListener('click',event=>{
  }
  if(b.dataset.nativeAction!==undefined)return void send({op:'native_action',id:b.dataset.nativeAction},true);
  if(b.dataset.view)return changeView(b.dataset.view,b);
- if(b.dataset.preview!==undefined){const entry=state?.library.find(e=>e.id===b.dataset.preview);if(entry)previewLibraryEntry(entry);return;}
+ if(b.dataset.preview!==undefined){const entry=state?.library.find(e=>e.id===b.dataset.preview);if(entry)openEntry(entry);return;}
  if(b.dataset.edit){const entry=state.library.find(e=>e.id===b.dataset.edit);if(entry)openEntry(entry);return;}
  if(b.dataset.apply){const entry=state.library.find(e=>e.id===b.dataset.apply);if(entry)activateScene(entry.scene,entry);return;}
  if(b.dataset.aliceScene){const entry=state.library.find(e=>e.id===b.dataset.aliceScene);if(entry&&!entry.builtIn)openAlice(entry);return;}
@@ -1582,6 +2018,7 @@ document.addEventListener('click',event=>{
    'alice-sign-out':ui('Завершаем выход из Алисы…','Signing out of Alice…')
   };
   receiveAlice({state:{...aliceState,busy:true,lamps:[],message:pendingText[b.dataset.action]}});
+  if(b.dataset.action==='read-sign-in-startup'&&view==='settings'&&state?.signInStartup&&!state.signInStartup.pending)send({op:'read_sign_in_startup'});
   if(b.dataset.action==='alice-sign-in')aliceRequest('sign_in',{remember:$('#alice-remember').checked,language:english?'en':'ru'});
   else aliceRequest(b.dataset.action==='alice-retry'?'open':'sign_out');
   break;
@@ -1621,9 +2058,11 @@ document.addEventListener('click',event=>{
  case 'retry-startup-discovery':if(!controlDisabled(b))send({op:'retry_startup_discovery'},true);break;
  case 'new':case 'clone':case 'rename':return nameDialog(b.dataset.action);
  case 'save-scene':return nameDialog('save');
+ case 'clear-library-filter':search='';libraryEffect='';libraryLimit=libraryPageSize;render();$('#search')?.focus();break;
  case 'apply-scene':applyEditorScene();break;
  case 'open-placement':openPlacement();break;
  case 'focus-placement':document.getElementById('placement-'+$('#placement-picker')?.value)?.focus();break;
+ case 'transform-placement':if(!controlDisabled(b))transformPlacement(b.dataset.placementTransform);break;
  case 'apply-placement':showPlacementLimit(false);send({op:'apply_document'},true);break;
  case 'insert-palette-color':case 'move-palette-earlier':case 'move-palette-later':return reorderPalette(b.dataset.action);
  case 'add-color':if(draft.colors.length<8)draft.colors.push(draft.colors.at(-1));render();requestPreview();break;
@@ -1657,6 +2096,18 @@ document.addEventListener('input',event=>{
 });
 document.addEventListener('change',event=>{
  const input=event.target;
+ if(input.id==='sign-in-startup'){
+  const startup=state?.signInStartup;
+  if(view!=='settings'||!startup)return;
+  const enabled=input.checked;
+  input.checked=startup.enabled===true;
+  if(startup.enabled!==null&&!startup.pending&&!signInSubmitting&&enabled!==startup.enabled
+    &&send({op:'set_sign_in_startup',enabled})){
+   signInSubmitting=true;
+   input.disabled=true;
+  }
+  return;
+ }
  if(input.id==='ui-language'){
   if(view!=='settings'||!state)return;
   if(busy()||!['en','ru'].includes(input.value)){
@@ -1666,7 +2117,7 @@ document.addEventListener('change',event=>{
   if(input.value!==state.preferredUiLanguage && !send({op:'set_ui_language',language:input.value},true))input.value=state.preferredUiLanguage;
   return;
  }
- if(input.id==='placement-picker'){placementSelection=input.value;return;}
+ if(input.id==='placement-picker'){selectPlacement(input.value);return;}
  if(input.id==='library-effect'){libraryEffect=input.value;libraryLimit=libraryPageSize;render();return;}
  if(input.dataset.nativeField!==undefined){if(['text','secret'].includes(input.dataset.nativeKind)){stageText(input);return;}if(nativeControlDisabled(input))return;send({op:'native_field',id:input.dataset.nativeField,value:input.dataset.nativeKind==='checkbox'?String(input.checked):input.value},true);return;}
  if(busy())return;
@@ -1697,7 +2148,12 @@ document.addEventListener('change',event=>{
  if(input.dataset.sceneSelect){draft[input.dataset.sceneSelect]=input.value;if(input.dataset.sceneSelect==='noise_palette')render();editDraft();}
 });
 $('#play').onclick=()=>{if(!state)return;const on=!(state.groups.pc||state.groups.door);send({op:'groups',pc:on,door:on},true);};
-$('#footer-apply').onclick=applyEditorScene;
+function applyFooter() {
+ if(view==='lcd'){
+  if(canApplyLcd())send({op:'apply_fields'},true);
+ }else applyEditorScene();
+}
+$('#footer-apply').onclick=applyFooter;
 $('#open-active').onclick=()=>changeView('editor');
 $('.brand').onclick=event=>{event.preventDefault();changeView('library');};
 $('#sun-icon').innerHTML=icon('sun');
@@ -1752,6 +2208,7 @@ document.addEventListener('pointerdown',event=>{
  const {width,height,objects}=state.canvasPlacement;
  const object=objects.find(({id})=>id===node.dataset.placementDevice);
  if(!object)return;
+ selectPlacement(object.id);
  const [left,top,right,bottom]=object.bounds;
  const stage=node.parentElement.getBoundingClientRect();
  showPlacementLimit(false);
@@ -1765,6 +2222,7 @@ document.addEventListener('pointermove',event=>{
  const {dx,dy,limited}=placementDelta(placementDrag,event.clientX,event.clientY);
  const {node,cellX,cellY}=placementDrag;
  node.style.translate=`${dx*cellX}px ${dy*cellY}px`;
+ paintPlacement(dx,dy);
  showPlacementLimit(limited);
 });
 function finishPlacementDrag(event) {
@@ -1776,23 +2234,19 @@ function finishPlacementDrag(event) {
   const {dx,dy,limited}=placementDelta(drag,event.clientX,event.clientY);
   showPlacementLimit(limited);
   movePlacement(drag.node.dataset.placementDevice,drag.revision,dx,dy);
- }else showPlacementLimit(false);
+ }else {showPlacementLimit(false);paintPlacement();}
 }
 document.addEventListener('pointerup',event=>{pointerGesture=false;finishPlacementDrag(event);releaseGesture();},true);
 document.addEventListener('pointercancel',event=>{pointerGesture=false;finishPlacementDrag(event);releaseGesture();},true);
 document.addEventListener('lostpointercapture',finishPlacementDrag);
 document.addEventListener('focusin',event=>{
  const device=event?.target?.dataset?.placementDevice;
- if(device){
-  placementSelection=device;
-  const picker=$('#placement-picker');
-  if(picker)picker.value=device;
- }
+ if(device)selectPlacement(device);
  syncDeviceAnnouncement();syncOutputRetries();requestAnimationFrame(syncCardMotion);
 });
 for(const name of ['pointerover','pointerout','focusout','visibilitychange']){
  document.addEventListener(name,()=>{
-  if(name==='visibilitychange')syncEditorPreview();
+  if(name==='visibilitychange'){syncEditorPreview();queueCardPoster();}
   requestAnimationFrame(syncCardMotion);
  });
 }

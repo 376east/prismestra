@@ -26,7 +26,6 @@ nav button.active,#appearance-toggle[aria-expanded=true]{background:var(--ui-sel
 .scene-activation-status:empty{position:absolute}
 .scene-activation-status{color:var(--ui-muted);font-size:12px;line-height:18px;overflow-wrap:anywhere}
 .scene-devices{justify-self:start;height:auto;min-height:var(--command-height);max-width:100%;padding:4px 12px;white-space:normal}
-#library-preview-description{margin-top:8px}
 .scene-title small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .empty{grid-column:1/-1;padding:36px 24px;border-radius:var(--radius-panel);background:var(--ui-panel)}.empty h2{font-size:20px;line-height:26px;margin-bottom:8px}.empty p{font-size:14px;line-height:20px;color:var(--ui-muted);max-width:48ch}
 /* Editor surfaces and parameters. */
@@ -35,7 +34,12 @@ nav button.active,#appearance-toggle[aria-expanded=true]{background:var(--ui-sel
 .placement-object{position:absolute;transform:translate(-50%,-50%);z-index:2;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:5px 9px;border:1px solid #edf2f7;border-radius:8px;background:#080d15e6;color:#edf2f7;cursor:grab;touch-action:none}
 .placement-object:focus{z-index:3;outline:2px solid #edf2f7;outline-offset:2px}
 .placement-object:active{cursor:grabbing}
-.placement-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}
+.placement-marker-above{transform:translate(-50%,calc(-100% - 5px))}
+.placement-marker-below{transform:translate(-50%,5px)}
+.stage #placement-leds{position:absolute;inset:0;pointer-events:none}
+.placement-actions{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin-top:16px;padding:14px;border:1px solid var(--ui-border);border-radius:var(--radius-field);background:var(--ui-panel)}
+.placement-transforms{display:flex;flex:0 0 100%;flex-wrap:wrap;gap:8px}
+.placement-transforms:empty{display:none}
 .placement-actions p{width:100%;font-size:13px;color:var(--ui-muted)}
 .placement-picker{flex:1 1 11rem;min-width:0}
 #focus-placement{align-self:end}
@@ -104,10 +108,19 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 .native-field>label,.native-field>small{min-width:0;overflow-wrap:anywhere}
 #output-map-table{width:100%;border-collapse:collapse;margin-top:12px;font-variant-numeric:tabular-nums}#output-map-table :is(th,td){text-align:left;padding:5px 8px;border-bottom:1px solid var(--ui-border)}.output-map-swatch{display:inline-block;width:1em;height:1em;vertical-align:-.1em;margin-right:.5em;border:1px solid var(--ui-border);border-radius:3px}
 
-.settings-sections{display:grid;gap:12px;max-width:840px}
+.settings-sections{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;max-width:840px}
+.settings-sections .parameter-panel{display:grid;gap:12px}
 .settings-sections h2{font-size:16px}
-.settings-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
-.settings-sections{grid-template-columns:minmax(0,1fr)}
+.settings-sections .parameter-note{margin-top:0}
+.settings-links{display:flex;flex-wrap:wrap;gap:8px}
+.device-id-details{margin-top:12px;overflow-wrap:anywhere}
+.scene-card .art-wrap{height:auto;aspect-ratio:16/9}
+.native-form>.lcd-section,.lcd-readings{grid-column:1/-1}
+.native-properties .lcd-section h2{margin-bottom:12px}
+.lcd-readings{display:grid;gap:8px}
+.lcd-readings h3{margin:0;font-size:14px}
+.lcd-readings input:invalid{border-color:#d47070}
+.lcd-readings small{color:var(--ui-muted)}
 .settings-links .button,#alice-dialog .button{height:auto;min-height:var(--command-height);max-width:100%;padding-block:6px;white-space:normal}
 #alice-dialog :is(p,label,.native-target){margin-block:8px}
 #alice-dialog p:empty{display:none}
