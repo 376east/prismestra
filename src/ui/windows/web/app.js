@@ -125,6 +125,7 @@ function outputDetail(text) {
 }
 const settingsPages = ['temperatures','connections','sources','schedule'];
 const devicePresetField = 714;
+const lcdDeviceActions = new Set([711,712]);
 const saveConnectionBinding = 1811, applySavedConnections = 1818;
 const applySchedule = 407, saveSensor = 1104;
 const glyphs = {
@@ -1048,27 +1049,38 @@ function outputField(page,field,sceneEdges) {
 function nativeProperties() {
  const editor=state.editor;
  if(!editor || editor.page!==view)return state.nativeAux?.page===view?renderNativeForm(state.nativeAux):`<div class="native-wait">${ui('Настройки загружаются…','Loading settings…')}</div>`;
+ const aux=state.nativeAux?.page===view?state.nativeAux:null;
+ const lcdActions=view==='lcd'&&aux?aux.actions.filter(item=>lcdDeviceActions.has(Number(item.id))):[];
+ const management=lcdActions.length?`<div class="lcd-device-actions">${lcdActions.map(item=>nativeActionButton(aux,item)).join('')}</div>`:'';
+ const remaining=lcdActions.length?{...aux,actions:aux.actions.filter(item=>!lcdDeviceActions.has(Number(item.id)))}:aux;
+ const binding=view==='devices'?editor.deviceBinding:null;
+ const bindingHint=binding==='draftOnly'
+  ? ui('Сначала примените добавление. Устройство пока выключено. Затем откройте «Подключения» и настройте привязку.','Apply the new device while it is off. Then open Connections to set up its binding.')
+  : binding==='unbound'
+   ? ui('Перед включением откройте «Подключения», найдите устройство и примените привязку.','Before enabling, open Connections, find the device, and apply its binding.')
+   : '';
  const argb=view==='devices'&&state.argbDevice
   ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
-  ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${ui('Открыть подключение устройства','Open device connection')}</button>` : '';
+  ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${binding==='unbound'?ui('Настроить привязку','Set up binding'):ui('Открыть подключение устройства','Open device connection')}</button>` : '';
  const copy=view==='devices'&&repair
   ? `<button class="button" data-action="copy-output-status" data-copy-output="${esc(editor.deviceId)}">${ui('Скопировать статус','Copy status')}</button><span id="output-copy-result" class="muted" role="status"></span>` : '';
  const target = view==='temperatures'&&!editor.targets.length
   ? `<p class="parameter-note" role="status">${ui('В профиле нет источников температур. Добавьте источник ниже.','There are no temperature sources in this profile. Add a source below.')}</p>`
   : renderDocumentTarget(editor);
  const fields=view==='lcd'&&editor.fields.some(field=>field.key==='overlay')?renderLcdFields(editor):
-  editor.fields.map(renderGenericField).join('');
+  editor.fields.map((field,index)=>renderGenericField(bindingHint&&field.key==='enabled'&&field.value==='false'
+   ? {...field,choices:field.choices.filter(choice=>choice.value!=='true')} : field,index)).join('');
  const technicalId=editor.deviceId&&['devices','lcd'].includes(view)
   ? `<details class="device-id-details"><summary>${ui('Идентификатор устройства','Device identifier')}</summary><code>${esc(editor.deviceId)}</code></details>` : '';
  const diagnostics=english&&!outputPage(view)
   ? `<details id="native-runtime-diagnostics" ${state.detail?'':'hidden'}><summary>Technical details</summary><p id="native-runtime-detail">${esc(outputDetail(state.detail||''))}</p></details>`
   : `<p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(outputDetail(state.detail||''))}</p>`;
  const empty=view==='temperatures'?'' : `<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`;
- return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}</div>
-  <div class="parameter-panel">${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
+ return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}${management}</div>
+  <div class="parameter-panel">${bindingHint?`<p id="device-binding-hint" class="parameter-note" role="status">${bindingHint}</p>`:''}${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
   <div class="native-property-actions">${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
- </section>${state.nativeAux?.page===view?renderNativeForm(state.nativeAux):''}`;
+ </section>${remaining&&(view!=='lcd'||remaining.fields.length||remaining.actions.length||remaining.notes.length||remaining.notice)?renderNativeForm(remaining):''}`;
 }
 function renderDocumentTarget(editor) {
  const devices=view==='devices'?(state.draftDevices??state.devices):state.devices;
@@ -1140,7 +1152,10 @@ function renderLcdFields(editor) {
  const byKey=new Map(editor.fields.map((field,i)=>[field.key,{field,i}]));
  const renderField=key=>{
   const item=byKey.get(key);
-  return item?renderGenericField(item.field,item.i):'';
+  if(!item)return '';
+  const field=key==='enabled'?{...item.field,label:ui('Вывод на LCD','LCD output'),hint:
+   ui('При выключении приложение перестаёт отправлять кадры. Дисплей может погаснуть.','When turned off, Prismestra stops sending frames. The display may go blank.')}:item.field;
+  return renderGenericField(field,item.i);
  };
  const overlay=byKey.get('overlay').field;
  const sources=lcdReadingField(editor);
@@ -1155,10 +1170,12 @@ function renderLcdFields(editor) {
    : add?`<p class="parameter-note">${esc(add.choices[0]?.label||ui('Нет доступных источников.','No sources available.'))}</p>`
    :`<p class="parameter-note">${ui('Сначала добавьте источник в разделе «Температуры».','Add a temperature source in Temperatures first.')}</p>`;
  const settings=['gauge_style','card_position','font','interval'].map(renderField).join('');
- return `<section class="lcd-section"><h2>${ui('Воспроизведение и фон','Playback and background')}</h2><div class="native-form">${background}</div></section>
+ return `<section class="lcd-section"><h2>${ui('Вывод и фон','Output and background')}</h2><div class="native-form">${background}</div></section>
   <section class="lcd-section"><h2>${ui('Показания температуры','Temperature readings')}</h2><div class="native-form">${renderField('overlay')}
-  ${enabled?`${readings}${choice}${settings}`
-  :`${renderLcdSensorSearch(temperature)}<p class="parameter-note">${ui('Включите панель, чтобы настроить оформление показаний.','Enable the panel to customize the appearance of readings.')}</p>`}</div></section>`;
+  ${enabled?`<div class="lcd-reading-controls">${readings}${choice}</div>${settings}`
+  :`${renderLcdSensorSearch(temperature)}<p class="parameter-note">${temperature?.scanAvailable
+   ?ui('Включите панель, чтобы настроить оформление показаний.','Enable the panel to customize the appearance of readings.')
+   :ui('Включите панель, чтобы добавить показания и настроить их оформление.','Enable the panel to add readings and customize their appearance.')}</p>`}</div></section>`;
 }
 function renderLcdReadings(field) {
  const entries=parseLcdReadings(field,genericValue(field));
@@ -1367,9 +1384,11 @@ const startupSearchSummary='<p id="startup-empty-search" class="device-summary" 
 
 function renderDevices(candidates) {
  const firstSetup=state.pending===true && !state.devices.length && candidates.length>0 && !pageHasEdits();
- const devices=state.devices.map(d=>{
+ const draft=state.editor?.page==='devices'?(state.draftDevices??state.devices):state.devices;
+ const devices=draft.map(d=>{
+  const live=state.devices.find(item=>item.id===d.id);
   const statusId=`device-status-${encodeURIComponent(d.id)}`;
-  const label=deviceLabel(d,state.devices);
+  const label=deviceLabel(d,draft);
   const type=d.driver?.type;
   const pixelOutput=d.role!=='lcd'&&type!=='home_assistant'&&type!=='unsupported';
   const capability=type==='unsupported'?''
@@ -1381,9 +1400,9 @@ function renderDevices(candidates) {
   return `<article class="device">
   <div class="device-symbol">${icon('devices')}</div>
   <div class="device-info"><h2>${esc(label)}</h2><p>${esc(description)}</p></div>
-  <div class="device-meta">${pixelOutput?`<span>${esc(d.leds)} LED · ${esc(d.rate_hz)} ${ui('Гц','Hz')}</span>`:''}<small id="${statusId}" data-output-status="${esc(d.id)}">${esc(deviceStatus(d))}</small></div>
+  <div class="device-meta">${pixelOutput?`<span>${esc(d.leds)} LED · ${esc(d.rate_hz)} ${ui('Гц','Hz')}</span>`:''}<small id="${statusId}"${live?` data-output-status="${esc(d.id)}"`:''}>${esc(live?deviceStatus(live):ui('В черновике','Draft'))}</small></div>
   <button class="icon-button" data-device-id="${esc(d.id)}" data-mutation aria-disabled="${busy()}" aria-label="${ui('Свойства','Properties')}: ${esc(label)}" aria-describedby="${statusId}">${icon('edit')}</button>
-  <div class="device-retry" hidden><span id="${statusId}-retry-help" data-retry-help hidden></span><button class="button" id="${statusId}-retry" data-output-retry="${esc(d.id)}" aria-describedby="${statusId}-retry-help ${statusId}-retry-status" aria-disabled="true" hidden>${ui('Повторить подключение','Retry connection')}</button><span id="${statusId}-retry-status" data-retry-status role="status"></span></div>
+  ${live?`<div class="device-retry" hidden><span id="${statusId}-retry-help" data-retry-help hidden></span><button class="button" id="${statusId}-retry" data-output-retry="${esc(d.id)}" aria-describedby="${statusId}-retry-help ${statusId}-retry-status" aria-disabled="true" hidden>${ui('Повторить подключение','Retry connection')}</button><span id="${statusId}-retry-status" data-retry-status role="status"></span></div>`:''}
  </article>`;
  });
  const found=candidates.map(candidate=>`<article class="device" data-candidate-id="${esc(candidate.id)}">
@@ -1421,6 +1440,10 @@ function emptySourceChoices(id, mode, searching) {
  if(mode==='1')return ui('Добавьте температурный вход в разделе «Температуры».','Add a temperature input in Temperatures.');
  return ui('Нет сохранённых датчиков. Добавьте датчик или запустите поиск в разделе «Обнаружение».','No saved sensors. Add a sensor or search under Discovery.');
 }
+function nativeActionButton(form,item) {
+ const label=english&&form.page==='sources'?englishSourceActions[item.id]??item.label:item.label;
+ return `<button class="button" data-native-action="${esc(item.id)}" data-native-control ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(label)}</button>`;
+}
 function renderNativeForm(form=nativeFormForView()) {
  if(!form||form.page!==view)return `<div class="native-wait" role="status">${ui('Загрузка настроек…','Loading settings…')}</div>`;
  const notice=form.notice?`<p class="parameter-note" role="status">${esc(form.notice)}</p>`:'';
@@ -1453,10 +1476,7 @@ function renderNativeForm(form=nativeFormForView()) {
   return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.filter(item=>
   !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
-    (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>{
-  const label=english&&form.page==='sources'?englishSourceActions[item.id]??item.label:item.label;
-  return `<button class="button" data-native-action="${esc(item.id)}" data-native-control ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(label)}</button>`;
- }).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
+    (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
 }
 let signInSettingsVisible=false;
 function renderSignInStartup() {
@@ -1533,8 +1553,8 @@ function render() {
  const hiddenNavFocused = node?.closest?.('nav') && !outputPageAvailable(node.dataset.view);
  renderedOutputEditor = outputPage(view)&&state?.editor?.page===view?state.editor:null;
  const selectedPage = settingsPages.includes(view)?'settings':view;
- const appliedIds = new Set(view==='devices' ? state?.devices.map(device=>device.id) : []);
- const candidates = view==='devices' ? (state?.deviceCandidates??[]).filter(candidate=>!appliedIds.has(candidate.id)) : [];
+ const knownIds = new Set(view==='devices' ? [...state?.devices??[],...state?.draftDevices??[]].map(device=>device.id) : []);
+ const candidates = view==='devices' ? (state?.deviceCandidates??[]).filter(candidate=>!knownIds.has(candidate.id)) : [];
  $('nav').innerHTML=Object.entries(pages).filter(([key])=>!settingsPages.includes(key)&&outputPageAvailable(key)).map(([key,title])=>`<button data-view="${key}" class="${selectedPage===key?'active':''}" aria-label="${title}" title="${title}" ${selectedPage===key?'aria-current="page"':''}>${icon(key)}<span>${title}</span></button>`).join('');
  if(!state)$('#main').innerHTML=`<div class="native-wait"><h1>${ui('Подключение к Prismestra…','Connecting to Prismestra…')}</h1><p>${ui('Ожидание локального профиля.','Waiting for the local profile.')}</p></div>`;
  else {$('#main').innerHTML=view==='library'?renderLibrary():view==='editor'?renderScene():view==='devices'?renderDevices(candidates):renderProfilePage();$('.project-context').innerHTML=`<span>${ui('Локальный профиль','Local profile')}</span><small title="${esc(state.profilePath||'')}">${esc(state.profilePath?.split(/[\\/]/).pop()||ui('Не сохранён','Not saved'))}</small>`;}

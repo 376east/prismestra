@@ -839,6 +839,39 @@ assert.equal(discoveryAnnouncement.textContent, 'Найдено устройст
 console.log('PASS: candidate identity, applied precedence, metadata replacement, empty device selection');
 
 {
+ const fusion={id:'manual-fusion',label:'Fusion',role:'canvas',driver:{type:'fusion2'},leds:8,rate_hz:25,enabled:false};
+ const incumbent={...fusion,id:'live-rgb',label:'Live RGB',enabled:true};
+ const fields=[{key:'enabled',label:'Включено',value:'false',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]}];
+ const snapshot=(deviceBinding,devices,draftDevices,dirty=false)=>receiveDeviceState('snapshot',{...initial,
+  devices,draftDevices,deviceCandidates:[fusion],
+  editor:{page:'devices',index:draftDevices.indexOf(fusion),deviceId:fusion.id,targets:draftDevices.map(d=>d.label),fields,dirty,deviceBinding},
+ });
+ const click=dataset=>events.click({target:{closest:()=>({dataset,hasAttribute:()=>false})}});
+ vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
+ snapshot('draftOnly',[incumbent],[incumbent,fusion],true);
+ assert.match(mainMarkup,/data-device-id="manual-fusion"/);
+ assert.match(mainMarkup,/device-status-manual-fusion">В черновике/);
+ assert.doesNotMatch(mainMarkup,/data-candidate-id="manual-fusion"|data-output-status="manual-fusion"|data-connection-device="manual-fusion"/);
+ assert.match(mainMarkup,/Сначала примените добавление/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="false" selected>Нет<\/option><\/select>/);
+ click({deviceId:fusion.id});
+ assert.deepEqual(commands.at(-1),{op:'select_device',id:fusion.id});
+ snapshot('draftOnly',[incumbent],[incumbent],true);
+ assert.doesNotMatch(mainMarkup,/data-device-id="manual-fusion"/);
+
+ snapshot('unbound',[incumbent,fusion],[incumbent,fusion]);
+ assert.match(mainMarkup,/data-connection-device="manual-fusion"[^>]*>Настроить привязку/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="false" selected>Нет<\/option><\/select>/);
+ click({view:'connections',connectionDevice:fusion.id});
+ assert.deepEqual(commands.at(-1),{op:'page',page:'connections',device:fusion.id});
+ vm.runInContext('view="devices";pendingView=null',context);
+ snapshot('bound',[incumbent,fusion],[incumbent,fusion]);
+ assert.doesNotMatch(mainMarkup,/id="device-binding-hint"/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"/);
+}
+console.log('PASS: draft, unbound and bound device states target the correct logical device');
+
+{
  const empty = {...foundState, devices: [], deviceCandidates: [], startupDiscoveryRetry: true};
  vm.runInContext('view="library"',context);
  receiveDeviceState('snapshot', empty);
@@ -2448,10 +2481,17 @@ function checkOutputPageLanguage(target,isEnglish) {
  const clickDraft=action=>(isEnglish?events.click:nativeClick)({target:{closest:()=>({dataset:{action},hasAttribute:()=>true})}});
  clickDraft('dismiss-error');
  const overlay={key:'overlay',label:'Панель температур',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
- const emptyPanel={...base,editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:true,fields:[
+ const emptyPanel={...base,nativeAux:{page:'lcd',fields:[],notes:[],actions:[
+  {id:711,label:'Add TT LCD',enabled:true},{id:712,label:'Remove LCD',enabled:true},
+ ]},editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:true,fields:[
+  {key:'enabled',label:'Воспроизводить',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]},
   overlay,{key:'sources',label:'Показатели',value:'',choices:[]},
  ],}};
  receive('snapshot',emptyPanel);
+ assert.match(mainMarkup,/id="native-target".*class="lcd-device-actions".*data-native-action="711".*data-native-action="712"/s);
+ assert.equal((mainMarkup.match(/data-native-action="711"/g)||[]).length,1);
+ assert.match(mainMarkup,isEnglish?/LCD output.*display may go blank/s:/Вывод на LCD.*Дисплей может погаснуть/s);
+ assert.match(mainMarkup,/<details class="device-id-details">.*lcd-lab/s);
  vm.runInContext('applyFooter()',target);
  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
  receive('error','Выберите хотя бы один показатель для панели температур.');
@@ -2472,7 +2512,7 @@ function checkOutputPageLanguage(target,isEnglish) {
  receive('snapshot',emptyPanel);
  clickDraft('disable-lcd-overlay');
  assert.deepEqual(commands.at(-1),{op:'set_field',key:'overlay',value:'false',fields:[]});
- const disabledPanel={...emptyPanel,editor:{...emptyPanel.editor,fields:[{...overlay,value:'false'},emptyPanel.editor.fields[1]]}};
+ const disabledPanel={...emptyPanel,editor:{...emptyPanel.editor,fields:emptyPanel.editor.fields.map(field=>field.key==='overlay'?{...field,value:'false'}:field)}};
  receive('snapshot',disabledPanel);
  assert.notEqual(draftMessage.textContent,'','editing the draft does not acknowledge the failed Apply');
  assert.equal(find('#draft-feedback-overlay').hidden,true);
