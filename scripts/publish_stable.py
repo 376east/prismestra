@@ -61,9 +61,11 @@ def download_reserve(url, path):
     try:
         uri = urlsplit(url)
         host = uri.hostname or ""
+        address = host.rstrip(".").lower()
         if (uri.scheme != "https" or uri.port not in (443, None) or uri.username is not None or "#" in url
                 or not matches(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?", host)
-                or host.rstrip(".").split(".")[-1].isdigit() or host.rstrip(".").lower() == "localhost"
+                or address.split(".")[-1].isdigit() or address in ("localhost", "loopback")
+                or matches(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}", address)
                 or any(ord(char) <= 32 or ord(char) == 127 for char in url) or "\\" in uri.netloc):
             raise ValueError
     except ValueError:

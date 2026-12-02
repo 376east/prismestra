@@ -138,6 +138,13 @@ class LocalGitHub:
 
 
 class Publication(unittest.TestCase):
+    def test_reserve_rejects_numeric_addresses_and_loopback_before_download(self):
+        for host in ("127.0.0.1", "0x7f000001", "0x7f.0x0.0x0.0x1", "localhost.", "loopback"):
+            with self.subTest(host=host), patch.object(publisher, "build_opener") as open_url:
+                with self.assertRaisesRegex(ValueError, "protected direct HTTPS reserve URL"):
+                    publisher.download_reserve(f"https://{host}/candidate.zip", Path("unused.zip"))
+                open_url.assert_not_called()
+
     def setUp(self):
         # Reuse the legacy verifier's package and authenticated selective retry fixture.
         previous = fixture.PromotionCandidate()
