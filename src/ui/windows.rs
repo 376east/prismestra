@@ -693,7 +693,10 @@ impl App {
             project: self.runtime.project(),
             colors: self.runtime.colors(),
             page: self.page,
-            status: self.native_startup_status().unwrap_or(&self.status),
+            status: classic_status_text(
+                self.native_startup_status().unwrap_or(&self.status),
+                self.language,
+            ),
             dirty: self.dirty,
             pc_on: self.runtime.group_on(Target::Pc),
             door_on: self.runtime.group_on(Target::Door),
@@ -2330,10 +2333,16 @@ impl App {
                     .iter()
                     .find(|d| d.id == device.id);
                 let Some(applied) = applied else {
-                    return "Новое устройство в черновике. Примените параметры.".into();
+                    return self
+                        .language
+                        .text(
+                            "Новое устройство в черновике. Примените параметры.",
+                            "The new device is in the draft. Select Apply to use it.",
+                        )
+                        .into();
                 };
                 if self.native_lighting.is_none() && applied.enabled {
-                    return "Предпросмотр".into();
+                    return self.language.text("Предпросмотр", "Preview").into();
                 }
                 self.runtime.read(|runtime| {
                     device_activity_detail(&applied.driver, runtime.output_activity(applied))
@@ -3685,6 +3694,77 @@ fn finish_ui_startup(
     }
     result
 }
+// Keep the runtime status intact for checks that still identify a draft by its IPC text.
+fn classic_status_text(status: &str, language: Language) -> &str {
+    match (language, status) {
+        (Language::En, "Готово") => "Ready",
+        (Language::En, "Параметр изменён. Нажмите «Применить».") => {
+            "A setting changed. Select Apply."
+        }
+        (Language::En, "Проверка и применение параметров…") => {
+            "Checking and applying settings…"
+        }
+        (Language::En, "Изменения параметров отменены.") => {
+            "Settings changes discarded."
+        }
+        (Language::En, "Повторная проверка подключений…") => {
+            "Checking connections again…"
+        }
+        (Language::En, "Связь добавлена выключенной. Настройте её и нажмите «Применить».") => {
+            "The new route is off. Configure it, then select Apply."
+        }
+        (
+            Language::En,
+            "LCD добавлен выключенным. Выберите фон или настройте панель температур.",
+        ) => "The new LCD is off. Choose a background or set up the temperature panel.",
+        (Language::En, "Связь удалена в черновике; устройство выключено, источник сохранён.") => {
+            "Route removed from the draft. The device is off and the source is kept."
+        }
+        (Language::En, "Захват выбранного экрана запрошен; проверьте статус источника.") => {
+            "Capture requested. Check the screen source status."
+        }
+        (Language::En, "Включён синтетический кадр. Рабочий стол не захватывается.") => {
+            "The test pattern is active. Desktop capture is off."
+        }
+        (Language::En, "Поданы явно тестовые 40°C; они устареют через 5 секунд.") => {
+            "Using a test reading of 40 °C for five seconds."
+        }
+        (Language::En, "Открываю профиль в предпросмотре…") => {
+            "Opening the profile in preview…"
+        }
+        (Language::En, "Сцена изменена и ещё не сохранена.") => {
+            "The scene has unsaved changes."
+        }
+        (Language::En, "Состояние группы изменено. Проверьте статусы устройств.") => {
+            "Lighting group updated. Check output status in Devices."
+        }
+        (Language::En, "Видимость изменена только в предпросмотре.") => {
+            "Visibility changed in the preview."
+        }
+        (Language::En, "Расписание обновлено для подключённых устройств.") => {
+            "Schedule updated for the connected devices."
+        }
+        (Language::En, "Расписание применяется к предпросмотру. Устройства не подключены.") => {
+            "The schedule applies to the preview. No devices are connected."
+        }
+        (Language::En, "Ожидаю завершения поиска метаданных устройств…") => {
+            "Waiting for device discovery to finish…"
+        }
+        (Language::En, "Параметры обновлены. Проверяйте статусы передачи устройств.") => {
+            "Settings updated. Check output status in Devices."
+        }
+        (Language::En, "Параметры обновлены на программном стенде.") => {
+            "Settings updated in the software test environment."
+        }
+        (Language::En, "Профиль сохранён.") => "Profile saved.",
+        (Language::En, "Файл добавлен в профиль. Нажмите «Применить».") => {
+            "File added to the profile. Select Apply."
+        }
+        (Language::Ru, "Profile copy saved.") => "Копия профиля сохранена.",
+        _ => status,
+    }
+}
+
 fn device_activity_detail(
     driver: &crate::devices::Driver,
     activity: crate::app::runtime::OutputActivity,
@@ -5195,6 +5275,28 @@ mod webview_recovery_stand;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_feedback_uses_the_selected_language() {
+        for (ru, en) in [
+            ("Профиль сохранён.", "Profile saved."),
+            (
+                "Проверка и применение параметров…",
+                "Checking and applying settings…",
+            ),
+            (
+                "Изменения параметров отменены.",
+                "Settings changes discarded.",
+            ),
+        ] {
+            assert_eq!(classic_status_text(ru, Language::En), en);
+            assert_eq!(classic_status_text(ru, Language::Ru), ru);
+        }
+        assert_eq!(
+            classic_status_text("Profile copy saved.", Language::Ru),
+            "Копия профиля сохранена."
+        );
+    }
 
     #[test]
     fn installed_startup_preserves_diagnostics_and_leaves_the_dialog_to_the_executable() {
