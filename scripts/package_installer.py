@@ -8,13 +8,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from urllib.parse import urlsplit
 import zipfile
 
 from component_archive import check_amd64_executable, extract_component, file_pin, json_object, safe_archive_name, sha256
 from components.verify_openrgb_component import pe_imports
+from windows_authenticode import authenticode
 
 
 ROOT = Path(__file__).resolve().parent
@@ -41,26 +41,6 @@ PREREQUISITES = {
 
 def write_json(path, data):
     path.write_bytes((json.dumps(data, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode())
-
-
-def authenticode(path, publisher):
-    if sys.platform != "win32":
-        raise ValueError("Prerequisite Authenticode verification requires Windows")
-    env = dict(os.environ, PRISMESTRA_PACKAGE_SIGNATURE_FILE=str(path))
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    env["PSMODULEPATH"] = str(powershell.parent / "Modules")
-    result = subprocess.run(
-        [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-         "$s=Get-AuthenticodeSignature -LiteralPath $env:PRISMESTRA_PACKAGE_SIGNATURE_FILE; "
-         "if ($s.Status -ne 'Valid') { exit 1 }; "
-         "$s.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false)"],
-        env=env, text=True, capture_output=True,
-    )
-    if result.returncode:
-        raise ValueError(f"Authenticode validation failed for {path.name}: {result.stderr.strip()}")
-    signature = result.stdout.strip()
-    if signature.casefold() != publisher.casefold():
-        raise ValueError(f"Unexpected prerequisite publisher for {path.name}: {signature}")
 
 
 def read_prerequisite_lock(lock_path):

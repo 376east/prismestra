@@ -88,7 +88,7 @@ The candidate builder verifies the committed Git submodule pin and copies the pi
 
 The candidate builder downloads the archive for the pinned OpenRGB commit and the dependency source archives from their upstream projects. It checks the size and SHA-256 of each archive before packaging. The source bundle includes those archives, patches, licenses and build recipes. The Rust SDK client uses the [locally patched crates.io package](../vendor/openrgb2/LOCAL-CHANGES.md).
 
-`scripts/components/build_openrgb.ps1` accepts `-SourceRoot`, `-BuildRoot`, `-QtRoot` (directory containing `bin/qmake.exe`), `-Jom`, `-VsDevCmd` and optional `-Jobs`. It creates temporary short paths, takes an exclusive build-directory lock and compiles the PC variant. It never installs or runs the component. Qt/qmake is a build tool; the produced component must have no Qt imports.
+`python scripts/components/build_openrgb.py` accepts `--source-root`, `--build-root`, `--qt-root` (directory containing `bin/qmake.exe`), `--jom`, `--vsdevcmd` and optional `--jobs`. Supply `--msvc-toolset` and `--windows-sdk` together to select an exact toolchain. The recipe runs qmake and jom directly, creates temporary short paths and takes an exclusive build-directory lock. Qt/qmake is a build tool. The produced component must have no Qt imports.
 
 The recipe disables qmake's dependency scan and forces all objects with jom `/A`. This avoids the observed Qt 6.8.3 dependency-scanner failure without permitting stale objects after a header change. Keep stdout/stderr logs for the actual final build.
 
@@ -97,6 +97,8 @@ The PC hardware path keeps a balanced 1 ms `timeBeginPeriod` request until devic
 The release directory needs the EXE, three driver/user-mode DLLs, six PawnIO modules and any imported MSVC runtime files. Do not install a kernel driver as part of these verification scripts. Runtime staging, licenses and corresponding dependency source are separate gates.
 
 The HIDAPI and PawnIOLib builds use the sources and Windows toolchain in `components/openrgb/dependency-lock.json`. The PawnIO recipe builds only the user-mode library. The static verifier checks its AMD64 image, imports and 18 named exports. The bundle records the new DLL's SHA-256 and the cache checks the exported API again on restore. Preserve the BSD-style HIDAPI notices, LGPL2.1 PawnIOLib text, source archives and build recipes with the redistributed component.
+
+For standalone dependency builds from extracted archives, use `python scripts/components/build_openrgb_dependencies.py --help`. Verify the archive digests against the dependency lock before extracting. The candidate builder applies the pinned overlays and verifies the resulting dependencies as part of the full component build.
 
 When the HIDAPI entry pins a local patch, check the unchanged upstream archive and patch SHA-256 separately. Extract into a fresh directory, then run `git apply --check` and `git apply` with that patch before building. The component archive carries the upstream archive under `source/`, the overlay under `build/`, and the matching BSD notice under `licenses/`. The dependency lock pins the resulting DLL separately. An OpenRGB source revision alone cannot authorize an older HIDAPI build.
 
