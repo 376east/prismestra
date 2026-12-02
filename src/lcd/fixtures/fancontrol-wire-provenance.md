@@ -1,6 +1,6 @@
 # Synthetic FanControl wire corpus
 
-The [C++ oracle](fancontrol-wire-oracle.cpp) uses the original `TemperatureSensors.cpp` with `TT_SENSOR_TEST`, `TT_LCD_OFFLINE_TRANSPORT` and Qt Core 6.8.3. It takes the original header through `FANCONTROL_SENSOR_HEADER`. Generation used only synthetic inputs, with no live IPC or hardware access. The original local report and hashes were kept in `work/fancontrol-wire/`. [Checked-in corpus](fancontrol-native.bin) · [Rust differential test](../fancontrol_wire.rs)
+The [historical C++ oracle](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/lcd/fixtures/fancontrol-wire-oracle.cpp) used the original `TemperatureSensors.cpp` with `TT_SENSOR_TEST`, `TT_LCD_OFFLINE_TRANSPORT` and Qt Core 6.8.3. It selected the original header through `FANCONTROL_SENSOR_HEADER` and generated the corpus from synthetic inputs offline. [Checked-in corpus](fancontrol-native.bin) · [Rust differential test](../fancontrol_wire.rs)
 
 ## Binary format
 

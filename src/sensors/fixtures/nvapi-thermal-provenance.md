@@ -26,11 +26,7 @@ These copied source files do not contain an independently established license gr
 
 ## Actual CPU oracle
 
-```powershell
-python ./src/sensors/fixtures/make-nvapi-thermal-fixture.py
-```
-
-The builder verifies both source SHA-256 pins, includes the actual header, extracts the exact thermal constructor definition from the actual `.cpp`, and compiles `nvapi-thermal-oracle.cpp` with MSVC C++17. It does not compile/link the NVAPI loader or any vendor DLL. The resulting executable instantiates only that structure and prints layout, enum values and every initialization byte. Generated compiler files live in a checked, temporary child of this fixture directory and are removed afterward. System sandbox TEMP was unwritable during the initial attempt; this fixture-local temporary directory was used instead.
+The historical [builder](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/sensors/fixtures/make-nvapi-thermal-fixture.py) checked both source SHA-256 pins, included the original header, extracted the exact thermal constructor from the original `.cpp` and compiled the [CPU-only oracle](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/sensors/fixtures/nvapi-thermal-oracle.cpp) with MSVC C++17. The executable instantiated that structure and printed the layout, enum values and every initialization byte.
 
 Observed CPU ABI: size **68**, alignment **4**; each sensor **20** bytes. Outer offsets version/count/sensor: **0/4/8**. Sensor offsets controller/min/max/current/target: **0/4/8/12/16**. Initialized version **0x00020044**, count/sensors all zero. `nvapi-thermal-native.json` SHA-256: `ebaae4b3e61077bbb75b0fb4941a7864b220d167f70301bb5b6b9033a9ccd93c`.
 

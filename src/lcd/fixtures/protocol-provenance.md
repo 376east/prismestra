@@ -1,6 +1,6 @@
 # TT LCD protocol corpus
 
-The [C++ oracle](protocol-oracle.cpp) includes the original `tt-lcd-plugin/Protocol.h` through `LCD_PROTOCOL_HEADER` and links the original `Protocol.cpp` with Qt Core 6.8.3. It works with synthetic data and needs no HID transport or GUI. The original local generation records were kept in `work/lcd-protocol/`. The [Rust differential tests](../protocol.rs) read [the checked-in corpus](protocol-native.bin).
+The [historical C++ oracle](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/lcd/fixtures/protocol-oracle.cpp) used the original `tt-lcd-plugin/Protocol.h` through `LCD_PROTOCOL_HEADER` and linked the original `Protocol.cpp` with Qt Core 6.8.3. It generated the synthetic corpus offline. The [Rust differential tests](../protocol.rs) read [the checked-in corpus](protocol-native.bin).
 
 ## Binary format
 
