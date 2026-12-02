@@ -104,6 +104,7 @@
   </div>
   <p id="alice-status" role="status" aria-live="polite"></p>
   <p id="alice-bound-lamp" hidden></p>
+  <p id="alice-scene-scope" hidden data-en="This binding belongs to the saved scene. It stores brightness and can turn on the lamp. Use Lamp controls for color if the lamp supports it.">Привязка относится к сохранённой сцене. Она задаёт яркость и может включить лампу. Цвет можно задать в «Управлении лампами», если лампа его поддерживает.</p>
   <button type="button" class="button primary" id="alice-reconfigure" data-action="alice-reconfigure" hidden data-en="Choose a lamp again">Выбрать лампу заново</button>
   <div id="alice-choice" hidden>
     <div id="alice-single-lamp">
@@ -161,6 +162,7 @@
     <div class="dialog-actions">
       <button id="argb-close" type="button" class="button" autofocus data-en="Close">Закрыть</button>
       <button id="argb-connections" type="button" class="button" hidden data-en="Open Connections">Открыть «Подключения»</button>
+      <button id="argb-discovery" type="button" class="button" hidden data-en="Back to device discovery">К поиску устройств</button>
       <button id="argb-save" type="submit" class="button primary" hidden data-en="Save">Сохранить</button>
     </div>
   </form>

@@ -6,6 +6,8 @@ The editor loads resources embedded in Prismestra. WebView2 renders the window. 
 
 A library scene stores RGB effect settings. Use **Apply scene** to change the active lighting. The preview and library thumbnails use the engine's renderer on a sample grid. Your device layout belongs to the profile. [Scene renderer](../src/runtime/scene.rs) · [Scene library](../src/ui/catalog.rs)
 
+To manage a saved scene's Alice light, open its lamp button in the editor or on the library card. The binding stores brightness and can turn on the lamp. For manual color controls on supported lights, open **Alice lights** in **Devices** or **Lamp controls** in **Settings**.
+
 Device topology, output groups, LCD media, screen capture and temperature routes belong to the profile. Open, Save and Export use the existing profile and media handling. Local hardware bindings and credentials remain separate from portable profiles. Applying a connection is an explicit hardware operation; saving its form does not activate it. Source: [profiles](../src/app/document.rs), [connections](../src/ui/windows/connections.rs).
 
 **Scene file** opens a composition preview with a copy of the current draft. Add color layers, set their opacity, select a region for one logical LCD and choose the ordered edges for one logical strip. **Open file…** and **Save file…** use a scene JSON file. The preview draws the LCD and strip from the same composed frame. Use the scene library for named RGB effects and the profile for physical outputs. [Scene files](../src/app/scene_file.rs) · [Preview](../src/app/scene_file/preview.rs)
@@ -18,7 +20,7 @@ Closing the editor first requests the latest RGB draft and waits for its atomic 
 
 ## ARGB channels
 
-Open **ARGB channels** from the properties of a device bound to managed OpenRGB. The editor reads the selected controller's channel sizes and limits from SDK6 without activating any output. A fixed or automatic zone shows its current size. For a manually sized zone, choose a fan or strip template, or enter the exact number of addressable LEDs for the channel. The ring or strip is a preview of the address count. A passive splitter repeats the same addresses on every branch, so use the longest branch's address count.
+In **Devices**, choose **Open ARGB settings** on a discovered controller or open **ARGB channels** from the properties of a device bound to managed OpenRGB. A discovered controller can also offer **View ARGB channels** for preview only. The editor reads channel sizes and limits from SDK6 without activating any output. A fixed or automatic zone shows its current size. For a manually sized zone, choose a fan or strip template, or enter the exact number of addressable LEDs for the channel. The ring or strip previews the number of addresses. A passive splitter repeats the same addresses on every branch, so use the longest branch's address count.
 
 The starter counts are based on published specifications: 8 and 12 for fans, and 10, 30 and 60 for strips. Match the count to the actual model and strip length. [Corsair SP RGB Elite](https://www.corsair.com/newsroom/press-release/your-guiding-light-for-great-cooling-corsair-launches-sp-rgb-elite-fan-series) · [ARCTIC P12 PWM PST A-RGB](https://www.arctic.de/en/P12-PWM-PST/) · [Corsair Lighting Node PRO guide](https://assets.corsair.com/image/upload/corsairmedia/sys_master/productcontent/WW_LightingNodePRO_QSG_revAD_.pdf) · [Adafruit RGB NeoPixel strips](https://learn.adafruit.com/adafruit-neopixel-uberguide/neopixel-strips)
 
