@@ -102,6 +102,14 @@ impl Local {
         };
         monitors.validate_partial(&document.ambient)
     }
+    pub(crate) fn retain_document_targets(&mut self, document: &Document) {
+        self.devices
+            .retain(|id, _| document.lighting.setup.devices.iter().any(|d| &d.id == id));
+        self.monitors
+            .monitors
+            .retain(|m| document.ambient.sources.iter().any(|s| s.key == m.source));
+    }
+
     pub fn validate(&self, document: &Document) -> Result<(), String> {
         self.validate_draft(document)?;
         document.validate()?;
