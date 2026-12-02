@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 const MAX: usize = 256;
 const TTL: u64 = 5000;
+
+pub(crate) fn fresh_sample(value: &Sample, now_ms: u64) -> bool {
+    value.celsius.is_finite()
+        && (-20.0..=150.0).contains(&value.celsius)
+        && value.observed_ms != 0
+        && now_ms
+            .checked_sub(value.observed_ms)
+            .is_some_and(|age| age <= TTL)
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Value {
@@ -80,12 +89,7 @@ impl Config {
         for s in &self.sources {
             if let Value::Sensor { input } = &s.value
                 && let Some(value) = by_input.get(input)
-                && value.celsius.is_finite()
-                && (-20.0..=150.0).contains(&value.celsius)
-                && value.observed_ms != 0
-                && now_ms
-                    .checked_sub(value.observed_ms)
-                    .is_some_and(|age| age <= TTL)
+                && fresh_sample(value, now_ms)
             {
                 direct.insert(s.key.as_str(), *value);
             }
