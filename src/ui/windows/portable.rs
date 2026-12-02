@@ -1,3 +1,4 @@
+use super::Language;
 use std::{
     ffi::OsString,
     fs,
@@ -87,6 +88,7 @@ pub(super) fn configure_openrgb(args: &[OsString]) -> Result<(), String> {
         );
     }
     let state = provision::prepare_state(root)?;
+    let language = Language::load(&state);
     let _instance = Instance::acquire(&state)?;
     let outcome = provision::configure(
         &state,
@@ -96,6 +98,7 @@ pub(super) fn configure_openrgb(args: &[OsString]) -> Result<(), String> {
         |replace, pin, endpoint| {
             confirm_openrgb(
                 null_mut(),
+                language,
                 Path::new(executable),
                 Path::new(config_dir),
                 replace,
@@ -105,11 +108,14 @@ pub(super) fn configure_openrgb(args: &[OsString]) -> Result<(), String> {
         },
     )?;
     let message = match outcome {
-        Outcome::Saved => "Настройки OpenRGB сохранены.",
-        Outcome::Unchanged => "Настройки OpenRGB уже сохранены.",
+        Outcome::Saved => language.text("Настройки OpenRGB сохранены.", "OpenRGB settings saved."),
+        Outcome::Unchanged => language.text(
+            "Настройки OpenRGB уже сохранены.",
+            "OpenRGB settings are already saved.",
+        ),
         Outcome::Cancelled => return Ok(()),
     };
-    openrgb_notice(null_mut(), message);
+    openrgb_notice(null_mut(), language, message);
     Ok(())
 }
 
@@ -138,6 +144,7 @@ pub(super) fn reauthorize_openrgb(args: &[OsString]) -> Result<(), String> {
         return Err("Повторная авторизация доступна в распакованном portable ZIP.".into());
     }
     let state = provision::prepare_state(exe.parent().ok_or("Не найдена папка Prismestra.exe")?)?;
+    let language = Language::load(&state);
     let _instance = Instance::acquire(&state)?;
     let outcome = provision::reauthorize(
         &state,
@@ -145,14 +152,17 @@ pub(super) fn reauthorize_openrgb(args: &[OsString]) -> Result<(), String> {
         |path, pin| provision::verify_portable_task(&state, &exe, path, pin),
         |task, path, pin| {
             let text = wide(&format!(
-                "Сохранить новый OpenRGB для этой задачи?\nПодтвердите, только если администратор проверил задачу и вы доверяете этому EXE.\n\nЗадача: {task}\n{}\nSHA-256 {pin}",
+                "{}\n\n{}: {task}\n{}\nSHA-256 {pin}",
+                language.text("Сохранить новый OpenRGB для этой задачи?\nПодтвердите, только если администратор проверил задачу и вы доверяете этому EXE.", "Save this OpenRGB executable for the task?\nConfirm only if an administrator reviewed the task and you trust this executable."),
+                language.text("Задача", "Task"),
                 path.display(),
             ));
             unsafe {
                 MessageBoxW(
                     null_mut(),
                     text.as_ptr(),
-                    wide("Повторная авторизация OpenRGB").as_ptr(),
+                    wide(language.text("Повторная авторизация OpenRGB", "Reauthorize OpenRGB"))
+                        .as_ptr(),
                     MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
                 ) == IDYES
             }
@@ -161,11 +171,20 @@ pub(super) fn reauthorize_openrgb(args: &[OsString]) -> Result<(), String> {
     match outcome {
         Outcome::Saved => openrgb_notice(
             null_mut(),
-            "Новый OpenRGB сохранён для авторизованной задачи.",
+            language,
+            language.text(
+                "Новый OpenRGB сохранён для авторизованной задачи.",
+                "The new OpenRGB executable was saved for the authorized task.",
+            ),
         ),
-        Outcome::Unchanged => {
-            openrgb_notice(null_mut(), "Задача и настройки OpenRGB уже совпадают.")
-        }
+        Outcome::Unchanged => openrgb_notice(
+            null_mut(),
+            language,
+            language.text(
+                "Задача и настройки OpenRGB уже совпадают.",
+                "The task already matches the OpenRGB settings.",
+            ),
+        ),
         Outcome::Cancelled => {}
     }
     Ok(())
@@ -173,6 +192,7 @@ pub(super) fn reauthorize_openrgb(args: &[OsString]) -> Result<(), String> {
 
 fn confirm_openrgb(
     owner: super::HWND,
+    language: Language,
     executable: &Path,
     config_dir: &Path,
     replace: bool,
@@ -183,9 +203,12 @@ fn confirm_openrgb(
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_YESNO};
 
     let action = if replace {
-        "Заменить существующие настройки OpenRGB?"
+        language.text(
+            "Заменить существующие настройки OpenRGB?",
+            "Replace the existing OpenRGB settings?",
+        )
     } else {
-        "Сохранить настройки OpenRGB?"
+        language.text("Сохранить настройки OpenRGB?", "Save the OpenRGB settings?")
     };
     let text = wide(&format!(
         "{action}\n\n{}\n{}\n{endpoint}\nSHA-256 {pin}",
@@ -196,13 +219,13 @@ fn confirm_openrgb(
         MessageBoxW(
             owner,
             text.as_ptr(),
-            wide("Управляемый OpenRGB").as_ptr(),
+            wide(language.text("Управляемый OpenRGB", "Managed OpenRGB")).as_ptr(),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
         ) == IDYES
     }
 }
 
-fn openrgb_notice(owner: super::HWND, message: &str) {
+fn openrgb_notice(owner: super::HWND, language: Language, message: &str) {
     use super::{MessageBoxW, wide};
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK};
 
@@ -210,13 +233,17 @@ fn openrgb_notice(owner: super::HWND, message: &str) {
         MessageBoxW(
             owner,
             wide(message).as_ptr(),
-            wide("Управляемый OpenRGB").as_ptr(),
+            wide(language.text("Управляемый OpenRGB", "Managed OpenRGB")).as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
     }
 }
 
-fn pick_openrgb_path(owner: super::HWND, folder: bool) -> Result<Option<PathBuf>, String> {
+fn pick_openrgb_path(
+    owner: super::HWND,
+    language: Language,
+    folder: bool,
+) -> Result<Option<PathBuf>, String> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::{
         Win32::{
@@ -231,7 +258,7 @@ fn pick_openrgb_path(owner: super::HWND, folder: bool) -> Result<Option<PathBuf>
                 SIGDN_FILESYSPATH,
             },
         },
-        core::w,
+        core::{PCWSTR, w},
     };
     struct Apartment;
     impl Drop for Apartment {
@@ -246,11 +273,18 @@ fn pick_openrgb_path(owner: super::HWND, folder: bool) -> Result<Option<PathBuf>
             let _apartment = Apartment;
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let title = super::wide(if folder {
+                language.text(
+                    "Выберите отдельную папку конфигурации OpenRGB",
+                    "Choose a separate OpenRGB configuration folder",
+                )
+            } else {
+                language.text("Выберите файл OpenRGB.exe", "Choose the OpenRGB.exe file")
+            });
+            dialog.SetTitle(PCWSTR(title.as_ptr()))?;
             let mode = if folder {
-                dialog.SetTitle(w!("Выберите отдельную папку конфигурации OpenRGB"))?;
                 FOS_PICKFOLDERS
             } else {
-                dialog.SetTitle(w!("Выберите файл OpenRGB.exe"))?;
                 dialog.SetFileName(w!("OpenRGB.exe"))?;
                 FOS_FILEMUSTEXIST
             };
@@ -272,7 +306,15 @@ fn pick_openrgb_path(owner: super::HWND, folder: bool) -> Result<Option<PathBuf>
             Ok(Some(selected))
         }
     })()
-    .map_err(|error| format!("Не удалось открыть окно выбора OpenRGB: {error}"))
+    .map_err(|error| {
+        format!(
+            "{}: {error}",
+            language.text(
+                "Не удалось открыть окно выбора OpenRGB",
+                "Could not open the OpenRGB file picker"
+            )
+        )
+    })
 }
 
 pub(super) fn initial_openrgb_dialog(
@@ -281,6 +323,7 @@ pub(super) fn initial_openrgb_dialog(
 ) -> Result<(), String> {
     use super::connections::CONFIGURE_PORTABLE_OPENRGB;
     use crate::app::managed_backend::provision::{self, Outcome};
+    let language = state.language;
 
     let available = |app: &super::App| {
         app.connection_visible(CONFIGURE_PORTABLE_OPENRGB)
@@ -294,7 +337,7 @@ pub(super) fn initial_openrgb_dialog(
             return Err("Первичная настройка OpenRGB недоступна на этой странице.".into());
         }
     }
-    let Some(executable) = pick_openrgb_path(owner, false)? else {
+    let Some(executable) = pick_openrgb_path(owner, language, false)? else {
         return Ok(());
     };
     if !executable
@@ -303,7 +346,7 @@ pub(super) fn initial_openrgb_dialog(
     {
         return Err("Выберите исполняемый файл OpenRGB (.exe).".into());
     }
-    let Some(config_dir) = pick_openrgb_path(owner, true)? else {
+    let Some(config_dir) = pick_openrgb_path(owner, language, true)? else {
         return Ok(());
     };
     let outcome = {
@@ -318,7 +361,16 @@ pub(super) fn initial_openrgb_dialog(
             &config_dir,
             None,
             |replace, pin, endpoint| {
-                !replace && confirm_openrgb(owner, &executable, &config_dir, false, pin, endpoint)
+                !replace
+                    && confirm_openrgb(
+                        owner,
+                        language,
+                        &executable,
+                        &config_dir,
+                        false,
+                        pin,
+                        endpoint,
+                    )
             },
         )?
     };
@@ -328,7 +380,8 @@ pub(super) fn initial_openrgb_dialog(
         }
         openrgb_notice(
             owner,
-            "Настройки OpenRGB сохранены. Чтобы проверить подключение, выберите устройство OpenRGB и нажмите «Найти устройства».",
+            language,
+            language.text("Настройки OpenRGB сохранены. Чтобы проверить подключение, выберите устройство OpenRGB и нажмите «Найти устройства».", "OpenRGB settings saved. To check the connection, select an OpenRGB device and choose Find devices."),
         );
     }
     Ok(())

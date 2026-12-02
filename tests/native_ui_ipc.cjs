@@ -10,6 +10,7 @@ const document={querySelector:find,querySelectorAll:selector=>[...nodes.values()
 const context=vm.createContext({document,window:{addEventListener:(name,fn)=>events[name]=fn,ipc:{postMessage:v=>commands.push(JSON.parse(v))}},requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:s=>s},structuredClone,TextEncoder,performance,setTimeout:()=>1,clearTimeout(){},console});
 vm.runInContext(source,context);
 const nativeClick=events.click;
+const nativeChange=events.change;
 assert.equal(commands[0].op,'snapshot');
 const exportMarkup=vm.runInContext('projectActions.innerHTML',context);
 assert.match(exportMarkup,/<button[^>]*data-action="export"[^>]*aria-describedby="profile-export-scope">Экспорт профиля<\/button>/);
@@ -128,11 +129,20 @@ assert.equal(vm.runInContext('palettePosition',context),0,'position clamps when 
 assert.equal(paletteControl('move-palette-earlier'),true);assert.equal(paletteControl('move-palette-later'),true);
 events.change({target:Object.assign(new Node(),{id:'noise-palette',dataset:{sceneSelect:'noise_palette'},value:'rainbow'})});
 assert.ok(!find('#main').innerHTML.includes('id="palette-position"'));
+assert.ok(!find('#main').innerHTML.includes('id="palette-color-0"'));
+assert.ok(find('#main').innerHTML.includes('id="noise-palette"'));
 paletteAction('insert-palette-color');assert.equal(vm.runInContext('draft.colors.length',context),1);
 events.change({target:Object.assign(new Node(),{id:'noise-palette',dataset:{sceneSelect:'noise_palette'},value:'custom'})});
 assert.ok(find('#main').innerHTML.includes('id="palette-position"'));
+assert.ok(find('#main').innerHTML.includes('id="palette-color-0"'));
 vm.runInContext('draft.effect="rainbow_wave";render()',context);
 assert.ok(!find('#main').innerHTML.includes('id="palette-position"'));
+assert.ok(!find('#main').innerHTML.includes('id="palette-color-0"'));
+assert.equal(vm.runInContext('palette(draft)',context),'','generated rainbow has no palette fallback');
+vm.runInContext('const savedPaletteScene=state.scene;state.scene=clone(draft);render()',context);
+assert.equal(find('#player-art').hidden,true);
+vm.runInContext('state.scene=savedPaletteScene;render()',context);
+assert.equal(find('#player-art').hidden,false);
 vm.runInContext('draft=clone(paletteScene);draft.effect="breathing";state.pending=true;render()',context);
 assert.equal(paletteControl('insert-palette-color'),true);
 paletteAction('insert-palette-color');assert.equal(vm.runInContext('draft.colors.length',context),5);
@@ -1513,6 +1523,81 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
 }
 console.log('PASS: Alice uses saved access, distinguishes identical lamp names by room, and ignores a late reply after sign-out');
 
+const aliceEmptyCatalog='Нет доступных ламп.';
+const alicePartialBatch='Яндекс не подтвердил все команды. Часть ламп могла измениться. Автоматического повтора не будет.';
+{
+ const list=find('#alice-lamp-list');
+ let markup='', selected=[];
+ Object.defineProperty(list,'innerHTML',{configurable:true,get:()=>markup,set:value=>{markup=value;selected=[];}});
+ list.querySelectorAll=()=>selected.map(value=>({value:String(value)}));
+ const click=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>false})}});
+ const reply=state=>{
+  context.aliceReply={kind:'alice',sequence:commands.at(-1).sequence,state};
+  vm.runInContext('window.prismestraReceive(aliceReply)',context);
+ };
+ const choose=(...indices)=>{selected=indices;vm.runInContext('aliceSelection()',context);};
+ const ready={saved:true,needsLogin:false,lamps:['Дом · Кабинет · Лампа <A>','Дом · Кабинет · Лампа B','Дом · Кухня · Лампа'],
+  lampCapabilities:[{power:true,brightness:true,color:true},{power:true,brightness:false,color:true},{power:false,brightness:true,color:false}],
+  ticket:'batch-ticket',message:'Выберите лампы',busy:false};
+ click('alice-open');
+ const open=commands.at(-1);
+ reply({...ready,ticket:null,lamps:[],lampCapabilities:[],message:aliceEmptyCatalog});
+ assert.equal(find('#alice-status').textContent,aliceEmptyCatalog);
+ assert.equal(find('#alice-choice').hidden,true);
+ assert.equal(commands.at(-1),open,'an empty catalog never submits a command');
+ reply(ready);
+ assert.match(markup,/Лампа &lt;A&gt;/);
+ assert.equal(find('#alice-single-lamp').hidden,true);
+ assert.equal(find('#alice-batch-picker').hidden,false);
+ assert.equal(find('#alice-color-actions').hidden,true);
+ click('alice-turn-on');
+ assert.equal(commands.at(-1),open,'opening the dialog does not select or control lights');
+ choose(0,1);
+ assert.equal(find('#alice-apply').hidden,true);
+ assert.equal(find('#alice-turn-off').hidden,false);
+ assert.equal(find('#alice-color-actions').hidden,false);
+ click('alice-apply');
+ assert.equal(commands.at(-1),open,'a hidden action cannot address an incompatible selection');
+ find('#alice-color').value='#2a80ef';
+ click('alice-apply-color');
+ const color=commands.at(-1);
+ assert.deepEqual(color.request,{action:'batch',ticket:'batch-ticket',lamps:[0,1],change:{kind:'color',rgb:0x2a80ef}});
+ assert.equal(find('#alice-apply-color').disabled,true);
+ click('alice-turn-off');
+ assert.equal(commands.at(-1),color,'the same in-flight selection cannot submit another action');
+ const beforePartial=commands.length;
+ reply({...ready,ticket:'next-ticket',message:alicePartialBatch});
+ assert.equal(find('#alice-status').textContent,alicePartialBatch);
+ assert.equal(commands.length,beforePartial,'a partial result does not retry the batch');
+ assert.equal(find('#alice-apply-color').disabled,false,'a fresh ticket retains the explicitly selected lights');
+ click('alice-turn-off');
+ const power=commands.at(-1);
+ assert.deepEqual(power.request,{action:'batch',ticket:'next-ticket',lamps:[0,1],change:{kind:'power',on:false}});
+ reply({...ready,ticket:'brightness-ticket'});
+ choose(0,2);
+ assert.equal(find('#alice-apply').hidden,false);
+ assert.equal(find('#alice-color-actions').hidden,true);
+ assert.equal(find('#alice-turn-off').hidden,true);
+ find('#alice-brightness').value='65';
+ click('alice-apply');
+ assert.deepEqual(commands.at(-1).request,{action:'batch',ticket:'brightness-ticket',lamps:[0,2],change:{kind:'brightness',brightness:65}});
+ reply({...ready,ticket:'another-ticket'});
+ choose(1,2);
+ assert.match(find('#alice-selection-note').textContent,/нет общего действия/);
+ choose(...Array.from({length:17},(_,index)=>index));
+ assert.match(find('#alice-selection-note').textContent,/до 16 ламп/);
+ const overLimit=commands.length;
+ click('alice-turn-on');
+ assert.equal(commands.length,overLimit);
+ choose(0,1);
+ vm.runInContext('aliceRequest("status")',context);
+ reply({...ready,ticket:'updated-ticket',lamps:[ready.lamps[1],ready.lamps[0],ready.lamps[2]],
+  lampCapabilities:[ready.lampCapabilities[1],ready.lampCapabilities[0],ready.lampCapabilities[2]]});
+ assert.deepEqual(selected,[],'a reordered catalog clears selections tied to indices');
+ find('#alice-dialog').close();
+}
+console.log('PASS: Alice sends one explicit batch, intersects capabilities, and clears indices when the catalog changes');
+
 {
  const light={id:'lamp-scene',name:'Кабинет',scene};
  const plain={id:'plain-scene',name:'Обычная',scene:{...scene,brightness:70}};
@@ -1532,8 +1617,13 @@ console.log('PASS: Alice uses saved access, distinguishes identical lamp names b
  click({aliceScene:light.id});
  const pickerRequest=commands.at(-1);
  assert.deepEqual(pickerRequest,{op:'alice',sequence:pickerRequest.sequence,request:{action:'open'}});
- const ready={busy:false,saved:true,needsLogin:false,lamps:['Соседняя','Настольная'],ticket:'fixture-ticket',message:'Выберите лампу'};
+ const ready={busy:false,saved:true,needsLogin:false,lamps:['Соседняя','Настольная'],ticket:'fixture-ticket',message:'Выберите лампу',
+  lampCapabilities:[{power:true,brightness:false,color:true},{power:true,brightness:true,color:false}]};
  aliceReply(ready);
+ assert.equal(find('#alice-batch-picker').hidden,true,'scenes always use a single light');
+ find('#alice-lamp').value='0';
+ click({action:'alice-bind'});
+ assert.equal(commands.at(-1),pickerRequest,'scenes cannot bind lights without brightness');
  find('#alice-lamp').value='1';
  find('#alice-brightness').value='41';
  find('#alice-allow-power').checked=true;
@@ -1670,7 +1760,7 @@ console.log('PASS: Alice uses saved access, distinguishes identical lamp names b
  click({action:'alice-reconfigure'});
  const reconfigure=commands.at(-1);
  assert.deepEqual(reconfigure,{op:'alice',sequence:reconfigure.sequence,request:{action:'open'}});
- aliceReply({...ready,lamps:['Настольная'],ticket:'new-fixture-ticket'});
+ aliceReply({...ready,lamps:['Настольная'],lampCapabilities:[ready.lampCapabilities[1]],ticket:'new-fixture-ticket'});
  assert.equal(find('#alice-bind').disabled,true,'a fresh lamp choice is required');
  find('#alice-lamp').value='0';
  find('#alice-brightness').value='35';
@@ -2105,6 +2195,33 @@ async function checkOutputStatusCopy() {
  canvasPlacement.devicePreview=true;
  canvasPlacement.objects[0].bounds=[0,0,12,10];
  assert.match(evaluate('renderPlacementObjects()'),/class="placement-object" id="placement-strip"[^>]+left:50%;top:50%/);
+ const canvas=find('#placement-leds');
+ const dots=[];
+ const paint={scale(){},strokeRect(){},beginPath(){},ellipse(x,y,r){dots.push({x,y,r});},fill(){},stroke(){}};
+ Object.assign(canvas,{clientWidth:130,clientHeight:110,getContext:()=>paint});
+ canvasPlacement.objects[1].bounds=[8,8,9,8];
+ evaluate('syncPlacementPreview()');
+ const firstPreview=commands.at(-1);
+ assert.equal(firstPreview.device,'overlap');
+ const reply=(command,points)=>{
+  context.geometryReply={kind:'canvas_device_preview',device:command.device,request:command.request,
+   revision:command.revision,availability:'ready',preview:{offset:0,total:points.length,entries:points}};
+  evaluate('window.prismestraReceive(geometryReply)');
+ };
+ reply(firstPreview,[{x:8,y:8,color:0xff6600}]);
+ const otherPreview=commands.at(-1);
+ assert.equal(otherPreview.device,'strip','geometry continues to the other mapped device');
+ reply({...otherPreview,request:otherPreview.request+1},[{x:2,y:2}]);
+ dots.length=0;
+ reply(otherPreview,[{x:2,y:2,color:0x00ff00}]);
+ assert.deepEqual(dots.map(dot=>[dot.x,dot.y]),[[2.5,2.5],[8.5,8.5]],'both devices are painted without dragging');
+ const beforeClick=commands.length;
+ events.click({clientX:25,clientY:25,target:{id:'stage',closest:()=>null,getBoundingClientRect:()=>({left:0,top:0,width:130,height:110})}});
+ assert.equal(evaluate('placementSelection'),'strip');
+ assert.equal(commands.length,beforeClick,'selecting a cached device sends no request');
+ assert.match(evaluate('renderPlacementObjects()'),/id="placement-strip"[^>]*aria-pressed="true"/);
+ assert.match(evaluate('renderPlacementObjects()'),/id="placement-grow"[^>]*>\+25%/);
+ canvas.clientWidth=0;
  const delta=(x,y)=>JSON.parse(evaluate(`JSON.stringify(placementDelta({x:100,y:100,cellX:10,cellY:20,minX:-1,maxX:3,minY:-2,maxY:1},${x},${y}))`));
  assert.deepEqual(delta(148,185),{dx:3,dy:1,limited:true});
  assert.deepEqual(delta(78,55),{dx:-1,dy:-2,limited:true});
@@ -2206,6 +2323,11 @@ function checkEnglishApplicationLanguage() {
   structuredClone,TextEncoder,performance,setTimeout:()=>1,clearTimeout(){},console
  });
  vm.runInContext(source,preview);
+ preview.alicePartialBatch=alicePartialBatch;
+ preview.aliceEmptyCatalog=aliceEmptyCatalog;
+ assert.equal(vm.runInContext('aliceStatusText(aliceEmptyCatalog)',preview),'No lights are available.');
+ assert.equal(vm.runInContext('aliceStatusText(alicePartialBatch)',preview),
+  'Yandex didn’t confirm every command. Some lights may already have changed. Prismestra won’t retry automatically.');
  const receive=(kind,state)=> {
   preview.payload={kind,state};
   vm.runInContext('window.prismestraReceive(payload)',preview);
@@ -2237,7 +2359,7 @@ function checkEnglishApplicationLanguage() {
  assert.doesNotMatch(find('#native-error').innerHTML,/data-action="retry-document"/);
  receive('status',{startupStatus:'failed',status:'Сбой SDK'});
  assert.match(find('#player-status').textContent,/Automatic setup could not finish/);
- assert.equal(find('#player-status').title,'Сбой SDK');
+ assert.equal(find('#player-status').title,find('#player-status').textContent);
  receive('status',{startupStatus:null,status:'Сцена сохранена'});
  assert.equal(find('#player-status').textContent,'Scene saved');
  const device={id:'output1',label:'Личный RGB',role:'rgb',enabled:true,driver:{type:'open_rgb'},leds:8,rate_hz:30};
@@ -2402,6 +2524,12 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.match(mainMarkup,isEnglish?/Home Assistant · Light commands.*Commands sent/s:/Home Assistant · Команды светильнику.*Команды отправлены/s);
  assert.match(mainMarkup,isEnglish?/Legacy fixture<\/h2><p>Unsupported<\/p>/:/Legacy fixture<\/h2><p>Не поддерживается<\/p>/);
  assert.doesNotMatch(mainMarkup,/(?:0|1|7) LED/);
+ const candidates=[{id:'found-canvas',label:'Fixture Canvas',role:'canvas'},
+  {id:'found-screen',label:'Fixture Ambient',role:'ambient'},{id:'found-unknown',label:'Fixture Unknown',role:'future'}];
+ receive('snapshot',{...base,deviceCandidates:candidates});
+ assert.match(mainMarkup,isEnglish?/Fixture Canvas<\/h2><p>Shared canvas/:/Fixture Canvas<\/h2><p>Общий холст/);
+ assert.match(mainMarkup,isEnglish?/Fixture Ambient<\/h2><p>Screen lighting/:/Fixture Ambient<\/h2><p>Экранная подсветка/);
+ assert.match(mainMarkup,isEnglish?/Fixture Unknown<\/h2><p>Lighting device/:/Fixture Unknown<\/h2><p>Устройство подсветки/);
  selectPage('connections');
  receive('snapshot',base);
  for(const message of isEnglish?[
@@ -2419,6 +2547,22 @@ function checkOutputPageLanguage(target,isEnglish) {
   :'Передача на подсветку и LCD остановлена. Prismestra продолжает работу. На LCD может остаться последнее изображение. Нажмите «Включить свет», чтобы возобновить вывод.';
  receive('status',{startupStatus:null,status:stopped});
  assert.equal(find('#player-status').textContent,stopped);
+ receive('status',{status:'Profile copy saved.'});
+ assert.equal(find('#player-status').textContent,isEnglish?'Profile copy saved.':'Копия профиля сохранена.');
+ assert.equal(find('#player-status').title,find('#player-status').textContent);
+ const profileSwitch=isEnglish?'The previous profile is still active. Apply Connections to switch the outputs.':
+  'Предыдущий профиль продолжает работу. Примените подключения, чтобы переключить вывод.';
+ receive('status',{status:profileSwitch});
+ assert.equal(find('#player-status').textContent,profileSwitch,'native localized guidance remains visible');
+ assert.equal(find('#player-name').textContent,isEnglish?'Noise map':'Эффект сцены');
+ selectPage('temperatures');
+ receive('snapshot',{...base,detail:'Нет показаний',editor:{page:'temperatures',index:0,targets:[],fields:[]}});
+ assert.equal(find('#native-runtime-detail').textContent,isEnglish?'No readings':'Нет показаний');
+ receive('error','Недопустимое имя входа');
+ assert.match(find('#native-error').innerHTML,isEnglish?/Enter a valid reading input name/:/Недопустимое имя входа/);
+ receive('error','Sensor transport disconnected');
+ assert.match(find('#native-error').innerHTML,isEnglish?/Could not complete the operation.*Technical details.*Sensor transport disconnected/i:
+  /Не удалось выполнить операцию.*Технические подробности.*Sensor transport disconnected/s);
  target.payload=[
   'Яндекс не подтвердил команду. Автоматического повтора не будет.',
   'Результат команды не подтверждён. Автоматического повтора не будет. Текущая доступность неизвестна.',
@@ -2480,10 +2624,17 @@ function checkOutputPageLanguage(target,isEnglish) {
  const clickDraft=action=>(isEnglish?events.click:nativeClick)({target:{closest:()=>({dataset:{action},hasAttribute:()=>true})}});
  clickDraft('dismiss-error');
  const overlay={key:'overlay',label:'Панель температур',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
- const emptyPanel={...base,editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:true,fields:[
+ const emptyPanel={...base,nativeAux:{page:'lcd',fields:[],notes:[],actions:[
+  {id:711,label:'Add TT LCD',enabled:true},{id:712,label:'Remove LCD',enabled:true},
+ ]},editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:true,fields:[
+  {key:'enabled',label:'Воспроизводить',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]},
   overlay,{key:'sources',label:'Показатели',value:'',choices:[]},
  ],}};
  receive('snapshot',emptyPanel);
+ assert.match(mainMarkup,/id="native-target".*class="lcd-device-actions".*data-native-action="711".*data-native-action="712"/s);
+ assert.equal((mainMarkup.match(/data-native-action="711"/g)||[]).length,1);
+ assert.match(mainMarkup,isEnglish?/LCD output.*display may go blank/s:/Вывод на LCD.*Дисплей может погаснуть/s);
+ assert.match(mainMarkup,/<details class="device-id-details">.*lcd-lab/s);
  vm.runInContext('applyFooter()',target);
  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
  receive('error','Выберите хотя бы один показатель для панели температур.');
@@ -2504,7 +2655,7 @@ function checkOutputPageLanguage(target,isEnglish) {
  receive('snapshot',emptyPanel);
  clickDraft('disable-lcd-overlay');
  assert.deepEqual(commands.at(-1),{op:'set_field',key:'overlay',value:'false',fields:[]});
- const disabledPanel={...emptyPanel,editor:{...emptyPanel.editor,fields:[{...overlay,value:'false'},emptyPanel.editor.fields[1]]}};
+ const disabledPanel={...emptyPanel,editor:{...emptyPanel.editor,fields:emptyPanel.editor.fields.map(field=>field.key==='overlay'?{...field,value:'false'}:field)}};
  receive('snapshot',disabledPanel);
  assert.notEqual(draftMessage.textContent,'','editing the draft does not acknowledge the failed Apply');
  assert.equal(find('#draft-feedback-overlay').hidden,true);
@@ -2514,6 +2665,83 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.notEqual(draftMessage.textContent,'');
  receive('snapshot',{...disabledPanel,editor:{...disabledPanel.editor,dirty:false}});
  assert.equal(draftMessage.textContent,'');
+
+ const ready={device:lcd.id,availability:'ready',choices:[{key:'gpu',celsius:45.5}]};
+ const live={...emptyPanel,lcdTemperature:ready};
+ receive('snapshot',{...live,lcdTemperature:{...ready,device:'other-lcd'}});
+ assert.doesNotMatch(mainMarkup,/id="lcd-fresh-reading"/);
+ receive('snapshot',live);
+ assert.match(mainMarkup,isEnglish?/gpu · 45\.5 °C/:/gpu · 45,5 °C/);
+ const fresh=find('#lcd-fresh-reading');
+ fresh.id='lcd-fresh-reading';
+ fresh.options=[{value:''},{value:'gpu',textContent:'stale display text'}];
+ receive('status',{lcdTemperature:{...ready,choices:[{key:'gpu',celsius:46.5}]}});
+ assert.equal(fresh.options[1].textContent,isEnglish?'gpu · 46.5 °C':'gpu · 46,5 °C');
+ const changeReading=isEnglish?events.change:nativeChange;
+ const beforeReading=commands.length;
+ fresh.value='expired';
+ changeReading({target:fresh});
+ assert.equal(commands.length,beforeReading);
+ fresh.value='gpu';
+ changeReading({target:fresh});
+ assert.deepEqual(commands.at(-1),{op:'lcd_add_temperature',device:lcd.id,key:'gpu',fields:[]});
+ assert.equal(commands.length,beforeReading+1,'choosing a reading stages the change without applying it');
+ receive('snapshot',{...live,lcdTemperature:{...ready,availability:'allAdded',choices:[]},
+  editor:{...live.editor,fields:[overlay,{...live.editor.fields[1],value:'gpu|GPU'}]}});
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ receive('snapshot',{...emptyPanel,lcdTemperature:{...ready,availability:'noReadings',choices:[]}});
+ assert.match(mainMarkup,isEnglish?/No fresh readings/:/Свежих показаний нет/);
+
+ const firstUse={...disabledPanel,editor:{...disabledPanel.editor,dirty:false},lcdTemperature:{
+  device:lcd.id,availability:'noSources',choices:[],assigned:[],sensors:[],scanState:'idle',
+  scanAvailable:true,bindingPending:false,readingState:'idle',
+ }};
+ const sensorState=changes=>({...firstUse.lcdTemperature,...changes});
+ receive('snapshot',firstUse);
+ assert.match(mainMarkup,isEnglish?/Find sensors/:/Найти датчики/);
+ clickDraft('lcd-find-sensors');
+ assert.deepEqual(commands.at(-1),{op:'lcd_find_sensors',device:lcd.id});
+ receive('snapshot',{...firstUse,lcdTemperature:sensorState({scanState:'scanning'})});
+ assert.match(mainMarkup,isEnglish?/Searching for sensors/:/Ищем датчики/);
+ assert.doesNotMatch(mainMarkup,/data-action="lcd-find-sensors"/);
+ const supported={id:'known',label:'GPU <Lab>',selectable:true};
+ const unsupported={id:'ignored',label:'Unsupported probe',selectable:false};
+ receive('status',{lcdTemperature:sensorState({scanState:'ready'})});
+ assert.match(mainMarkup,isEnglish?/No supported sensors found/:/Подходящие датчики не найдены/);
+ receive('status',{lcdTemperature:sensorState({scanState:'ready',sensors:[unsupported]})});
+ assert.match(mainMarkup,isEnglish?/Set up the discovered sensors in Sensors/:/нужна настройка в разделе «Датчики»/);
+ receive('status',{lcdTemperature:sensorState({scanState:'failed'})});
+ assert.match(mainMarkup,isEnglish?/Discovery failed/:/Поиск не завершился/);
+ const found=sensorState({scanState:'ready',sensors:[supported,unsupported]});
+ receive('status',{lcdTemperature:found});
+ assert.match(mainMarkup,/GPU &lt;Lab&gt;/);
+ assert.doesNotMatch(mainMarkup,/Unsupported probe/);
+ const picked=Object.assign(find('#lcd-found-sensor'),{id:'lcd-found-sensor',value:'ignored'});
+ const beforeBind=commands.length;
+ changeReading({target:picked});
+ assert.equal(commands.length,beforeBind);
+ picked.value='known';
+ changeReading({target:picked});
+ assert.deepEqual(commands.at(-1),{op:'lcd_bind_sensor',device:lcd.id,sensor:'known',fields:[]});
+ assert.equal(commands.length,beforeBind+1);
+ const stagedReadings={key:'sources_json',label:'Показатели',value:JSON.stringify([{key:'gpu',label:'GPU'}]),choices:[]};
+ const staged={...firstUse,editor:{...firstUse.editor,dirty:true,fields:[overlay,stagedReadings]},
+  lcdTemperature:{...found,availability:'allAdded',bindingPending:true,assigned:[{key:'gpu',celsius:null}]}};
+ receive('snapshot',staged);
+ assert.match(mainMarkup,isEnglish?/Select Apply to start reading/:/«Применить», чтобы начать чтение/);
+ assert.doesNotMatch(mainMarkup,/id="lcd-found-sensor"/);
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ const started={...staged,editor:{...staged.editor,dirty:false},
+  lcdTemperature:{...staged.lcdTemperature,bindingPending:false,readingState:'starting'}};
+ receive('snapshot',started);
+ assert.match(mainMarkup,isEnglish?/Waiting for the first sensor reading/:/Ожидаем первое показание датчика/);
+ assert.match(mainMarkup,isEnglish?/No fresh reading/:/Нет свежего показания/);
+ receive('status',{lcdTemperature:{...started.lcdTemperature,readingState:'unavailable'}});
+ assert.match(mainMarkup,isEnglish?/No reading received/:/Показание не получено/);
+ receive('status',{lcdTemperature:{...started.lcdTemperature,readingState:'idle',assigned:[{key:'gpu',celsius:46.5}]}});
+ assert.match(mainMarkup,isEnglish?/46\.5 °C/:/46,5 °C/);
 
  selectPage('ambient');
  const ambientEditor={page:'ambient',index:0,deviceId:screen.id,targets:[screen.label],dirty:false,

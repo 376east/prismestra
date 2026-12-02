@@ -106,17 +106,31 @@
   <p id="alice-bound-lamp" hidden></p>
   <button type="button" class="button primary" id="alice-reconfigure" data-action="alice-reconfigure" hidden data-en="Choose a lamp again">Выбрать лампу заново</button>
   <div id="alice-choice" hidden>
-    <label for="alice-lamp" data-en="Light">Лампа</label>
-    <select id="alice-lamp" class="native-target"><option value="" data-en="Choose a light">Выберите лампу</option></select>
-    <label for="alice-brightness" data-en="Brightness, %">Яркость, %</label>
-    <input id="alice-brightness" type="number" min="1" max="100" step="1" value="40">
+    <div id="alice-single-lamp">
+      <label for="alice-lamp" data-en="Light">Лампа</label>
+      <select id="alice-lamp" class="native-target"></select>
+    </div>
+    <fieldset id="alice-batch-picker" hidden>
+      <legend data-en="Select lights">Выберите лампы</legend>
+      <div id="alice-lamp-list"></div>
+    </fieldset>
+    <p id="alice-selection-note" role="status" hidden></p>
+    <div id="alice-brightness-control">
+      <label for="alice-brightness" data-en="Brightness, %">Яркость, %</label>
+      <input id="alice-brightness" type="number" min="1" max="100" step="1" value="40">
+    </div>
     <div class="alice-actions" id="alice-direct-actions">
       <button type="button" class="button" id="alice-turn-on" data-action="alice-turn-on" disabled data-en="Turn on">Включить</button>
       <button type="button" class="button" id="alice-turn-off" data-action="alice-turn-off" disabled data-en="Turn off">Выключить</button>
       <button type="button" class="button primary" id="alice-apply" data-action="alice-apply" disabled data-en="Apply brightness">Применить яркость</button>
     </div>
+    <div class="alice-actions" id="alice-color-actions" hidden>
+      <label for="alice-color" data-en="Color">Цвет</label>
+      <input id="alice-color" type="color" value="#ffffff">
+      <button type="button" class="button primary" id="alice-apply-color" data-action="alice-apply-color" disabled data-en="Apply color">Применить цвет</button>
+    </div>
     <div id="alice-scene-actions" hidden>
-      <label class="alice-remember"><input type="checkbox" id="alice-allow-power"> <span data-en="Turn on the lamp when applying the scene">Включать лампу при применении сцены</span></label>
+      <label class="alice-remember" id="alice-allow-power-control"><input type="checkbox" id="alice-allow-power"> <span data-en="Turn on the lamp when applying the scene">Включать лампу при применении сцены</span></label>
       <button type="button" class="button primary" id="alice-bind" data-action="alice-bind" disabled data-en="Save binding">Сохранить привязку</button>
     </div>
   </div>

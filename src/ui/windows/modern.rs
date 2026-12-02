@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod argb_channels;
+mod lcd_temperature;
 mod output_preview;
 mod placement;
 mod retry_output;
@@ -190,6 +191,21 @@ enum Command {
         id: String,
         request: u32,
         ticket: String,
+    },
+    LcdFindSensors {
+        device: String,
+    },
+    LcdBindSensor {
+        device: String,
+        sensor: String,
+        #[serde(default)]
+        fields: Vec<EditValue>,
+    },
+    LcdAddTemperature {
+        device: String,
+        key: String,
+        #[serde(default)]
+        fields: Vec<EditValue>,
     },
     SetField {
         key: String,
@@ -1261,6 +1277,9 @@ fn snapshot(state: &State) -> Result<Value, String> {
         .chain(session.built_in_cards.iter().cloned())
         .collect::<Vec<_>>();
     let mut value = json!({"kind":"snapshot","state":{"scene":app.runtime.project().scene,"draftScene":session.draft.as_ref().map(|draft| &draft.scene),"draftOrigin":session.draft.as_ref().and_then(|draft| draft.origin.as_ref()),"library":library,"devices":app.runtime.document().lighting.setup.devices,"deviceCandidates":device_candidates(app),"deviceActivity":device_activity(app),"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error()),"profilePath":app.path.as_ref().map(|p|p.to_string_lossy()),"editor":editor,"nativeForm":native_forms::snapshot(app, state.language),"nativeAux":native_forms::aux_snapshot(app, state.language),"draftDevices":app.editor.as_ref().filter(|e|e.page==Page::Devices).map(|e|&e.document.lighting.setup.devices)}});
+    if app.page == Page::Lcd {
+        value["state"]["lcdTemperature"] = lcd_temperature::snapshot(app);
+    }
     value["state"]["installedProfile"] = json!(app.installed_profile_root.is_some());
     value["state"]["signInStartup"] = sign_in_startup::snapshot(state, app);
     value["state"]["activeSceneId"] = json!(active_scene_id(
@@ -1776,7 +1795,9 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     "prismestra-local-input.json",
                 )
             };
-            if let Some(path) = super::file_dialog_named(hwnd, true, filter, extension, name)? {
+            if let Some(path) =
+                super::file_dialog_named(hwnd, state.language, true, filter, extension, name)?
+            {
                 if game {
                     let valid_name = path
                         .file_name()
@@ -2058,6 +2079,21 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                         CanvasTransform::QuarterTurns(quarter_turns),
                     )
                 })?,
+                Command::LcdFindSensors { device } => lcd_temperature::find(a, &device)?,
+                Command::LcdBindSensor {
+                    device,
+                    sensor,
+                    fields,
+                } => {
+                    lcd_temperature::bind(a, &device, &sensor, &fields)?;
+                }
+                Command::LcdAddTemperature {
+                    device,
+                    key,
+                    fields,
+                } => {
+                    lcd_temperature::add(a, &device, &key, &fields)?;
+                }
                 Command::SetField {
                     key,
                     value,
@@ -2335,6 +2371,9 @@ pub(super) fn maintain(state: &State) {
                 value["state"]["deviceActivity"] = device_activity(app);
                 value["state"]["argbDevice"] = json!(argb_channels::available(app));
                 value["state"]["unconfiguredArgb"] = json!(app.startup_unconfigured_argb());
+            }
+            if app.page == Page::Lcd {
+                value["state"]["lcdTemperature"] = lcd_temperature::snapshot(app);
             }
             value["state"]["mapConnection"] = map_connection(app);
             if let Some(form) = native_forms::snapshot(app, state.language) {
