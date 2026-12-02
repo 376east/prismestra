@@ -1430,6 +1430,7 @@ impl App {
         )
     }
     fn reset_editor(&mut self, index: usize) {
+        self.sources.discard_lcd_sensor_draft();
         self.lcd_image.clear();
         self.ambient_image.clear();
         self.lcd_frame = (0, 0);
@@ -1778,13 +1779,17 @@ impl App {
                 self.refresh_editor(false);
             }
             E_APPLY => {
-                let next = self
+                let mut next = self
                     .editor
                     .as_ref()
                     .ok_or("Нет параметров")?
                     .merged(self.runtime.document())?;
+                let reading_scope = self.save_lcd_sensor_scope(&mut next)?;
                 let journal = journal_path(&self.state_dir, self.path.as_deref(), &next);
                 self.apply_editor_document(next, journal)?;
+                if let Some(scope) = reading_scope {
+                    self.arm_lcd_sensor_readings(scope);
+                }
                 self.was_pending =
                     self.runtime.pending_configuration() && !self.connection_switching();
                 self.editor_dirty = false;
@@ -2548,6 +2553,7 @@ impl App {
         self.was_pending = self.runtime.pending_configuration()
             && !self.first_run.configuring()
             && !self.connection_switching();
+        changed |= self.poll_lcd_sensor_readings();
         if let Some(error) = self.runtime.configuration_error() {
             self.status = format!("Не удалось применить: {error}");
             self.editor_buttons();

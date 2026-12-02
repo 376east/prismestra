@@ -372,6 +372,7 @@ fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
         Binding,
         CancelBinding,
         Settings,
+        Temperature,
         DisablePlayback,
         DisableDevice,
         Remove,
@@ -381,11 +382,13 @@ fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
         Edit::Binding,
         Edit::CancelBinding,
         Edit::Settings,
+        Edit::Temperature,
         Edit::DisablePlayback,
         Edit::DisableDevice,
         Edit::Remove,
     ] {
         let mut stand = Stand::new();
+        stand.document.lighting.setup.devices[1].driver = Driver::WledDdp;
         let mut peer_device = stand.document.lighting.setup.devices[3].clone();
         peer_device.id = "lcd-peer".into();
         stand.document.lighting.setup.devices.push(peer_device);
@@ -433,19 +436,22 @@ fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
             .attach_lcd("lcd-peer", vec![], stand.lcd_factory())
             .unwrap();
 
-        let rgb_opens = Arc::new(AtomicUsize::new(0));
-        runtime
-            .attach_rgb(
-                "body",
-                vec![],
-                rgb_factory(
-                    &stand.document,
-                    "body",
-                    Arc::new(Record::default()),
-                    rgb_opens.clone(),
-                ),
-            )
-            .unwrap();
+        let rgb_ids = ["body", "door"];
+        let rgb_opens = rgb_ids.map(|_| Arc::new(AtomicUsize::new(0)));
+        for (id, opens) in rgb_ids.into_iter().zip(&rgb_opens) {
+            runtime
+                .attach_rgb(
+                    id,
+                    vec![],
+                    rgb_factory(
+                        &stand.document,
+                        id,
+                        Arc::new(Record::default()),
+                        opens.clone(),
+                    ),
+                )
+                .unwrap();
+        }
         runtime
             .attach_capture(Arc::new(|_| Ok(Box::new(Pixels))))
             .unwrap();
@@ -462,13 +468,15 @@ fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
         wait(|| {
             runtime.tick(now(), wall()).unwrap();
             ack_entered.load(Ordering::SeqCst)
-                && runtime.host.status("body").unwrap().submitted > 0
+                && rgb_ids
+                    .iter()
+                    .all(|id| runtime.host.status(id).unwrap().submitted > 0)
                 && runtime.lcd_status("lcd-peer").unwrap().frames_sent > 0
                 && runtime.capture_status().unwrap().frame_revision > 0
                 && runtime.sensor_status("gpu-slot").unwrap().reading.is_some()
         });
-        let rgb = runtime.host.status("body").unwrap();
-        let capture = runtime.capture_status().unwrap().generation;
+        let rgb = rgb_ids.map(|id| runtime.host.status(id).unwrap());
+        let capture = runtime.capture_status().unwrap();
         let sensor = runtime.sensor_status("gpu-slot").unwrap().generation;
         let peer = runtime.lcd_status("lcd-peer").unwrap().generation;
         let old_generation = runtime.lcd_status("lcd").unwrap().generation;
@@ -490,9 +498,27 @@ fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
                 });
                 runtime.request_outputs(plan).unwrap()
             }
-            Edit::Settings | Edit::DisablePlayback | Edit::DisableDevice | Edit::Remove => {
+            Edit::Settings
+            | Edit::Temperature
+            | Edit::DisablePlayback
+            | Edit::DisableDevice
+            | Edit::Remove => {
                 match edit {
                     Edit::Settings => candidate.lcd[0].config.rotation = 90,
+                    Edit::Temperature => {
+                        candidate.temperatures.sources.push(sensors::Source {
+                            key: "cpu".into(),
+                            value: sensors::Value::Sensor {
+                                input: "cpu-slot".into(),
+                            },
+                        });
+                        let lcd = &mut candidate.lcd[0].config;
+                        lcd.overlay_enabled = true;
+                        lcd.sources.push(lcd::OverlaySource {
+                            key: "cpu".into(),
+                            label: "CPU".into(),
+                        });
+                    }
                     Edit::DisablePlayback => {
                         candidate.lcd[0].config.enabled = false;
                         candidate.lighting.setup.devices[3].enabled = false;
@@ -516,7 +542,12 @@ fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
         assert!(runtime.pending_configuration());
         wait(|| {
             runtime.tick(now(), wall()).unwrap();
-            runtime.host.status("body").unwrap().submitted > rgb.submitted
+            rgb_ids
+                .into_iter()
+                .zip(&rgb)
+                .all(|(id, before)| runtime.host.status(id).unwrap().submitted > before.submitted)
+                && runtime.capture_status().unwrap().source_status["screen"].observed_ms
+                    > capture.source_status["screen"].observed_ms
         });
         assert!(runtime.pending_configuration());
         assert_eq!(runtime.output_revision(), 0);
@@ -554,10 +585,31 @@ fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
         );
         assert_eq!(
             configurations.lock().unwrap().len(),
-            1 + usize::from(edit == Edit::CancelBinding || edit == Edit::Settings)
+            1 + usize::from(matches!(
+                edit,
+                Edit::CancelBinding | Edit::Settings | Edit::Temperature
+            ))
         );
         if edit == Edit::Settings {
             assert_eq!(configurations.lock().unwrap().last().unwrap().rotation, 90);
+        }
+        if edit == Edit::Temperature {
+            assert_eq!(
+                configurations.lock().unwrap().last(),
+                Some(&candidate.lcd[0].config)
+            );
+            assert!(
+                runtime
+                    .temperature_samples()
+                    .iter()
+                    .any(|sample| sample.key == "gpu")
+            );
+            assert!(
+                !runtime
+                    .temperature_samples()
+                    .iter()
+                    .any(|sample| sample.key == "cpu")
+            );
         }
         if removing {
             assert!(!runtime.lcd_specs.contains_key("lcd"));
@@ -580,12 +632,17 @@ fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
             assert_eq!(runtime.output_revision(), revision);
             assert_eq!(configurations.lock().unwrap().len(), 2);
         }
+        for ((id, before), opens) in rgb_ids.into_iter().zip(&rgb).zip(rgb_opens) {
+            assert_eq!(
+                runtime.host.status(id).unwrap().generation,
+                before.generation
+            );
+            assert_eq!(opens.load(Ordering::SeqCst), 1);
+        }
         assert_eq!(
-            runtime.host.status("body").unwrap().generation,
-            rgb.generation
+            runtime.host.external_feed_generation(),
+            Some(capture.generation)
         );
-        assert_eq!(rgb_opens.load(Ordering::SeqCst), 1);
-        assert_eq!(runtime.host.external_feed_generation(), Some(capture));
         assert_eq!(
             runtime.sensor_status("gpu-slot").unwrap().generation,
             sensor
