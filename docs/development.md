@@ -67,11 +67,11 @@ Merge changes to `master` through a pull request with **Required Windows checks*
 
 - Application and application test changes compile the x64 app with Cargo's `ci` profile and check its architecture and VC runtime compatibility. The profile keeps release optimizations, disables link-time optimization, and allows parallel code generation.
 - Known prose, issue templates and JSON receipts directly under `docs/validation/` use quick checks. The Linux job validates the receipts and their documentation links.
-- Ordinary edits to the existing Inno scripts build Light and run compiler syntax checks for the Offline and lifecycle variants. Changes to component pins, packaging inputs or unknown paths build Light, Offline and Sources. PR Setup builds use the `ci` app profile. Stable candidates use the `release` profile and keep both installers. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
+- Installer inputs trigger Inno compiler syntax checks without packaging Setup. Pull requests skip Setup packaging. Stable candidates build Light, Offline and Sources with the `release` profile. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
 
 A master push with a release candidate trailer packages both installers and verifies their exact bytes. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) for the retained files and their approval. The required PR jobs run build commands through Git Bash and Python.
 
-Running the CI workflow manually on hosted `master` warms the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Pull requests can read a matching cache entry from `master`. Restored archives pass the bundle validator before use. A cold build exercises parent-pipe and lighting-only on the executable from the candidate component archive.
+Running the CI workflow manually on hosted `master` warms the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Stable candidate builds can read a matching cache entry from `master`. Restored archives pass the bundle validator before use. A cold build exercises parent-pipe and lighting-only on the executable from the candidate component archive.
 
 Run the following commands when checking a full build locally on Windows with the MSVC Rust toolchain:
 

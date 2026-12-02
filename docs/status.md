@@ -4,7 +4,7 @@ See the [latest public release](https://github.com/376east/prismestra/releases/l
 
 ## Release verification
 
-Pull requests run the quick checks and staged site checks. Application and test changes also build the Windows executable with the faster Cargo `ci` profile. Inno script edits build Light and check Offline source syntax. Packaging input changes build both Setup variants. Stable candidates use the release profile and retain both installers and Sources after verifying their checksums and receipts. Manual CI dispatch warms the verified OpenRGB cache. Use the [local development commands](development.md#check-and-build) for the full Rust test suite and Clippy.
+Pull requests run the quick checks and staged site checks. Application and test changes also build the Windows executable with the faster Cargo `ci` profile. Installer input changes check Inno source syntax. Pull requests skip Setup packaging. Stable candidates use the release profile and retain both installers and Sources after verifying their checksums and receipts. Manual CI dispatch warms the verified OpenRGB cache. Use the [local development commands](development.md#check-and-build) for the full Rust test suite and Clippy.
 
 Historical hosted Windows tests installed and launched both 0.2.4 installers under ordinary accounts. An update from 0.2.3 preserved the test profile and local device bindings byte for byte. Physical devices, the full Windows 10/11 client matrix, uncommon upgrade paths and signed-out legacy startup cleanup remain outside these checks. [Windows release checks](https://github.com/376east/prismestra/actions/runs/46519620014)
 

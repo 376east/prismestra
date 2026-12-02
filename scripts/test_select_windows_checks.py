@@ -66,16 +66,23 @@ class SelectionTest(unittest.TestCase):
                 "src/sensors/fixtures/nvapi-thermal-provenance.md",
                 "src/transport/fixtures/pawnio-native-provenance.md",
                 "vendor/openrgb2/LOCAL-CHANGES.md",
+                "docs/openrgb-component-verification.md",
+                "docs/OpenRGB-Component-Verification.md",
+                ".github/workflows/stable-release.yml",
+                "scripts/test_new_script.py",
+                "scripts/test_package_installer.py",
+                "scripts/test_package_release.py",
+                "scripts/component_archive.py",
+                "scripts/test_shell_acceptance.py",
+                "scripts/installer/test_standard_user.ps1",
+                "scripts/portable/Open Prismestra.cmd",
             ),
-            Scope.SOFTWARE: (
+            Scope.APP: (
                 "tests/openrgb_pipeline.rs",
                 "tests/support/openrgb_peer.rs",
                 "tests/fixtures/device-candidates.json",
                 "tests/native_ui_ipc.cjs",
                 "examples/runtime_stand.rs",
-                "scripts/test_shell_acceptance.py",
-            ),
-            Scope.APP: (
                 "src/bin/pc-control-ui.rs",
                 "src/app/first_run/startup.rs",
                 "src/lighting/color.rs",
@@ -85,10 +92,6 @@ class SelectionTest(unittest.TestCase):
                 "src/ui/windows/web/scene-file.css",
                 "src/ui/windows/web/app.js",
                 "src/ui/windows/web/assets/favicon.svg",
-            ),
-            Scope.PACKAGE: (
-                "docs/openrgb-component-verification.md",
-                "docs/OpenRGB-Component-Verification.md",
                 "docs/metadata/schema.md",
                 "docs/tools/command.py",
                 "docs/validation/tool.py",
@@ -113,14 +116,9 @@ class SelectionTest(unittest.TestCase):
                 "build.rs",
                 ".github/ISSUE_TEMPLATE/new.yml",
                 ".github/ISSUE_TEMPLATE/proposal.yaml",
-                ".github/workflows/stable-release.yml",
                 "examples/setup_upgrade_routes.rs",
                 "tests/new_fixture.rs",
                 "examples/new_probe.rs",
-                "scripts/test_new_script.py",
-                "scripts/test_package_installer.py",
-                "scripts/test_package_release.py",
-                "scripts/component_archive.py",
                 "components/openrgb/source-lock.json",
                 "resources/lcd/README.md",
                 "src/bin/prismestra-legacy-startup/main.rs",
@@ -148,17 +146,17 @@ class SelectionTest(unittest.TestCase):
             ("docs/new guide.md", "000000", "100644", "A", Scope.QUICK),
             ("docs/old guide.md", "100644", "000000", "D", Scope.QUICK),
             ("docs/site/shots/desk-1.webp", "100644", "000000", "D", Scope.QUICK),
-            ("docs/validation/receipt.json", "100644", "120000", "T", Scope.PACKAGE),
-            (".github/ISSUE_TEMPLATE/proposal.yml", "100644", "120000", "T", Scope.PACKAGE),
-            ("docs/executable.md", "100755", "100755", "M", Scope.PACKAGE),
-            ("docs/executable.md", "100644", "100755", "M", Scope.PACKAGE),
-            ("docs/executable.md", "000000", "100755", "A", Scope.PACKAGE),
-            ("docs/guide.md", "100644", "120000", "T", Scope.PACKAGE),
-            ("docs/guide.md", "120000", "000000", "D", Scope.PACKAGE),
-            ("docs/devices/guide.md", "160000", "160000", "M", Scope.PACKAGE),
+            ("docs/validation/receipt.json", "100644", "120000", "T", Scope.APP),
+            (".github/ISSUE_TEMPLATE/proposal.yml", "100644", "120000", "T", Scope.APP),
+            ("docs/executable.md", "100755", "100755", "M", Scope.APP),
+            ("docs/executable.md", "100644", "100755", "M", Scope.APP),
+            ("docs/executable.md", "000000", "100755", "A", Scope.APP),
+            ("docs/guide.md", "100644", "120000", "T", Scope.APP),
+            ("docs/guide.md", "120000", "000000", "D", Scope.APP),
+            ("docs/devices/guide.md", "160000", "160000", "M", Scope.APP),
             ("src/lighting/color.rs", "000000", "100644", "A", Scope.APP),
             ("src/ui/windows/web/app.js", "100644", "000000", "D", Scope.APP),
-            ("src/ui/windows/web/new.js", "000000", "100644", "A", Scope.PACKAGE),
+            ("src/ui/windows/web/new.js", "000000", "100644", "A", Scope.APP),
         )
         for path, old_mode, new_mode, status, expected in cases:
             with self.subTest(path=path, old_mode=old_mode, new_mode=new_mode):
@@ -173,11 +171,11 @@ class SelectionTest(unittest.TestCase):
         inno = raw_change("scripts/installer/Prismestra.iss", new_mode="000000", status="D")
 
         self.assertEqual(selector.select_checks(b""), (Scope.QUICK, False))
-        self.assertEqual(selector.select_checks(docs + software), (Scope.SOFTWARE, False))
+        self.assertEqual(selector.select_checks(docs + software), (Scope.APP, False))
         self.assertEqual(selector.select_checks(software + docs + app), (Scope.APP, False))
-        self.assertEqual(selector.select_checks(unknown + app + software), (Scope.PACKAGE, False))
-        self.assertEqual(selector.select_checks(unknown + app + inno), (Scope.PACKAGE, True))
-        self.assertEqual(selector.select_checks(inno + app + unknown), (Scope.PACKAGE, True))
+        self.assertEqual(selector.select_checks(unknown + app + software), (Scope.APP, False))
+        self.assertEqual(selector.select_checks(unknown + app + inno), (Scope.APP, True))
+        self.assertEqual(selector.select_checks(inno + app + unknown), (Scope.APP, True))
 
     def test_inno_inputs(self):
         for path in (
@@ -185,21 +183,23 @@ class SelectionTest(unittest.TestCase):
             "scripts/build_windows_candidate.py",
             "scripts/check_inno_source.py",
             "scripts/installer/Guard.ISS",
+            "scripts/installer/support/options.iss",
             "scripts/installer/prerequisites.lock.json",
             "scripts/package_installer.py",
             "scripts/pinned_setup_download.py",
         ):
             with self.subTest(path=path):
-                self.assertEqual(selector.select_checks(raw_change(path)), (Scope.PACKAGE, True))
+                self.assertEqual(selector.select_checks(raw_change(path)), (Scope.QUICK, True))
 
-    def test_only_known_inno_edits_use_light_setup(self):
+    def test_inno_only_edits_skip_app_build(self):
         setup = raw_change("scripts/installer/Prismestra.iss")
         guard = raw_change("scripts/installer/guard-native.iss")
-        self.assertEqual(selector.select_checks(setup + guard), (Scope.SETUP_LIGHT, True))
-        for path in ("scripts/installer/prerequisites.lock.json", "scripts/package_installer.py", "Cargo.lock"):
-            self.assertEqual(selector.select_checks(setup + raw_change(path)), (Scope.PACKAGE, True))
+        self.assertEqual(selector.select_checks(setup + guard), (Scope.QUICK, True))
+        for path in ("scripts/installer/prerequisites.lock.json", "scripts/package_installer.py"):
+            self.assertEqual(selector.select_checks(setup + raw_change(path)), (Scope.QUICK, True))
+        self.assertEqual(selector.select_checks(setup + raw_change("Cargo.lock")), (Scope.APP, True))
 
-    def test_bad_raw_diff_fails_even_after_package_path(self):
+    def test_bad_raw_diff_fails_even_after_app_path(self):
         valid = raw_change("Cargo.toml")
         for malformed in (
             b"plain filename\0",
@@ -301,22 +301,22 @@ class GitMergeTest(unittest.TestCase):
         self.git("mv", "scripts/installer/Prismestra.iss", "docs/renamed.md")
         self.git("rm", "scripts/installer/guard-native.iss")
         self.commit("rename and delete Inno sources")
-        self.assert_selection("package", "true")
+        self.assert_selection("quick", "true")
 
         self.git("update-index", "--chmod=+x", "docs/guide.md")
         self.git("commit", "-qm", "change doc mode")
-        self.assert_selection("package", "false")
+        self.assert_selection("app", "false")
 
         # Set index modes directly so these checks do not need Windows symlink support.
         blob = self.git("hash-object", "-w", "--stdin", input=b"guide.md").decode()
         self.git("update-index", "--add", "--cacheinfo", f"120000,{blob},docs/link.md")
         self.git("commit", "-qm", "add a symlink")
-        self.assert_selection("package", "false")
+        self.assert_selection("app", "false")
 
         commit = self.git("rev-parse", "HEAD").decode()
         self.git("update-index", "--add", "--cacheinfo", f"160000,{commit},docs/submodule.md")
         self.git("commit", "-qm", "add a gitlink")
-        self.assert_selection("package", "false")
+        self.assert_selection("app", "false")
 
     def test_missing_first_parent_fails(self):
         self.write("README.md", "first commit\n")

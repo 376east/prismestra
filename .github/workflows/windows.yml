@@ -75,7 +75,7 @@ jobs:
 
   app:
     name: Build Windows app
-    if: github.event_name == 'pull_request' && contains(fromJSON('["software","app"]'), needs.quick.outputs.scope)
+    if: github.event_name == 'pull_request' && needs.quick.outputs.scope == 'app'
     needs: quick
     runs-on: windows-2022
     timeout-minutes: 25
@@ -109,7 +109,7 @@ jobs:
   required:
     name: Required Windows checks
     if: always() && github.event_name == 'pull_request'
-    needs: [quick, app, package, site]
+    needs: [quick, app, site]
     runs-on: ubuntu-latest
     steps:
       - name: Verify the required checks for this change
@@ -119,14 +119,13 @@ jobs:
           SITE_RESULT: ${{ needs.site.result }}
           SCOPE: ${{ needs.quick.outputs.scope }}
           APP_RESULT: ${{ needs.app.result }}
-          PACKAGE_RESULT: ${{ needs.package.result }}
         run: |
           [[ "$QUICK_RESULT" == success ]] || { echo "::error::Quick checks failed"; exit 1; }
           [[ "$SITE_RESULT" == success ]] || { echo "::error::Device lookup and site staging checks did not pass"; exit 1; }
-          case "$SCOPE:$APP_RESULT:$PACKAGE_RESULT" in
-            quick:skipped:skipped|software:success:skipped|app:success:skipped|setup_light:skipped:success|package:skipped:success) ;;
+          case "$SCOPE:$APP_RESULT" in
+            quick:skipped|app:success) ;;
             *)
-              echo "::error::Unexpected Windows checks for scope '$SCOPE': app='$APP_RESULT', package='$PACKAGE_RESULT'"
+              echo "::error::Unexpected Windows checks for scope '$SCOPE': app='$APP_RESULT'"
               exit 1
               ;;
           esac
@@ -136,7 +135,7 @@ jobs:
     needs: quick
     if: >-
       github.repository_id == '1450402221' &&
-      (contains(fromJSON('["setup_light","package"]'), needs.quick.outputs.scope) || needs.quick.outputs.release_version != '' ||
+      ((github.event_name == 'push' && needs.quick.outputs.release_version != '') ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' &&
         github.event.repository.default_branch == 'master'))
     permissions:
@@ -163,7 +162,7 @@ jobs:
         run: python scripts/build_windows_candidate.py --github-step toolchain
       - name: Select the Setup candidate version
         id: setup-version
-        if: github.event_name == 'pull_request' || needs.quick.outputs.release_version != ''
+        if: needs.quick.outputs.release_version != ''
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_INSTALLER_VERSION: ${{ needs.quick.outputs.release_version }}
@@ -177,9 +176,7 @@ jobs:
         run: python scripts/openrgb_cache.py --github-actions
       - name: Restore verified OpenRGB component
         id: openrgb-restore
-        if: >-
-          steps.openrgb.outputs.key != '' &&
-          (github.ref == 'refs/heads/master' || github.event_name == 'pull_request')
+        if: steps.openrgb.outputs.key != '' && github.ref == 'refs/heads/master'
         continue-on-error: true
         uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
@@ -193,7 +190,6 @@ jobs:
           OPENRGB_CACHE_KEY: ${{ steps.openrgb.outputs.key }}
           OPENRGB_WRITE: ${{ github.ref == 'refs/heads/master' && runner.environment == 'github-hosted' }}
           OPENRGB_HIT: ${{ steps.openrgb-restore.outputs.cache-hit }}
-          PR_LIGHT_ONLY: ${{ github.event_name == 'pull_request' && needs.quick.outputs.scope == 'setup_light' }}
           PRISMESTRA_VC_REDIST_X64_URL: ${{ vars.PRISMESTRA_VC_REDIST_X64_URL }}
           PRISMESTRA_WEBVIEW2_X64_URL: ${{ vars.PRISMESTRA_WEBVIEW2_X64_URL }}
         run: python scripts/build_windows_candidate.py --github-step build
@@ -216,7 +212,7 @@ jobs:
           compression-level: 0
           retention-days: 14
       - name: Retain the Setup build receipt
-        if: github.event_name == 'pull_request' || needs.quick.outputs.release_version != ''
+        if: needs.quick.outputs.release_version != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: setup-build-receipt-${{ github.run_attempt }}

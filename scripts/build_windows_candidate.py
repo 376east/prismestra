@@ -68,21 +68,17 @@ def load_or_build_component(root, vsdevcmd, cache, key, *, write_cache=False):
 
 
 def package_candidate(root, commit, version, component, prerequisites, iscc, pawnio, vsdevcmd, cache, key,
-                      *, release_minimum=False, pr_check=False, light_only=False):
+                      *, release_minimum=False):
     env = native_environment(vsdevcmd)
     restored = cache is not None and component == cache / openrgb_cache.BUNDLE
     native_build_scope = ["app", "setup_helpers"]
     release_args = []
-    if pr_check:
-        release_args.extend(("--profile", "ci"))
     if not release_minimum:
         native_build_scope.append("upgrade_route_probe")
         release_args.append("--include-upgrade-route-probe")
     if not restored:
         native_build_scope.append("openrgb_component")
     evidence = build_receipt(env, commit, native_build_scope=native_build_scope)
-    if pr_check:
-        evidence["cargo_profile"] = "ci"
     evidence["installer_version"] = version
     evidence["openrgb"] = {
         "origin": "verified_cache" if restored else "current_runner",
@@ -106,14 +102,9 @@ def package_candidate(root, commit, version, component, prerequisites, iscc, paw
               "--expected-commit", commit, "--iscc", iscc]
     production = root / "production"
     offline = root / "production-offline"
-    variants = [] if light_only else ["--offline-output", offline]
     run(sys.executable, "scripts/package_installer.py", *common, "--version", version, "--output", production,
         "--release-dir", binary, "--prerequisite-lock", INSTALLER / "prerequisites.lock.json",
-        "--prerequisite-dir", prerequisites, "--lightweight", *variants, env=env)
-    if light_only:
-        evidence["light_setup"] = read(production / "installer-receipt.json")
-        write_json(root / "build-receipt.json", evidence)
-        return
+        "--prerequisite-dir", prerequisites, "--lightweight", "--offline-output", offline, env=env)
     candidate = root / "candidate"
     candidate.mkdir()
     executables = {"Prismestra.exe": manifest["executable_sha256"]}
@@ -172,11 +163,8 @@ def github_outputs(env, **outputs):
 
 
 def github_version(env):
-    event = env["GITHUB_EVENT_NAME"]
-    if event == "pull_request":
-        return "0.0.0.1"
-    if event != "push":
-        raise ValueError("Setup version selection requires a pull request or Stable push")
+    if env["GITHUB_EVENT_NAME"] != "push":
+        raise ValueError("Setup version selection requires a Stable push")
     latest = json.loads(subprocess.check_output(
         ["gh", "api", f"repos/{env['GITHUB_REPOSITORY']}/releases/latest"], env=env,
     ))
@@ -201,6 +189,9 @@ def github_version(env):
 
 
 def github_build_args(env):
+    event = env["GITHUB_EVENT_NAME"]
+    if event not in {"push", "workflow_dispatch"}:
+        raise ValueError(f"Windows build requires a Stable push or OpenRGB cache dispatch, got {event}")
     temp = Path(env["RUNNER_TEMP"])
     args = ["--commit", env["GITHUB_SHA"], "--vsdevcmd", env["VSDEVCMD"],
             "--output", str(temp / "prismestra-candidate")]
@@ -211,26 +202,16 @@ def github_build_args(env):
         args += ["--openrgb-cache", str(temp / "prismestra-openrgb-cache"), "--openrgb-cache-key", key]
         if cache_write:
             args.append("--write-openrgb-cache")
-    event = env["GITHUB_EVENT_NAME"]
     if event == "workflow_dispatch":
         if not (key and cache_write):
             raise ValueError("Warm-up requires a fingerprinted hosted master runner")
         return args + ["--openrgb-only"]
-    args += ["--version", env["INSTALLER_VERSION"]]
-    if event == "pull_request":
-        args.append("--pr-check")
-    elif event == "push":
-        args.append("--stable-build")
-    else:
-        raise ValueError(f"Unknown Windows build event: {event}")
-    if env.get("PR_LIGHT_ONLY") == "true":
-        args.append("--light-only")
-    return args
+    return args + ["--version", env["INSTALLER_VERSION"], "--stable-build"]
 
 
 def github_build_outputs(env, args):
     outputs = {"openrgb_cache_ready": (args.output / openrgb_cache.READY).is_file()}
-    if not (args.openrgb_only or args.light_only):
+    if not args.openrgb_only:
         attempt = env["GITHUB_RUN_ATTEMPT"]
         outputs["candidate"] = f"prismestra-compiled-{attempt}"
         outputs["sums_sha256"] = sha256(args.output / "candidate/SHA256SUMS.txt")
@@ -250,8 +231,6 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--openrgb-only", action="store_true")
     mode.add_argument("--stable-build", "--release-minimum", dest="release_minimum", action="store_true")
-    mode.add_argument("--pr-check", action="store_true")
-    parser.add_argument("--light-only", action="store_true")
     args = parser.parse_args(argv)
     github_step = args.github_step
     if github_step == "toolchain":
@@ -264,8 +243,6 @@ def main(argv=None):
         args = parser.parse_args(github_build_args(os.environ))
     if args.output is None or args.commit is None:
         parser.error("--output and --commit are required to build a candidate")
-    if args.light_only and not args.pr_check:
-        parser.error("--light-only requires --pr-check")
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         parser.error("expected a full checkout commit")
     if not args.openrgb_only and (not args.version
@@ -309,19 +286,14 @@ def build(args, root, cache, key):
     prerequisites = root / "prerequisites"
     prerequisites.mkdir()
     for prerequisite, pin in read(INSTALLER / "prerequisites.lock.json")["packages"].items():
-        if args.light_only and prerequisite == "webview2_x64":
-            continue
         url = os.environ.get("PRISMESTRA_" + prerequisite.upper() + "_URL") or pin["source"]
         fetch(prerequisites, pin["file"], url, pin["sha256"], pin["size"])
     iscc = install_inno(root, inno_bootstrap)
     component = load_or_build_component(root, vsdevcmd, cache, key, write_cache=args.write_openrgb_cache)
-    pawnio = None
-    if not args.light_only:
-        pawnio = checkout(read(INSTALLER / "pawnio-source.lock.json"), root / "pawnio-source")
-        run("git", "-C", pawnio, "submodule", "update", "--init", "--recursive", "--depth=1")
+    pawnio = checkout(read(INSTALLER / "pawnio-source.lock.json"), root / "pawnio-source")
+    run("git", "-C", pawnio, "submodule", "update", "--init", "--recursive", "--depth=1")
     package_candidate(root, args.commit, args.version, component, prerequisites, iscc, pawnio, vsdevcmd, cache, key,
-                      release_minimum=args.release_minimum or args.pr_check,
-                      pr_check=args.pr_check, light_only=args.light_only)
+                      release_minimum=args.release_minimum)
 
 
 if __name__ == "__main__":

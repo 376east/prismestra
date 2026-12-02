@@ -413,8 +413,8 @@ class OpenRGBCacheTests(unittest.TestCase):
             "RUSTUP_TOOLCHAIN": "pinned-toolchain", "OPENRGB_CACHE_KEY": self.key,
         }
         cases = (
-            ("pull_request", {"OPENRGB_HIT": "true"}, "pr_check", True),
-            ("pull_request", {"PR_LIGHT_ONLY": "true"}, "light_only", False),
+            ("push", {}, "release_minimum", True),
+            ("push", {"OPENRGB_HIT": "true"}, "release_minimum", True),
             ("push", {"OPENRGB_WRITE": "true"}, "release_minimum", True),
             ("workflow_dispatch", {"OPENRGB_WRITE": "true"}, "openrgb_only", False),
         )
@@ -453,9 +453,9 @@ class OpenRGBCacheTests(unittest.TestCase):
                  "size": pin["size"], "browser_download_url": pin["source"]}
         latest = {"tag_name": f"v{stable}", "assets": [asset]}
         with patch.object(candidate.subprocess, "check_output") as gh:
-            self.assertEqual(candidate.github_version({"GITHUB_EVENT_NAME": "pull_request"}), "0.0.0.1")
-            with self.assertRaisesRegex(ValueError, "requires a pull request or Stable push"):
-                candidate.github_version({"GITHUB_EVENT_NAME": "workflow_dispatch"})
+            for event in ("pull_request", "workflow_dispatch"):
+                with self.subTest(event=event), self.assertRaisesRegex(ValueError, "requires a Stable push"):
+                    candidate.github_version({"GITHUB_EVENT_NAME": event})
             gh.assert_not_called()
             gh.return_value = json.dumps(latest).encode()
             self.assertEqual(candidate.github_version(env), version)
@@ -484,27 +484,21 @@ class OpenRGBCacheTests(unittest.TestCase):
             candidate.main()
         stages["load_or_build_component"].assert_called_once_with(
             output.resolve(), vsdevcmd.resolve(), self.cache, self.key, write_cache=False)
+        self.assertIn("MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+                      [fetch_call.args[1] for fetch_call in stages["fetch"].call_args_list])
+        stages["checkout"].assert_called_once()
+        self.assertEqual(stages["package_candidate"].call_args.kwargs, {"release_minimum": False})
 
-    def test_light_pr_does_not_fetch_offline_webview_or_pawnio_sources(self):
-        output = self.root / "output"
-        vsdevcmd = self.root / "VsDevCmd.bat"
-        vsdevcmd.touch()
-        argv = ["build_windows_candidate.py", "--commit", "a" * 40, "--version", "0.0.0.1",
-                "--output", str(output), "--vsdevcmd", str(vsdevcmd), "--pr-check", "--light-only"]
+    def test_github_build_rejects_pull_requests_before_running_build_steps(self):
         with (
-            patch.object(sys, "argv", argv),
-            patch("package_release.clean_commit"),
-            patch.object(candidate, "verify_openrgb_gitlink"),
-            patch.multiple(candidate, fetch=DEFAULT, checkout=DEFAULT, run=DEFAULT,
-                           install_inno=DEFAULT, load_or_build_component=DEFAULT,
-                           package_candidate=DEFAULT) as stages,
+            patch.dict(candidate.os.environ, {"GITHUB_EVENT_NAME": "pull_request"}, clear=True),
+            patch.object(candidate, "build") as build,
+            patch.object(candidate, "run") as run,
         ):
-            candidate.main()
-        self.assertNotIn("MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
-                         [call.args[1] for call in stages["fetch"].call_args_list])
-        stages["checkout"].assert_not_called()
-        self.assertEqual(stages["package_candidate"].call_args.kwargs,
-                         dict(release_minimum=True, pr_check=True, light_only=True))
+            with self.assertRaisesRegex(ValueError, "requires a Stable push or OpenRGB cache dispatch"):
+                candidate.main(["--github-step", "build"])
+        run.assert_not_called()
+        build.assert_not_called()
 
     def test_openrgb_only_verifies_new_cache_without_entering_setup_packaging(self):
         source = self.make_bundle()
