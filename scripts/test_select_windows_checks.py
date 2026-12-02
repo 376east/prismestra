@@ -122,7 +122,7 @@ class SelectionTest(unittest.TestCase):
                 "scripts/test_package_installer.py",
                 "scripts/test_package_release.py",
                 "scripts/component_archive.py",
-                "scripts/installer/verify_promotion_candidate.ps1",
+                "scripts/installer/verify_upgrade_receipts.ps1",
                 "scripts/portable/Start saved scene.cmd",
                 "components/openrgb/source-lock.json",
                 "resources/lcd/README.md",

@@ -446,7 +446,7 @@ class OpenRGBCacheTests(unittest.TestCase):
 
     def test_github_version_revalidates_exact_stable_asset(self):
         env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "376east/prismestra",
-               "REQUESTED_INSTALLER_VERSION": "auto"}
+               "REQUESTED_INSTALLER_VERSION": "auto", "TEST_STABLE_UPGRADE": "true"}
         pin = candidate.read(candidate.INSTALLER / "stable-upgrade-baseline.lock.json")
         stable = pin["version"].removesuffix(".0")
         asset = {"name": pin["file"], "state": "uploaded", "digest": f"sha256:{pin['sha256']}",
@@ -463,6 +463,9 @@ class OpenRGBCacheTests(unittest.TestCase):
             gh.return_value = json.dumps(latest).encode()
             with self.assertRaisesRegex(ValueError, "baseline pin"):
                 candidate.github_version(env)
+            with self.assertRaisesRegex(ValueError, "baseline pin"):
+                candidate.github_version({**env, "GITHUB_EVENT_NAME": "push", "TEST_STABLE_UPGRADE": "false"})
+            self.assertEqual(candidate.github_version({**env, "TEST_STABLE_UPGRADE": "false"}), f"{stable}.1")
 
     def test_candidate_passes_the_exact_cli_cache_key_after_fetching_prerequisites(self):
         output = self.root / "output"

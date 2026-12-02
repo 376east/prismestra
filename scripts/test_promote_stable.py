@@ -3,13 +3,13 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import promote_stable as release
 import publish_stable as publisher
@@ -17,9 +17,108 @@ from stable_release_record import BUILD_SCHEMA, BUILD_SCOPE, SCOPE, TRAILER
 from verify_candidate import RECEIPT, payload_names
 
 
-fixture_spec = spec_from_file_location("promotion_fixture", Path(__file__).with_name("installer") / "test_verify_promotion_candidate.py")
-fixture = module_from_spec(fixture_spec)
-fixture_spec.loader.exec_module(fixture)
+COMMIT = "a" * 40
+TAG_OBJECT = "d" * 40
+REPO_ID = 1450402221
+ATTEMPT_ROUTE = f"{publisher.ROUTE}/actions/runs/20/attempts/2"
+JOBS_ROUTE = f"{ATTEMPT_ROUTE}/jobs?per_page=100"
+ARTIFACT_ROUTE = f"{publisher.ROUTE}/actions/artifacts/30"
+
+
+def package_fixture(commit, version, setup, offline, app_sha256, backend_sha256):
+    setup_name = f"Prismestra-Setup-{version}-x64.exe"
+    offline_name = f"Prismestra-Setup-Offline-{version}-x64.exe"
+    sources_name = f"Prismestra-Sources-{version}.zip"
+    manifest = {"product": "Prismestra", "commit": commit, "installer_version": version,
+                "minimum_vc_runtime": "14.51.36247.0",
+                "data_namespace": None, "app_sha256": app_sha256, "backend": {"sha256": backend_sha256}}
+    files = {
+        setup_name: setup,
+        offline_name: offline,
+        sources_name: b"sources-fixture",
+        "install-manifest.json": json.dumps(manifest | {"prerequisites": {"webview2_bootstrapper": {}}}).encode(),
+        "offline-install-manifest.json": json.dumps(manifest | {"prerequisites": {"webview2_x64": {}}}).encode(),
+    }
+    hashes = {name: sha256(data).hexdigest() for name, data in files.items()}
+    sums = "".join(f"{digest}  {name}\n" for name, digest in hashes.items()).encode()
+    build_receipt = {
+        "commit": commit,
+        "installer_version": version,
+        "native_build_scope": ["app", "setup_helpers", "upgrade_route_probe", "openrgb_component"],
+        "runner": {"image": "win22", "version": "20261122.1.0"},
+        "rustc": "rustc 1.99.1\nhost: x86_64-pc-windows-msvc\nrelease: 1.99.1",
+        "cargo": "cargo 1.99.1",
+        "cargo_lock_sha256": "1" * 64,
+        "msvc": {"toolset": "14.44.35207", "linker": r"C:\VC\bin\Hostx64\x64\link.exe", "linker_sha256": "2" * 64},
+        "windows_sdk": {"version": "10.0.26100.0", "rc_sha256": "3" * 64, "kernel32_lib_sha256": "4" * 64},
+        "inno": {"pinned_version": "6.7.4", "bootstrap_sha256": "5" * 64, "iscc_sha256": "6" * 64},
+        "openrgb": {"origin": "current_runner", "cache_key": "7" * 64, "bundle_sha256": "8" * 64},
+        "prerequisites_sha256": {"MicrosoftEdgeWebview2Setup.exe": "9" * 64},
+        "sums_sha256": sha256(sums).hexdigest(),
+        "executables_sha256": {"Prismestra.exe": manifest["app_sha256"],
+                               setup_name: hashes[setup_name], offline_name: hashes[offline_name]},
+        "install_manifests_sha256": {name: hashes[name] for name in
+                                     ("install-manifest.json", "offline-install-manifest.json")},
+        "sources_sha256": hashes[sources_name],
+    }
+    return files | {
+        "SHA256SUMS.txt": sums, "build-receipt.json": json.dumps(build_receipt).encode(),
+    }, build_receipt
+
+
+def write_archive(files, archive):
+    with ZipFile(archive, "w") as zipped:
+        for name, data in files.items():
+            zipped.writestr(name, data)
+    return sha256(archive.read_bytes()).hexdigest()
+
+
+def selective_retry_metadata(version, digest):
+    """Model the retained historical artifact across two GitHub attempts."""
+    now = datetime.now(timezone.utc)
+
+    def at(minutes, seconds=0):
+        return (now - timedelta(minutes=minutes, seconds=seconds)).isoformat()
+
+    def step(name, started, completed):
+        return {"name": name, "status": "completed", "conclusion": "success",
+                "started_at": started, "completed_at": completed}
+
+    def job(job_id, name, started, completed, *steps):
+        return {"id": job_id, "name": name, "run_id": 20, "run_attempt": 2,
+                "head_branch": "master", "head_sha": COMMIT, "status": "completed", "conclusion": "success",
+                "started_at": started, "completed_at": completed, "steps": list(steps)}
+
+    jobs = [
+        job(121, "Quick checks", at(129), at(92)),
+        job(122, "Full software checks", at(128), at(92)),
+        job(123, "Build Windows Setup candidate", at(127), at(121),
+            step("Build the installer and lifecycle inputs", at(127), at(124))),
+        job(124, "Release minimum (light-launch)", at(121), at(92),
+            step("Verify exact release installation", at(120), at(100))),
+        job(125, "Release minimum (offline-launch)", at(90, 45), at(90, 10),
+            step("Verify exact release installation", at(90, 40), at(90, 20))),
+        job(126, "Release minimum (stable-upgrade)", at(121), at(92),
+            step("Verify exact release installation", at(120), at(100))),
+        job(30, "Retain verified release minimum", at(90), at(0),
+            step("Verify tested bytes and release minimum", at(80), at(70)),
+            step("Archive the exact verified candidate", at(65), at(55))),
+    ]
+    attempt = {"id": 20, "run_attempt": 2, "workflow_id": 10, "path": ".github/workflows/windows.yml",
+               "repository": {"id": REPO_ID}, "head_repository": {"id": REPO_ID},
+               "event": "push", "head_branch": "master", "head_sha": COMMIT,
+               "status": "completed", "conclusion": "success", "run_started_at": at(91)}
+    return {
+        ATTEMPT_ROUTE: attempt,
+        ATTEMPT_ROUTE.removesuffix("/2") + "/1": attempt | {"run_attempt": 1, "conclusion": "failure", "run_started_at": at(140)},
+        JOBS_ROUTE: {"jobs": jobs},
+        ARTIFACT_ROUTE: {
+            "id": 30, "name": f"prismestra-minimum-candidate-2-{version}", "digest": f"sha256:{digest}",
+            "expired": False, "expires_at": at(-7 * 24 * 60), "created_at": at(60),
+            "workflow_run": {"id": 20, "repository_id": REPO_ID, "head_repository_id": REPO_ID,
+                             "head_branch": "master", "head_sha": COMMIT},
+        },
+    }
 
 
 class ProtectedPublish(unittest.TestCase):
@@ -93,7 +192,7 @@ class LocalGitHub:
                         "assets": [], "html_url": "https://example.invalid/release"}
 
     def download_artifact(self, route, archive):
-        assert route == fixture.ARTIFACT_ROUTE
+        assert route == ARTIFACT_ROUTE
         self.downloads += 1
         archive.write_bytes(self.artifact.read_bytes())
 
@@ -146,31 +245,27 @@ class Publication(unittest.TestCase):
                 open_url.assert_not_called()
 
     def setUp(self):
-        # Reuse the legacy verifier's package and authenticated selective retry fixture.
-        previous = fixture.PromotionCandidate()
-        self.addCleanup(previous.doCleanups)
-        previous.setUp()
-        self.previous = previous
-        replies, _, _ = previous.selective_release_minimum_fixture()
-        self.root = previous.root
-        self.archive = previous.archive
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.archive = self.root / "remote.zip"
         self.tag = "v100.1.0"
         self.version = "100.1.0.0"
         self.names = payload_names(self.version)
         setup, offline, _, light_manifest, offline_manifest = self.names
-        files, receipt = previous.package_fixture(fixture.COMMIT, self.version, b"setup", b"offline", "a" * 64, "b" * 64)
+        files, receipt = package_fixture(COMMIT, self.version, b"setup", b"offline", "a" * 64, "b" * 64)
         pin = publisher.baseline()
-        proof = {"commit": fixture.COMMIT, "installer_version": self.version, "baseline_setup_sha256": pin["sha256"],
+        proof = {"commit": COMMIT, "installer_version": self.version, "baseline_setup_sha256": pin["sha256"],
                  "setup_sha256": receipt["executables_sha256"][setup], "offline_setup_sha256": receipt["executables_sha256"][offline],
                  "sources_sha256": receipt["sources_sha256"], "light_report_sha256": "1" * 64,
                  "offline_report_sha256": "2" * 64, "upgrade_report_sha256": "3" * 64}
         receipt["release_minimum"] = proof
         files[RECEIPT] = json.dumps(receipt, sort_keys=True).encode("utf-8")
         self.files, self.receipt = files, receipt
-        digest = previous.write_archive(files)
-        artifact = replies[fixture.ARTIFACT_ROUTE]
-        artifact.update(name=f"prismestra-minimum-candidate-2-{self.version}", digest=f"sha256:{digest}")
-        jobs = {job["name"]: job for job in replies[fixture.JOBS_ROUTE]["jobs"]}
+        digest = write_archive(files, self.archive)
+        replies = selective_retry_metadata(self.version, digest)
+        artifact = replies[ARTIFACT_ROUTE]
+        jobs = {job["name"]: job for job in replies[JOBS_ROUTE]["jobs"]}
         retain = jobs["Retain verified release minimum"]
         approved = datetime.now(timezone.utc) - timedelta(seconds=2)
         candidate = {field: proof[field] for field in ("commit", "installer_version", "baseline_setup_sha256",
@@ -190,9 +285,9 @@ class Publication(unittest.TestCase):
         self.schema = 2
         self.approved = approved.isoformat()
         replies.update({
-            f"{publisher.ROUTE}/git/ref/tags/{self.tag}": {"object": {"sha": fixture.TAG_OBJECT}},
-            f"{publisher.ROUTE}/git/ref/heads/master": {"object": {"sha": fixture.COMMIT}},
-            f"{publisher.ROUTE}/actions/workflows/windows.yml/runs?branch=master&event=push&head_sha={fixture.COMMIT}&per_page=1":
+            f"{publisher.ROUTE}/git/ref/tags/{self.tag}": {"object": {"sha": TAG_OBJECT}},
+            f"{publisher.ROUTE}/git/ref/heads/master": {"object": {"sha": COMMIT}},
+            f"{publisher.ROUTE}/actions/workflows/windows.yml/runs?branch=master&event=push&head_sha={COMMIT}&per_page=1":
                 {"workflow_runs": [{"conclusion": "success"}]},
         })
         self.github = LocalGitHub(replies, pin, self.tag, self.archive)
@@ -201,17 +296,17 @@ class Publication(unittest.TestCase):
     def seal(self):
         record = {"schema": self.schema, "tag": self.tag, "candidate": self.candidate, "approved_at": self.approved}
         draft = json.dumps(record, separators=(",", ":")).encode()
-        self.record_bytes = json.dumps(record | {"tag_object": fixture.TAG_OBJECT}, separators=(",", ":")).encode()
-        self.github.replies[f"{publisher.ROUTE}/git/tags/{fixture.TAG_OBJECT}"] = {
-            "sha": fixture.TAG_OBJECT, "message": f"Fixture\n\n{TRAILER}: {sha256(draft).hexdigest()}\n",
-            "object": {"type": "commit", "sha": fixture.COMMIT}, "tagger": {"date": self.approved},
+        self.record_bytes = json.dumps(record | {"tag_object": TAG_OBJECT}, separators=(",", ":")).encode()
+        self.github.replies[f"{publisher.ROUTE}/git/tags/{TAG_OBJECT}"] = {
+            "sha": TAG_OBJECT, "message": f"Fixture\n\n{TRAILER}: {sha256(draft).hexdigest()}\n",
+            "object": {"type": "commit", "sha": COMMIT}, "tagger": {"date": self.approved},
         }
 
     def use_build_only(self, *, change_receipt=True):
         self.schema = BUILD_SCHEMA
         self.candidate["scope"] = BUILD_SCOPE
         del self.candidate["release_minimum_sha256"]
-        rows = self.github.replies[fixture.JOBS_ROUTE]["jobs"]
+        rows = self.github.replies[JOBS_ROUTE]["jobs"]
         rows[:] = [row for row in rows if not row["name"].startswith("Release minimum (")]
         retain = next(row for row in rows if row["name"] == "Retain verified release minimum")
         retain["name"] = "Retain verified Stable build"
@@ -221,8 +316,8 @@ class Publication(unittest.TestCase):
             del self.receipt["release_minimum"]
             data = self.files[RECEIPT] = json.dumps(self.receipt, sort_keys=True).encode("utf-8")
             self.candidate["build_receipt_sha256"] = sha256(data).hexdigest()
-            self.candidate["artifact_sha256"] = self.previous.write_archive(self.files)
-        artifact = self.github.replies[fixture.ARTIFACT_ROUTE]
+            self.candidate["artifact_sha256"] = write_archive(self.files, self.archive)
+        artifact = self.github.replies[ARTIFACT_ROUTE]
         artifact.update(name=f"prismestra-stable-candidate-2-{self.version}",
                         digest=f'sha256:{self.candidate["artifact_sha256"]}')
         self.seal()
@@ -236,7 +331,7 @@ class Publication(unittest.TestCase):
                 if args[1] == "cat-file":
                     return "tag\n"
                 self.assertEqual(args[1:], ["rev-parse", f"refs/tags/{self.tag}", f"refs/tags/{self.tag}^{{commit}}", "HEAD"])
-                return "\n".join((fixture.TAG_OBJECT, fixture.COMMIT, fixture.COMMIT)) + "\n"
+                return "\n".join((TAG_OBJECT, COMMIT, COMMIT)) + "\n"
 
             def reserve(url, path):
                 self.assertEqual(url, "https://reserve.example.invalid/candidate.zip")
@@ -245,7 +340,7 @@ class Publication(unittest.TestCase):
             with (patch.object(publisher, "GitHub", return_value=self.github),
                   patch.object(publisher.subprocess, "check_output", side_effect=git),
                   patch.object(publisher, "download_reserve", side_effect=reserve)):
-                return publisher.promote_candidate(self.root, {}, self.tag, fixture.COMMIT, fixture.TAG_OBJECT, record, url)
+                return publisher.promote_candidate(self.root, {}, self.tag, COMMIT, TAG_OBJECT, record, url)
 
     def test_selective_retry_publish_then_read_only_replay(self):
         self.assertEqual(self.publish(), self.github.release["html_url"])
@@ -270,13 +365,13 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.publish(), self.github.release["html_url"])
         self.assertEqual(self.github.changes, [])
         self.assertEqual(self.github.downloads, 1)
-        self.github.replies[f"{publisher.ROUTE}/git/tags/{fixture.TAG_OBJECT}"]["message"] = "Unpinned annotation"
+        self.github.replies[f"{publisher.ROUTE}/git/tags/{TAG_OBJECT}"]["message"] = "Unpinned annotation"
         with self.assertRaisesRegex(ValueError, "annotated tag must contain"):
             self.publish()
 
     def test_build_only_rejects_changed_run_and_archive_provenance(self):
         self.use_build_only()
-        artifact = self.github.replies[fixture.ARTIFACT_ROUTE]
+        artifact = self.github.replies[ARTIFACT_ROUTE]
         name, expires = artifact["name"], artifact["expires_at"]
         with patch.dict(artifact, name=name.replace("-2-", "-1-")):
             with self.assertRaisesRegex(ValueError, "Artifact metadata does not match"):
@@ -284,7 +379,7 @@ class Publication(unittest.TestCase):
         with patch.dict(artifact, expires_at=(datetime.fromisoformat(expires) + timedelta(days=1)).isoformat()):
             with self.assertRaisesRegex(ValueError, "provenance differs from the protected receipt"):
                 self.publish()
-        retain = next(row for row in self.github.replies[fixture.JOBS_ROUTE]["jobs"]
+        retain = next(row for row in self.github.replies[JOBS_ROUTE]["jobs"]
                       if row["name"] == "Retain verified Stable build")
         retain["started_at"] = self.candidate["build_started_at"]
         with self.assertRaisesRegex(ValueError, "Candidate job must run in the pinned attempt"):
@@ -310,14 +405,14 @@ class Publication(unittest.TestCase):
         now = datetime.now(timezone.utc)
         expires = (now - timedelta(minutes=1)).isoformat()
         self.candidate.update(artifact_expires_at=expires, verified_at=(now - timedelta(minutes=2)).isoformat())
-        self.github.replies[fixture.ARTIFACT_ROUTE].update(expired=True, expires_at=expires)
+        self.github.replies[ARTIFACT_ROUTE].update(expired=True, expires_at=expires)
         self.seal()
         self.assertEqual(self.publish("https://reserve.example.invalid/candidate.zip"), self.github.release["html_url"])
         self.assertEqual(self.github.changes, ["create", *sorted(self.names[:3]), "publish"])
         self.assertEqual(self.github.downloads, 0)
 
     def test_historical_schema_still_requires_install_job_and_verified_reports(self):
-        rows = self.github.replies[fixture.JOBS_ROUTE]
+        rows = self.github.replies[JOBS_ROUTE]
         jobs = [row for row in rows["jobs"] if row["name"] != "Release minimum (stable-upgrade)"]
         with patch.dict(rows, jobs=jobs):
             with self.assertRaisesRegex(ValueError, r"Release minimum \(stable-upgrade\)"):
@@ -354,7 +449,7 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.github.changes, ["create", sorted(self.names[:3])[0]])
 
     def test_invalid_provenance_or_bytes_never_mutate_release(self):
-        artifact = self.github.replies[fixture.ARTIFACT_ROUTE]
+        artifact = self.github.replies[ARTIFACT_ROUTE]
         artifact["expired"] = True
         with self.assertRaisesRegex(ValueError, "expired"):
             self.publish()
@@ -367,7 +462,7 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.github.changes, [])
 
     def test_mismatched_pin_and_bad_live_baseline_never_mutate_release(self):
-        annotation = self.github.replies[f"{publisher.ROUTE}/git/tags/{fixture.TAG_OBJECT}"]
+        annotation = self.github.replies[f"{publisher.ROUTE}/git/tags/{TAG_OBJECT}"]
         message = annotation["message"]
         annotation["message"] = f"{TRAILER}: {'0' * 64}"
         with self.assertRaisesRegex(ValueError, "different approved promotion draft"):

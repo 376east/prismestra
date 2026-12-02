@@ -213,7 +213,7 @@ class InstallerPackaging(unittest.TestCase):
 
     @unittest.skipUnless(
         os.name == "nt" and os.environ.get("PRISMESTRA_TEST_LEGACY_POWERSHELL") == "1",
-        "Opt-in test for the legacy PowerShell lifecycle harness",
+        "Opt-in test for the standard-user PowerShell harness",
     )
     def test_generated_standard_user_worker_has_unicode_bom_and_parses_in_powershell_5(self):
         script = r'''
