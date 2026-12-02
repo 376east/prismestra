@@ -1834,6 +1834,7 @@ const englishAliceStatus=new Map([
  ['Яндекс подтвердил изменение яркости.','Yandex confirmed the brightness change.'],
  ['Яндекс подтвердил включение лампы.','Yandex confirmed that the light is on.'],
  ['Яндекс подтвердил выключение лампы.','Yandex confirmed that the light is off.'],
+ ['Яндекс не подтвердил все команды. Часть ламп могла измениться. Автоматического повтора не будет.','Yandex didn’t confirm every command. Some lights may already have changed. Prismestra won’t retry automatically.'],
 ]);
 function aliceStatusText(message) {
  if(message==='Применяем яркость лампы сцены…')return ui('Отправляем разовую команду лампе сцены…','Sending one command to the scene light…');
