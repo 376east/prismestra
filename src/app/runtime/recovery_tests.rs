@@ -1373,7 +1373,29 @@ fn fresh_runtime_keeps_independent_outputs_working_with_a_retained_managed_reser
     use crate::app::backend_helper::Backend;
 
     let stand = OwnershipStand::new();
-    let (document, local, plan) = stand.candidate(true, false);
+    let (document, mut local, mut plan) = stand.candidate(true, false);
+    let (document, assets) =
+        arrival_lcd_document(document, "retained-reservation", ARRIVAL_LCD_MEDIA);
+    let reports = Arc::new(Link::default());
+    local.devices.insert(
+        "lcd".into(),
+        crate::devices::Binding::Hid {
+            path: "retained-lcd-interface".into(),
+        },
+    );
+    plan.lcd.push((
+        "lcd".into(),
+        vec!["hid:retained-lcd-interface".into()],
+        Arc::new({
+            let assets = assets.clone();
+            move |config, _| {
+                Ok((
+                    lcd::Controller::new(config, &Assets::new(assets.clone())?)?,
+                    Box::new(Reports(reports.clone())),
+                ))
+            }
+        }),
+    ));
     Backend::fixture_unconfirmed_reservation(&stand.state);
     assert!(Backend::blocks_direct_rgb(&stand.state));
 
@@ -1398,8 +1420,17 @@ fn fresh_runtime_keeps_independent_outputs_working_with_a_retained_managed_reser
                     .is_some_and(|error| error.contains("may still be releasing"))
         })
     });
+    let wled_frames = stand.network.frames.lock().unwrap().len();
+    wait(|| {
+        tick(&mut runtime, &mut now);
+        runtime
+            .lcd_status("lcd")
+            .is_some_and(|status| status.frames_sent > 0)
+            && stand.network.frames.lock().unwrap().len() > wled_frames
+    });
     assert_eq!(stand.direct.calls.load(Ordering::SeqCst), 0);
     drain(&mut runtime);
+    remove_lcd_assets(runtime, assets);
 }
 
 #[cfg(windows)]
