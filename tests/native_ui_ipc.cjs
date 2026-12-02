@@ -2502,10 +2502,17 @@ function checkOutputPageLanguage(target,isEnglish) {
  const clickDraft=action=>(isEnglish?events.click:nativeClick)({target:{closest:()=>({dataset:{action},hasAttribute:()=>true})}});
  clickDraft('dismiss-error');
  const overlay={key:'overlay',label:'Панель температур',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
- const emptyPanel={...base,editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:true,fields:[
+ const emptyPanel={...base,nativeAux:{page:'lcd',fields:[],notes:[],actions:[
+  {id:711,label:'Add TT LCD',enabled:true},{id:712,label:'Remove LCD',enabled:true},
+ ]},editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:true,fields:[
+  {key:'enabled',label:'Воспроизводить',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]},
   overlay,{key:'sources',label:'Показатели',value:'',choices:[]},
  ],}};
  receive('snapshot',emptyPanel);
+ assert.match(mainMarkup,/id="native-target".*class="lcd-device-actions".*data-native-action="711".*data-native-action="712"/s);
+ assert.equal((mainMarkup.match(/data-native-action="711"/g)||[]).length,1);
+ assert.match(mainMarkup,isEnglish?/LCD output.*display may go blank/s:/Вывод на LCD.*Дисплей может погаснуть/s);
+ assert.match(mainMarkup,/<details class="device-id-details">.*lcd-lab/s);
  vm.runInContext('applyFooter()',target);
  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
  receive('error','Выберите хотя бы один показатель для панели температур.');
@@ -2526,7 +2533,7 @@ function checkOutputPageLanguage(target,isEnglish) {
  receive('snapshot',emptyPanel);
  clickDraft('disable-lcd-overlay');
  assert.deepEqual(commands.at(-1),{op:'set_field',key:'overlay',value:'false',fields:[]});
- const disabledPanel={...emptyPanel,editor:{...emptyPanel.editor,fields:[{...overlay,value:'false'},emptyPanel.editor.fields[1]]}};
+ const disabledPanel={...emptyPanel,editor:{...emptyPanel.editor,fields:emptyPanel.editor.fields.map(field=>field.key==='overlay'?{...field,value:'false'}:field)}};
  receive('snapshot',disabledPanel);
  assert.notEqual(draftMessage.textContent,'','editing the draft does not acknowledge the failed Apply');
  assert.equal(find('#draft-feedback-overlay').hidden,true);
