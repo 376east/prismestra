@@ -1315,7 +1315,9 @@ function serializeLcdReadings(field,entries) {
  return serialized===JSON.stringify(parseLcdReadings(field,original))?original:serialized;
 }
 function lcdReplacementChoices(editor) {
- return editor?.fields.find(field=>field.key==='add_source')?.choices?.filter(choice=>choice.value)??[];
+ const fields=editor?.fields??[];
+ return (fields.find(field=>field.key==='replace_source')??
+  fields.find(field=>field.key==='add_source'))?.choices?.filter(choice=>choice.value)??[];
 }
 function editLcdReading(key,replacement) {
  if(view!=='lcd'||busy())return false;

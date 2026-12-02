@@ -2318,9 +2318,9 @@ console.log('PASS: structured LCD labels preserve punctuation and use only the a
  let inputs=[];
  const selectAll=document.querySelectorAll;
  document.querySelectorAll=selector=>selector==='[data-lcd-label]'?inputs:selectAll(selector);
- const snapshot=(entries,dirty)=>{
+ const snapshot=(entries,dirty,choices=[choice])=>{
   inputs=entries.map(({key,label})=>Object.assign(new Node(),{dataset:{lcdLabel:key},value:label}));
-  receiveDeviceState('snapshot',navFixture([navLcd],{editor:{...lcdBackground,dirty,fields:[overlay,{...sources,value:JSON.stringify(entries)},choice]}}));
+  receiveDeviceState('snapshot',navFixture([navLcd],{editor:{...lcdBackground,dirty,fields:[overlay,{...sources,value:JSON.stringify(entries)},...choices]}}));
  };
  const select=(key,value)=>events.change({target:Object.assign(new Node(),{tagName:'SELECT',dataset:{lcdReplace:key},value})});
  const remove=key=>events.click({target:{closest:()=>({dataset:{lcdRemove:key},hasAttribute:()=>true})}});
@@ -2349,6 +2349,13 @@ console.log('PASS: structured LCD labels preserve punctuation and use only the a
   assert.equal(find('#draft-feedback-reading').hidden,false);
   assert.equal(find('#draft-feedback-overlay').hidden,false);
   assert.ok(commands.slice(beforeChanges).every(command=>command.op==='set_field'),'row edits never apply the LCD or scene');
+  const full=Array.from({length:32},(_,index)=>({key:'sensor-'+index,label:'Reading '+index}));
+  snapshot(full,true,[{...choice,choices:[{value:'',label:'Достигнут предел показателей'}]},
+   {key:'replace_source',label:'Заменить показание',value:'',choices:[{value:'sensor-32',label:'sensor-32'}]}]);
+  assert.doesNotMatch(mainMarkup,/data-field="add_source"/,'the full panel cannot append a reading');
+  assert.match(mainMarkup,/data-lcd-replace="sensor-0"[^>]*>\s*<option[^>]*>Заменить…<\/option>\s*<option value="sensor-32"/);
+  select('sensor-0','sensor-32');
+  assert.deepEqual(commands.at(-1),{op:'set_field',key:'sources_json',value:JSON.stringify([{key:'sensor-32',label:'Reading 0'},...full.slice(1)]),fields:[]});
  } finally {
   document.querySelectorAll=selectAll;
  }
