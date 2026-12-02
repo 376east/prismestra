@@ -126,6 +126,7 @@ function outputDetail(text) {
 const settingsPages = ['temperatures','connections','sources','schedule'];
 const devicePresetField = 714;
 const saveConnectionBinding = 1811, applySavedConnections = 1818;
+const applySchedule = 407, saveSensor = 1104;
 const glyphs = {
  library:'<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>',
  editor:'<path d="M7 3v6m0 4v8M17 3v11m0 4v3M4 9h6v4H4zm10 5h6v4h-6z"/>',
@@ -148,6 +149,7 @@ let draftDisplayName = draftName;
 let view = 'library', search = '', previewTimer = null, frame = null, commandPending = false, error = '', dialogMode = 'new', dialogReturn = null, savedSceneRequest = null, previewQueued = false, closing = false, nativeAwaitingAck = false, pendingView = null, advancedOpen = false, submittedStages = [], pointerGesture = false, keyGesture = false, composing = false, renderQueued = false, awaitingCommandAck = false, errorIsCommand = false;
 const formStages = new Map();
 let draftFeedback = null, draftAction = null;
+let applyConnectionsAfterSave = false, settingsInFlight = null;
 const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '';
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
@@ -265,7 +267,6 @@ function controlDisabled(node) {
  if(closing)return true;
  const code=node.dataset.action;
  if(code==='classic')return !state;
- if(code==='apply-scene'&&placementDirty())return true;
  if(node.dataset.placementTransform!==undefined)return busy()||!state?.draftMapRevision||
   currentPlacementPreview()?.availability!=='ready'||!(placementPreview.entries.length>1);
  if(code==='retry-startup-discovery')return !state?.startupDiscoveryRetry||busy()||stagedDirty();
@@ -276,16 +277,11 @@ function controlDisabled(node) {
   if(code==='insert-palette-color')return draft.colors.length>=8;
   return code==='move-palette-earlier'?paletteIndex()===0:paletteIndex()===draft.colors.length-1;
  }
- return busy() || (node.dataset.needsChange==='scene'&&!applyNeeded()) || (node.dataset.needsChange==='document'&&!(state?.editor?.dirty||currentGenericStages().length)) || (code==='add-color'&&draft?.colors.length>=8) || (node.dataset.removeColor!==undefined&&draft?.colors.length<=1);
+ return busy() || (code==='add-color'&&draft?.colors.length>=8) || (node.dataset.removeColor!==undefined&&draft?.colors.length<=1);
 }
 const advancedPage = () => ['connections','sources','schedule'].includes(view);
 function nativeFormForView() {return advancedPage()?state?.nativeForm:state?.nativeAux;}
 const outputPage = page => page==='lcd' || page==='ambient';
-const canApplyLcd = () => !busy() && !pendingView && renderedOutputEditor?.page==='lcd'
- && state?.editor?.page==='lcd' && state.editor.targets.length>0 && !detachedOutputEdits()
- && !invalidLcdReadings()
- && fieldTarget(renderedOutputEditor)===fieldTarget(state.editor)
- && (state.editor.dirty || currentGenericStages().length>0);
 const fieldTarget = editor => editor?.deviceId ?? editor?.index;
 let renderedOutputEditor = null;
 function stageKey(kind,key,editor=state?.editor) {return JSON.stringify(kind==='generic'?[kind,editor?.page,fieldTarget(editor),key]:[kind,view,String(key)]);}
@@ -342,6 +338,59 @@ function nativeControlDisabled(node) {
  const staged=item?.accepts_staged_text && form.page===view && form.fields.some(field=>
   field.enabled && field.kind==='text' && formStages.has(stageKey('native',field.id)));
  return closing || commandPending || !(item?.enabled || staged);
+}
+function footerCommand() {
+ if(!state||closing||pendingView||commandPending)return null;
+ const nativeAction=id=>nativeControlDisabled({dataset:{nativeAction:String(id)}})?null:{op:'native_action',id};
+ const form=state.nativeForm;
+ if(view==='connections'&&form?.page===view){
+  if(currentNativeStages().some(stage=>form.fields.some(field=>field.id===stage.id&&field.kind==='secret')))return null;
+  const bindingDraft=currentPageStaged()||form.actions.some(action=>action.id===saveConnectionBinding&&action.enabled);
+  if(bindingDraft)return busy()?null:nativeAction(saveConnectionBinding);
+  return form.needsApply!==false?nativeAction(applySavedConnections):null;
+ }
+ if(busy()||draftAction)return null;
+ if(view==='schedule'||view==='sources'){
+  if(form?.page!==view||!(form.dirty||currentNativeStages().length))return null;
+  return nativeAction(view==='schedule'?applySchedule:saveSensor);
+ }
+ if(view==='settings')return settingsCommand();
+ if(view==='editor'||view==='library')return placementDirty()?{op:'apply_document'}:applyNeeded()?{op:'apply_scene'}:null;
+ const editor=state.editor;
+ if(editor?.page!==view||!(editor.dirty||currentGenericStages().length))return null;
+ if(outputPage(view)&&(detachedOutputEdits()||fieldTarget(renderedOutputEditor)!==fieldTarget(editor)))return null;
+ if(view==='lcd'&&(!editor.targets.length||invalidLcdReadings()))return null;
+ return {op:'apply_fields'};
+}
+const preferenceValue = key => formStages.get(stageKey('preference',key))?.value;
+function stagePreference(key,value,confirmed) {
+ const stage=stageKey('preference',key);
+ if(value===confirmed)formStages.delete(stage);
+ else formStages.set(stage,{kind:'preference',page:'settings',value});
+ syncControls();
+}
+function settingsCommand() {
+ if(settingsInFlight||state.signInStartup?.pending)return null;
+ const enabled=preferenceValue('startup'), language=preferenceValue('language');
+ if(enabled!==undefined&&typeof state.signInStartup?.enabled==='boolean')return {op:'set_sign_in_startup',enabled};
+ if(language!==undefined)return {op:'set_ui_language',language};
+ return null;
+}
+function applySettings() {
+ const command=settingsCommand();
+ if(!command)return;
+ settingsInFlight=command.op;
+ if(!send(command,true))settingsInFlight=null;
+}
+function reconcileSettings() {
+ if(view!=='settings')return;
+ const startup=state.signInStartup;
+ if(preferenceValue('language')===state.preferredUiLanguage)formStages.delete(stageKey('preference','language'));
+ if(!startup?.pending&&preferenceValue('startup')===startup?.enabled)formStages.delete(stageKey('preference','startup'));
+ if(settingsInFlight==='set_sign_in_startup'&&!startup?.pending){
+  settingsInFlight=null;
+  if(!startup?.error&&preferenceValue('startup')===undefined)applySettings();
+ }else if(settingsInFlight==='set_ui_language')settingsInFlight=null;
 }
 function showError(message,fromCommand=false,{detail='',retrySearch=false,allowRetry=true}={}) {
  errorIsCommand=fromCommand;error=String(message);const box=$('#native-error');box.hidden=false;
@@ -420,7 +469,7 @@ function syncDraftFeedback() {
  let text='';
  if(layout)text=problem
   ? ui(problem,'Could not apply or discard the layout. Review the changes and try again.')
-  : ui('Раскладка не применена. Примените её или отмените изменения перед переходом.','Layout not applied. Apply it or discard the changes before leaving.');
+  : ui('Раскладка не применена. Нажмите «Применить» внизу или отмените изменения перед переходом.','Layout not applied. Select Apply below or discard the changes before leaving.');
  else if(missingReading)text=missing
   ? (addReading
    ? ui('Выберите показатель или выключите панель температур, чтобы применить остальные настройки LCD.','Choose a reading or turn off the temperature panel to apply the other LCD settings.')
@@ -435,7 +484,6 @@ function syncDraftFeedback() {
  $('#draft-feedback').hidden=!feedback;
  $('#draft-feedback-reading').hidden=!addReading;
  $('#draft-feedback-overlay').hidden=!missing;
- $('#draft-feedback-layout').hidden=!layout||!placementDirty();
  $('#draft-feedback-retry').hidden=!feedback?.retry||!pendingDraftFault()||commandPending;
  $('#draft-feedback-discard').hidden=!feedback||!(state?.pending||pageHasEdits());
 }
@@ -467,11 +515,16 @@ function syncControls(keepRetryFocus) {
  document.querySelectorAll('[data-native-control]').forEach(node=>node.disabled=nativeControlDisabled(node));
  const copyOutput=$('[data-copy-output]');if(copyOutput)copyOutput.disabled=closing||!!pendingView||commandPending;
  document.querySelectorAll('[data-local-discard]').forEach(node=>{node.hidden=!currentPageStaged();node.disabled=closing||commandPending;});
- $('#master-brightness').disabled=busy()||!draft;
+ $('#master-brightness').disabled=busy()||!draft||!['editor','library'].includes(view);
  const footerApply=$('#footer-apply');
- footerApply.textContent=view==='lcd'?ui('Применить','Apply'):ui('Применить сцену','Apply scene');
- footerApply.title=view==='lcd'?ui('Применяет настройки выбранного LCD.','Applies settings to the selected LCD.'):ui('Обновляет активную сцену.','Updates the active scene.');
- footerApply.disabled=view==='lcd'?!canApplyLcd():busy()||placementDirty()||!applyNeeded();
+ const command=footerCommand();
+ footerApply.textContent=ui('Применить','Apply');
+ footerApply.title=command?.op==='apply_document'?ui('Применить раскладку RGB','Apply RGB layout'):
+  command?.op==='apply_scene'?ui('Применить сцену','Apply scene'):
+  ui('Применить изменения в открытом разделе','Apply changes on this page');
+ footerApply.disabled=!command;
+ const startup=$('#sign-in-startup');
+ if(startup&&view==='settings')startup.disabled=busy()||!!settingsInFlight||state?.signInStartup?.pending||typeof state?.signInStartup?.enabled!=='boolean';
  $('#play').disabled=busy();
  const light=!!(state?.groups?.pc||state?.groups?.door);$('#play').textContent=light?ui('Выключить свет','Turn lights off'):ui('Включить свет','Turn lights on');
  $('#player-name').textContent=state?effectLabel(state.scene.effect):'Prismestra';
@@ -684,7 +737,7 @@ function reorderPalette(actionCode) {
 function renderScene() {
  const effectIds=Object.keys(effects);
  if(!Object.hasOwn(effects,draft.effect))effectIds.unshift(draft.effect);
- return heading(draftDisplayName,ui('«Применить сцену» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply scene updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):'')+action(ui('Применить сцену','Apply scene'),'apply-scene',true,'data-needs-change="scene"'))+`<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
+ return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):''))+`<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
 }
 function deviceLabel(device,devices) {
  const ids=[...new Set(devices.filter(item=>item.label===device.label).map(item=>item.id))].sort();
@@ -732,8 +785,10 @@ function renderPlacementControls() {
   <button type="button" id="focus-placement" class="button" data-action="focus-placement" ${selectedPlacement()?.bounds?'':'disabled'}>${ui('К метке','Go to marker')}</button>
   <div class="placement-transforms">${transforms}</div>
   <p id="placement-help" role="status">${placementHelp()}</p>
-  <span role="status">${placementDirty()?ui('Раскладка не применена','Layout not applied'):''}</span>
-  ${action(ui('Применить раскладку','Apply layout'),'apply-placement',true,'data-needs-change="document"')}${action(ui('Отменить изменения','Discard changes'),'revert-document')}
+  <span role="status">${placementDirty()?(applyNeeded()
+   ? ui('Сначала кнопка «Применить» сохранит раскладку. Затем ею можно применить сцену.','Apply commits the layout first. Use it again to apply the scene.')
+   : ui('Раскладка не применена','Layout not applied')):''}</span>
+  ${action(ui('Отменить изменения','Discard changes'),'revert-document')}
  </div>`;
 }
 function openPlacement() {
@@ -937,10 +992,6 @@ function outputField(page,field,sceneEdges) {
  return {...field,label,hint,value,choices};
 }
 function nativeProperties() {
- const applyLabel=({
-  ambient:ui('Применить настройки подсветки экрана','Apply screen lighting settings'),
-  temperatures:ui('Применить настройки температур','Apply temperature settings'),
- })[view]??ui('Применить настройки устройств','Apply device settings');
  const editor=state.editor;
  if(!editor || editor.page!==view)return state.nativeAux?.page===view?renderNativeForm(state.nativeAux):`<div class="native-wait">${ui('Настройки загружаются…','Loading settings…')}</div>`;
  const argb=view==='devices'&&state.argbDevice
@@ -962,7 +1013,7 @@ function nativeProperties() {
  const empty=view==='temperatures'?'' : `<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`;
  return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}</div>
   <div class="parameter-panel">${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
-  <div class="native-property-actions">${view==='lcd'?'':action(applyLabel,'apply-document',true,'data-needs-change="document"')}${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
+  <div class="native-property-actions">${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
  </section>${state.nativeAux?.page===view?renderNativeForm(state.nativeAux):''}`;
 }
 function renderDocumentTarget(editor) {
@@ -1259,9 +1310,8 @@ function renderNativeForm(form=nativeFormForView()) {
  const notes=form.notes.slice(sourceNote?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
  const sourceStatus=sources?temperatureNotice(sourceNote||
   (searching?ui('Ищем датчики…','Searching for sensors…'):'')):'';
- const installedConnections=form.page==='connections'&&state.installedProfile;
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
-  ? `<p class="parameter-note" id="connection-save-help">${ui('Сначала сохраните привязку, затем нажмите «Применить», чтобы переключить подключения.','Save the binding first, then select Apply to switch connections.')}</p>`
+  ? `<p class="parameter-note">${ui('Кнопка «Применить» сохранит привязку и предложит переключить подключения, если это доступно.','Apply saves the binding and offers to switch connections when available.')}</p>`
   : '';
  return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
   const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''}`;
@@ -1279,14 +1329,14 @@ function renderNativeForm(form=nativeFormForView()) {
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
   }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
   return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}</div>`;
- }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.map(item=>{
-  const label=form.page==='connections'&&item.id===saveConnectionBinding?(installedConnections?ui('Сохранить черновик','Save draft'):ui('Сохранить привязку','Save binding'))
-   :english&&form.page==='sources'?englishSourceActions[item.id]??item.label:item.label;
-  const help=bindingHelp&&[saveConnectionBinding,applySavedConnections].includes(item.id)?' aria-describedby="connection-save-help"':'';
-  return `<button class="button" data-native-action="${esc(item.id)}" data-native-control${help} ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(label)}</button>`;
+ }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.filter(item=>
+  !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
+    (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>{
+  const label=english&&form.page==='sources'?englishSourceActions[item.id]??item.label:item.label;
+  return `<button class="button" data-native-action="${esc(item.id)}" data-native-control ${nativeControlDisabled({dataset:{nativeAction:String(item.id)}})?'disabled':''}>${esc(label)}</button>`;
  }).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
 }
-let signInSettingsVisible=false, signInSubmitting=false;
+let signInSettingsVisible=false;
 function renderSignInStartup() {
  const startup=state.signInStartup;
  if(!startup)return '';
@@ -1297,18 +1347,19 @@ function renderSignInStartup() {
   : enabled===null ? ui('Проверяем автозапуск…','Checking sign-in startup…')
   : ui('Для изменения Windows запросит подтверждение.','Windows will ask for approval to change this setting.');
  return `<section class="parameter-panel"><h2>${ui('Автозапуск','Windows startup')}</h2>
-  <label class="native-group" for="sign-in-startup"><input id="sign-in-startup" type="checkbox" aria-describedby="sign-in-startup-status" ${enabled===true?'checked':''} ${enabled===null||pending||signInSubmitting?'disabled':''}>${ui('Запускать Prismestra при входе в Windows','Start Prismestra when I sign in')}</label>
+  <label class="native-group" for="sign-in-startup"><input id="sign-in-startup" type="checkbox" aria-describedby="sign-in-startup-status" ${(preferenceValue('startup')??enabled)===true?'checked':''} ${enabled===null||pending||settingsInFlight?'disabled':''}>${ui('Запускать Prismestra при входе в Windows','Start Prismestra when I sign in')}</label>
   <p class="parameter-note" id="sign-in-startup-status" role="status">${note}${error?` ${esc(error)}`:''}</p>
   ${error&&enabled===null?`<button class="button" data-action="read-sign-in-startup">${ui('Повторить проверку','Check again')}</button>`:''}</section>`;
 }
 function renderSettings() {
  const preference=state.preferredUiLanguage;
+ const draftLanguage=preferenceValue('language')??preference;
  const language=preference==='en'||preference==='ru' ? `<section class="parameter-panel">
    <h2>${ui('Язык приложения','Application language')}</h2>
    <div class="native-field"><label for="ui-language">${ui('Язык','Language')}</label>
    <select id="ui-language" data-mutation aria-disabled="${!!busy()}" aria-describedby="ui-language-status">
-    <option value="en" lang="en" ${preference==='en'?'selected':''}>English</option>
-    <option value="ru" lang="ru" ${preference==='ru'?'selected':''}>Русский</option>
+    <option value="en" lang="en" ${draftLanguage==='en'?'selected':''}>English</option>
+    <option value="ru" lang="ru" ${draftLanguage==='ru'?'selected':''}>Русский</option>
    </select></div>
    <p id="ui-language-status" class="parameter-note" role="status">${preference!==uiLanguage?ui('Язык сохранён. Полностью выйдите из Prismestra и запустите её снова.','Language saved. Exit Prismestra completely and reopen it.'):ui('Текущий язык редактора.','Current editor language.')}</p>
   </section>` : '';
@@ -1317,6 +1368,7 @@ function renderSettings() {
   : ui('Расписание выключено','Schedule off');
  return heading(pages.settings,ui('Настройки приложения и профиля.','Application and profile settings.'))
   + `<div class="settings-sections">${renderSignInStartup()}${language}
+    <button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить изменения настроек','Discard settings changes')}</button>
     <section class="parameter-panel"><h2>${ui('Диагностика','Diagnostics')}</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources',ui('Источники температур','Temperature sources'))}</div></section>
     <section class="parameter-panel"><h2>${ui('Алиса','Alice')}</h2><div class="settings-links"><button class="button" data-action="alice-open">${ui('Управление лампами','Lamp controls')}</button></div></section>
     <section class="parameter-panel"><h2>${ui('Расписание','Schedule')}</h2><p class="parameter-note">${schedule}</p><div class="settings-links">${pageButton('schedule',ui('Управлять расписанием','Manage schedule'))}</div></section>
@@ -1824,13 +1876,14 @@ window.prismestraReceive = message => {
   if(message.kind==='draft_error'){showRuntimeError(message.message,true);syncControls();return;}
   if(message.kind==='error'){
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
+   applyConnectionsAfterSave=false;settingsInFlight=null;
    if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading();}
    if(message.code==='startupDiscoveryRetry'){
     showError(ui('Не удалось повторить поиск устройств. Попробуйте снова, когда поиск станет доступен.',
      'Could not start device search. Try again when search is available.'),true,{detail:message.message,retrySearch:true});
    } else if(message.code==='uiLanguage'){
     const language=$('#ui-language');
-    if(language)language.value=state.preferredUiLanguage;
+    if(language)language.value=preferenceValue('language')??state.preferredUiLanguage;
     showError(ui('Не удалось сохранить язык приложения.','Could not save the application language.'),true,{detail:message.message,allowRetry:false});
    }else if(!captureDraftError(message.message))showRuntimeError(message.message,true);
    syncControls();return;
@@ -1840,7 +1893,6 @@ window.prismestraReceive = message => {
    const acknowledged=awaitingCommandAck;awaitingCommandAck=false;completeStageAck();
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
    state=message.state;
-   signInSubmitting=false;
    if(english&&state.editor&&outputPage(state.editor.page)){
     const editor=state.editor;
     const sceneEdges=editor.page==='ambient'&&editor.fields.some(field=>field.key==='source'&&field.value==='@scene_edges');
@@ -1866,6 +1918,11 @@ window.prismestraReceive = message => {
     pendingView=null;
    }
    reconcileDraftAction();
+   reconcileSettings();
+   if(acknowledged&&applyConnectionsAfterSave){
+    applyConnectionsAfterSave=false;
+    if(view==='connections'&&footerCommand()?.id===applySavedConnections)send({op:'native_action',id:applySavedConnections},true);
+   }
    if(!draft){
     draft=clone(state.draftScene??state.scene);
     setDraftOrigin(state.draftScene?state.draftOrigin??null:{id:null,name:null,scene:state.scene});
@@ -2140,16 +2197,13 @@ document.addEventListener('click',event=>{
  case 'new':case 'clone':case 'rename':return nameDialog(b.dataset.action);
  case 'save-scene':return nameDialog('save');
  case 'clear-library-filter':search='';libraryEffect='';libraryLimit=libraryPageSize;render();$('#search')?.focus();break;
- case 'apply-scene':applyEditorScene();break;
  case 'open-placement':openPlacement();break;
  case 'focus-placement':document.getElementById('placement-'+$('#placement-picker')?.value)?.focus();break;
  case 'transform-placement':if(!controlDisabled(b))transformPlacement(b.dataset.placementTransform);break;
- case 'apply-placement':if(placementDirty())sendDraftAction('apply_document');break;
  case 'focus-lcd-reading':$('[data-field="add_source"]')?.focus();break;
  case 'disable-lcd-overlay':if(view==='lcd'&&lcdOverlayField()?.value==='true')send({op:'set_field',key:'overlay',value:'false'},true);break;
  case 'insert-palette-color':case 'move-palette-earlier':case 'move-palette-later':return reorderPalette(b.dataset.action);
  case 'add-color':if(draft.colors.length<8)draft.colors.push(draft.colors.at(-1));render();requestPreview();break;
- case 'apply-document':send({op:'apply_fields'},true);break;
  case 'revert-document':formStages.clear();submittedStages=[];if(state.editor?.dirty||state.pending||commandPending)sendDraftAction('revert_document');else {draftFeedback=null;render();}break;
  case 'discard-page-fields':discardPageFields();break;
  case 'discard-fields':discardPageFields();showError(ui('Незавершённый ввод отменён.','Unfinished input discarded.'));break;
@@ -2185,22 +2239,17 @@ document.addEventListener('change',event=>{
  if(input.id==='sign-in-startup'){
   const startup=state?.signInStartup;
   if(view!=='settings'||!startup)return;
-  const enabled=input.checked;
-  input.checked=startup.enabled===true;
-  if(startup.enabled!==null&&!startup.pending&&!signInSubmitting&&enabled!==startup.enabled
-    &&send({op:'set_sign_in_startup',enabled})){
-   signInSubmitting=true;
-   input.disabled=true;
-  }
+  if(typeof startup.enabled==='boolean'&&!startup.pending&&!busy()&&!settingsInFlight)stagePreference('startup',input.checked,startup.enabled);
+  else input.checked=(preferenceValue('startup')??startup.enabled)===true;
   return;
  }
  if(input.id==='ui-language'){
   if(view!=='settings'||!state)return;
-  if(busy()||!['en','ru'].includes(input.value)){
-   input.value=state.preferredUiLanguage;
+  if(busy()||settingsInFlight||!['en','ru'].includes(input.value)){
+   input.value=preferenceValue('language')??state.preferredUiLanguage;
    return;
   }
-  if(input.value!==state.preferredUiLanguage && !send({op:'set_ui_language',language:input.value},true))input.value=state.preferredUiLanguage;
+  stagePreference('language',input.value,state.preferredUiLanguage);
   return;
  }
  if(input.id==='placement-picker'){selectPlacement(input.value);return;}
@@ -2235,9 +2284,16 @@ document.addEventListener('change',event=>{
 });
 $('#play').onclick=()=>{if(!state)return;const on=!(state.groups.pc||state.groups.door);send({op:'groups',pc:on,door:on},true);};
 function applyFooter() {
- if(view==='lcd'){
-  if(canApplyLcd())sendDraftAction('apply_fields');
- }else applyEditorScene();
+ const command=footerCommand();
+ if(!command)return;
+ if(command.op==='apply_scene'){applyEditorScene();return;}
+ if(command.op==='native_action'){
+  const {id}=command;
+  if(send(command,true)&&id===saveConnectionBinding)applyConnectionsAfterSave=true;
+  return;
+ }
+ if(view==='settings'){applySettings();return;}
+ sendDraftAction(command.op);
 }
 $('#footer-apply').onclick=applyFooter;
 $('#open-active').onclick=()=>changeView('editor');

@@ -752,6 +752,24 @@ impl App {
             Ok(())
         }
     }
+    pub(super) fn connections_need_apply(&self) -> bool {
+        if self.connections.pending.is_some() {
+            return self.output_runtime().configuration_error().is_some();
+        }
+        self.connections
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| {
+                let Some(mut applied) = self.native_lighting.clone() else {
+                    return true;
+                };
+                let document = self.runtime.document();
+                let mut candidate = workspace.local.clone();
+                candidate.retain_document_targets(document);
+                applied.retain_document_targets(document);
+                candidate != applied
+            })
+    }
     pub(super) fn guard_connections_exit(&self) -> Result<(), String> {
         if self.page == Page::Connections && self.connections.pending.is_some() {
             Err("Дождитесь применения подключений или отмените его.".into())
