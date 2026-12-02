@@ -345,31 +345,21 @@ fn candidate(
         "description":target.description,"version":target.version,"type":0,"flags":1,"active_mode":0,
         "configuration":{(EXACT_LOCATION):true},"zones":[]
     });
-    let mut offset = 0;
     let mut zones = Vec::new();
-    for (index, (zone, &(min, max))) in info.zones.iter().zip(&target.limits).enumerate() {
+    for (zone, &(min, max)) in info.zones.iter().zip(&target.limits) {
         let kind = match zone.kind.as_str() {
             "Single" => 0,
             "Linear" => 1,
             _ => return Err("Unsupported neighboring OpenRGB zone".into()),
         };
-        if zone.id != index
-            || zone.led_offset != offset
-            || zone.leds != zone.reported_leds
-            || zone.matrix.is_some()
-            || zone.reported_matrix.is_some()
-        {
-            return Err("The OpenRGB controller map is not fully addressable".into());
-        }
-        offset += zone.leds;
         zones.push(
             json!({"name":zone.name,"type":kind,"flags":0,"leds_min":min,
             "leds_max":max,"leds_count":zone.leds,"active_mode":0,
             "matrix_map":{"width":0,"height":0}}),
         );
     }
-    if offset != info.leds || info.led_names.len() != offset || offset + request.leds > MAX_LEDS {
-        return Err("The OpenRGB LED list does not match the zone map".into());
+    if info.leds + request.leds > MAX_LEDS {
+        return Err("The requested size exceeds the OpenRGB controller LED limit".into());
     }
 
     // The pinned loader matches legacy HID records without comparing location.

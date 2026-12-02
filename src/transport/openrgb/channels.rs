@@ -118,16 +118,14 @@ impl OpenRgbSession {
         cancelled: &impl Fn() -> bool,
     ) -> Result<ManualZoneTarget, String> {
         self.read_channel_controller(identity, deadline, cancelled, |controller, info| {
+            if !supports_manual_zone_map(controller, &info) {
+                return Err(geometry_error("controller map cannot be configured"));
+            }
             let inventory = describe_channels(controller, &info)?;
             let limits = controller
                 .get_all_zones()
-                .map(|zone| {
-                    if zone.segment_iter().next().is_some() {
-                        return Err(geometry_error("segmented controller cannot be configured"));
-                    }
-                    Ok((zone.leds_min(), zone.leds_max()))
-                })
-                .collect::<OpenRgbResult<_>>()?;
+                .map(|zone| (zone.leds_min(), zone.leds_max()))
+                .collect();
             Ok(ManualZoneTarget {
                 info,
                 inventory,
@@ -162,6 +160,35 @@ impl OpenRgbSession {
         };
         self.finish(result).map_err(Into::into)
     }
+}
+
+// The protected size-only record describes the whole controller, including
+// the unchanged neighbors. A mixed map is still useful for preview.
+#[cfg(windows)]
+fn supports_manual_zone_map(controller: &Controller, info: &ControllerInfo) -> bool {
+    if info.kind != "Motherboard"
+        || !info.location.starts_with("HID: ")
+        || info.led_names.len() != info.leds
+        || controller
+            .get_all_zones()
+            .any(|zone| zone.segment_iter().next().is_some())
+    {
+        return false;
+    }
+    let mut offset = 0;
+    for (index, zone) in info.zones.iter().enumerate() {
+        if !matches!(zone.kind.as_str(), "Single" | "Linear")
+            || zone.id != index
+            || zone.led_offset != offset
+            || zone.leds != zone.reported_leds
+            || zone.matrix.is_some()
+            || zone.reported_matrix.is_some()
+        {
+            return false;
+        }
+        offset += zone.leds;
+    }
+    offset == info.leds
 }
 
 pub(super) fn unconfigured_argb(
@@ -206,6 +233,8 @@ fn describe_channels(
     if info.zones.len() > MAX_CONTROLLERS || info.leds > MAX_LEDS {
         return Err(geometry_error("too many ARGB zones or LEDs"));
     }
+    #[cfg(windows)]
+    let writable_map = supports_manual_zone_map(controller, info);
     let channels = controller
         .get_all_zones()
         .map(|zone| {
@@ -233,9 +262,8 @@ fn describe_channels(
                 min: if manual { min } else { 0 },
                 max: if manual { max } else { 0 },
                 #[cfg(windows)]
-                empty_manual: manual
-                    && info.kind == "Motherboard"
-                    && info.location.starts_with("HID: ")
+                empty_manual: writable_map
+                    && manual
                     && zone.num_leds() == 0
                     && zone.flags().is_some_and(|flags| {
                         !flags.contains(ZoneFlags::ManuallyConfiguredSize)
