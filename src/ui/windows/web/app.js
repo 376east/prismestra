@@ -1828,6 +1828,7 @@ const englishAliceStatus=new Map([
  ['Не удалось разобрать ответ Яндекса.','Prismestra received an unreadable response from Yandex.'],
  ['Не удалось связаться с Prismestra.','Could not reach Prismestra.'],
  ['Выберите лампу.','Choose a light.'],
+ ['Нет доступных ламп.','No lights are available.'],
  ['Нет доступных ламп с регулировкой яркости.','No dimmable lights are available.'],
  ['Вы вышли из Алисы в Prismestra.','Signed out of Alice in Prismestra.'],
  ['Завершаем выход из Алисы…','Signing out of Alice…'],

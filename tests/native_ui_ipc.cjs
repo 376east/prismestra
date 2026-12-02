@@ -1480,6 +1480,7 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
 }
 console.log('PASS: Alice uses saved access, distinguishes identical lamp names by room, and ignores a late reply after sign-out');
 
+const aliceEmptyCatalog='Нет доступных ламп.';
 const alicePartialBatch='Яндекс не подтвердил все команды. Часть ламп могла измениться. Автоматического повтора не будет.';
 {
  const list=find('#alice-lamp-list');
@@ -1497,6 +1498,10 @@ const alicePartialBatch='Яндекс не подтвердил все кома�
   ticket:'batch-ticket',message:'Выберите лампы',busy:false};
  click('alice-open');
  const open=commands.at(-1);
+ reply({...ready,ticket:null,lamps:[],lampCapabilities:[],message:aliceEmptyCatalog});
+ assert.equal(find('#alice-status').textContent,aliceEmptyCatalog);
+ assert.equal(find('#alice-choice').hidden,true);
+ assert.equal(commands.at(-1),open,'an empty catalog never submits a command');
  reply(ready);
  assert.match(markup,/Лампа &lt;A&gt;/);
  assert.equal(find('#alice-single-lamp').hidden,true);
@@ -2249,6 +2254,8 @@ function checkEnglishApplicationLanguage() {
  });
  vm.runInContext(source,preview);
  preview.alicePartialBatch=alicePartialBatch;
+ preview.aliceEmptyCatalog=aliceEmptyCatalog;
+ assert.equal(vm.runInContext('aliceStatusText(aliceEmptyCatalog)',preview),'No lights are available.');
  assert.equal(vm.runInContext('aliceStatusText(alicePartialBatch)',preview),
   'Yandex didn’t confirm every command. Some lights may already have changed. Prismestra won’t retry automatically.');
  const receive=(kind,state)=> {
