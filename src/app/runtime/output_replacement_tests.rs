@@ -264,6 +264,78 @@ fn autonomous_runtime_survives_configuration_and_simulated_resume_without_os_pow
 }
 
 #[test]
+fn applying_canvas_placement_keeps_rgb_ambient_and_lcd_workers_live() {
+    let stand = Stand::new();
+    let mut runtime = stand.runtime(true);
+    runtime.enable_autonomous_rgb().unwrap();
+    for id in ["body", "ambient"] {
+        runtime
+            .attach_rgb(
+                id,
+                vec![],
+                rgb_factory(
+                    &stand.document,
+                    id,
+                    Arc::new(Record::default()),
+                    Arc::new(AtomicUsize::new(0)),
+                ),
+            )
+            .unwrap();
+    }
+    runtime
+        .attach_lcd("lcd", vec![], stand.lcd_factory())
+        .unwrap();
+    runtime
+        .attach_capture(Arc::new(|_| Ok(Box::new(Pixels))))
+        .unwrap();
+    wait(|| {
+        runtime.tick(now(), wall()).unwrap();
+        ["body", "ambient"].iter().all(|id| {
+            runtime
+                .host
+                .status(id)
+                .is_some_and(|snapshot| snapshot.submitted > 0)
+        }) && runtime
+            .lcd_status("lcd")
+            .is_some_and(|snapshot| snapshot.frames_sent > 0)
+    });
+    let rgb = ["body", "ambient"].map(|id| runtime.host.status(id).unwrap());
+    let lcd = runtime.lcd_status("lcd").unwrap();
+    let capture = runtime.capture_status().unwrap().generation;
+    let candidate =
+        crate::app::device_setup::translate_canvas_device(runtime.document(), "body", 1, 0)
+            .unwrap();
+    runtime
+        .request_document_at(candidate.clone(), stand.root.join("placed.json"))
+        .unwrap();
+    wait(|| {
+        runtime.tick(now(), wall()).unwrap();
+        !runtime.pending_configuration()
+    });
+    assert_eq!(runtime.document(), &candidate);
+    for (id, before) in ["body", "ambient"].into_iter().zip(&rgb) {
+        assert_eq!(
+            runtime.host.status(id).unwrap().generation,
+            before.generation,
+            "{id} reopened on a placement-only edit"
+        );
+    }
+    assert_eq!(
+        runtime.lcd_status("lcd").unwrap().generation,
+        lcd.generation
+    );
+    assert_eq!(runtime.capture_status().unwrap().generation, capture);
+    wait(|| {
+        runtime.tick(now(), wall()).unwrap();
+        ["body", "ambient"]
+            .into_iter()
+            .zip(&rgb)
+            .all(|(id, before)| runtime.host.status(id).unwrap().submitted > before.submitted)
+            && runtime.lcd_status("lcd").unwrap().frames_sent > lcd.frames_sent
+    });
+}
+
+#[test]
 fn lcd_apply_waits_for_the_changed_owner_and_preserves_other_workers() {
     struct HeldAck {
         gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
