@@ -117,6 +117,13 @@ enum Command {
         request: Option<u32>,
         id: Option<String>,
     },
+    ApplyActiveBrightness {
+        brightness: u8,
+        expected_scene: Scene,
+        expected_id: Option<String>,
+        profile_revision: String,
+        request: u32,
+    },
     ConfigureSceneLamp {
         id: String,
         selection: Option<LampSelection>,
@@ -1198,8 +1205,19 @@ fn default_legacy_scene(
 fn active_scene_id<'a>(
     session: &'a Session,
     scene: &Scene,
-    selected: Option<&str>,
+    selected: Option<&'a ActiveSceneSelection>,
 ) -> Option<&'a str> {
+    if let Some(ActiveSceneSelection::BrightnessAdjusted { id, scene: applied }) = selected
+        && applied == scene
+    {
+        return id.as_deref().filter(|id| {
+            session.catalog.entries.iter().any(|entry| entry.id == *id)
+                || session
+                    .built_in_cards
+                    .iter()
+                    .any(|card| card["id"].as_str() == Some(*id))
+        });
+    }
     let matching = || {
         session
             .catalog
@@ -1207,8 +1225,8 @@ fn active_scene_id<'a>(
             .iter()
             .filter(|entry| entry.scene == *scene)
     };
-    if let Some(selected) = selected
-        && let Some(entry) = matching().find(|entry| entry.id == selected)
+    if let Some(ActiveSceneSelection::Saved(id)) = selected
+        && let Some(entry) = matching().find(|entry| entry.id == *id)
     {
         return Some(&entry.id);
     }
@@ -1226,11 +1244,24 @@ fn active_scene_id<'a>(
         .and_then(|card| card["id"].as_str())
 }
 
-fn selected_library_scene(app: &App) -> Option<&str> {
-    app.active_library_scene
+fn detach_deleted_brightness_scene(
+    selection: &mut Option<(u64, ActiveSceneSelection)>,
+    deleted: &str,
+) {
+    if let Some((_, ActiveSceneSelection::BrightnessAdjusted { id, .. })) = selection
+        && id.as_deref() == Some(deleted)
+    {
+        *id = None;
+    }
+}
+
+fn current_active_scene_id<'a>(app: &'a App, session: &'a Session) -> Option<&'a str> {
+    let selected = app
+        .active_library_scene
         .as_ref()
         .filter(|(profile, _)| *profile == app.profile_revision)
-        .map(|(_, id)| id.as_str())
+        .map(|(_, selection)| selection);
+    active_scene_id(session, &app.runtime.project().scene, selected)
 }
 
 fn snapshot(state: &State) -> Result<Value, String> {
@@ -1282,11 +1313,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
     }
     value["state"]["installedProfile"] = json!(app.installed_profile_root.is_some());
     value["state"]["signInStartup"] = sign_in_startup::snapshot(state, app);
-    value["state"]["activeSceneId"] = json!(active_scene_id(
-        session,
-        &app.runtime.project().scene,
-        selected_library_scene(app)
-    ));
+    value["state"]["activeSceneId"] = json!(current_active_scene_id(app, session));
     value["state"]["cardPreviewIntervalMs"] = json!(CARD_FRAME_INTERVAL.as_millis());
     value["state"]["cardPosterVersion"] = json!(1);
     value["state"]["preferredUiLanguage"] = json!(locale::Language::load(&app.state_dir));
@@ -1883,6 +1910,8 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             }
         }
         Command::DeleteScene { id } => {
+            let mut app = state.app.try_borrow_mut().map_err(|_| "Редактор занят")?;
+            let app = app.as_mut().ok_or("Нет сессии")?;
             let mut s = state.modern_session.borrow_mut();
             let s = s.as_mut().ok_or("Нет интерфейса")?;
             let state_dir = s
@@ -1896,6 +1925,7 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                 .set(state_dir, &id, None)?;
             s.catalog.remove(&s.catalog_path, &id)?;
             s.catalog_view.remove(&id);
+            detach_deleted_brightness_scene(&mut app.active_library_scene, &id);
         }
         Command::Classic { page: requested } => {
             let (_, id) = page(&requested)?;
@@ -1966,7 +1996,8 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     else {
                         return Ok(false);
                     };
-                    a.active_library_scene = id.map(|id| (a.profile_revision, id));
+                    a.active_library_scene =
+                        id.map(|id| (a.profile_revision, ActiveSceneSelection::Saved(id)));
                     if let Some(request) = request {
                         let output = if !native {
                             "preview_only"
@@ -2109,6 +2140,68 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                 Command::ApplyDocument => {
                     a.editor_command(E_APPLY, 0)?;
                 }
+                Command::ApplyActiveBrightness {
+                    brightness,
+                    expected_scene,
+                    expected_id,
+                    profile_revision,
+                    request,
+                } => {
+                    let mut sessions = state.modern_session.borrow_mut();
+                    let session = sessions.as_mut().ok_or("Нет интерфейса")?;
+                    if !session.manual_apply.claim(request) {
+                        return Ok(false);
+                    }
+                    let changed = a.language.text(
+                        "Активная сцена изменилась. Выберите яркость заново.",
+                        "The active scene changed. Set the brightness again.",
+                    );
+                    a.runtime.refresh();
+                    if a.profile_revision.to_string() != profile_revision
+                        || current_active_scene_id(a, session) != expected_id.as_deref()
+                    {
+                        return Err(changed.into());
+                    }
+                    if a.editor_dirty {
+                        return Err(a
+                            .language
+                            .text(
+                                "Примените или сбросьте параметры устройств",
+                                "Apply or discard device settings first.",
+                            )
+                            .into());
+                    }
+                    let scene = a.runtime.with(|runtime, _| {
+                        let scene = adjusted_active_scene(
+                            &runtime.project().scene,
+                            &expected_scene,
+                            brightness,
+                        )
+                        .ok_or(changed)?;
+                        runtime.set_scene(scene.clone())?;
+                        Ok(scene)
+                    })?;
+                    a.active_library_scene = Some((
+                        a.profile_revision,
+                        ActiveSceneSelection::BrightnessAdjusted {
+                            id: expected_id,
+                            scene,
+                        },
+                    ));
+                    a.dirty = true;
+                    a.sync();
+                    let output = if a.native_lighting.is_none() {
+                        "preview_only"
+                    } else if a.runtime.read(Runtime::has_active_scene_rgb) {
+                        "active_rgb"
+                    } else {
+                        "no_active_rgb"
+                    };
+                    send(
+                        state,
+                        &json!({"kind":"scene_activation","request":request,"status":"applied","output":output}),
+                    )?;
+                }
                 Command::RevertDocument => {
                     a.editor_command(E_RESET, 0)?;
                 }
@@ -2119,12 +2212,22 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             }
         }
     }
+
     Ok(true)
 }
 
 enum ManualScene {
     Duplicate,
     Applied(Result<Option<super::alice::Binding>, String>),
+}
+
+fn adjusted_active_scene(current: &Scene, expected: &Scene, brightness: u8) -> Option<Scene> {
+    if current != expected || brightness > 100 {
+        return None;
+    }
+    let mut scene = current.clone();
+    scene.brightness = brightness;
+    Some(scene)
 }
 
 fn apply_manual_scene(
@@ -2166,11 +2269,15 @@ fn apply_manual_scene(
 fn scene_activation_request(command: Option<&Command>, raw: &str) -> Option<u32> {
     match command {
         Some(Command::ApplyScene { request, .. }) => *request,
+        Some(Command::ApplyActiveBrightness { request, .. }) => Some(*request),
         Some(_) => None,
         None => {
             // A valid envelope can still carry an invalid scene.
             let envelope: Value = serde_json::from_str(raw).ok()?;
-            if envelope.get("op")?.as_str()? != "apply_scene" {
+            if !matches!(
+                envelope.get("op")?.as_str()?,
+                "apply_scene" | "apply_active_brightness"
+            ) {
                 return None;
             }
             u32::try_from(envelope.get("request")?.as_u64()?).ok()
@@ -2342,11 +2449,7 @@ pub(super) fn maintain(state: &State) {
         };
         let mut value = json!({"kind":"status","state":{"scene":app.runtime.project().scene,"profileRevision":app.profile_revision.to_string(),"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error())}});
         value["state"]["startupStatus"] = json!(app.first_run_status_label());
-        value["state"]["activeSceneId"] = json!(active_scene_id(
-            session,
-            &app.runtime.project().scene,
-            selected_library_scene(app)
-        ));
+        value["state"]["activeSceneId"] = json!(current_active_scene_id(app, session));
         if let Some(preview) = preview {
             value["state"]["preview"] = preview;
         }
@@ -2517,6 +2620,52 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_brightness_adjusted_scene_does_not_activate_a_reused_id() {
+        let path =
+            std::env::temp_dir().join(format!("prismestra-active-deleted-{}", std::process::id()));
+        let mut applied = crate::ui::catalog::plum_dawn().scene;
+        applied.brightness = 22;
+        let mut session = Session::load(&path, &applied).unwrap();
+        let mut selection = Some((
+            1,
+            ActiveSceneSelection::BrightnessAdjusted {
+                id: Some("reuse".into()),
+                scene: applied.clone(),
+            },
+        ));
+        let entry = crate::ui::catalog::Entry {
+            id: "reuse".into(),
+            name: "Before delete".into(),
+            scene: applied.clone(),
+        };
+        session.catalog.entries = vec![entry];
+        assert_eq!(
+            active_scene_id(&session, &applied, selection.as_ref().map(|(_, item)| item)),
+            Some("reuse")
+        );
+        session.catalog.entries.clear();
+        assert_eq!(
+            active_scene_id(&session, &applied, selection.as_ref().map(|(_, item)| item)),
+            None
+        );
+        detach_deleted_brightness_scene(&mut selection, "reuse");
+        let mut replacement = applied.clone();
+        replacement.effect = crate::lighting::scene::Effect::Breathing;
+        session.catalog.entries.push(crate::ui::catalog::Entry {
+            id: "reuse".into(),
+            name: "After delete".into(),
+            scene: replacement,
+        });
+        assert_eq!(
+            active_scene_id(&session, &applied, selection.as_ref().map(|(_, item)| item)),
+            None
+        );
+        assert!(
+            matches!(selection, Some((1, ActiveSceneSelection::BrightnessAdjusted { id: None, scene })) if scene == applied)
+        );
+    }
+
+    #[test]
     fn active_library_identity_prefers_the_applied_entry_among_identical_scenes() {
         let path = std::env::temp_dir().join(format!(
             "prismestra-active-library-test-{}",
@@ -2553,13 +2702,33 @@ mod tests {
             },
         ];
         assert_eq!(active_scene_id(&session, &scene, None), Some("desk-a"));
+        let selection = ActiveSceneSelection::Saved("desk-b".into());
         assert_eq!(
-            active_scene_id(&session, &scene, Some("desk-b")),
+            active_scene_id(&session, &scene, Some(&selection)),
             Some("desk-b")
         );
+        let mut adjusted = adjusted_active_scene(&scene, &scene, 17).unwrap();
+        assert_eq!(adjusted.brightness, 17);
+        let pinned = ActiveSceneSelection::BrightnessAdjusted {
+            id: Some("desk-b".into()),
+            scene: adjusted.clone(),
+        };
+        assert_eq!(
+            active_scene_id(&session, &adjusted, Some(&pinned)),
+            Some("desk-b")
+        );
+        let anonymous = ActiveSceneSelection::BrightnessAdjusted {
+            id: None,
+            scene: scene.clone(),
+        };
+        assert_eq!(active_scene_id(&session, &scene, Some(&anonymous)), None);
+        assert!(adjusted_active_scene(&adjusted, &scene, 10).is_none());
+        assert!(adjusted_active_scene(&scene, &scene, 101).is_none());
+        adjusted.brightness = scene.brightness;
+        assert_eq!(adjusted, scene);
         session.catalog.entries.pop();
         assert_eq!(
-            active_scene_id(&session, &scene, Some("desk-b")),
+            active_scene_id(&session, &scene, Some(&selection)),
             Some("desk-a")
         );
     }

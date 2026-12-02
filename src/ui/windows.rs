@@ -526,6 +526,11 @@ impl Drop for Bitmap {
         }
     }
 }
+enum ActiveSceneSelection {
+    Saved(String),
+    BrightnessAdjusted { id: Option<String>, scene: Scene },
+}
+
 struct App {
     installed_profile_root: Option<PathBuf>,
     saved_pair: Option<SavedPair>,
@@ -546,7 +551,7 @@ struct App {
     was_pending: bool,
     context_revision: u64,
     profile_revision: u64,
-    active_library_scene: Option<(u64, String)>,
+    active_library_scene: Option<(u64, ActiveSceneSelection)>,
     scene_lamp_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     lcd_image: Vec<u8>,
     lcd_image_size: (u32, u32),
