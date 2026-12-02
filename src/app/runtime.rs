@@ -883,20 +883,23 @@ impl Runtime {
                             .any(|source| source.key == route.source)
                 }));
         let lcd_edit = document_only && self.can_live_edit_lcd(&document);
-        let applied_outputs = (document_only && (ambient_route_edit || lcd_edit)).then(|| {
-            let mut plan = self.output_plan();
-            plan.rgb.retain(|(id, _, _)| {
-                document
-                    .lighting
-                    .setup
-                    .devices
-                    .iter()
-                    .any(|device| device.id == *id && device.enabled)
+        let canvas_placement_edit = document_only && self.can_live_edit_canvas_placement(&document);
+        let applied_outputs = (document_only
+            && (ambient_route_edit || lcd_edit || canvas_placement_edit))
+            .then(|| {
+                let mut plan = self.output_plan();
+                plan.rgb.retain(|(id, _, _)| {
+                    document
+                        .lighting
+                        .setup
+                        .devices
+                        .iter()
+                        .any(|device| device.id == *id && device.enabled)
+                });
+                plan.lcd
+                    .retain(|(id, _, _)| Self::active_lcd_config(&document, id).is_some());
+                plan
             });
-            plan.lcd
-                .retain(|(id, _, _)| Self::active_lcd_config(&document, id).is_some());
-            plan
-        });
         let live_rgb = outputs
             .as_ref()
             .or(applied_outputs.as_ref())
@@ -1018,6 +1021,17 @@ impl Runtime {
                 .iter()
                 .filter(|device| device.role != Role::Lcd)
                 .eq(new.devices.iter().filter(|device| device.role != Role::Lcd))
+    }
+
+    fn can_live_edit_canvas_placement(&self, document: &Document) -> bool {
+        let old = &self.document.lighting.setup.canvas;
+        let new = &document.lighting.setup.canvas;
+        if old.width != new.width || old.height != new.height || old.points == new.points {
+            return false;
+        }
+        let mut expected = self.document.clone();
+        expected.lighting.setup.canvas.clone_from(new);
+        expected == *document
     }
 
     fn active_lcd_config<'a>(document: &'a Document, id: &str) -> Option<&'a lcd::Config> {
