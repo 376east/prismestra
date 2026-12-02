@@ -67,13 +67,11 @@ Merge changes to `master` through a pull request with **Required Windows checks*
 
 - Application and application test changes compile the x64 app with Cargo's `ci` profile and check its architecture and VC runtime compatibility. The profile keeps release optimizations, disables link-time optimization, and allows parallel code generation.
 - Known prose, issue templates and JSON receipts directly under `docs/validation/` use quick checks. The Linux job validates the receipts and their documentation links.
-- Ordinary edits to the existing Inno scripts build Light and run compiler syntax checks for the Offline and lifecycle variants. Changes to component pins, packaging inputs or unknown paths build Light, Offline and Sources. PR Setup builds use the `ci` app profile. Stable candidates use the `release` profile and keep both installers. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
+- Installer inputs trigger Inno compiler syntax checks without packaging Setup. Pull requests skip Setup packaging. Stable candidates build Light, Offline and Sources with the `release` profile. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
 
-A master push with a release candidate trailer packages both installers and verifies their exact bytes. Use `software` or `setup` dispatches for the full Rust suite and Clippy. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) for local QA and approval of the verified files.
+A master push with a release candidate trailer packages both installers and verifies their exact bytes. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) for the retained files and their approval. The required PR jobs run build commands through Git Bash and Python.
 
-The required PR jobs run build commands through Git Bash and Python. The manual Setup dispatch tests install, launch and uninstall under a standard user. Enable its Stable upgrade option when changing upgrade or recovery behavior.
-
-The manual `openrgb` mode on hosted `master` warms only the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Pull requests can read a matching cache entry from `master`. Restored archives pass the bundle validator before use. A cold build exercises parent-pipe and lighting-only on the executable from the candidate component archive.
+Running the CI workflow manually on hosted `master` warms the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Stable candidate builds can read a matching cache entry from `master`. Restored archives pass the bundle validator before use. A cold build exercises parent-pipe and lighting-only on the executable from the candidate component archive.
 
 Run the following commands when checking a full build locally on Windows with the MSVC Rust toolchain:
 
@@ -138,6 +136,6 @@ The output must be new. The packager checks input pins, required sources/notices
 
 ## Installations and private task configuration
 
-The portable binary ZIP starts from `Prismestra.exe` and uses native OpenRGB configuration. `Configure OpenRGB.ps1` and `Launch Prismestra.ps1` remain in the corresponding source ZIP for administrator compatibility and development tests. An optional authorized helper must use [the protocol2 clock contract](startup-recovery.md). The development script `scripts/windows/Helper Clock.ps1` checks the launcher-side clock without creating a task or starting a process.
+The portable binary ZIP starts from `Prismestra.exe` and uses native OpenRGB configuration. Updates preserve [existing portable task references](managed-openrgb.md#administrator-access). The optional authorized helper uses the [active-time clock contract](startup-recovery.md#helper-ownership-clock).
 
-The maintained general installer is described in [Windows installation](windows-installer.md); its lifecycle and privilege tests are separate release gates. Workstation-specific activation/rollback receipts are evidence, not a supported installer to copy for another user's PC. Do not promote old scripts containing fixed paths, PIDs, application versions or permission grants. Keep running installations unchanged when reorganizing source files; update a release through its separately checked update path.
+Use [Windows Setup](windows-installer.md) for a normal installation. Keep workstation-specific activation and rollback receipts with the tested revision. Use the normal Setup update path for installed releases.

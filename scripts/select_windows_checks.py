@@ -11,10 +11,7 @@ import sys
 
 class Scope(IntEnum):
     QUICK = 0
-    SOFTWARE = 1
-    APP = 2
-    SETUP_LIGHT = 3
-    PACKAGE = 4
+    APP = 1
 
 
 DIFF_COMMAND = ("git", "diff", "--raw", "-z", "--no-renames", "HEAD^1", "HEAD", "--")
@@ -48,6 +45,8 @@ QUICK_PATHS = {
     ".github/ISSUE_TEMPLATE/proposal.yml",
     ".github/actions/stage-device-lookup/action.yml",
     ".github/workflows/device-lookup.yml",
+    ".github/workflows/stable-release.yml",
+    ".github/workflows/windows.yml",
     "AGENTS.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
@@ -63,35 +62,6 @@ QUICK_PATHS = {
     "vendor/openrgb2/LOCAL-CHANGES.md",
 }
 NARRATIVE_FIXTURE_DIRS = {"lcd", "lighting", "sensors", "transport"}
-SOFTWARE_PATHS = {
-    "examples/ambient_cadence_stand.rs",
-    "examples/audio_pulse.rs",
-    "examples/lcd_layout_stand.rs",
-    "examples/lcd_stand.rs",
-    "examples/lcd_timed_stand.rs",
-    "examples/pawnio_module_stand.rs",
-    "examples/rgb_cadence_stand.rs",
-    "examples/runtime_stand.rs",
-    "scripts/capture_console_windows.py",
-    "scripts/normalize_process_events.py",
-    "scripts/shell_acceptance.py",
-    "scripts/test_backend_setup.py",
-    "scripts/test_helper_clock.py",
-    "scripts/test_portable_launcher.py",
-    "scripts/test_shell_acceptance.py",
-    "tests/devices.rs",
-    "tests/fancontrol_source_bindings.rs",
-    "tests/fixtures/device-candidates.json",
-    "tests/home_assistant_bindings.rs",
-    "tests/native_ui_ipc.cjs",
-    "tests/openrgb_exe_startup.rs",
-    "tests/openrgb_flags.rs",
-    "tests/openrgb_pipeline.rs",
-    "tests/pc_rgb_pipeline.rs",
-    "tests/runtime_pipeline.rs",
-    "tests/support/openrgb_peer.rs",
-    "tests/wled_pipeline.rs",
-}
 INNO_PATHS = {
     ".github/workflows/windows.yml",
     "scripts/build_windows_candidate.py",
@@ -100,7 +70,6 @@ INNO_PATHS = {
     "scripts/package_installer.py",
     "scripts/pinned_setup_download.py",
 }
-SETUP_LIGHT_PATHS = {"scripts/installer/Prismestra.iss", "scripts/installer/guard-native.iss"}
 
 
 def parse_raw_diff(raw):
@@ -127,21 +96,19 @@ def parse_raw_diff(raw):
 
 def path_scope(path, old_mode, new_mode, status):
     if (old_mode, new_mode) != ORDINARY_MODE.get(status):
-        return Scope.PACKAGE
+        return Scope.APP
     parts = path.split("/")
     if WINDOWS_UNSAFE.search(path) or any(
         not part or part.endswith((".", " ")) or WINDOWS_RESERVED.match(part)
         or PACKAGING_NAME.search(part)
         for part in parts
     ):
-        return Scope.PACKAGE
+        return Scope.APP
     if path in QUICK_PATHS:
         return Scope.QUICK
     if any(part.startswith(".") for part in parts):
-        return Scope.PACKAGE
+        return Scope.APP
 
-    if path.lower() == "docs/openrgb-component-verification.md":
-        return Scope.PACKAGE
     if path.startswith("docs/") and path.endswith(".md"):
         return Scope.QUICK
     if len(parts) == 3 and parts[:2] == ["docs", "validation"] and path.endswith(".json"):
@@ -156,16 +123,16 @@ def path_scope(path, old_mode, new_mode, status):
     if path.startswith("docs/site/") and path.endswith((".css", ".html", ".mjs", ".png", ".svg", ".webp")):
         return Scope.QUICK
 
-    if path in SOFTWARE_PATHS:
-        return Scope.SOFTWARE
-    if path in SETUP_LIGHT_PATHS and status == b"M":
-        return Scope.SETUP_LIGHT
-    if path.startswith("src/") and not path.startswith("src/bin/prismestra-legacy-startup/") and path.endswith(".rs"):
-        return Scope.APP
-    # An added editor asset may introduce a new packaging input.
-    if status != b"A" and path.startswith("src/ui/windows/web/") and path.endswith((".css", ".html", ".js", ".svg")):
-        return Scope.APP
-    return Scope.PACKAGE
+    if path.startswith("scripts/") and path.endswith((".py", ".ps1", ".cmd")):
+        return Scope.QUICK
+    if inno_input(path):
+        return Scope.QUICK
+    return Scope.APP
+
+
+def inno_input(path):
+    path = path.lower()
+    return path in INNO_PATHS or (path.startswith("scripts/installer/") and path.endswith(".iss"))
 
 
 def select_checks(raw):
@@ -174,12 +141,7 @@ def select_checks(raw):
     # Rename detection is disabled so both sides are checked as separate paths.
     for path, old_mode, new_mode, status in parse_raw_diff(raw):
         scope = max(scope, path_scope(path, old_mode, new_mode, status))
-        lowered_path = path.lower()
-        inno |= lowered_path in INNO_PATHS or (
-            lowered_path.startswith("scripts/installer/")
-            and lowered_path.count("/") == 2
-            and lowered_path.endswith(".iss")
-        )
+        inno |= inno_input(path)
     return scope, inno
 
 

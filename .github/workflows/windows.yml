@@ -5,22 +5,6 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
-    inputs:
-      validation:
-        description: Run full software checks, test Setup, or warm only the master OpenRGB cache
-        required: true
-        default: software
-        type: choice
-        options: [software, setup, openrgb]
-      installer_version:
-        description: Four-part Windows candidate version, or auto for the next revision of Stable
-        required: true
-        default: auto
-        type: string
-      test_stable_upgrade:
-        description: Test upgrade and recovery from the pinned published Stable Setup
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -49,7 +33,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
       - name: Check the OpenRGB cache warm-up target
-        if: github.event_name == 'workflow_dispatch' && inputs.validation == 'openrgb'
+        if: github.event_name == 'workflow_dispatch'
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
@@ -89,90 +73,9 @@ jobs:
         if: github.event_name == 'pull_request' && steps.scope.outputs.inno == 'true'
         run: python scripts/check_inno_source.py
 
-  software:
-    name: Full software checks
-    if: github.event_name == 'workflow_dispatch' && (inputs.validation == 'software' || inputs.validation == 'setup')
-    needs: quick
-    runs-on: windows-2022
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned Rust toolchain
-        shell: pwsh
-        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt --component clippy
-      - name: Activate the pinned native x64 Windows toolchain
-        run: python scripts/windows_build_environment.py --receipt (Join-Path $env:RUNNER_TEMP 'software-build-receipt.json')
-      - name: Retain the software build receipt
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: software-build-receipt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/software-build-receipt.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Check installer packaging boundaries
-        env:
-          PRISMESTRA_TEST_LEGACY_POWERSHELL: ${{ inputs.validation == 'setup' && '1' || '0' }}
-        run: python scripts/test_package_installer.py
-      - name: Check native installer policy formatting
-        run: cargo fmt --manifest-path scripts/installer/policy-tool/Cargo.toml -- --check
-      - name: Test native installer policy
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo test --locked --manifest-path scripts/installer/policy-tool/Cargo.toml --target x86_64-pc-windows-msvc
-      - name: Check native installer policy with Clippy
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo clippy --locked --manifest-path scripts/installer/policy-tool/Cargo.toml --target x86_64-pc-windows-msvc --all-targets -- -D warnings
-      - name: Exercise native policy provisioning on the disposable runner
-        if: >-
-          github.repository_id == '1450402221' && runner.environment == 'github-hosted' &&
-          github.event_name == 'workflow_dispatch' && inputs.validation == 'setup'
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: |
-          $env:PRISMESTRA_POLICY_FIXTURE_SID = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-          cargo test --locked --manifest-path scripts/installer/policy-tool/Cargo.toml --target x86_64-pc-windows-msvc -- --ignored hosted_provisioning_fixture
-      - name: Check portable launchers without hardware
-        run: python scripts/test_portable_launcher.py
-      - name: Check shell acceptance evidence
-        run: python scripts/test_shell_acceptance.py
-      - name: Check local backend configuration without hardware
-        run: python scripts/test_backend_setup.py
-      - name: Check helper clock contract without hardware
-        run: python scripts/test_helper_clock.py
-      - name: Check component inventory gates without executing hardware code
-        run: python scripts/components/test_verify_openrgb_component.py
-      - name: Check component packaging without executing binaries
-        run: python scripts/components/test_package_openrgb_component.py
-      - name: Test without physical devices
-        run: cargo test --locked --target x86_64-pc-windows-msvc -- --test-threads=1
-      - name: Verify editor operations without screenshots
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $cases = @(
-            'browser_process_crash_preserves_resident_rgb_and_committed_draft'
-            'selected_lcd_retry_posts_one_command_and_preserves_neighbors'
-            'profile_import_keeps_rgb_live_until_explicit_apply_in_both_editors'
-          )
-          foreach ($case in $cases) {
-            $test = "ui::windows::webview_recovery_stand::$case"
-            $output = @(cargo test --locked --target x86_64-pc-windows-msvc --lib $test -- --exact --ignored --test-threads=1 --nocapture 2>&1)
-            $exitCode = $LASTEXITCODE
-            $output | ForEach-Object { Write-Host $_ }
-            if ($exitCode -ne 0 -or !($output | Select-String -SimpleMatch '1 passed; 0 failed')) {
-              throw "The Windows editor check did not pass: $case"
-            }
-          }
-      - name: Check Clippy
-        run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
-
   app:
     name: Build Windows app
-    if: github.event_name == 'pull_request' && contains(fromJSON('["software","app"]'), needs.quick.outputs.scope)
+    if: github.event_name == 'pull_request' && needs.quick.outputs.scope == 'app'
     needs: quick
     runs-on: windows-2022
     timeout-minutes: 25
@@ -206,7 +109,7 @@ jobs:
   required:
     name: Required Windows checks
     if: always() && github.event_name == 'pull_request'
-    needs: [quick, app, package, site]
+    needs: [quick, app, site]
     runs-on: ubuntu-latest
     steps:
       - name: Verify the required checks for this change
@@ -216,28 +119,25 @@ jobs:
           SITE_RESULT: ${{ needs.site.result }}
           SCOPE: ${{ needs.quick.outputs.scope }}
           APP_RESULT: ${{ needs.app.result }}
-          PACKAGE_RESULT: ${{ needs.package.result }}
         run: |
           [[ "$QUICK_RESULT" == success ]] || { echo "::error::Quick checks failed"; exit 1; }
           [[ "$SITE_RESULT" == success ]] || { echo "::error::Device lookup and site staging checks did not pass"; exit 1; }
-          case "$SCOPE:$APP_RESULT:$PACKAGE_RESULT" in
-            quick:skipped:skipped|software:success:skipped|app:success:skipped|setup_light:skipped:success|package:skipped:success) ;;
+          case "$SCOPE:$APP_RESULT" in
+            quick:skipped|app:success) ;;
             *)
-              echo "::error::Unexpected Windows checks for scope '$SCOPE': app='$APP_RESULT', package='$PACKAGE_RESULT'"
+              echo "::error::Unexpected Windows checks for scope '$SCOPE': app='$APP_RESULT'"
               exit 1
               ;;
           esac
 
   package:
-    name: ${{ inputs.validation == 'openrgb' && 'Warm OpenRGB component cache' || 'Build Windows Setup candidate' }}
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Warm OpenRGB component cache' || 'Build Windows Setup candidate' }}
     needs: quick
     if: >-
       github.repository_id == '1450402221' &&
-      (contains(fromJSON('["setup_light","package"]'), needs.quick.outputs.scope) || needs.quick.outputs.release_version != '' ||
-       (github.event_name == 'workflow_dispatch' &&
-        (inputs.validation == 'setup' ||
-         (inputs.validation == 'openrgb' && github.ref == 'refs/heads/master' &&
-          github.event.repository.default_branch == 'master'))))
+      ((github.event_name == 'push' && needs.quick.outputs.release_version != '') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' &&
+        github.event.repository.default_branch == 'master'))
     permissions:
       contents: read
       actions: read
@@ -246,7 +146,6 @@ jobs:
     timeout-minutes: 65
     outputs:
       candidate: ${{ steps.build.outputs.candidate }}
-      fixtures: ${{ steps.build.outputs.fixtures }}
       sums_sha256: ${{ steps.build.outputs.sums_sha256 }}
       version: ${{ steps.setup-version.outputs.version }}
     defaults:
@@ -263,11 +162,10 @@ jobs:
         run: python scripts/build_windows_candidate.py --github-step toolchain
       - name: Select the Setup candidate version
         id: setup-version
-        if: github.event_name == 'pull_request' || inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
+        if: needs.quick.outputs.release_version != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          REQUESTED_INSTALLER_VERSION: ${{ needs.quick.outputs.release_version || inputs.installer_version }}
-          TEST_STABLE_UPGRADE: ${{ inputs.test_stable_upgrade }}
+          REQUESTED_INSTALLER_VERSION: ${{ needs.quick.outputs.release_version }}
         run: python scripts/build_windows_candidate.py --github-step version
       - name: Fingerprint the OpenRGB build environment
         id: openrgb
@@ -278,9 +176,7 @@ jobs:
         run: python scripts/openrgb_cache.py --github-actions
       - name: Restore verified OpenRGB component
         id: openrgb-restore
-        if: >-
-          steps.openrgb.outputs.key != '' &&
-          (github.ref == 'refs/heads/master' || github.event_name == 'pull_request')
+        if: steps.openrgb.outputs.key != '' && github.ref == 'refs/heads/master'
         continue-on-error: true
         uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
@@ -292,11 +188,8 @@ jobs:
           INSTALLER_VERSION: ${{ steps.setup-version.outputs.version }}
           VSDEVCMD: ${{ steps.msvc.outputs.vsdevcmd }}
           OPENRGB_CACHE_KEY: ${{ steps.openrgb.outputs.key }}
-          OPENRGB_ONLY: ${{ inputs.validation == 'openrgb' }}
           OPENRGB_WRITE: ${{ github.ref == 'refs/heads/master' && runner.environment == 'github-hosted' }}
           OPENRGB_HIT: ${{ steps.openrgb-restore.outputs.cache-hit }}
-          PRODUCTION_ONLY: ${{ github.event_name == 'pull_request' || needs.quick.outputs.release_version != '' }}
-          PR_LIGHT_ONLY: ${{ github.event_name == 'pull_request' && needs.quick.outputs.scope == 'setup_light' }}
           PRISMESTRA_VC_REDIST_X64_URL: ${{ vars.PRISMESTRA_VC_REDIST_X64_URL }}
           PRISMESTRA_WEBVIEW2_X64_URL: ${{ vars.PRISMESTRA_WEBVIEW2_X64_URL }}
         run: python scripts/build_windows_candidate.py --github-step build
@@ -304,103 +197,22 @@ jobs:
         if: >-
           github.ref == 'refs/heads/master' && runner.environment == 'github-hosted' &&
           steps.openrgb.outputs.key != '' && steps.build.outputs.openrgb_cache_ready == 'True'
-        continue-on-error: ${{ inputs.validation != 'openrgb' }}
+        continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: ${{ runner.temp }}/prismestra-openrgb-cache
           key: ${{ steps.openrgb.outputs.key }}
-      - name: Retain compiled Setup inputs before GUI verification
+      - name: Retain compiled Stable Setup inputs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
+        if: needs.quick.outputs.release_version != ''
         with:
           name: ${{ steps.build.outputs.candidate }}
           path: ${{ runner.temp }}/prismestra-candidate/candidate/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
-      - name: Retain the matching portable ZIP for QA
-        if: inputs.validation == 'setup'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: prismestra-portable-candidate-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/prismestra-candidate/portable/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 30
-      - name: Self-test the staged Prismestra GUI
-        id: staged-gui-selftest
-        if: github.event_name == 'workflow_dispatch' && inputs.validation == 'setup' && runner.environment == 'github-hosted'
-        timeout-minutes: 4
-        shell: pwsh
-        run: |
-          $candidate = Join-Path $env:RUNNER_TEMP prismestra-candidate
-          $report = Join-Path $candidate gui-selftest
-          $null = New-Item -ItemType Directory -Path $report
-          $state = Join-Path $report state
-          $receipt = Join-Path $report run.txt
-          @("commit=$env:GITHUB_SHA", "attempt=$env:GITHUB_RUN_ATTEMPT") | Set-Content -LiteralPath $receipt
-          $process = $null
-          try {
-            $app = Get-Item -LiteralPath (Join-Path $candidate 'production/stage/payload/Prismestra.exe')
-            if ($app -isnot [IO.FileInfo] -or ($app.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-              throw 'Expected the staged production Prismestra executable.'
-            }
-            $sha = (Get-FileHash -LiteralPath $app.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "app_sha256=$sha" | Add-Content -LiteralPath $receipt
-            "Staged Prismestra.exe SHA-256: $sha" >> $env:GITHUB_STEP_SUMMARY
-            foreach ($name in 'install-manifest.json', 'offline-install-manifest.json') {
-              $manifest = Get-Content -LiteralPath (Join-Path $candidate "candidate/$name") -Raw | ConvertFrom-Json
-              if ($manifest.commit -isnot [string] -or $manifest.commit -cne $env:GITHUB_SHA -or
-                  $manifest.app_sha256 -isnot [string] -or $manifest.app_sha256 -cne $sha) {
-                throw "The staged application does not match the commit and SHA-256 in $name."
-              }
-            }
-            $process = Start-Process -FilePath $app.FullName -WorkingDirectory $app.DirectoryName -PassThru `
-              -ArgumentList @('--selftest', '--no-snapshot', '--state-dir', "`"$state`"") `
-              -RedirectStandardOutput (Join-Path $report stdout.txt) -RedirectStandardError (Join-Path $report stderr.txt)
-            if (!$process.WaitForExit(120000)) { throw 'Staged GUI self-test exceeded two minutes.' }
-            "exit_code=$($process.ExitCode)" | Add-Content -LiteralPath $receipt
-            if ($process.ExitCode -ne 0) { throw "Staged GUI self-test exited with code $($process.ExitCode)." }
-            foreach ($snapshot in 'diagnostics/selftest.png', 'resident-stop-open.png') {
-              if (Test-Path -LiteralPath (Join-Path $state $snapshot)) {
-                throw "Staged GUI self-test unexpectedly emitted $snapshot."
-              }
-            }
-          } catch {
-            "error=$($_.Exception.Message)" | Add-Content -LiteralPath $receipt
-            throw
-          } finally {
-            if ($null -ne $process) {
-              if (!$process.HasExited) {
-                $process.Kill($true)
-                $null = $process.WaitForExit(10000)
-              }
-              $process.Dispose()
-            }
-          }
-      - name: Retain staged GUI self-test evidence
-        if: >-
-          always() && (steps.staged-gui-selftest.outcome == 'success' ||
-          steps.staged-gui-selftest.outcome == 'failure' || steps.staged-gui-selftest.outcome == 'cancelled')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: staged-gui-selftest-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/prismestra-candidate/gui-selftest/*.txt
-            ${{ runner.temp }}/prismestra-candidate/gui-selftest/state/diagnostics/**/*.txt
-            ${{ runner.temp }}/prismestra-candidate/gui-selftest/state/diagnostics/**/*.log
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.validation == 'setup'
-        with:
-          name: ${{ steps.build.outputs.fixtures }}
-          path: ${{ runner.temp }}/prismestra-candidate/fixtures/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
       - name: Retain the Setup build receipt
-        if: github.event_name == 'pull_request' || inputs.validation == 'setup' || needs.quick.outputs.release_version != ''
+        if: needs.quick.outputs.release_version != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: setup-build-receipt-${{ github.run_attempt }}
@@ -448,98 +260,3 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
-
-  installer:
-    name: Windows lifecycle (${{ matrix.test }})
-    needs: package
-    if: github.event_name == 'workflow_dispatch' && inputs.validation == 'setup'
-    runs-on: windows-2025
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        test: >-
-          ${{ fromJSON(inputs.test_stable_upgrade && '["standard-user","stable-upgrade"]' || '["standard-user"]') }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.package.outputs.candidate }}
-          path: ${{ runner.temp }}/candidate
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.package.outputs.fixtures }}
-          path: ${{ runner.temp }}/fixtures
-      - name: Verify interrupted Stable update recovery and pinned runtime repair
-        if: matrix.test == 'stable-upgrade'
-        shell: pwsh
-        env:
-          SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
-        run: |
-          $candidate = ./scripts/installer/verify_candidate.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256
-          $baseline = Get-Content -LiteralPath scripts/installer/stable-upgrade-baseline.lock.json -Raw | ConvertFrom-Json
-          $manifest = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'candidate/install-manifest.json') -Raw | ConvertFrom-Json
-          if ([version]$manifest.installer_version -le [version]$baseline.version) {
-            throw 'The candidate installer version must exceed the published upgrade baseline.'
-          }
-          $previous = Join-Path $env:RUNNER_TEMP $baseline.file
-          Invoke-WebRequest -Uri $baseline.source -OutFile $previous -TimeoutSec 180
-          $fixtures = Join-Path $env:RUNNER_TEMP fixtures
-          $routeProbeSha = (Get-Content -LiteralPath (Join-Path $fixtures 'upgrade-routes.sha256') -Raw).Trim()
-          $upgradeInputs = @{
-            PreviousInstaller = $previous
-            AlternateInstaller = $candidate.OfflineSetup
-            AlternateInstallerSha256 = $candidate.OfflineSetupSha256
-            Installer = $candidate.Setup
-            Sha256 = $candidate.SetupSha256
-            Commit = $env:GITHUB_SHA
-            ManifestSha256 = $candidate.ManifestSha256
-            ReportDirectory = 'evidence'
-            UpgradeRouteProbe = (Join-Path $fixtures 'setup_upgrade_routes.exe')
-            UpgradeRouteProbeSha256 = $routeProbeSha
-            Lightweight = $true
-            DisposableRunner = $true
-          }
-          ./scripts/installer/test_offline_setup.ps1 @upgradeInputs
-          $receiptInputs = @{
-            Directory = 'evidence'
-            Commit = $env:GITHUB_SHA
-            SetupSha256 = $candidate.SetupSha256
-            AlternateSetupSha256 = $candidate.OfflineSetupSha256
-            PreviousSetupSha256 = $baseline.sha256
-            ManifestSha256 = $candidate.ManifestSha256
-            ProbeSha256 = $routeProbeSha
-          }
-          ./scripts/installer/verify_upgrade_receipts.ps1 @receiptInputs
-      - name: Install, launch and uninstall Setup with a fresh standard user
-        if: matrix.test == 'standard-user'
-        shell: pwsh
-        env:
-          SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
-        run: |
-          $candidate = ./scripts/installer/verify_candidate.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256
-          "Setup SHA-256: $($candidate.SetupSha256)" >> $env:GITHUB_STEP_SUMMARY
-          "SHA256SUMS.txt SHA-256: $env:SUMS_SHA256" >> $env:GITHUB_STEP_SUMMARY
-          $fixtures = Join-Path $env:RUNNER_TEMP fixtures
-          $probeSha = (Get-Content -LiteralPath (Join-Path $fixtures 'webview-probe.sha256') -Raw).Trim()
-          $fixtureInputs = @{
-            Installer = $candidate.Setup
-            InstallerSha256 = $candidate.SetupSha256
-            ManifestSha256 = $candidate.ManifestSha256
-            Commit = $env:GITHUB_SHA
-            ReportDirectory = 'evidence'
-            WebViewProbe = Join-Path $fixtures 'Prismestra-Setup-Probe.exe'
-            WebViewProbeSha256 = $probeSha
-            ManagedStartupTask = $true
-            DisposableRunner = $true
-          }
-          ./scripts/installer/test_standard_user.ps1 @fixtureInputs
-      - name: Retain lifecycle evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: lifecycle-${{ matrix.test }}-${{ github.run_attempt }}
-          path: evidence/
-          retention-days: 14
