@@ -78,6 +78,7 @@ class LocalGitHub:
         self.downloads = 0
         self.interrupt_upload = False
         self.move_master = False
+        self.move_tag_after_upload = False
         self.asset_sequence = 50
 
     def releases(self):
@@ -132,6 +133,8 @@ class LocalGitHub:
             self.release["assets"].append(asset | {"state": "starter", "size": 0, "digest": None})
             raise subprocess.CalledProcessError(1, args)
         self.release["assets"].append(asset)
+        if self.move_tag_after_upload:
+            self.replies[f"{publisher.ROUTE}/git/ref/tags/{self.tag}"] = {"object": {"sha": "f" * 40}}
 
 
 class Publication(unittest.TestCase):
@@ -244,6 +247,13 @@ class Publication(unittest.TestCase):
             self.publish()
         self.assertTrue(self.github.release["draft"])
         self.assertEqual(self.github.changes, ["create", *sorted(self.names[:3])])
+
+    def test_tag_change_between_uploads_leaves_verified_asset_in_draft(self):
+        self.github.move_tag_after_upload = True
+        with self.assertRaisesRegex(ValueError, "live release tag differs"):
+            self.publish()
+        self.assertTrue(self.github.release["draft"])
+        self.assertEqual(self.github.changes, ["create", sorted(self.names[:3])[0]])
 
     def test_invalid_provenance_or_bytes_never_mutate_release(self):
         artifact = self.github.replies[fixture.ARTIFACT_ROUTE]

@@ -259,7 +259,10 @@ class StableRelease:
                        f'attempt {candidate["run_attempt"]}, artifact {candidate["artifact_id"]} sha256:{candidate["artifact_sha256"]} -->')
         if published is not None:
             data = self.github.obj(f"{RELEASES}/tags/{self.tag}")
-            return self.published_url(data, published, replay=True)
+            if (not positive_id(data.get("id")) or data["id"] != published
+                    or data.get("tag_name") != self.tag or not public_release(data)):
+                raise ValueError("Expected an already published stable release for this tag.")
+            return self.published_url(self.github.obj(f"{RELEASES}/{published}"), published, replay=True)
 
         archive, expires = get_archive(candidate)
         directory = self.record_path.parent / "candidate"
