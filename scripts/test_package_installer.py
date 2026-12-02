@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -409,7 +410,10 @@ class InstallerPackaging(unittest.TestCase):
         page = source.split("procedure CurPageChanged(", 1)[1].split("#endif", 1)[0]
         self.assertIn("if WizardIsTaskSelected('startmenuicon') then", page)
         self.assertIn("CustomMessage('OpenFromInstallFolder')", page)
-        self.assertIn("double-click Setup from your usual Windows account", page)
+        self.assertIn("CustomMessage('StartupPreferenceDeferred')", page)
+        self.assertRegex(
+            source, r"(?m)^en\.StartupPreferenceDeferred=.*double-click Setup from your usual Windows account",
+        )
 
     def test_setup_notifies_only_interactive_verified_legacy_deferrals(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
@@ -430,10 +434,27 @@ class InstallerPackaging(unittest.TestCase):
             r"if \(Step = ssDone\) and not WizardSilent and LegacyStartupPermissionsDeferred then"
             r"\s*SuppressibleMsgBox\(",
         )
-        self.assertIn("old Prismestra sign-in tasks", finish)
-        self.assertIn("entries whose actions reference the folder", finish)
-        self.assertIn("See the Setup log", finish)
+        self.assertIn("ExpandConstant('{cm:LegacyStartupPermissionsDeferred}')", finish)
+        notice = re.search(r"(?m)^en\.LegacyStartupPermissionsDeferred=(.+)$", source)[1]
+        self.assertIn("old Prismestra sign-in tasks", notice)
+        self.assertIn("entries whose actions reference the folder", notice)
+        self.assertIn("See the Setup log", notice)
         self.assertNotRegex(finish, r"(?m)^\s*#[0-9]")
+
+    def test_setup_custom_message_languages_cover_the_same_keys_and_parameters(self):
+        source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
+        messages = source.split("[CustomMessages]", 1)[1].split("[Tasks]", 1)[0]
+        languages = {}
+        for language in ("en", "ru"):
+            entries = re.findall(rf"(?m)^{language}\.([A-Za-z0-9]+)=(.+)$", messages)
+            languages[language] = dict(entries)
+            self.assertEqual(len(entries), len(languages[language]))
+        self.assertEqual(languages["en"].keys(), languages["ru"].keys())
+        for key, english in languages["en"].items():
+            with self.subTest(message=key):
+                russian = languages["ru"][key]
+                self.assertRegex(russian, r"[А-Яа-яЁё]")
+                self.assertCountEqual(re.findall(r"%[1-9n]", english), re.findall(r"%[1-9n]", russian))
 
     def test_setup_resolves_required_runtimes_before_stopping_the_resident(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
