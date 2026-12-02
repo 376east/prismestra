@@ -16,7 +16,7 @@ Prismestra 0.2.4 Light and Offline Setup are unsigned. If [Windows SmartScreen](
 
 GitHub shows the SHA-256 digest beside each installer under **Assets** on the [official release page](https://github.com/376east/prismestra/releases/latest). With PowerShell open in your Downloads folder, run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\FILE'` with `FILE` replaced by the exact name of the installer you downloaded. Compare the result with the checksum on that installer’s release before running it.
 
-Setup installs Prismestra in Program Files and adds it to the Start menu. During a fresh install, sign-in startup and the desktop shortcut are off by default. Select them on the additional tasks page if you want them. If PawnIO is missing, Setup also offers it for supported RAM and motherboard lighting.
+Setup installs Prismestra in Program Files and adds it to the Start menu. Setup opens in Russian when Windows uses Russian as its display language, and in English otherwise. On a fresh install, sign-in startup and the desktop shortcut are selected. Clear either option before clicking **Install** to opt out. If PawnIO is missing, Setup also offers it for supported RAM and motherboard lighting.
 
 ## Updates and uninstall
 
