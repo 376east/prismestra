@@ -5,11 +5,11 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from zipfile import BadZipFile
 
 from component_archive import json_object
-
-
-PUBLISHER = Path("scripts/installer/publish_promoted_candidate.ps1")
+from publish_stable import promote_candidate
+from stable_release_record import OBJECT_ID, version_for_tag
 
 
 def promote(inherited_env):
@@ -30,10 +30,9 @@ def promote(inherited_env):
     workspace = Path(env["GITHUB_WORKSPACE"]).resolve(strict=True)
     temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
     tag = env["RELEASE_TAG"]
+    version_for_tag(tag)
     commit, tag_object, trusted_commit = (env[key] for key in ("RELEASE_COMMIT", "RELEASE_TAG_OBJECT", "GITHUB_SHA"))
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or not all(
-        re.fullmatch(r"[0-9a-f]{40}", value) for value in (commit, tag_object, trusted_commit)
-    ):
+    if not all(re.fullmatch(OBJECT_ID, value) for value in (commit, tag_object, trusted_commit)):
         raise ValueError("Expected the verified Stable tag, tag object and commit.")
     ref = f"refs/tags/{tag}"
     for args, expected, message in (
@@ -52,21 +51,16 @@ def promote(inherited_env):
         checkout = scratch / "checkout"
         subprocess.run(["git", "worktree", "add", "--detach", checkout, commit], cwd=workspace, env=env, check=True)
         try:
-            command = ["pwsh", "-NoProfile", "-NonInteractive", "-File", workspace / PUBLISHER,
-                       "-Tag", tag, "-Commit", commit, "-TagObject", tag_object,
-                       "-PromotionRecordPath", record_path, "-OutputDirectory", temp / "stable-candidate"]
-            if use_reserve:
-                command += ["-ReserveUrl", reserve]
-            subprocess.run(command, cwd=checkout, env=env, check=True)
+            return promote_candidate(checkout, env, tag, commit, tag_object, record_path,
+                                     reserve if use_reserve else "")
         finally:
             subprocess.run(["git", "worktree", "remove", "--force", checkout], cwd=workspace, env=env, check=True)
 
 
 if __name__ == "__main__":
     try:
-        promote(os.environ)
+        print(promote(os.environ))
     except subprocess.CalledProcessError as error:
-        # A nested command may contain the private reserve URL.
         raise SystemExit(f"Stable promotion command failed with exit code {error.returncode}.") from None
-    except (OSError, KeyError, ValueError) as error:
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, BadZipFile) as error:
         raise SystemExit(f"Stable promotion: {error}") from None

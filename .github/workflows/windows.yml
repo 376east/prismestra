@@ -215,6 +215,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/stage-device-lookup
+      - name: Test Stable publication on Linux
+        run: python3 scripts/test_promote_stable.py
 
   required:
     name: Required Windows checks
