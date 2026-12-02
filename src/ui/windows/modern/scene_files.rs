@@ -81,14 +81,18 @@ pub(super) fn execute(
                 prepare(state, request, file, true)
             }
             Operation::Open => {
-                let Some(path) = super::super::file_dialog(hwnd, false, filter, "json")? else {
+                let Some(path) =
+                    super::super::file_dialog(hwnd, state.language, false, filter, "json")?
+                else {
                     return Ok(json!({"cancelled":true}));
                 };
                 prepare(state, request, SceneFile::load(&path)?, true)
             }
             Operation::Save { file } => {
                 file.validate()?;
-                let Some(path) = super::super::file_dialog(hwnd, true, filter, "json")? else {
+                let Some(path) =
+                    super::super::file_dialog(hwnd, state.language, true, filter, "json")?
+                else {
                     return Ok(json!({"cancelled":true}));
                 };
                 file.save(&path)?;
