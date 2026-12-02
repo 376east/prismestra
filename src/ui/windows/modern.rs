@@ -1210,7 +1210,13 @@ fn active_scene_id<'a>(
     if let Some(ActiveSceneSelection::BrightnessAdjusted { id, scene: applied }) = selected
         && applied == scene
     {
-        return id.as_deref();
+        return id.as_deref().filter(|id| {
+            session.catalog.entries.iter().any(|entry| entry.id == *id)
+                || session
+                    .built_in_cards
+                    .iter()
+                    .any(|card| card["id"].as_str() == Some(*id))
+        });
     }
     let matching = || {
         session
@@ -1236,6 +1242,17 @@ fn active_scene_id<'a>(
         .iter()
         .find(|card| card["scene"] == scene)
         .and_then(|card| card["id"].as_str())
+}
+
+fn detach_deleted_brightness_scene(
+    selection: &mut Option<(u64, ActiveSceneSelection)>,
+    deleted: &str,
+) {
+    if let Some((_, ActiveSceneSelection::BrightnessAdjusted { id, .. })) = selection
+        && id.as_deref() == Some(deleted)
+    {
+        *id = None;
+    }
 }
 
 fn current_active_scene_id<'a>(app: &'a App, session: &'a Session) -> Option<&'a str> {
@@ -1893,6 +1910,8 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             }
         }
         Command::DeleteScene { id } => {
+            let mut app = state.app.try_borrow_mut().map_err(|_| "Редактор занят")?;
+            let app = app.as_mut().ok_or("Нет сессии")?;
             let mut s = state.modern_session.borrow_mut();
             let s = s.as_mut().ok_or("Нет интерфейса")?;
             let state_dir = s
@@ -1906,6 +1925,7 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                 .set(state_dir, &id, None)?;
             s.catalog.remove(&s.catalog_path, &id)?;
             s.catalog_view.remove(&id);
+            detach_deleted_brightness_scene(&mut app.active_library_scene, &id);
         }
         Command::Classic { page: requested } => {
             let (_, id) = page(&requested)?;
@@ -2192,6 +2212,7 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             }
         }
     }
+
     Ok(true)
 }
 
@@ -2596,6 +2617,52 @@ mod tests {
         let enabled = enabled.merged(&added).unwrap();
         assert!(enabled.lighting.setup.devices[editor.index].enabled);
         applied.local.validate(&enabled).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_brightness_adjusted_scene_does_not_activate_a_reused_id() {
+        let path =
+            std::env::temp_dir().join(format!("prismestra-active-deleted-{}", std::process::id()));
+        let mut applied = crate::ui::catalog::plum_dawn().scene;
+        applied.brightness = 22;
+        let mut session = Session::load(&path, &applied).unwrap();
+        let mut selection = Some((
+            1,
+            ActiveSceneSelection::BrightnessAdjusted {
+                id: Some("reuse".into()),
+                scene: applied.clone(),
+            },
+        ));
+        let entry = crate::ui::catalog::Entry {
+            id: "reuse".into(),
+            name: "Before delete".into(),
+            scene: applied.clone(),
+        };
+        session.catalog.entries = vec![entry];
+        assert_eq!(
+            active_scene_id(&session, &applied, selection.as_ref().map(|(_, item)| item)),
+            Some("reuse")
+        );
+        session.catalog.entries.clear();
+        assert_eq!(
+            active_scene_id(&session, &applied, selection.as_ref().map(|(_, item)| item)),
+            None
+        );
+        detach_deleted_brightness_scene(&mut selection, "reuse");
+        let mut replacement = applied.clone();
+        replacement.effect = crate::lighting::scene::Effect::Breathing;
+        session.catalog.entries.push(crate::ui::catalog::Entry {
+            id: "reuse".into(),
+            name: "After delete".into(),
+            scene: replacement,
+        });
+        assert_eq!(
+            active_scene_id(&session, &applied, selection.as_ref().map(|(_, item)| item)),
+            None
+        );
+        assert!(
+            matches!(selection, Some((1, ActiveSceneSelection::BrightnessAdjusted { id: None, scene })) if scene == applied)
+        );
     }
 
     #[test]
