@@ -319,7 +319,15 @@ mod tests {
             ticket,
             &outbox,
             || false,
-            || false
+            || {
+                use std::ffi::OsStr;
+                !super::super::retry::installed_image_conflicts(
+                    OsStr::new("OPENRGB.exe"),
+                    Some(OsStr::new("OpenRGB.exe")),
+                    OsStr::new(r"\Device\FixtureVolume\Prismestra\OpenRGB.exe"),
+                    || None,
+                )
+            }
         ));
         assert!(path.exists());
         assert!(!reconcile_fixture(

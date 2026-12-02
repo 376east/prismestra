@@ -152,12 +152,20 @@ pub(super) fn reinstalled_processes_absent(
         };
         let name = OsString::from_wide(&entry.szExeFile[..end]);
         installed.iter().any(|(image, native)| {
-            image
-                .file_name()
-                .is_some_and(|expected| name.eq_ignore_ascii_case(expected))
-                && live_native_image(pid).is_none_or(|actual| actual.eq_ignore_ascii_case(native))
+            installed_image_conflicts(&name, image.file_name(), native, || live_native_image(pid))
         })
     })
+}
+
+#[cfg(windows)]
+pub(super) fn installed_image_conflicts(
+    name: &std::ffi::OsStr,
+    expected: Option<&std::ffi::OsStr>,
+    native: &std::ffi::OsStr,
+    read_image: impl FnOnce() -> Option<std::ffi::OsString>,
+) -> bool {
+    expected.is_some_and(|expected| name.eq_ignore_ascii_case(expected))
+        && read_image().is_none_or(|actual| actual.eq_ignore_ascii_case(native))
 }
 
 // Only open the two verified local package files. Never open a path taken
