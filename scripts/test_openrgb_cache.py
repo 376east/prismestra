@@ -413,21 +413,19 @@ class OpenRGBCacheTests(unittest.TestCase):
             "RUSTUP_TOOLCHAIN": "pinned-toolchain", "OPENRGB_CACHE_KEY": self.key,
         }
         cases = (
-            ("pull_request", {"OPENRGB_HIT": "true"}, "pr_check", True, False),
-            ("pull_request", {"PR_LIGHT_ONLY": "true"}, "light_only", False, False),
-            ("push", {"PRODUCTION_ONLY": "true", "OPENRGB_WRITE": "true"}, "release_minimum", True, False),
-            ("workflow_dispatch", {}, None, True, True),
-            ("workflow_dispatch", {"OPENRGB_ONLY": "true", "OPENRGB_WRITE": "true"}, "openrgb_only", False, False),
+            ("pull_request", {"OPENRGB_HIT": "true"}, "pr_check", True),
+            ("pull_request", {"PR_LIGHT_ONLY": "true"}, "light_only", False),
+            ("push", {"OPENRGB_WRITE": "true"}, "release_minimum", True),
+            ("workflow_dispatch", {"OPENRGB_WRITE": "true"}, "openrgb_only", False),
         )
-        for event, extra, mode, emits_artifact, emits_fixtures in cases:
+        for event, extra, mode, emits_artifact in cases:
             with self.subTest(event=event, mode=mode), patch.dict(
                 candidate.os.environ, {**env, **extra, "GITHUB_EVENT_NAME": event}, clear=True,
             ), patch.object(candidate, "build") as build, patch.object(candidate, "run") as run:
                 flags.write_text("")
                 candidate.main(["--github-step", "build"])
                 args, _, cache_path, key = build.call_args.args
-                if mode:
-                    self.assertTrue(getattr(args, mode))
+                self.assertTrue(getattr(args, mode))
                 expects_cache = bool(extra.get("OPENRGB_HIT") or extra.get("OPENRGB_WRITE"))
                 self.assertEqual(key, self.key if expects_cache else None)
                 self.assertEqual(cache_path, self.root / "prismestra-openrgb-cache" if expects_cache else None)
@@ -438,34 +436,35 @@ class OpenRGBCacheTests(unittest.TestCase):
                 outputs = dict(line.split("=", 1) for line in flags.read_text().splitlines())
                 self.assertEqual(outputs["openrgb_cache_ready"], "False")
                 self.assertEqual(outputs.get("candidate"), "prismestra-compiled-3" if emits_artifact else None)
-                self.assertEqual(outputs.get("fixtures"), "prismestra-lifecycle-inputs-3" if emits_fixtures else None)
+                self.assertNotIn("fixtures", outputs)
                 self.assertEqual(outputs.get("sums_sha256"), hashlib.sha256(b"fixture").hexdigest()
                                  if emits_artifact else None)
         with self.assertRaisesRegex(ValueError, "fingerprinted hosted master"):
-            candidate.github_build_args({**env, "OPENRGB_ONLY": "true", "OPENRGB_HIT": "true"})
+            candidate.github_build_args({**env, "GITHUB_EVENT_NAME": "workflow_dispatch", "OPENRGB_HIT": "true"})
 
     def test_github_version_revalidates_exact_stable_asset(self):
-        env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "376east/prismestra",
-               "REQUESTED_INSTALLER_VERSION": "auto", "TEST_STABLE_UPGRADE": "true"}
         pin = candidate.read(candidate.INSTALLER / "stable-upgrade-baseline.lock.json")
         stable = pin["version"].removesuffix(".0")
+        major, minor, patch_version = map(int, stable.split("."))
+        version = f"{major}.{minor}.{patch_version + 1}.0"
+        env = {"GITHUB_EVENT_NAME": "push", "GITHUB_REPOSITORY": "376east/prismestra",
+               "REQUESTED_INSTALLER_VERSION": version}
         asset = {"name": pin["file"], "state": "uploaded", "digest": f"sha256:{pin['sha256']}",
                  "size": pin["size"], "browser_download_url": pin["source"]}
         latest = {"tag_name": f"v{stable}", "assets": [asset]}
         with patch.object(candidate.subprocess, "check_output") as gh:
             self.assertEqual(candidate.github_version({"GITHUB_EVENT_NAME": "pull_request"}), "0.0.0.1")
+            with self.assertRaisesRegex(ValueError, "requires a pull request or Stable push"):
+                candidate.github_version({"GITHUB_EVENT_NAME": "workflow_dispatch"})
             gh.assert_not_called()
             gh.return_value = json.dumps(latest).encode()
-            self.assertEqual(candidate.github_version(env), f"{stable}.1")
+            self.assertEqual(candidate.github_version(env), version)
             with self.assertRaisesRegex(ValueError, "newer than"):
                 candidate.github_version({**env, "REQUESTED_INSTALLER_VERSION": pin["version"]})
             asset["digest"] = "sha256:" + "0" * 64
             gh.return_value = json.dumps(latest).encode()
             with self.assertRaisesRegex(ValueError, "baseline pin"):
                 candidate.github_version(env)
-            with self.assertRaisesRegex(ValueError, "baseline pin"):
-                candidate.github_version({**env, "GITHUB_EVENT_NAME": "push", "TEST_STABLE_UPGRADE": "false"})
-            self.assertEqual(candidate.github_version({**env, "TEST_STABLE_UPGRADE": "false"}), f"{stable}.1")
 
     def test_candidate_passes_the_exact_cli_cache_key_after_fetching_prerequisites(self):
         output = self.root / "output"

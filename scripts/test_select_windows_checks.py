@@ -121,8 +121,6 @@ class SelectionTest(unittest.TestCase):
                 "scripts/test_package_installer.py",
                 "scripts/test_package_release.py",
                 "scripts/component_archive.py",
-                "scripts/installer/verify_upgrade_receipts.ps1",
-                "scripts/portable/Configure OpenRGB.ps1",
                 "components/openrgb/source-lock.json",
                 "resources/lcd/README.md",
                 "src/bin/prismestra-legacy-startup/main.rs",

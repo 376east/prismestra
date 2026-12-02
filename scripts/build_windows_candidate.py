@@ -172,8 +172,11 @@ def github_outputs(env, **outputs):
 
 
 def github_version(env):
-    if env["GITHUB_EVENT_NAME"] == "pull_request":
+    event = env["GITHUB_EVENT_NAME"]
+    if event == "pull_request":
         return "0.0.0.1"
+    if event != "push":
+        raise ValueError("Setup version selection requires a pull request or Stable push")
     latest = json.loads(subprocess.check_output(
         ["gh", "api", f"repos/{env['GITHUB_REPOSITORY']}/releases/latest"], env=env,
     ))
@@ -181,19 +184,16 @@ def github_version(env):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError("Could not identify the published stable release")
     stable = f"{tag[1:]}.0"
-    if env["GITHUB_EVENT_NAME"] == "push" or env.get("TEST_STABLE_UPGRADE") == "true":
-        pin = read(INSTALLER / "stable-upgrade-baseline.lock.json")
-        assets = [asset for asset in latest["assets"] if asset["name"] == pin["file"]]
-        if stable != pin["version"] or len(assets) != 1 or any(
-            assets[0][key] != expected for key, expected in {
-                "state": "uploaded", "digest": f"sha256:{pin['sha256']}",
-                "size": pin["size"], "browser_download_url": pin["source"],
-            }.items()
-        ):
-            raise ValueError("Update the stable upgrade baseline pin to the current published Setup")
+    pin = read(INSTALLER / "stable-upgrade-baseline.lock.json")
+    assets = [asset for asset in latest["assets"] if asset["name"] == pin["file"]]
+    if stable != pin["version"] or len(assets) != 1 or any(
+        assets[0][key] != expected for key, expected in {
+            "state": "uploaded", "digest": f"sha256:{pin['sha256']}",
+            "size": pin["size"], "browser_download_url": pin["source"],
+        }.items()
+    ):
+        raise ValueError("Update the stable upgrade baseline pin to the current published Setup")
     version = env["REQUESTED_INSTALLER_VERSION"]
-    if version == "auto":
-        version = f"{tag[1:]}.1"
     if (not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", version)
             or tuple(map(int, version.split("."))) <= tuple(map(int, stable.split(".")))):
         raise ValueError(f"Setup version must be newer than the published stable version {stable}")
@@ -211,15 +211,18 @@ def github_build_args(env):
         args += ["--openrgb-cache", str(temp / "prismestra-openrgb-cache"), "--openrgb-cache-key", key]
         if cache_write:
             args.append("--write-openrgb-cache")
-    if env.get("OPENRGB_ONLY") == "true":
+    event = env["GITHUB_EVENT_NAME"]
+    if event == "workflow_dispatch":
         if not (key and cache_write):
             raise ValueError("Warm-up requires a fingerprinted hosted master runner")
         return args + ["--openrgb-only"]
     args += ["--version", env["INSTALLER_VERSION"]]
-    if env["GITHUB_EVENT_NAME"] == "pull_request":
+    if event == "pull_request":
         args.append("--pr-check")
-    elif env.get("PRODUCTION_ONLY") == "true":
+    elif event == "push":
         args.append("--stable-build")
+    else:
+        raise ValueError(f"Unknown Windows build event: {event}")
     if env.get("PR_LIGHT_ONLY") == "true":
         args.append("--light-only")
     return args
@@ -230,8 +233,6 @@ def github_build_outputs(env, args):
     if not (args.openrgb_only or args.light_only):
         attempt = env["GITHUB_RUN_ATTEMPT"]
         outputs["candidate"] = f"prismestra-compiled-{attempt}"
-        if not (args.pr_check or args.release_minimum):
-            outputs["fixtures"] = f"prismestra-lifecycle-inputs-{attempt}"
         outputs["sums_sha256"] = sha256(args.output / "candidate/SHA256SUMS.txt")
     github_outputs(env, **outputs)
 

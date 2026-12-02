@@ -66,7 +66,7 @@ class PackageChecks(unittest.TestCase):
             portable.mkdir(parents=True)
             (source / "docs").mkdir()
             binary.mkdir()
-            for name in ("Launch Prismestra.ps1", "Open Prismestra.cmd", "Start saved scene.cmd", "Configure OpenRGB.ps1"):
+            for name in ("legacy-launcher.cmd", "legacy-launcher.ps1"):
                 (portable / name).write_text(name, encoding="utf-8")
             (source / "docs/portable-launch.md").write_text("instructions", encoding="utf-8")
             (source / "docs/managed-openrgb.md").write_text("backend instructions", encoding="utf-8")
@@ -108,11 +108,6 @@ class PackageChecks(unittest.TestCase):
             for name, contents in existing.items():
                 self.assertEqual((old_root / name).read_bytes(), contents)
 
-            source_archive = root / "source.zip"
-            release.write_zip(source, source_archive)
-            with zipfile.ZipFile(source_archive) as package:
-                self.assertEqual(package.read(f"{source.name}/scripts/portable/Configure OpenRGB.ps1"),
-                                 b"Configure OpenRGB.ps1")
 
     def test_retain_binary_zip_copies_the_checked_archive_without_repacking(self):
         manifest = {"version": "0.1.0", "commit": "a" * 40, "target": "x86_64-pc-windows-msvc"}
