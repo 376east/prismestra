@@ -504,7 +504,7 @@ impl HelperAuthority {
     }
 }
 
-fn native_image(process: HANDLE) -> Result<OsString, String> {
+pub(super) fn native_image(process: HANDLE) -> Result<OsString, String> {
     process_image(process, PROCESS_NAME_NATIVE)
 }
 
