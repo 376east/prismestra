@@ -91,18 +91,26 @@ impl Startup {
     }
     pub(super) fn cancel(&mut self, reason: CancellationReason) {
         self.coordinator.cancel(reason);
+        // An edit cancels auto-apply. The same profile can still preview the
+        // channel metadata already returned by discovery.
+        if !matches!(
+            reason,
+            CancellationReason::ProfileDirty | CancellationReason::EditorDirty
+        ) {
+            self.unconfigured_argb.clear();
+        }
         self.cancel_work();
     }
 
     pub(super) fn profile_open_requested(&mut self, portable: bool) {
         if self.coordinator.profile_open_requested(portable) {
+            self.unconfigured_argb.clear();
             self.cancel_work();
         }
     }
 
     fn cancel_work(&mut self) {
         self.discovery_diagnostics.clear();
-        self.unconfigured_argb.clear();
         self.unknown_openrgb_controller = false;
         self.worker.cancel();
     }
@@ -120,20 +128,24 @@ impl Startup {
                 || self.reported_phase != Some(self.coordinator.phase())
                 || self.reported_intent != Some(intent))
     }
+    fn unconfigured_argb_for(
+        &self,
+        path: Option<&Path>,
+        context: u64,
+    ) -> &[crate::transport::openrgb::UnconfiguredArgb] {
+        if !self.coordinator.matches_context(path, context) {
+            return &[];
+        }
+        &self.unconfigured_argb
+    }
 }
 
 impl App {
     pub(super) fn startup_unconfigured_argb(
         &self,
     ) -> &[crate::transport::openrgb::UnconfiguredArgb] {
-        if !self
-            .first_run
-            .coordinator
-            .matches_context(self.path.as_deref(), self.context_revision)
-        {
-            return &[];
-        }
-        &self.first_run.unconfigured_argb
+        self.first_run
+            .unconfigured_argb_for(self.path.as_deref(), self.context_revision)
     }
 
     fn set_first_run_status(&mut self, label: &'static str, message: impl Into<String>) {
@@ -771,6 +783,53 @@ mod tests {
             .coordinator
             .retry_search(runtime.document(), &profile, 1, Instant::now());
         assert_eq!(startup.coordinator.cancellation_reason(), None);
+    }
+
+    #[test]
+    fn clean_profile_keeps_argb_preview_when_edits_cancel_discovery() {
+        use crate::transport::openrgb::{UnconfiguredArgb, ZoneChannel};
+
+        let (_fixture, profile, _, _) = crate::app::installed::tests::fresh_profile();
+        let saved_profile = std::fs::read(&profile).unwrap();
+        let document = Document::load(&profile).unwrap();
+        assert!(document.lighting.setup.devices.is_empty());
+        let controller = UnconfiguredArgb {
+            label: "B650 EAGLE AX".into(),
+            channels: vec![ZoneChannel {
+                id: "0".into(),
+                label: "ARGB 1".into(),
+                leds: 0,
+                mode: "manual",
+                min: 1,
+                max: 120,
+                empty_manual: true,
+            }],
+        };
+        for reason in [
+            CancellationReason::ProfileDirty,
+            CancellationReason::EditorDirty,
+        ] {
+            let mut startup = Startup::new(true);
+            startup
+                .coordinator
+                .retry_search(&document, &profile, 1, Instant::now());
+            startup.unconfigured_argb.push(controller.clone());
+
+            startup.cancel(reason);
+
+            assert_eq!(startup.coordinator.phase(), Phase::Cancelled);
+            assert_eq!(startup.coordinator.cancellation_reason(), Some(reason));
+            assert_eq!(
+                startup.unconfigured_argb_for(Some(&profile), 1),
+                std::slice::from_ref(&controller)
+            );
+            assert!(startup.unconfigured_argb_for(Some(&profile), 2).is_empty());
+            assert!(startup.unconfigured_argb_for(None, 1).is_empty());
+            assert_eq!(std::fs::read(&profile).unwrap(), saved_profile);
+
+            startup.cancel(CancellationReason::Shutdown);
+            assert!(startup.unconfigured_argb_for(Some(&profile), 1).is_empty());
+        }
     }
 
     #[test]
