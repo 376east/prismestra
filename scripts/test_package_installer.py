@@ -382,14 +382,18 @@ class InstallerPackaging(unittest.TestCase):
         conflict = "WizardIsTaskSelected('autostart') and WizardIsTaskSelected('disableautostart')"
         self.assertLess(prepare.index(conflict), prepare.index("GuardInstall('Check')"))
 
-    def test_desktop_shortcut_is_optional_and_starts_the_installed_session(self):
+    def test_shortcuts_are_optional_and_start_the_installed_session(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
         tasks = source.split("[Tasks]", 1)[1].split("[Files]", 1)[0]
+        self.assertIn('Name: "startmenuicon"; Description: "{cm:CreateStartMenuShortcut}"\n', tasks)
         self.assertRegex(tasks, r'Name: "desktopicon"; Description: "\{cm:CreateDesktopIcon\}"; Check: IsFreshStartupInstall')
         self.assertRegex(tasks, r'Name: "desktopicon";[^\n]*Flags: unchecked; Check: IsStartupUpdate')
         icons = source.split("[Icons]", 1)[1].split("[UninstallDelete]", 1)[0]
-        self.assertRegex(icons, r'Name: "\{autoprograms\}[^\n]*Parameters: "--installed"')
+        self.assertRegex(icons, r'Name: "\{autoprograms\}[^\n]*Parameters: "--installed";[^\n]*Tasks: startmenuicon')
         self.assertRegex(icons, r'Name: "\{autodesktop\}[^\n]*Parameters: "--installed";[^\n]*Tasks: desktopicon')
+        install = source.split("procedure CurStepChanged(", 1)[1].split("procedure RemoveLoadedRunEntries", 1)[0]
+        self.assertLess(install.index("UpdateFinalized := True"), install.index("DeleteFile(StartMenuShortcut)"))
+        self.assertIn("if StartupUpdate and not WizardIsTaskSelected('startmenuicon') and", install)
 
     def test_setup_uses_the_standard_finish_checkbox_without_elevated_launch(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
@@ -403,7 +407,8 @@ class InstallerPackaging(unittest.TestCase):
         self.assertIn("UpdateFinalized and not RebootRequired", offer)
         self.assertIn("(SetupOriginalSID <> '') and GuardInstall('Check')", offer)
         page = source.split("procedure CurPageChanged(", 1)[1].split("#endif", 1)[0]
-        self.assertIn("Open it from the Start menu", page)
+        self.assertIn("if WizardIsTaskSelected('startmenuicon') then", page)
+        self.assertIn("CustomMessage('OpenFromInstallFolder')", page)
         self.assertIn("double-click Setup from your usual Windows account", page)
 
     def test_setup_notifies_only_interactive_verified_legacy_deferrals(self):

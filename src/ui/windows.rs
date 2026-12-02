@@ -1769,6 +1769,13 @@ impl App {
                         .1
                         .clone()
                 };
+                let editor = self.editor.as_ref().ok_or("Нет редактора")?;
+                if f.key == "enabled"
+                    && value == "true"
+                    && let Some(binding) = self.editor_device_binding(editor)
+                {
+                    binding.guard_enable(self.language)?;
+                }
                 self.editor
                     .as_mut()
                     .ok_or("Нет редактора")?
@@ -2046,6 +2053,17 @@ impl App {
                 .into());
         }
         Ok(())
+    }
+
+    fn editor_device_binding(
+        &self,
+        editor: &crate::ui::editor::Editor,
+    ) -> Option<connections::EditorDeviceBinding> {
+        connections::editor_device_binding(
+            editor,
+            self.runtime.document(),
+            self.native_lighting.as_ref(),
+        )
     }
 
     fn apply_editor_document(

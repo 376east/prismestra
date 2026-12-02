@@ -838,6 +838,39 @@ assert.equal(discoveryAnnouncement.textContent, 'Найдено устройст
 console.log('PASS: candidate identity, applied precedence, metadata replacement, empty device selection');
 
 {
+ const fusion={id:'manual-fusion',label:'Fusion',role:'canvas',driver:{type:'fusion2'},leds:8,rate_hz:25,enabled:false};
+ const incumbent={...fusion,id:'live-rgb',label:'Live RGB',enabled:true};
+ const fields=[{key:'enabled',label:'Включено',value:'false',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]}];
+ const snapshot=(deviceBinding,devices,draftDevices,dirty=false)=>receiveDeviceState('snapshot',{...initial,
+  devices,draftDevices,deviceCandidates:[fusion],
+  editor:{page:'devices',index:draftDevices.indexOf(fusion),deviceId:fusion.id,targets:draftDevices.map(d=>d.label),fields,dirty,deviceBinding},
+ });
+ const click=dataset=>events.click({target:{closest:()=>({dataset,hasAttribute:()=>false})}});
+ vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
+ snapshot('draftOnly',[incumbent],[incumbent,fusion],true);
+ assert.match(mainMarkup,/data-device-id="manual-fusion"/);
+ assert.match(mainMarkup,/device-status-manual-fusion">В черновике/);
+ assert.doesNotMatch(mainMarkup,/data-candidate-id="manual-fusion"|data-output-status="manual-fusion"|data-connection-device="manual-fusion"/);
+ assert.match(mainMarkup,/Сначала примените добавление/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="false" selected>Нет<\/option><\/select>/);
+ click({deviceId:fusion.id});
+ assert.deepEqual(commands.at(-1),{op:'select_device',id:fusion.id});
+ snapshot('draftOnly',[incumbent],[incumbent],true);
+ assert.doesNotMatch(mainMarkup,/data-device-id="manual-fusion"/);
+
+ snapshot('unbound',[incumbent,fusion],[incumbent,fusion]);
+ assert.match(mainMarkup,/data-connection-device="manual-fusion"[^>]*>Настроить привязку/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="false" selected>Нет<\/option><\/select>/);
+ click({view:'connections',connectionDevice:fusion.id});
+ assert.deepEqual(commands.at(-1),{op:'page',page:'connections',device:fusion.id});
+ vm.runInContext('view="devices";pendingView=null',context);
+ snapshot('bound',[incumbent,fusion],[incumbent,fusion]);
+ assert.doesNotMatch(mainMarkup,/id="device-binding-hint"/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"/);
+}
+console.log('PASS: draft, unbound and bound device states target the correct logical device');
+
+{
  const empty = {...foundState, devices: [], deviceCandidates: [], startupDiscoveryRetry: true};
  vm.runInContext('view="library"',context);
  receiveDeviceState('snapshot', empty);

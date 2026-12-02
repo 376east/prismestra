@@ -1249,6 +1249,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
             "page": page_name(editor.page),
             "index": editor.index,
             "deviceId": editor.selected_connection_device(),
+            "deviceBinding": app.editor_device_binding(editor),
             "targets": super::super::editor::Editor::targets(&editor.document, editor.page),
             "fields": fields,
             "dirty": app.editor_dirty
@@ -1336,12 +1337,36 @@ fn stage_fields(app: &mut App, fields: &[EditValue]) -> Result<(), String> {
         return Err("Дождитесь применения параметров".into());
     }
     let current = app.editor.as_ref().ok_or("Нет параметров")?;
-    app.editor = Some(edited_fields(current, fields)?);
+    app.editor = Some(binding_checked_fields(
+        current,
+        fields,
+        app.runtime.document(),
+        app.native_lighting.as_ref(),
+        app.language,
+    )?);
     app.editor_dirty = true;
     app.dirty = true;
     app.refresh_editor(false);
     Ok(())
 }
+fn binding_checked_fields(
+    current: &super::super::editor::Editor,
+    fields: &[EditValue],
+    applied: &Document,
+    local: Option<&crate::app::lighting_outputs::Local>,
+    language: Language,
+) -> Result<super::super::editor::Editor, String> {
+    let next = edited_fields(current, fields)?;
+    if fields
+        .iter()
+        .any(|field| field.key == "enabled" && field.value == "true")
+        && let Some(binding) = connections::editor_device_binding(&next, applied, local)
+    {
+        binding.guard_enable(language)?;
+    }
+    Ok(next)
+}
+
 fn edited_fields(
     current: &super::super::editor::Editor,
     fields: &[EditValue],
@@ -2391,6 +2416,104 @@ pub(super) fn return_to_editor(state: &State) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manual_fusion_can_be_removed_after_rejection_and_enabled_after_binding_apply() {
+        use crate::app::lighting_bindings::{Draft, Workspace};
+        use crate::ui::editor::Editor;
+
+        let (_fixture, path, _, _) = crate::app::installed::tests::fresh_profile();
+        let saved = Document::load(&path).unwrap();
+        let mut editor = Editor {
+            document: saved.clone(),
+            page: Page::Devices,
+            index: 0,
+        };
+        let path = path.with_file_name("fusion-binding-fixture.json");
+        let empty = Workspace::open(&path, &saved).unwrap();
+        editor.add_device("fusion2-27-27").unwrap();
+        let id = editor.selected_device_id().unwrap().to_owned();
+        assert_eq!(
+            json!(connections::editor_device_binding(
+                &editor,
+                &saved,
+                Some(&empty.local)
+            )),
+            "draftOnly"
+        );
+        let enable = [EditValue {
+            key: "enabled".into(),
+            value: "true".into(),
+        }];
+        assert!(
+            binding_checked_fields(&editor, &enable, &saved, Some(&empty.local), Language::Ru)
+                .err()
+                .unwrap()
+                .contains("добавление выключенного")
+        );
+        editor.select_device(&id).unwrap();
+        assert!(!editor.document.lighting.setup.devices[editor.index].enabled);
+        let added = editor.merged(&saved).unwrap();
+        empty.local.validate(&added).unwrap();
+        editor.remove_device().unwrap();
+        assert!(editor.select_device(&id).is_err());
+        assert_eq!(editor.merged(&saved).unwrap(), saved);
+
+        let mut editor = Editor {
+            document: added.clone(),
+            page: Page::Devices,
+            index: 0,
+        };
+        editor.select_device(&id).unwrap();
+        let mut workspace = Workspace::open(&path, &added).unwrap();
+        let device = &added.lighting.setup.devices[editor.index];
+        assert_eq!(
+            json!(connections::editor_device_binding(
+                &editor,
+                &added,
+                Some(&empty.local)
+            )),
+            "unbound"
+        );
+        assert!(
+            binding_checked_fields(&editor, &enable, &added, Some(&empty.local), Language::En)
+                .err()
+                .unwrap()
+                .contains("apply its binding")
+        );
+        workspace
+            .assign(
+                &added,
+                device,
+                &Draft {
+                    endpoint:
+                        r"\\?\hid#vid_048d&pid_5702#fixture#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+                            .into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        workspace.save(&added).unwrap();
+        assert!(
+            binding_checked_fields(&editor, &enable, &added, Some(&empty.local), Language::En)
+                .is_err()
+        );
+        let applied = Workspace::open(&path, &added).unwrap();
+        assert_eq!(
+            json!(connections::editor_device_binding(
+                &editor,
+                &added,
+                Some(&applied.local)
+            )),
+            "bound"
+        );
+        let enabled =
+            binding_checked_fields(&editor, &enable, &added, Some(&applied.local), Language::En)
+                .unwrap();
+        let enabled = enabled.merged(&added).unwrap();
+        assert!(enabled.lighting.setup.devices[editor.index].enabled);
+        applied.local.validate(&enabled).unwrap();
+    }
+
     #[test]
     fn active_library_identity_prefers_the_applied_entry_among_identical_scenes() {
         let path = std::env::temp_dir().join(format!(

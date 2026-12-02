@@ -52,6 +52,16 @@ en.InstallPawnIO=Enable supported RAM and motherboard lighting (installs PawnIO)
 ru.InstallPawnIO=Включить подсветку поддерживаемых модулей памяти и плат (установить PawnIO)
 en.LaunchAfterSetup=Open Prismestra after installation
 ru.LaunchAfterSetup=Открыть Prismestra после установки
+en.CreateStartMenuShortcut=Create a Start menu shortcut
+ru.CreateStartMenuShortcut=Создать ярлык в меню «Пуск»
+en.OpenAfterRestart=Restart Windows to finish installing the required runtimes. Then open Prismestra in your usual Windows account.
+ru.OpenAfterRestart=Перезагрузите Windows для завершения установки компонентов. Затем откройте Prismestra из своей обычной учётной записи.
+en.OpenFromUsualAccount=Prismestra is installed. Open it from your usual Windows account.
+ru.OpenFromUsualAccount=Prismestra установлена. Откройте её из своей обычной учётной записи.
+en.OpenFromStartMenu=Open Prismestra from the Start menu.
+ru.OpenFromStartMenu=Откройте Prismestra из меню «Пуск».
+en.OpenFromInstallFolder=Open %1 (use the --installed argument).
+ru.OpenFromInstallFolder=Запустите %1 с параметром --installed.
 
 [Tasks]
 #ifdef LifecycleTest
@@ -60,6 +70,7 @@ Name: "autostart"; Description: "{cm:StartAtSignIn}"
 Name: "autostart"; Description: "{cm:StartAtSignIn}"; Check: IsFreshStartupInstall
 Name: "autostart"; Description: "{cm:EnableSignInStartup}"; GroupDescription: "{cm:KeepStartupIfUnchanged}"; Flags: unchecked checkedonce; Check: IsStartupUpdate
 Name: "disableautostart"; Description: "{cm:DisableSignInStartup}"; GroupDescription: "{cm:KeepStartupIfUnchanged}"; Flags: unchecked checkedonce; Check: IsStartupUpdate
+Name: "startmenuicon"; Description: "{cm:CreateStartMenuShortcut}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Check: IsFreshStartupInstall
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked; Check: IsStartupUpdate
 #endif
@@ -92,8 +103,10 @@ Source: "prerequisites\PawnIO_setup.exe"; Flags: dontcopy solidbreak
 #endif
 
 [Icons]
+#ifdef LifecycleTest
 Name: "{autoprograms}\{#ShortcutName}"; Filename: "{app}\Prismestra.exe"; Parameters: "--installed"; WorkingDir: "{app}"
-#ifndef LifecycleTest
+#else
+Name: "{autoprograms}\{#ShortcutName}"; Filename: "{app}\Prismestra.exe"; Parameters: "--installed"; WorkingDir: "{app}"; Tasks: startmenuicon
 Name: "{autodesktop}\{#ShortcutName}"; Filename: "{app}\Prismestra.exe"; Parameters: "--installed"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
@@ -708,9 +721,16 @@ begin
   end;
   Message := WizardForm.FinishedLabel.Caption;
   if RebootRequired then
-    Message := 'Restart Windows to finish installing the required runtimes. Then open Prismestra from Start.'
+    Message := CustomMessage('OpenAfterRestart')
   else if SetupOriginalSID = '' then
-    Message := 'Prismestra is installed. Open it from the Start menu in your usual Windows account.';
+    Message := CustomMessage('OpenFromUsualAccount');
+  if RebootRequired or (SetupOriginalSID = '') then begin
+    if WizardIsTaskSelected('startmenuicon') then
+      Message := Message + ' ' + CustomMessage('OpenFromStartMenu')
+    else
+      Message := Message + ' ' +
+        FmtMessage(CustomMessage('OpenFromInstallFolder'), [ExpandConstant('{app}\Prismestra.exe')]);
+  end;
   if StartupPreferenceDeferred then
     Message := Message + #13#10#13#10 +
       'Setup could not change sign-in startup. To try again, double-click Setup from your usual Windows account.';
@@ -726,7 +746,7 @@ var
 #ifdef LifecycleTest
   StartupReady: Boolean;
 #else
-  State: String;
+  State, StartMenuShortcut: String;
 #endif
 begin
   if Step = ssPostInstall then begin
@@ -737,6 +757,10 @@ begin
       RaiseException(UnfinishedUpdateMessage);
     UpdateFinalized := True;
     if not ManagedUpdate then InstallPolicy;
+    StartMenuShortcut := ExpandConstant('{autoprograms}\{#ShortcutName}.lnk');
+    if StartupUpdate and not WizardIsTaskSelected('startmenuicon') and
+      FileExists(StartMenuShortcut) and not DeleteFile(StartMenuShortcut) then
+      Log('Could not remove the previous Prismestra Start menu shortcut.');
     SetupOriginalSID := OriginalStartupSID;
     ApplyStartupPreference(SetupOriginalSID);
 #else
