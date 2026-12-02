@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import promote_stable as release
 import publish_stable as publisher
-from stable_release_record import SCOPE, TRAILER
+from stable_release_record import BUILD_SCHEMA, BUILD_SCOPE, SCOPE, TRAILER
 from verify_candidate import RECEIPT, payload_names
 
 
@@ -30,7 +30,7 @@ class ProtectedPublish(unittest.TestCase):
             workspace.mkdir()
             env = {"GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(root), "GITHUB_SHA": "a" * 40,
                    "RELEASE_TAG": "v1.2.3", "RELEASE_TAG_OBJECT": "b" * 40, "RELEASE_COMMIT": "c" * 40,
-                   "PROMOTION_RECORD": '{"schema":2}', "USE_RESERVE": "true", "RESERVE_ARCHIVE_URL": "fixture",
+                   "PROMOTION_RECORD": '{"schema":3}', "USE_RESERVE": "true", "RESERVE_ARCHIVE_URL": "fixture",
                    "GH_TOKEN": "fixture-github"}
 
             def execute(command, *, cwd, env, check):
@@ -41,7 +41,7 @@ class ProtectedPublish(unittest.TestCase):
 
             def publish(checkout, clean_env, tag, commit, tag_object, record, reserve):
                 self.assertEqual(checkout, record.parent / "checkout")
-                self.assertEqual(record.read_bytes(), b'{"schema":2}')
+                self.assertEqual(record.read_bytes(), b'{"schema":3}')
                 self.assertEqual((tag, commit, tag_object), (env["RELEASE_TAG"], env["RELEASE_COMMIT"], env["RELEASE_TAG_OBJECT"]))
                 self.assertEqual(reserve, "fixture")
                 self.assertNotIn("PROMOTION_RECORD", clean_env)
@@ -150,6 +150,7 @@ class Publication(unittest.TestCase):
         previous = fixture.PromotionCandidate()
         self.addCleanup(previous.doCleanups)
         previous.setUp()
+        self.previous = previous
         replies, _, _ = previous.selective_release_minimum_fixture()
         self.root = previous.root
         self.archive = previous.archive
@@ -165,6 +166,7 @@ class Publication(unittest.TestCase):
                  "offline_report_sha256": "2" * 64, "upgrade_report_sha256": "3" * 64}
         receipt["release_minimum"] = proof
         files[RECEIPT] = json.dumps(receipt, sort_keys=True).encode("utf-8")
+        self.files, self.receipt = files, receipt
         digest = previous.write_archive(files)
         artifact = replies[fixture.ARTIFACT_ROUTE]
         artifact.update(name=f"prismestra-minimum-candidate-2-{self.version}", digest=f"sha256:{digest}")
@@ -185,6 +187,7 @@ class Publication(unittest.TestCase):
                          offline_install_manifest_sha256=receipt["install_manifests_sha256"][offline_manifest],
                          release_minimum_sha256=sha256(json.dumps(proof, separators=(",", ":")).encode()).hexdigest())
         self.candidate = candidate
+        self.schema = 2
         self.approved = approved.isoformat()
         replies.update({
             f"{publisher.ROUTE}/git/ref/tags/{self.tag}": {"object": {"sha": fixture.TAG_OBJECT}},
@@ -196,13 +199,33 @@ class Publication(unittest.TestCase):
         self.seal()
 
     def seal(self):
-        record = {"schema": 2, "tag": self.tag, "candidate": self.candidate, "approved_at": self.approved}
+        record = {"schema": self.schema, "tag": self.tag, "candidate": self.candidate, "approved_at": self.approved}
         draft = json.dumps(record, separators=(",", ":")).encode()
         self.record_bytes = json.dumps(record | {"tag_object": fixture.TAG_OBJECT}, separators=(",", ":")).encode()
         self.github.replies[f"{publisher.ROUTE}/git/tags/{fixture.TAG_OBJECT}"] = {
             "sha": fixture.TAG_OBJECT, "message": f"Fixture\n\n{TRAILER}: {sha256(draft).hexdigest()}\n",
             "object": {"type": "commit", "sha": fixture.COMMIT}, "tagger": {"date": self.approved},
         }
+
+    def use_build_only(self, *, change_receipt=True):
+        self.schema = BUILD_SCHEMA
+        self.candidate["scope"] = BUILD_SCOPE
+        del self.candidate["release_minimum_sha256"]
+        rows = self.github.replies[fixture.JOBS_ROUTE]["jobs"]
+        rows[:] = [row for row in rows if not row["name"].startswith("Release minimum (")]
+        retain = next(row for row in rows if row["name"] == "Retain verified release minimum")
+        retain["name"] = "Retain verified Stable build"
+        find = next(row for row in retain["steps"] if row["name"] == "Verify tested bytes and release minimum")
+        find["name"] = "Verify published artifact bytes"
+        if change_receipt:
+            del self.receipt["release_minimum"]
+            data = self.files[RECEIPT] = json.dumps(self.receipt, sort_keys=True).encode("utf-8")
+            self.candidate["build_receipt_sha256"] = sha256(data).hexdigest()
+            self.candidate["artifact_sha256"] = self.previous.write_archive(self.files)
+        artifact = self.github.replies[fixture.ARTIFACT_ROUTE]
+        artifact.update(name=f"prismestra-stable-candidate-2-{self.version}",
+                        digest=f'sha256:{self.candidate["artifact_sha256"]}')
+        self.seal()
 
     def publish(self, url=""):
         # Each invocation uses the private scratch directory that the dispatcher normally provides.
@@ -236,6 +259,74 @@ class Publication(unittest.TestCase):
         self.github.release["assets"][0]["digest"] = "sha256:" + "0" * 64
         with self.assertRaisesRegex(ValueError, "Published release asset does not match"):
             self.publish()
+
+    def test_build_only_selective_retry_then_tag_bound_read_only_replay(self):
+        self.use_build_only()
+        self.assertEqual(self.publish(), self.github.release["html_url"])
+        self.assertEqual(self.github.changes, ["create", *sorted(self.names[:3]), "publish"])
+        self.assertEqual(self.github.downloads, 1)
+        self.archive.unlink()
+        self.github.changes.clear()
+        self.assertEqual(self.publish(), self.github.release["html_url"])
+        self.assertEqual(self.github.changes, [])
+        self.assertEqual(self.github.downloads, 1)
+        self.github.replies[f"{publisher.ROUTE}/git/tags/{fixture.TAG_OBJECT}"]["message"] = "Unpinned annotation"
+        with self.assertRaisesRegex(ValueError, "annotated tag must contain"):
+            self.publish()
+
+    def test_build_only_rejects_changed_run_and_archive_provenance(self):
+        self.use_build_only()
+        artifact = self.github.replies[fixture.ARTIFACT_ROUTE]
+        name, expires = artifact["name"], artifact["expires_at"]
+        with patch.dict(artifact, name=name.replace("-2-", "-1-")):
+            with self.assertRaisesRegex(ValueError, "Artifact metadata does not match"):
+                self.publish()
+        with patch.dict(artifact, expires_at=(datetime.fromisoformat(expires) + timedelta(days=1)).isoformat()):
+            with self.assertRaisesRegex(ValueError, "provenance differs from the protected receipt"):
+                self.publish()
+        retain = next(row for row in self.github.replies[fixture.JOBS_ROUTE]["jobs"]
+                      if row["name"] == "Retain verified Stable build")
+        retain["started_at"] = self.candidate["build_started_at"]
+        with self.assertRaisesRegex(ValueError, "Candidate job must run in the pinned attempt"):
+            self.publish()
+        self.assertEqual(self.github.downloads, 0)
+        self.assertEqual(self.github.changes, [])
+
+    def test_build_only_rejects_historical_fields_in_approval_or_reserved_zip(self):
+        self.use_build_only(change_receipt=False)
+        self.candidate["release_minimum_sha256"] = "1" * 64
+        self.seal()
+        with self.assertRaisesRegex(ValueError, "exact stable tag and candidate"):
+            self.publish()
+        del self.candidate["release_minimum_sha256"]
+        self.seal()
+        with self.assertRaisesRegex(ValueError, "Stable build receipt contains release minimum evidence"):
+            self.publish("https://reserve.example.invalid/candidate.zip")
+        self.assertEqual(self.github.downloads, 0)
+        self.assertEqual(self.github.changes, [])
+
+    def test_build_only_reserve_after_artifact_expiry(self):
+        self.use_build_only()
+        now = datetime.now(timezone.utc)
+        expires = (now - timedelta(minutes=1)).isoformat()
+        self.candidate.update(artifact_expires_at=expires, verified_at=(now - timedelta(minutes=2)).isoformat())
+        self.github.replies[fixture.ARTIFACT_ROUTE].update(expired=True, expires_at=expires)
+        self.seal()
+        self.assertEqual(self.publish("https://reserve.example.invalid/candidate.zip"), self.github.release["html_url"])
+        self.assertEqual(self.github.changes, ["create", *sorted(self.names[:3]), "publish"])
+        self.assertEqual(self.github.downloads, 0)
+
+    def test_historical_schema_still_requires_install_job_and_verified_reports(self):
+        rows = self.github.replies[fixture.JOBS_ROUTE]
+        jobs = [row for row in rows["jobs"] if row["name"] != "Release minimum (stable-upgrade)"]
+        with patch.dict(rows, jobs=jobs):
+            with self.assertRaisesRegex(ValueError, r"Release minimum \(stable-upgrade\)"):
+                self.publish()
+        self.candidate["release_minimum_sha256"] = "0" * 64
+        self.seal()
+        with self.assertRaisesRegex(ValueError, "Release minimum evidence in the candidate archive differs"):
+            self.publish()
+        self.assertEqual(self.github.changes, [])
 
     def test_resume_empty_draft_starter_from_reserved_zip(self):
         self.github.interrupt_upload = True

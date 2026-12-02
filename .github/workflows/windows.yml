@@ -83,10 +83,6 @@ jobs:
         run: python scripts/test_pinned_setup_download.py
       - name: Check release packaging boundaries
         run: python scripts/test_package_release.py
-      - name: Test release installation routing
-        run: python scripts/test_release_minimum.py
-      - name: Test release installation evidence retention
-        run: python scripts/installer/test_verify_promotion_candidate.py PromotionCandidate.test_record_release_minimum_binds_installer_and_upgrade_reports
       - name: Test the protected publication entry point
         run: python scripts/test_promote_stable.py
       - name: Check Inno source when installer inputs change
@@ -217,6 +213,8 @@ jobs:
       - uses: ./.github/actions/stage-device-lookup
       - name: Test Stable publication on Linux
         run: python3 scripts/test_promote_stable.py
+      - name: Test local Stable approval
+        run: python3 scripts/test_prepare_stable.py
 
   required:
     name: Required Windows checks
@@ -436,45 +434,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  release-minimum:
-    name: Release minimum (${{ matrix.test }})
-    needs: [quick, package]
-    if: needs.quick.outputs.release_version != ''
-    runs-on: windows-2025
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        test: [light-launch, offline-launch, stable-upgrade]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.package.outputs.candidate }}
-          path: ${{ runner.temp }}/candidate
-      - name: Verify exact release installation
-        env:
-          SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
-          RELEASE_TEST: ${{ matrix.test }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python scripts/release_minimum.py ci-install
-      - name: Retain the scenario evidence
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-minimum-${{ matrix.test }}
-          path: evidence/*.json
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
   release-candidate:
-    name: Retain verified release minimum
-    needs: [quick, package, release-minimum]
+    name: Retain verified Stable build
+    needs: [quick, package]
     if: needs.quick.outputs.release_version != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -486,18 +448,16 @@ jobs:
         with:
           name: ${{ needs.package.outputs.candidate }}
           path: ${{ runner.temp }}/candidate
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-minimum-*
-          path: ${{ runner.temp }}/minimum-reports
-      - name: Verify tested bytes and release minimum
+      - name: Verify published artifact bytes
         env:
           SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
-        run: python3 scripts/release_minimum.py ci-retain
+        run: |
+          python3 scripts/verify_candidate.py --directory "$RUNNER_TEMP/candidate" --commit "$GITHUB_SHA" --sums-sha256 "$SUMS_SHA256"
+          printf 'SHA256SUMS.txt SHA-256: %s\n' "$SUMS_SHA256" >> "$GITHUB_STEP_SUMMARY"
       - name: Archive the exact verified candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: prismestra-minimum-candidate-${{ github.run_attempt }}-${{ needs.package.outputs.version }}
+          name: prismestra-stable-candidate-${{ github.run_attempt }}-${{ needs.package.outputs.version }}
           path: ${{ runner.temp }}/candidate/
           if-no-files-found: error
           compression-level: 0

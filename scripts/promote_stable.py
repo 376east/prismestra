@@ -9,7 +9,7 @@ from zipfile import BadZipFile
 
 from component_archive import json_object
 from publish_stable import promote_candidate
-from stable_release_record import OBJECT_ID, version_for_tag
+from stable_release_record import OBJECT_ID, RECORD_SCOPES, version_for_tag
 
 
 def promote(inherited_env):
@@ -22,8 +22,8 @@ def promote(inherited_env):
         schema = json_object(record).get("schema")
     except ValueError:
         raise ValueError("The protected Stable promotion record is invalid.") from None
-    if type(schema) is not int or schema != 2:
-        raise ValueError("The current Stable workflow requires a minimum acceptance record from master.")
+    if type(schema) is not int or schema not in RECORD_SCOPES:
+        raise ValueError("The current Stable workflow requires a supported promotion record from master.")
     use_reserve = env["USE_RESERVE"] == "true"
     if use_reserve and not reserve:
         raise ValueError("The protected Stable reserve URL is missing.")

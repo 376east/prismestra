@@ -1,4 +1,4 @@
-"""Check the minimum acceptance record and its binding to an annotated tag."""
+"""Check the Stable promotion record and its binding to an annotated tag."""
 
 from datetime import datetime, timezone
 import hashlib
@@ -13,6 +13,9 @@ REPOSITORY = "376east/prismestra"
 REPOSITORY_ID = "1450402221"
 WORKFLOW_PATH = ".github/workflows/windows.yml"
 SCOPE = "github_minimum_candidate_provenance_and_bytes"
+BUILD_SCHEMA = 3
+BUILD_SCOPE = "github_stable_build_provenance_and_bytes"
+RECORD_SCOPES = {2: SCOPE, BUILD_SCHEMA: BUILD_SCOPE}
 OBJECT_ID = r"[0-9a-f]{40}"
 POSITIVE_ID = r"[1-9][0-9]*"
 STABLE_TAG = r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
@@ -24,7 +27,8 @@ PAYLOAD_DIGESTS = {
     "sources_sha256": "SourcesSha256", "build_receipt_sha256": "BuildReceiptSha256",
     "app_sha256": "AppSha256", "backend_sha256": "BackendSha256",
 }
-DIGEST_FIELDS = (*PAYLOAD_DIGESTS, "artifact_sha256", "sums_sha256", "baseline_setup_sha256", "release_minimum_sha256")
+BUILD_DIGEST_FIELDS = (*PAYLOAD_DIGESTS, "artifact_sha256", "sums_sha256", "baseline_setup_sha256")
+DIGEST_FIELDS = (*BUILD_DIGEST_FIELDS, "release_minimum_sha256")
 TRAILER = "Prismestra-Promotion-Draft-SHA256"
 
 
@@ -56,29 +60,39 @@ def read_record(path, tag, commit, tag_object, baseline_hash, *, replay=False):
     if len(data) > 48 << 10:
         raise ValueError("Promotion record exceeds the protected input size.")
     record = json_object(data.decode("utf-8"))
+    schema = record.get("schema")
     if (set(record) != {"schema", "tag", "tag_object", "candidate", "approved_at"}
-            or type(record["schema"]) is not int or record["schema"] != 2):
-        raise ValueError("Expected a sealed release minimum record with schema 2.")
-    candidate = record["candidate"]
-    pins = {"scope": SCOPE, "repository": REPOSITORY, "repository_id": REPOSITORY_ID,
-            "workflow_path": WORKFLOW_PATH, "commit": commit, "installer_version": version_for_tag(tag)}
+            or type(schema) is not int or schema not in RECORD_SCOPES):
+        raise ValueError("Expected a sealed Stable promotion record with schema 2 or 3.")
     if ((record["tag"], record["tag_object"]) != (tag, tag_object)
-            or not matches(OBJECT_ID, commit) or not matches(OBJECT_ID, tag_object)
-            or not isinstance(candidate, dict) or set(candidate) != {*pins, *ID_FIELDS, *TIME_FIELDS, *DIGEST_FIELDS}
+            or not matches(OBJECT_ID, tag_object)):
+        raise ValueError("The protected record must describe this exact stable tag and candidate.")
+    validate_candidate(record["candidate"], tag, commit, baseline_hash,
+                       schema=schema, approved_at=record["approved_at"], replay=replay)
+    return record, data
+
+
+def validate_candidate(candidate, tag, commit, baseline_hash, *, schema, approved_at, replay=False):
+    if type(schema) is not int or schema not in RECORD_SCOPES:
+        raise ValueError("Expected a Stable promotion record with schema 2 or 3.")
+    digest_fields = BUILD_DIGEST_FIELDS if schema == BUILD_SCHEMA else DIGEST_FIELDS
+    pins = {"scope": RECORD_SCOPES[schema], "repository": REPOSITORY, "repository_id": REPOSITORY_ID,
+            "workflow_path": WORKFLOW_PATH, "commit": commit, "installer_version": version_for_tag(tag)}
+    if (not matches(OBJECT_ID, commit)
+            or not isinstance(candidate, dict) or set(candidate) != {*pins, *ID_FIELDS, *TIME_FIELDS, *digest_fields}
             or any(candidate[field] != expected for field, expected in pins.items())):
         raise ValueError("The protected record must describe this exact stable tag and candidate.")
-    for fields, pattern in ((ID_FIELDS, POSITIVE_ID), (DIGEST_FIELDS, SHA256)):
+    for fields, pattern in ((ID_FIELDS, POSITIVE_ID), (digest_fields, SHA256)):
         for field in fields:
             if not matches(pattern, candidate[field]):
                 raise ValueError(f"Missing exact candidate field: {field}.")
     if not replay and candidate["baseline_setup_sha256"] != baseline_hash:
-        raise ValueError("The release minimum baseline differs from the checkout upgrade pin.")
+        raise ValueError("The candidate baseline differs from the checkout upgrade pin.")
     build, job, verified, expires = (utc_time(candidate[field]) for field in TIME_FIELDS)
-    approved = utc_time(record["approved_at"])
+    approved = utc_time(approved_at)
     now = datetime.now(timezone.utc), "0"
     if not (build <= job <= verified < expires and verified <= approved <= now):
-        raise ValueError("Promotion chronology does not bind the verified release minimum candidate.")
-    return record, data
+        raise ValueError("Promotion chronology does not bind the verified Stable candidate.")
 
 
 def confirm_tag_binding(annotation, record, record_bytes, *, replay=False):
@@ -87,7 +101,7 @@ def confirm_tag_binding(annotation, record, record_bytes, *, replay=False):
         raise ValueError("The live annotated tag is missing its message.")
     body = re.split(r"(?m)^-----BEGIN (?:PGP|SSH) SIGNATURE-----\r?$", message, maxsplit=1)[0]
     pins = re.findall(rf"(?im)^[ \t]*{TRAILER}\b[^\r\n]*", body)
-    if not pins and replay:
+    if not pins and replay and record["schema"] == 2:
         return
     if len(pins) != 1 or not matches(rf"{TRAILER}: {SHA256}", pins[0]):
         raise ValueError(f"The annotated tag must contain one exact {TRAILER} pin.")

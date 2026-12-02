@@ -233,7 +233,7 @@ def github_build_args(env):
     if env["GITHUB_EVENT_NAME"] == "pull_request":
         args.append("--pr-check")
     elif env.get("PRODUCTION_ONLY") == "true":
-        args.append("--release-minimum")
+        args.append("--stable-build")
     if env.get("PR_LIGHT_ONLY") == "true":
         args.append("--light-only")
     return args
@@ -262,7 +262,7 @@ def main(argv=None):
     parser.add_argument("--write-openrgb-cache", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--openrgb-only", action="store_true")
-    mode.add_argument("--release-minimum", action="store_true")
+    mode.add_argument("--stable-build", "--release-minimum", dest="release_minimum", action="store_true")
     mode.add_argument("--pr-check", action="store_true")
     parser.add_argument("--light-only", action="store_true")
     args = parser.parse_args(argv)

@@ -15,7 +15,7 @@ from component_archive import json_object, sha256
 from release_minimum import baseline
 from stable_candidate_provenance import positive_id, verify_provenance
 from stable_release_record import (
-    OBJECT_ID, PAYLOAD_DIGESTS, REPOSITORY, STABLE_TAG, confirm_tag_binding, matches, read_record, version_for_tag,
+    BUILD_SCOPE, OBJECT_ID, PAYLOAD_DIGESTS, REPOSITORY, STABLE_TAG, confirm_tag_binding, matches, read_record, version_for_tag,
 )
 from verify_candidate import RECEIPT, SHA256, payload_names, unpack, verify
 
@@ -77,15 +77,21 @@ def download_reserve(url, path):
         raise ValueError("Could not download the protected reserve ZIP.") from None
 
 
-def checked_payload(directory, candidate):
-    verified = verify(directory, candidate["commit"], candidate["sums_sha256"], candidate["installer_version"])
+def checked_payload(directory, candidate, *, verified=None):
+    if verified is None:
+        verified = verify(directory, candidate["commit"], candidate["sums_sha256"], candidate["installer_version"])
     if any(verified[key] != candidate[field] for field, key in PAYLOAD_DIGESTS.items()):
         raise ValueError("Publication payload differs from the protected candidate.")
     with (directory / RECEIPT).open("rb") as stream:
         data = stream.read((64 << 10) + 1)
     if len(data) > 64 << 10 or verified["BuildReceiptSha256"] != hashlib.sha256(data).hexdigest():
         raise ValueError("Build receipt changed after candidate verification.")
-    evidence = json_object(data).get("release_minimum")
+    receipt = json_object(data)
+    if candidate["scope"] == BUILD_SCOPE:
+        if "release_minimum" in receipt:
+            raise ValueError("The Stable build receipt contains release minimum evidence.")
+        return
+    evidence = receipt.get("release_minimum")
     pins = {field: candidate[field] for field in ("commit", "installer_version", "baseline_setup_sha256",
                                                 "setup_sha256", "offline_setup_sha256", "sources_sha256")}
     reports = ("light_report_sha256", "offline_report_sha256", "upgrade_report_sha256")
@@ -193,7 +199,7 @@ class StableRelease:
                 or len(light) != 1 or light[0].get("digest") != f'sha256:{self.pin["sha256"]}'
                 or light[0].get("state") != "uploaded" or light[0].get("browser_download_url") != self.pin["source"]
                 or light[0].get("size") != self.pin["size"]):
-            raise ValueError("The live stable upgrade baseline changed. The accepted upgrade no longer covers Latest.")
+            raise ValueError("The live stable upgrade baseline changed. Latest must match the pinned previous release.")
         return self.verify_tag()
 
     def check_assets(self, data, release_id, *, draft, allow_starter=False, replay=False):

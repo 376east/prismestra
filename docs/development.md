@@ -69,7 +69,7 @@ Merge changes to `master` through a pull request with **Required Windows checks*
 - Known prose, issue templates and JSON receipts directly under `docs/validation/` use quick checks. The Linux job validates the receipts and their documentation links.
 - Ordinary edits to the existing Inno scripts build Light and run compiler syntax checks for the Offline and lifecycle variants. Changes to component pins, packaging inputs or unknown paths build Light, Offline and Sources. PR Setup builds use the `ci` app profile. Stable candidates use the `release` profile and keep both installers. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
 
-A master push with a release candidate trailer packages both installers and verifies the three release scenarios on those files. Use `software` or `setup` dispatches for the full Rust suite and Clippy. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
+A master push with a release candidate trailer packages both installers and verifies their exact bytes. Use `software` or `setup` dispatches for the full Rust suite and Clippy. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) for local QA and approval of the verified files.
 
 The required PR jobs run build commands through Git Bash and Python. Legacy tag and Windows diagnostic fixtures run through the manual software and Setup dispatches.
 
