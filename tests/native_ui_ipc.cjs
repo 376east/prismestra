@@ -2042,6 +2042,33 @@ async function checkOutputStatusCopy() {
  canvasPlacement.devicePreview=true;
  canvasPlacement.objects[0].bounds=[0,0,12,10];
  assert.match(evaluate('renderPlacementObjects()'),/class="placement-object" id="placement-strip"[^>]+left:50%;top:50%/);
+ const canvas=find('#placement-leds');
+ const dots=[];
+ const paint={scale(){},strokeRect(){},beginPath(){},ellipse(x,y,r){dots.push({x,y,r});},fill(){},stroke(){}};
+ Object.assign(canvas,{clientWidth:130,clientHeight:110,getContext:()=>paint});
+ canvasPlacement.objects[1].bounds=[8,8,9,8];
+ evaluate('syncPlacementPreview()');
+ const firstPreview=commands.at(-1);
+ assert.equal(firstPreview.device,'overlap');
+ const reply=(command,points)=>{
+  context.geometryReply={kind:'canvas_device_preview',device:command.device,request:command.request,
+   revision:command.revision,availability:'ready',preview:{offset:0,total:points.length,entries:points}};
+  evaluate('window.prismestraReceive(geometryReply)');
+ };
+ reply(firstPreview,[{x:8,y:8,color:0xff6600}]);
+ const otherPreview=commands.at(-1);
+ assert.equal(otherPreview.device,'strip','geometry continues to the other mapped device');
+ reply({...otherPreview,request:otherPreview.request+1},[{x:2,y:2}]);
+ dots.length=0;
+ reply(otherPreview,[{x:2,y:2,color:0x00ff00}]);
+ assert.deepEqual(dots.map(dot=>[dot.x,dot.y]),[[2.5,2.5],[8.5,8.5]],'both devices are painted without dragging');
+ const beforeClick=commands.length;
+ events.click({clientX:25,clientY:25,target:{id:'stage',closest:()=>null,getBoundingClientRect:()=>({left:0,top:0,width:130,height:110})}});
+ assert.equal(evaluate('placementSelection'),'strip');
+ assert.equal(commands.length,beforeClick,'selecting a cached device sends no request');
+ assert.match(evaluate('renderPlacementObjects()'),/id="placement-strip"[^>]*aria-pressed="true"/);
+ assert.match(evaluate('renderPlacementObjects()'),/id="placement-grow"[^>]*>\+25%/);
+ canvas.clientWidth=0;
  const delta=(x,y)=>JSON.parse(evaluate(`JSON.stringify(placementDelta({x:100,y:100,cellX:10,cellY:20,minX:-1,maxX:3,minY:-2,maxY:1},${x},${y}))`));
  assert.deepEqual(delta(148,185),{dx:3,dy:1,limited:true});
  assert.deepEqual(delta(78,55),{dx:-1,dy:-2,limited:true});
