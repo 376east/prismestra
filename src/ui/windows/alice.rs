@@ -969,7 +969,20 @@ fn lamps(catalog: &Value) -> Result<Vec<Lamp>, String> {
             continue;
         };
         let capabilities = manual::Capabilities::from_catalog(caps);
-        if device["type"] != "devices.types.light" || !capabilities.any() {
+        if !matches!(
+            device["type"].as_str(),
+            Some(
+                "devices.types.light"
+                    | "devices.types.light.ceiling"
+                    | "devices.types.light.dimmable"
+                    | "devices.types.light.garland"
+                    | "devices.types.light.lamp"
+                    | "devices.types.light.sconce"
+                    | "devices.types.light.strip"
+                    | "devices.types.light.torchere"
+            )
+        ) || !capabilities.any()
+        {
             continue;
         }
         let (Some(household), Some(room), Some(id), Some(name)) = (

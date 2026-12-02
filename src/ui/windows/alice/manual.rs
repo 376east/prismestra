@@ -234,6 +234,8 @@ mod tests {
 
     fn catalog_fixture() -> Value {
         let mut catalog = super::super::tests::fixture();
+        catalog["devices"][0]["type"] = json!("devices.types.light.lamp");
+        catalog["devices"][1]["type"] = json!("devices.types.light.strip");
         catalog["devices"][0]["capabilities"] = json!([
             {"type":ON},
             {"type":RANGE,"parameters":{"instance":"brightness"}},
@@ -255,6 +257,12 @@ mod tests {
         invalid["id"] = json!("wrong-house");
         invalid["household_id"] = json!("other");
         catalog["devices"].as_array_mut().unwrap().push(invalid);
+        for kind in ["devices.types.socket", "devices.types.light.unknown"] {
+            let mut unrelated = catalog["devices"][0].clone();
+            unrelated["type"] = json!(kind);
+            unrelated["id"] = json!(kind);
+            catalog["devices"].as_array_mut().unwrap().push(unrelated);
+        }
         let lamps = lamps(&catalog).unwrap();
         assert_eq!(
             lamps
