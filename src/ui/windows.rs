@@ -39,6 +39,7 @@ use windows_sys::Win32::{
 const TBM_GETPOS: u32 = WM_USER;
 mod alice;
 mod brand_icon;
+mod classic_properties;
 mod connections;
 mod first_run;
 mod modern;
@@ -687,20 +688,33 @@ impl App {
     }
     fn view(&self) -> View<'_> {
         View {
+            english: self.language == Language::En,
             native_lighting: self.native_lighting.is_some(),
             project: self.runtime.project(),
             colors: self.runtime.colors(),
             page: self.page,
-            status: self.native_startup_status().unwrap_or(&self.status),
+            status: classic_status_text(
+                self.native_startup_status().unwrap_or(&self.status),
+                self.language,
+            ),
             dirty: self.dirty,
             pc_on: self.runtime.group_on(Target::Pc),
             door_on: self.runtime.group_on(Target::Door),
             detail: if self.page == Page::Connections && self.saved_pair.is_some() {
-                "Сохраните черновик, примените подключения и сохраните профиль для следующего запуска."
+                self.language.text(
+                    "Сохраните черновик, примените подключения и сохраните профиль для следующего запуска.",
+                    "Save the draft, apply the connections, then save the profile for the next launch.",
+                )
             } else if self.page == Page::Connections {
-                "Локальные привязки хранятся отдельно от профиля. Сохранение не включает устройства."
+                self.language.text(
+                    "Локальные привязки хранятся отдельно от профиля. Сохранение не включает устройства.",
+                    "Local bindings are stored separately from the profile. Saving does not turn on devices.",
+                )
             } else if self.page == Page::Sources {
-                "Локальные датчики · сохранение настроек не запускает оборудование"
+                self.language.text(
+                    "Локальные датчики · сохранение настроек не запускает оборудование",
+                    "Local sensors · Saving settings does not start hardware",
+                )
             } else {
                 &self.detail
             },
@@ -721,20 +735,26 @@ impl App {
                 .lcd
                 .get(self.editor.as_ref().map_or(0, |e| e.index))
             {
-                Some(entry) if !entry.config.has_content() => {
-                    "Выберите фон или включите панель температур"
-                }
-                Some(entry) if !entry.config.enabled => "Включите воспроизведение",
+                Some(entry) if !entry.config.has_content() => self.language.text(
+                    "Выберите фон или включите панель температур",
+                    "Choose a background or enable the temperature panel",
+                ),
+                Some(entry) if !entry.config.enabled => self
+                    .language
+                    .text("Включите воспроизведение", "Turn on LCD output"),
                 Some(entry)
                     if self
                         .runtime
                         .lcd_status(&entry.device)
                         .is_some_and(|s| s.error.is_some()) =>
                 {
-                    "Нет кадра.\nПроверьте настройки LCD."
+                    self.language.text(
+                        "Нет кадра.\nПроверьте настройки LCD.",
+                        "No frame.\nCheck the LCD settings.",
+                    )
                 }
-                Some(_) => "Подготовка кадра…",
-                None => "LCD не добавлен",
+                Some(_) => self.language.text("Подготовка кадра…", "Preparing frame…"),
+                None => self.language.text("LCD не добавлен", "No LCD added"),
             },
         }
     }
@@ -849,13 +869,16 @@ impl App {
             CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
         )?;
         for &effect in Effect::ALL {
-            self.add(EFFECT, effect.label());
+            self.add(
+                EFFECT,
+                language.text(effect.label(), effect.english_label()),
+            );
         }
         self.control(
             parent,
             APPLY_CAPTURE,
             "BUTTON",
-            "Применить источник",
+            language.text("Применить источник", "Apply source"),
             BS_PUSHBUTTON as u32,
         )?;
         self.control(
@@ -879,9 +902,6 @@ impl App {
             "",
             CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
         )?;
-        for n in [15, 25, 30, 48, 60, 144] {
-            self.add(FPS, &format!("{n} кадров/с"));
-        }
         self.control(
             parent,
             COLOR_INDEX,
@@ -893,7 +913,7 @@ impl App {
             parent,
             COLOR_EDIT,
             "BUTTON",
-            "Изменить…",
+            language.text("Изменить…", "Edit…"),
             BS_PUSHBUTTON as u32,
         )?;
         self.control(
@@ -901,9 +921,9 @@ impl App {
             PC_ON,
             "BUTTON",
             if self.native_lighting.is_some() {
-                "Подсветка ПК"
+                language.text("Подсветка ПК", "PC lighting")
             } else {
-                "ПК в предпросмотре"
+                language.text("ПК в предпросмотре", "Preview PC lighting")
             },
             BS_AUTOCHECKBOX as u32,
         )?;
@@ -912,9 +932,9 @@ impl App {
             DOOR_ON,
             "BUTTON",
             if self.native_lighting.is_some() {
-                "Лента у двери"
+                language.text("Лента у двери", "Door strip")
             } else {
-                "Лента в предпросмотре"
+                language.text("Лента в предпросмотре", "Preview the strip")
             },
             BS_AUTOCHECKBOX as u32,
         )?;
@@ -956,11 +976,11 @@ impl App {
             BS_PUSHBUTTON as u32,
         )?;
         for (i, text) in [
-            "Режим",
-            "Яркость",
-            "Скорость",
-            "Частота",
-            "Цвет палитры",
+            language.text("Режим", "Effect"),
+            language.text("Яркость", "Brightness"),
+            language.text("Скорость", "Speed"),
+            language.text("Частота", "Frame rate"),
+            language.text("Цвет палитры", "Palette color"),
             if language == Language::En {
                 "Primary lighting on"
             } else {
@@ -1034,6 +1054,7 @@ impl App {
     }
     fn sync(&mut self) {
         let p = self.runtime.project();
+        let language = self.language;
         let index = Effect::ALL
             .iter()
             .position(|&effect| effect == p.scene.effect)
@@ -1052,17 +1073,23 @@ impl App {
         }
         self.set_text(
             FIRST_LABEL + 1,
-            &format!("Яркость · {}%", p.scene.brightness),
+            &format!(
+                "{} · {}%",
+                language.text("Яркость", "Brightness"),
+                p.scene.brightness
+            ),
         );
         let clock_label = match p.scene.effect {
-            effect if effect.uses_audio() => Some("Системный звук"),
-            Effect::DayNight => Some("Местное время"),
-            Effect::ThermalTint | Effect::ThermalGauge => Some("Источники температуры"),
+            effect if effect.uses_audio() => Some(language.text("Системный звук", "System audio")),
+            Effect::DayNight => Some(language.text("Местное время", "Local time")),
+            Effect::ThermalTint | Effect::ThermalGauge => {
+                Some(language.text("Источники температуры", "Temperature sources"))
+            }
             _ => None,
         };
         let label = clock_label.map_or_else(
-            || format!("Скорость · {}", p.scene.speed),
-            |name| format!("Источник · {name}"),
+            || format!("{} · {}", language.text("Скорость", "Speed"), p.scene.speed),
+            |name| format!("{} · {name}", language.text("Источник", "Source")),
         );
         self.set_text(FIRST_LABEL + 2, &label);
         unsafe {
@@ -1082,7 +1109,7 @@ impl App {
             SendMessageW(self.h(FPS), CB_RESETCONTENT, 0, 0);
         }
         for n in &rates {
-            self.add(FPS, &format!("{n} кадров/с"));
+            self.add(FPS, &format!("{n} {}", language.text("кадров/с", "fps")));
         }
         unsafe {
             SendMessageW(
@@ -1094,7 +1121,10 @@ impl App {
             SendMessageW(self.h(COLOR_INDEX), CB_RESETCONTENT, 0, 0);
         }
         for (i, c) in p.scene.colors.iter().enumerate() {
-            self.add(COLOR_INDEX, &format!("Цвет {} · #{c:06X}", i + 1));
+            self.add(
+                COLOR_INDEX,
+                &format!("{} {} · #{c:06X}", language.text("Цвет", "Color"), i + 1),
+            );
         }
         unsafe {
             SendMessageW(
@@ -1353,7 +1383,14 @@ impl App {
             WS_BORDER | WS_VSCROLL | LBS_NOTIFY as u32,
         )?;
         self.control(parent, E_HINT, "STATIC", "", 0)?;
-        self.control(parent, E_NEW_LABEL, "STATIC", "Новое устройство", 0)?;
+        let language = self.language;
+        self.control(
+            parent,
+            E_NEW_LABEL,
+            "STATIC",
+            language.text("Новое устройство", "New device"),
+            0,
+        )?;
         for id in [E_ROUTE_DEVICE, E_ROUTE_SOURCE] {
             self.control(
                 parent,
@@ -1371,7 +1408,12 @@ impl App {
             CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
         )?;
         for preset in crate::app::device_setup::catalog() {
-            self.add(E_PRESET, preset.label);
+            let label = if language == Language::En {
+                native_forms::english_device_preset_label(preset.id).unwrap_or(preset.label)
+            } else {
+                preset.label
+            };
+            self.add(E_PRESET, label);
         }
         self.control(parent, E_LED_LABEL, "STATIC", "LED", 0)?;
         self.control(
@@ -1399,14 +1441,14 @@ impl App {
             CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
         )?;
         for (id, text) in [
-            (E_SET, "Изменить"),
-            (E_APPLY, "Применить"),
-            (E_RESET, "Сбросить"),
-            (E_RETRY, "Повторить"),
-            (E_FILE, "Выбрать файл…"),
-            (E_ADD, "Добавить"),
-            (E_REMOVE, "Удалить"),
-            (E_TEST, "Тестовый кадр"),
+            (E_SET, language.text("Изменить", "Edit")),
+            (E_APPLY, language.text("Применить", "Apply")),
+            (E_RESET, language.text("Сбросить", "Discard")),
+            (E_RETRY, language.text("Повторить", "Retry")),
+            (E_FILE, language.text("Выбрать файл…", "Choose file…")),
+            (E_ADD, language.text("Добавить", "Add")),
+            (E_REMOVE, language.text("Удалить", "Remove")),
+            (E_TEST, language.text("Тестовый кадр", "Test frame")),
         ] {
             self.control(parent, id, "BUTTON", text, BS_PUSHBUTTON as u32)?;
         }
@@ -1430,6 +1472,7 @@ impl App {
         )
     }
     fn reset_editor(&mut self, index: usize) {
+        self.sources.discard_lcd_sensor_draft();
         self.lcd_image.clear();
         self.ambient_image.clear();
         self.lcd_frame = (0, 0);
@@ -1458,20 +1501,24 @@ impl App {
     }
     fn selected_field(&self) -> Option<super::editor::Field> {
         let row = unsafe { SendMessageW(self.h(E_LIST), LB_GETCURSEL, 0, 0) };
-        self.editor.as_ref()?.fields().get(row as usize).cloned()
+        self.editor.as_ref()?.fields().into_iter().nth(row as usize)
     }
     fn refresh_editor(&mut self, targets: bool) {
+        let language = self.language;
         self.detail = match self.page {
             Page::Ambient if self.editor.as_ref().is_some_and(|e| e.document.ambient.routes.is_empty()
                 && e.ambient_candidates().is_empty()) =>
-                "Добавьте ленту в «Устройствах» и выберите назначение «От экрана».",
+                language.text("Добавьте ленту в «Устройствах» и выберите назначение «От экрана».", "Add a strip in Devices and select Screen lighting as its output mode."),
             Page::Ambient => self.editor.as_ref()
                 .and_then(super::editor::Editor::ambient_route_notice)
-                .unwrap_or("Источник здесь логический. Предпросмотр получает только явно включённый тестовый кадр."),
+                .map_or_else(
+                    || language.text("Источник здесь логический. Предпросмотр получает только явно включённый тестовый кадр.", "The source is a profile reference. The preview uses a test frame when you request it."),
+                    |notice| language.text(notice, "This Home Assistant light uses an older screen-lighting route. Select Shared canvas in Devices, then turn the light back on."),
+                ),
             Page::Lcd if self.editor.as_ref().is_some_and(|e| e.document.lcd.is_empty()) =>
-                "Добавьте TT LCD кнопкой ниже, затем выберите анимацию.",
-            Page::Lcd => "Анимация и панель температур. Передача выполняется в памяти, без доступа к помпе.",
-            Page::Temperatures => "Логические источники. Тестовые показания задаются отдельной кнопкой и действуют 5 секунд.",
+                language.text("Добавьте TT LCD кнопкой ниже, затем выберите анимацию.", "Add a TT LCD, then choose a background or animation."),
+            Page::Lcd => language.text("Анимация и панель температур. Передача выполняется в памяти, без доступа к помпе.", "Configure display media and the temperature panel. The preview runs in memory."),
+            Page::Temperatures => language.text("Логические источники. Тестовые показания задаются отдельной кнопкой и действуют 5 секунд.", "Profile temperature sources. A test reading lasts five seconds."),
             _ => "",
         }.into();
         self.refresh_devices();
@@ -1481,7 +1528,11 @@ impl App {
                     SendMessageW(self.h(E_ROUTE_DEVICE), CB_RESETCONTENT, 0, 0);
                     SendMessageW(self.h(E_ROUTE_SOURCE), CB_RESETCONTENT, 0, 0);
                 }
-                self.add(E_ROUTE_SOURCE, "Новый источник (без привязки)");
+                self.add(
+                    E_ROUTE_SOURCE,
+                    self.language
+                        .text("Новый источник (без привязки)", "New source (unbound)"),
+                );
                 if let Some(e) = &self.editor {
                     for (_, label) in e.ambient_candidates() {
                         self.add(E_ROUTE_DEVICE, &label);
@@ -1512,7 +1563,8 @@ impl App {
             SendMessageW(self.h(E_LIST), LB_RESETCONTENT, 0, 0);
         }
         let fields = self.editor.as_ref().map(|e| e.fields()).unwrap_or_default();
-        for f in &fields {
+        for field in &fields {
+            let f = classic_properties::for_display(field.clone(), self.page, self.language);
             let value = f
                 .choices
                 .iter()
@@ -1540,6 +1592,7 @@ impl App {
             SendMessageW(self.h(E_CHOICE), CB_RESETCONTENT, 0, 0);
         }
         if let Some(f) = self.selected_field() {
+            let f = classic_properties::for_display(f, self.page, self.language);
             self.set_text(E_HINT, &self.wrap_hint(&format!("{}\n{}", f.label, f.hint)));
             self.set_text(E_VALUE, &f.value);
             for (label, _) in &f.choices {
@@ -1552,9 +1605,18 @@ impl App {
             }
         } else {
             let hint = match self.page {
-                Page::Ambient => "Выберите связь с экраном или добавьте новую слева.",
-                Page::Lcd => "Выберите LCD или добавьте новый кнопкой слева.",
-                _ => "Выберите устройство или источник.",
+                Page::Ambient => self.language.text(
+                    "Выберите связь с экраном или добавьте новую слева.",
+                    "Select a screen route or add one on the left.",
+                ),
+                Page::Lcd => self.language.text(
+                    "Выберите LCD или добавьте новый кнопкой слева.",
+                    "Select an LCD or add one on the left.",
+                ),
+                _ => self.language.text(
+                    "Выберите устройство или источник.",
+                    "Select a device or source.",
+                ),
             };
             self.set_text(E_HINT, &self.wrap_hint(hint));
             self.set_text(E_VALUE, "");
@@ -1675,7 +1737,10 @@ impl App {
             self.pos(E_REMOVE, r + 144, 184, 136, 32);
         }
         if self.page == Page::Devices {
-            self.set_text(E_NEW_LABEL, "Новое устройство");
+            self.set_text(
+                E_NEW_LABEL,
+                self.language.text("Новое устройство", "New device"),
+            );
             self.pos(E_REMOVE, r, 184, 280, 32);
             self.pos(E_NEW_LABEL, r, 410, 210, 24);
             self.pos(E_LED_LABEL, r + 222, 410, 58, 24);
@@ -1686,23 +1751,27 @@ impl App {
         self.set_text(
             E_ADD,
             if lcd {
-                "Добавить TT LCD"
+                self.language.text("Добавить TT LCD", "Add TT LCD")
             } else {
-                "Добавить"
+                self.language.text("Добавить", "Add")
             },
         );
         self.set_text(
             E_REMOVE,
             if self.page == Page::Ambient {
-                "Удалить связь"
+                self.language.text("Удалить связь", "Remove route")
             } else {
-                "Удалить"
+                self.language.text("Удалить", "Remove")
             },
         );
         if self.page == Page::Ambient {
             self.pos(E_LIST, CONTENT_LEFT, 228, left, h - 228 - 218);
             self.pos(E_NEW_LABEL, CONTENT_LEFT, h - 208, left, 22);
-            self.set_text(E_NEW_LABEL, "Добавить связь с экраном");
+            self.set_text(
+                E_NEW_LABEL,
+                self.language
+                    .text("Добавить связь с экраном", "Add a screen route"),
+            );
             self.pos(E_ROUTE_DEVICE, CONTENT_LEFT, h - 180, left, 240);
             self.pos(E_ROUTE_SOURCE, CONTENT_LEFT, h - 140, left - 140, 240);
             self.pos(E_ADD, CONTENT_LEFT + left - 128, h - 140, 128, 32);
@@ -1725,12 +1794,15 @@ impl App {
         self.set_text(
             E_TEST,
             if self.page == Page::Temperatures {
-                "Подать тестовые 40°C"
+                self.language
+                    .text("Подать тестовые 40°C", "Use test reading of 40 °C")
             } else {
                 if self.native_lighting.is_some() {
-                    "Проверить источник экрана"
+                    self.language
+                        .text("Проверить источник экрана", "Check capture source")
                 } else {
-                    "Показать тестовый кадр"
+                    self.language
+                        .text("Показать тестовый кадр", "Show test frame")
                 }
             },
         );
@@ -1785,13 +1857,21 @@ impl App {
                 self.refresh_editor(false);
             }
             E_APPLY => {
-                let next = self
+                if self.retry_lcd_sensor_publication() {
+                    self.poll_lcd_sensor_readings();
+                    return Ok(true);
+                }
+                let mut next = self
                     .editor
                     .as_ref()
                     .ok_or("Нет параметров")?
                     .merged(self.runtime.document())?;
+                let reading_scope = self.prepare_lcd_sensor_scope(&mut next)?;
                 let journal = journal_path(&self.state_dir, self.path.as_deref(), &next);
                 self.apply_editor_document(next, journal)?;
+                if let Some(scope) = reading_scope {
+                    self.await_lcd_sensor_scope(scope);
+                }
                 self.was_pending =
                     self.runtime.pending_configuration() && !self.connection_switching();
                 self.editor_dirty = false;
@@ -1817,7 +1897,9 @@ impl App {
                 }
                 if self.runtime.pending_configuration() {
                     self.runtime.cancel_configuration()?;
+                    self.cancel_lcd_sensor_scope();
                 } else {
+                    self.guard_discard_lcd_publication()?;
                     let index = self.editor.as_ref().map_or(0, |e| e.index);
                     self.reset_editor_preserving_device(index);
                 }
@@ -1998,6 +2080,7 @@ impl App {
         Ok(true)
     }
     fn save(&mut self, path: &Path) -> Result<(), String> {
+        self.guard_lcd_profile_save()?;
         if self.editor_dirty {
             let document = self
                 .editor
@@ -2134,6 +2217,7 @@ impl App {
         offline_approval: Option<(&Document, u64)>,
     ) -> Result<(), String> {
         self.ready_to_save_installed_profile()?;
+        self.guard_lcd_profile_save()?;
         let local = self.installed_local_to_save()?.clone();
         let saved = self.saved_pair.as_ref().expect("installed pair checked");
         let connections = &self.connections;
@@ -2245,7 +2329,14 @@ impl App {
             .as_ref()
             .and_then(|e| e.document.lighting.setup.devices.get(e.index));
         self.detail = selected.map_or_else(
-            || "Добавьте устройство из списка поддерживаемых протоколов.".into(),
+            || {
+                self.language
+                    .text(
+                        "Добавьте устройство из списка поддерживаемых протоколов.",
+                        "Add a device from the supported protocols.",
+                    )
+                    .into()
+            },
             |device| {
                 let applied = self
                     .runtime
@@ -2255,10 +2346,16 @@ impl App {
                     .iter()
                     .find(|d| d.id == device.id);
                 let Some(applied) = applied else {
-                    return "Новое устройство в черновике. Примените параметры.".into();
+                    return self
+                        .language
+                        .text(
+                            "Новое устройство в черновике. Примените параметры.",
+                            "The new device is in the draft. Select Apply to use it.",
+                        )
+                        .into();
                 };
                 if self.native_lighting.is_none() && applied.enabled {
-                    return "Предпросмотр".into();
+                    return self.language.text("Предпросмотр", "Preview").into();
                 }
                 self.runtime.read(|runtime| {
                     device_activity_detail(&applied.driver, runtime.output_activity(applied))
@@ -2566,6 +2663,7 @@ impl App {
         self.was_pending = self.runtime.pending_configuration()
             && !self.first_run.configuring()
             && !self.connection_switching();
+        changed |= self.poll_lcd_sensor_readings();
         if let Some(error) = self.runtime.configuration_error() {
             self.status = format!("Не удалось применить: {error}");
             self.editor_buttons();
@@ -3646,6 +3744,77 @@ fn finish_ui_startup(
     }
     result
 }
+// Keep the runtime status intact for checks that still identify a draft by its IPC text.
+fn classic_status_text(status: &str, language: Language) -> &str {
+    match (language, status) {
+        (Language::En, "Готово") => "Ready",
+        (Language::En, "Параметр изменён. Нажмите «Применить».") => {
+            "A setting changed. Select Apply."
+        }
+        (Language::En, "Проверка и применение параметров…") => {
+            "Checking and applying settings…"
+        }
+        (Language::En, "Изменения параметров отменены.") => {
+            "Settings changes discarded."
+        }
+        (Language::En, "Повторная проверка подключений…") => {
+            "Checking connections again…"
+        }
+        (Language::En, "Связь добавлена выключенной. Настройте её и нажмите «Применить».") => {
+            "The new route is off. Configure it, then select Apply."
+        }
+        (
+            Language::En,
+            "LCD добавлен выключенным. Выберите фон или настройте панель температур.",
+        ) => "The new LCD is off. Choose a background or set up the temperature panel.",
+        (Language::En, "Связь удалена в черновике; устройство выключено, источник сохранён.") => {
+            "Route removed from the draft. The device is off and the source is kept."
+        }
+        (Language::En, "Захват выбранного экрана запрошен; проверьте статус источника.") => {
+            "Capture requested. Check the screen source status."
+        }
+        (Language::En, "Включён синтетический кадр. Рабочий стол не захватывается.") => {
+            "The test pattern is active. Desktop capture is off."
+        }
+        (Language::En, "Поданы явно тестовые 40°C; они устареют через 5 секунд.") => {
+            "Using a test reading of 40 °C for five seconds."
+        }
+        (Language::En, "Открываю профиль в предпросмотре…") => {
+            "Opening the profile in preview…"
+        }
+        (Language::En, "Сцена изменена и ещё не сохранена.") => {
+            "The scene has unsaved changes."
+        }
+        (Language::En, "Состояние группы изменено. Проверьте статусы устройств.") => {
+            "Lighting group updated. Check output status in Devices."
+        }
+        (Language::En, "Видимость изменена только в предпросмотре.") => {
+            "Visibility changed in the preview."
+        }
+        (Language::En, "Расписание обновлено для подключённых устройств.") => {
+            "Schedule updated for the connected devices."
+        }
+        (Language::En, "Расписание применяется к предпросмотру. Устройства не подключены.") => {
+            "The schedule applies to the preview. No devices are connected."
+        }
+        (Language::En, "Ожидаю завершения поиска метаданных устройств…") => {
+            "Waiting for device discovery to finish…"
+        }
+        (Language::En, "Параметры обновлены. Проверяйте статусы передачи устройств.") => {
+            "Settings updated. Check output status in Devices."
+        }
+        (Language::En, "Параметры обновлены на программном стенде.") => {
+            "Settings updated in the software test environment."
+        }
+        (Language::En, "Профиль сохранён.") => "Profile saved.",
+        (Language::En, "Файл добавлен в профиль. Нажмите «Применить».") => {
+            "File added to the profile. Select Apply."
+        }
+        (Language::Ru, "Profile copy saved.") => "Копия профиля сохранена.",
+        _ => status,
+    }
+}
+
 fn device_activity_detail(
     driver: &crate::devices::Driver,
     activity: crate::app::runtime::OutputActivity,
@@ -3998,9 +4167,21 @@ fn run_inner_with_language(
         buffer: None,
         dirty: false,
         status: if o.native_lighting.is_some() {
-            "Аппаратная подсветка · проверьте статусы устройств.".into()
+            state
+                .language
+                .text(
+                    "Аппаратная подсветка · проверьте статусы устройств.",
+                    "Hardware lighting is enabled. Check output status in Devices.",
+                )
+                .into()
         } else {
-            "Сцена, карта и расписание · Предпросмотр без подключения устройств".into()
+            state
+                .language
+                .text(
+                    "Сцена, карта и расписание · Предпросмотр без подключения устройств",
+                    "Preview scenes, layout and schedule without connecting devices.",
+                )
+                .into()
         },
         path: o.project.clone(),
         state_dir,
