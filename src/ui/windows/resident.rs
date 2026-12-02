@@ -1247,7 +1247,7 @@ fn apply_tray_scene(state: &State, scenes: &[Entry], id: u32) -> Result<(), Stri
         .find(|entry| entry == chosen)
         .ok_or(ShellText::TraySceneChanged.get(state.language))?;
     app.update_scene(entry.scene, true)?;
-    app.active_library_scene = Some((app.profile_revision, entry.id));
+    app.active_library_scene = Some((app.profile_revision, ActiveSceneSelection::Saved(entry.id)));
     Ok(())
 }
 

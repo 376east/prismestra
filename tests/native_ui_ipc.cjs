@@ -1193,6 +1193,40 @@ context.payload={kind:'snapshot',state:{...draftState,library:[entryA,entryB,{id
 evaluate('window.prismestraReceive(payload)');
 assert.equal(evaluate('selectedId'),entryB.id);
 
+{
+ const ready={...draftState,scene:entryB.scene,activeSceneId:entryB.id,draftScene:entryA.scene,draftOrigin:entryA};
+ const openActive=()=>find('#open-active').onclick();
+ restoreDraft(ready);
+ openActive();
+ assert.equal(evaluate('selectedId'),entryB.id);
+ evaluate('changeView("library")');
+ restoreDraft({...ready,draftScene:draftA.scene,draftOrigin:draftA.origin});
+ const before=commands.length;
+ openActive();
+ assert.equal(find('#draft-switch').open,true);
+ assert.equal(commands.length,before);
+ find('#draft-stay').onclick();
+ assert.equal(evaluate('draft.colors[0]'),0xaabbcc);
+ evaluate('changeView("library")');
+ openActive();
+ find('#draft-save').onclick();
+ assert.equal(commands.at(-1).op,'save_scene');
+ assert.equal(commands.at(-1).id,entryA.id);
+ context.payload={kind:'snapshot',state:{...ready,library:[{...entryA,scene:draftA.scene},entryB]}};
+ evaluate('window.prismestraReceive(payload)');
+ assert.equal(evaluate('selectedId'),entryB.id);
+ assert.ok(!commands.slice(before).some(command=>command.op==='apply_scene'));
+
+ // Active brightness can differ from the saved copy without turning opening into a write.
+ restoreDraft({...ready,scene:{...entryB.scene,brightness:17}});
+ openActive();
+ assert.equal(evaluate('draft.brightness'),17);
+ assert.equal(evaluate('draftDisplayName'),'B');
+ assert.equal(evaluate('selectedId'),null);
+ assert.equal(evaluate('unsavedDraft()'),false);
+}
+console.log('PASS: footer opens the applied scene, protects another draft, and shows its current brightness');
+
 restoreDraft({...draftState,draftScene:draftA.scene,draftOrigin:draftA.origin,library:[{...entryA,name:'Reused ID'},entryB]});
 assert.equal(evaluate('selectedId'),null,'reused source ID does not silently reattach');
 assert.equal(evaluate('draftName'),'A');
@@ -1465,6 +1499,51 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
  assert.equal(vm.runInContext('draft.brightness',context),65,'activation does not replace the editor draft');
 }
 console.log('PASS: scene activation survives an unrelated error, ignores stale replies, and settles only on matching rejection or success');
+
+{
+ const rainbow={...scene,effect:'rainbow_wave',brightness:71};
+ const breathing={...scene,effect:'breathing',brightness:34};
+ const active={...initial,scene:rainbow,activeSceneId:'rainbow',profileRevision:'footer-profile',
+  draftScene:breathing,draftOrigin:{id:'other',name:'Breathing',scene:breathing},library:[
+   {id:'rainbow',name:'Rainbow',scene:rainbow},{id:'other',name:'Breathing',scene:breathing},
+  ]};
+ vm.runInContext('view="library";draft=null;sceneActivation=null;previewQueued=false;pendingView=null',context);
+ receiveDeviceState('snapshot',active);
+ assert.equal(find('#master-brightness').value,71);
+ assert.equal(find('#footer-apply').disabled,true,'a hidden editor draft does not arm library Apply');
+ const before=commands.length;
+ const slider=Object.assign(find('#master-brightness'),{id:'master-brightness',value:'60'});
+ events.input({target:slider});
+ assert.equal(commands.length,before,'moving the active slider does not send an editor draft');
+ assert.equal(vm.runInContext('draft.brightness',context),34);
+ find('#footer-apply').onclick();
+ const command=commands.at(-1);
+ assert.deepEqual(command,{op:'apply_active_brightness',request:command.request,brightness:60,
+  expected_scene:rainbow,expected_id:'rainbow',profile_revision:'footer-profile'});
+ const reply=(request,status)=>{
+  context.brightnessReply={kind:'scene_activation',request,status,output:'active_rgb'};
+  vm.runInContext('window.prismestraReceive(brightnessReply)',context);
+ };
+ receiveDeviceState('snapshot',active);
+ reply(command.request+1,'applied');
+ assert.equal(find('#footer-apply').disabled,true);
+ reply(command.request,'failed');
+ assert.equal(find('#master-brightness').value,60,'a rejected request leaves the input available to retry');
+ assert.equal(vm.runInContext('state.scene.effect',context),'rainbow_wave');
+ find('#footer-apply').onclick();
+ reply(commands.at(-1).request,'applied');
+ assert.equal(vm.runInContext('state.scene.brightness',context),60);
+ assert.equal(vm.runInContext('state.activeSceneId',context),'rainbow');
+ assert.equal(vm.runInContext('draft.effect',context),'breathing');
+ assert.equal(vm.runInContext('draft.brightness',context),34);
+ assert.equal(find('#footer-apply').disabled,true);
+ slider.value='50';
+ events.input({target:slider});
+ receiveDeviceState('status',{scene:breathing,activeSceneId:'other'});
+ assert.equal(find('#master-brightness').value,34);
+ assert.equal(find('#footer-apply').disabled,true,'a changed active scene invalidates the old edit');
+}
+console.log('PASS: library brightness targets the active scene, preserves another draft, and rejects stale replies');
 
 {
  const aliceDialog=find('#alice-dialog');
@@ -2520,7 +2599,7 @@ function checkEnglishApplicationLanguage() {
  clicked('save-profile-copy');
  assert.deepEqual(commands.slice(beforeCopy),[{op:'save_profile_copy'}],'copy must not flush the draft into installed data');
  receive('snapshot',installed);
- vm.runInContext('draft.brightness=(state.scene.brightness+1)%100;syncControls()',preview);
+ vm.runInContext('view="editor";draft.brightness=(state.scene.brightness+1)%100;syncControls()',preview);
  find('#footer-apply').onclick();
  assert.equal(commands.at(-1).op,'apply_scene');
  receive('snapshot',initial);

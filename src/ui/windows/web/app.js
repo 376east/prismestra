@@ -180,6 +180,7 @@ const glyphs = {
 glyphs.settings='<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="var(--ui-sidebar)"/><circle cx="15" cy="12" r="2" fill="var(--ui-sidebar)"/><circle cx="10" cy="18" r="2" fill="var(--ui-sidebar)"/>';
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${glyphs[name] ?? ''}</svg>`;
 let state = null, draft = null, draftOrigin = null, draftName = ui('Текущая сцена','Current scene'), selectedId = null, draftSwitchId = null;
+const activeSceneTarget = Symbol('active scene');
 let draftDisplayName = draftName;
 let view = 'library', search = '', previewTimer = null, frame = null, commandPending = false, error = '', dialogMode = 'new', dialogReturn = null, savedSceneRequest = null, previewQueued = false, closing = false, nativeAwaitingAck = false, pendingView = null, advancedOpen = false, submittedStages = [], pointerGesture = false, keyGesture = false, composing = false, renderQueued = false, awaitingCommandAck = false, errorIsCommand = false;
 const formStages = new Map();
@@ -191,6 +192,7 @@ let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '';
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
+let activeBrightnessDraft = null;
 let acceptedOutputScene = null;
 let deviceInspection = null;
 let visibleCandidateIds = new Set();
@@ -393,7 +395,8 @@ function footerCommand() {
   return nativeAction(view==='schedule'?applySchedule:saveSensor);
  }
  if(view==='settings')return settingsCommand();
- if(view==='editor'||view==='library')return placementDirty()?{op:'apply_document'}:applyNeeded()?{op:'apply_scene'}:null;
+ if(view==='library')return activeBrightnessDraft?{op:'apply_active_brightness'}:null;
+ if(view==='editor')return placementDirty()?{op:'apply_document'}:applyNeeded()?{op:'apply_scene'}:null;
  const editor=state.editor;
  if(editor?.page!==view||!(editor.dirty||currentGenericStages().length))return null;
  if(outputPage(view)&&(detachedOutputEdits()||fieldTarget(renderedOutputEditor)!==fieldTarget(editor)))return null;
@@ -578,6 +581,7 @@ function expireConnectionSave(request) {
  syncControls();
 }
 function syncControls(keepRetryFocus) {
+ if(activeBrightnessDraft&&!sceneActivation?.activeBrightness&&!activeBrightnessMatches(activeBrightnessDraft))activeBrightnessDraft=null;
  syncDraftFeedback();
  const temperature=view==='lcd'?lcdTemperatureFor(state?.editor):null;
  const freshReading=$('#lcd-fresh-reading');
@@ -603,11 +607,15 @@ function syncControls(keepRetryFocus) {
  document.querySelectorAll('[data-native-control]').forEach(node=>node.disabled=nativeControlDisabled(node));
  const copyOutput=$('[data-copy-output]');if(copyOutput)copyOutput.disabled=closing||!!pendingView||commandPending;
  document.querySelectorAll('[data-local-discard]').forEach(node=>{node.hidden=!currentPageStaged();node.disabled=closing||commandPending;});
- $('#master-brightness').disabled=busy()||!draft||!['editor','library'].includes(view);
+ const masterBrightness=$('#master-brightness');
+ masterBrightness.disabled=busy()||!draft||!['editor','library'].includes(view)||
+  (view==='library'&&typeof state?.profileRevision!=='string');
+ masterBrightness.setAttribute('aria-label',view==='library'?ui('Яркость активной сцены','Active scene brightness'):ui('Яркость сцены (черновик)','Scene brightness (draft)'));
  const footerApply=$('#footer-apply');
  const command=footerCommand();
  footerApply.textContent=ui('Применить','Apply');
  footerApply.title=command?.op==='apply_document'?ui('Применить раскладку RGB','Apply RGB layout'):
+  command?.op==='apply_active_brightness'?ui('Применить яркость активной сцены','Apply active scene brightness'):
   command?.op==='apply_scene'?ui('Применить сцену','Apply scene'):
   ui('Применить изменения в открытом разделе','Apply changes on this page');
  footerApply.disabled=!command;
@@ -677,7 +685,8 @@ function syncControls(keepRetryFocus) {
   if(emptySearch.textContent!==message)emptySearch.textContent=message;
  }
  $('#save-status').textContent=busy()&&state?ui('Выполняется…','Working…'):state?.dirty?ui('Профиль изменён','Profile modified'):ui('Локальный профиль','Local profile');
- if(draft){$('#master-brightness').value=draft.brightness;$('#master-value').textContent=draft.brightness+'%';}
+ const brightness=view==='library'?(activeBrightnessDraft?.brightness??state?.scene.brightness):draft?.brightness;
+ if(brightness!==undefined){masterBrightness.value=brightness;$('#master-value').textContent=brightness+'%';}
  if(editorSceneResult&&!same(editorSceneResult.scene,draft))editorSceneResult=null;
  const status=$('.scene-status');
  if(status){
@@ -1891,7 +1900,7 @@ function checkDraftOrigin() {
 function loadEntry(entry, message=null) {
  editorSceneResult=message?{scene:entry.scene,message}:null;
  draft=clone(entry.scene);
- setDraftOrigin({id:entry.builtIn?null:entry.id,name:entry.name,scene:entry.scene},sceneLabel(entry));
+ setDraftOrigin({id:entry.builtIn?null:entry.id,name:entry.name,scene:entry.scene},entry.displayName??sceneLabel(entry));
  if(view==='editor')render();else changeView('editor');
  requestPreview();
  flushPreview();
@@ -1899,8 +1908,32 @@ function loadEntry(entry, message=null) {
 function openEntry(entry) {
  if(entry.id===selectedId){changeView('editor');return;}
  if(!unsavedDraft()){loadEntry(entry);return;}
- draftSwitchId=entry.id;
- $('#draft-switch-description').textContent=ui(`Сохранить изменения в сцене «${draftName}» перед открытием «${entry.name}»?`,`Save changes to “${draftDisplayName}” before opening “${sceneLabel(entry)}”?`);
+ confirmDraftSwitch(entry.id,entry.name,sceneLabel(entry));
+}
+function activeSceneForEditor() {
+ if(!state)return null;
+ const entry=Object.hasOwn(state,'activeSceneId')?state.library.find(item=>item.id===state.activeSceneId):
+  state.library.find(item=>same(item.scene,state.scene));
+ if(entry&&same(entry.scene,state.scene))return entry;
+ return {id:null,name:null,scene:state.scene,displayName:entry?sceneLabel(entry):ui('Текущая сцена','Current scene')};
+}
+function resolveSceneTarget(id) {
+ return id===activeSceneTarget?activeSceneForEditor():state?.library.find(item=>item.id===id);
+}
+function openActiveScene() {
+ if(!state||busy()||pendingView)return;
+ if(view!=='editor'&&(pageHasEdits()||draftAction)){
+  showDraftBlock(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));
+  return;
+ }
+ const entry=activeSceneForEditor();
+ if(same(draft,entry.scene)&&entry.id===selectedId){changeView('editor');return;}
+ if(!unsavedDraft()){loadEntry(entry);return;}
+ confirmDraftSwitch(activeSceneTarget,entry.name??entry.displayName,entry.displayName??sceneLabel(entry));
+}
+function confirmDraftSwitch(target, name, displayName) {
+ draftSwitchId=target;
+ $('#draft-switch-description').textContent=ui(`Сохранить изменения в сцене «${draftName}» перед открытием «${name}»?`,`Save changes to “${draftDisplayName}” before opening “${displayName}”?`);
  $('#draft-switch').showModal();
  $('#draft-stay').focus();
 }
@@ -1918,6 +1951,19 @@ function activateScene(scene,entry=null,editor=false) {
   message:ui(`Применяем «${entry.name}»…`,`Applying “${sceneLabel(entry)}”…`)
  });
  if(editor)editorSceneResult=null;
+ syncControls();
+}
+function activeBrightnessMatches(edit) {
+ return state?.profileRevision===edit.profileRevision&&(state.activeSceneId??null)===edit.id&&same(state.scene,edit.base);
+}
+function applyActiveBrightness() {
+ const edit=activeBrightnessDraft;
+ if(!edit||!activeBrightnessMatches(edit)||busy())return;
+ const request=++sceneActivationRequest;
+ if(!send({op:'apply_active_brightness',request,brightness:edit.brightness,expected_scene:edit.base,
+  expected_id:edit.id,profile_revision:edit.profileRevision}))return;
+ if(sceneActivation?.id)syncSceneActivation(sceneActivation.id,null);
+ sceneActivation={request,pending:true,activeBrightness:true,profileRevision:edit.profileRevision,scene:{...edit.base,brightness:edit.brightness}};
  syncControls();
 }
 function sceneActivationMessage(result) {
@@ -1948,6 +1994,16 @@ function receiveSceneActivation({request,status,output,message,lamp}) {
  if(!sceneActivation?.pending||request!==sceneActivation.request)return;
  if(status==='applied'&&['active_rgb','no_active_rgb'].includes(output)&&sceneActivation.profileRevision===state.profileRevision){
   acceptedOutputScene={profile:state.profileRevision,scene:sceneActivation.scene};
+ }
+ if(sceneActivation.activeBrightness){
+  if(status==='applied'){
+   if(activeBrightnessDraft&&activeBrightnessMatches(activeBrightnessDraft))state.scene=sceneActivation.scene;
+   activeBrightnessDraft=null;
+  }else if(status==='failed')showError(ui(message||'Не удалось применить яркость активной сцены.','Could not apply active scene brightness.'),false,{allowRetry:false});
+  else return;
+  sceneActivation=null;
+  syncControls();
+  return;
  }
  if(sceneActivation.editor){
   let result;
@@ -2178,7 +2234,7 @@ window.prismestraReceive = message => {
      }
      setDraftOrigin({id:saved.id,name:saved.name,scene:saved.scene});
      requestPreview();
-     const next=state.library.find(item=>item.id===nextId);
+     const next=resolveSceneTarget(nextId);
      if(next){loadEntry(next);return;}
      editorSceneResult={scene:saved.scene,message:savedMessage};
     }
@@ -2540,7 +2596,21 @@ document.addEventListener('input',event=>{
   if(option)option.textContent=palettePositionLabel(draft.colors[index],index);
   editDraft();
  }
- if(input.id==='master-brightness'){draft.brightness=+input.value;const slider=$('[data-param="brightness"]');if(slider){slider.value=draft.brightness;document.getElementById('value-brightness').textContent=draft.brightness+'%';}editDraft();}
+ if(input.id==='master-brightness'){
+  const brightness=Number(input.value);
+  if(!Number.isInteger(brightness)||brightness<0||brightness>100)return;
+  if(view==='library'){
+   if(typeof state.profileRevision!=='string')return;
+   activeBrightnessDraft=brightness===state.scene.brightness?null:{brightness,base:clone(state.scene),id:state.activeSceneId??null,profileRevision:state.profileRevision};
+   syncControls();
+   return;
+  }
+  if(view!=='editor')return;
+  draft.brightness=brightness;
+  const slider=$('[data-param="brightness"]');
+  if(slider){slider.value=brightness;document.getElementById('value-brightness').textContent=brightness+'%';}
+  editDraft();
+ }
 });
 document.addEventListener('change',event=>{
  const input=event.target;
@@ -2611,6 +2681,7 @@ $('#play').onclick=()=>{if(!state)return;const on=!(state.groups.pc||state.group
 function applyFooter() {
  const command=footerCommand();
  if(!command)return;
+ if(command.op==='apply_active_brightness'){applyActiveBrightness();return;}
  if(command.op==='apply_scene'){applyEditorScene();return;}
  if(command.op==='native_action'){
   if(command.id!==saveConnectionBinding){send(command,true);return;}
@@ -2628,14 +2699,14 @@ function applyFooter() {
  sendDraftAction(command.op);
 }
 $('#footer-apply').onclick=applyFooter;
-$('#open-active').onclick=()=>changeView('editor');
+$('#open-active').onclick=openActiveScene;
 $('.brand').onclick=event=>{event.preventDefault();changeView('library');};
 $('#sun-icon').innerHTML=icon('sun');
 $('#draft-stay').onclick=stayInDraft;
 $('#draft-switch').addEventListener('cancel',event=>{event.preventDefault();stayInDraft();});
 $('#draft-discard').onclick=()=>{
  if(busy())return;
- const id=closeDraftSwitch(),entry=state.library.find(item=>item.id===id);
+ const id=closeDraftSwitch(),entry=resolveSceneTarget(id);
  if(entry)loadEntry(entry);
 };
 $('#draft-save').onclick=()=>{
