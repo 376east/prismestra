@@ -999,53 +999,74 @@ pub(super) fn request(state: &State, action: Action, confirm: bool) -> Result<()
     if current != Action::None && !upgrade {
         return Ok(());
     }
-    if action == Action::Exit && confirm && !confirm_discard(state.editor_window.get(), state)? {
-        return Ok(());
-    }
-    if upgrade {
-        let unapplied = {
-            let slot = state.app.borrow();
-            let app = slot.as_ref().ok_or("Нет сессии")?;
-            !app.widgets.is_empty()
-                && (app.editor_dirty
-                    || app.guard_connections_close().is_err()
-                    || app.guard_sources_exit().is_err()
-                    || super::native_forms::guard_close(app).is_err())
+    if action == Action::Exit {
+        let decision = if confirm {
+            confirm_profile_close(state.editor_window.get(), state)?
+        } else {
+            ProfileCloseDecision::Proceed
         };
-        if unapplied && !confirm {
-            return Err(ShellText::ResolveEditsBeforeExit.get(state.language).into());
-        }
-        if confirm
-            && unapplied
-            && unsafe {
+        let proceed = after_exit_confirmation(decision, || {
+            let guard = {
+                let slot = state.app.borrow();
+                let app = slot.as_ref().ok_or("Нет сессии")?;
+                guard_exit_edits(app)
+            };
+            if !upgrade {
+                return guard.map(|()| true);
+            }
+            if guard.is_ok() {
+                return Ok(true);
+            }
+            if !confirm {
+                return Err(ShellText::ResolveEditsBeforeExit.get(state.language).into());
+            }
+            Ok(unsafe {
                 MessageBoxW(
                     state.editor_window.get(),
                     wide(ShellText::ConfirmExitDiscard.get(state.language)).as_ptr(),
                     wide(ShellText::ExitTitle.get(state.language)).as_ptr(),
                     MB_OKCANCEL | MB_ICONQUESTION,
-                )
-            } != IDOK
-        {
+                ) == IDOK
+            })
+        })?;
+        if !proceed {
             return Ok(());
         }
+    }
+    if upgrade {
         // Keep the existing shutdown/drain barrier. Do not rebuild an idle Runtime or write files.
         state.session_action.set(Action::Exit);
         return Ok(());
     }
     let mut slot = state.app.borrow_mut();
     let app = slot.as_mut().ok_or("Нет сессии")?;
-    if action == Action::Exit && !app.widgets.is_empty() {
-        app.guard_connections_close()?;
-        app.guard_sources_exit()?;
-        super::native_forms::guard_close(app)?;
-        if app.editor_dirty {
-            return Err(ShellText::ResolveEditsBeforeExit.get(state.language).into());
-        }
-    }
     app.begin_shutdown();
     if app.shutdown.active() {
         state.tray_scene_ready.set(false);
         state.session_action.set(action);
+    }
+    Ok(())
+}
+
+fn after_exit_confirmation(
+    decision: ProfileCloseDecision,
+    check_edits: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    match decision {
+        ProfileCloseDecision::Discard => Ok(true),
+        ProfileCloseDecision::Cancel => Ok(false),
+        ProfileCloseDecision::Proceed => check_edits(),
+    }
+}
+
+fn guard_exit_edits(app: &App) -> Result<(), String> {
+    if !app.widgets.is_empty() {
+        app.guard_connections_close()?;
+        app.guard_sources_exit()?;
+        super::native_forms::guard_close(app)?;
+        if app.editor_dirty {
+            return Err(ShellText::ResolveEditsBeforeExit.get(app.language).into());
+        }
     }
     Ok(())
 }
@@ -2463,6 +2484,46 @@ fn exercise_tray_scene_selection(state: &State) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_no_discards_an_invalid_lcd_draft_without_a_write() {
+        let (project, _) = project(&Options::default()).unwrap();
+        let mut editor = crate::ui::editor::Editor {
+            document: Document::from_lighting(project).unwrap(),
+            page: Page::Lcd,
+            index: 0,
+        };
+        editor.add_lcd_device().unwrap();
+        let saved = editor.document.clone();
+        let saved_bytes = saved.encode().unwrap();
+        editor.set("overlay", "true").unwrap();
+        assert_eq!(
+            editor.merged(&saved).unwrap_err(),
+            "Выберите хотя бы один показатель для панели температур."
+        );
+
+        let decision = profile_close_decision(IDNO, || panic!("No must not save")).unwrap();
+        assert!(
+            after_exit_confirmation(decision, || panic!(
+                "No must not validate the rejected draft"
+            ))
+            .unwrap()
+        );
+        assert_eq!(saved.encode().unwrap(), saved_bytes);
+
+        let decision = profile_close_decision(IDCANCEL, || panic!("Cancel must not save")).unwrap();
+        assert!(
+            !after_exit_confirmation(decision, || panic!("Cancel must not start exit")).unwrap()
+        );
+        assert!(editor.document.lcd[0].config.overlay_enabled);
+        assert!(editor.merged(&saved).is_err());
+        assert!(
+            after_exit_confirmation(ProfileCloseDecision::Proceed, || editor
+                .merged(&saved)
+                .map(|_| true))
+            .is_err()
+        );
+    }
 
     #[test]
     #[ignore = "requires an isolated native Windows editor window"]

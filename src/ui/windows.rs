@@ -2902,7 +2902,14 @@ fn save_dialog(hwnd: HWND, state: &State) -> Result<bool, String> {
     app.status = "Профиль сохранён.".into();
     Ok(true)
 }
-fn confirm_discard(hwnd: HWND, state: &State) -> Result<bool, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileCloseDecision {
+    Proceed,
+    Discard,
+    Cancel,
+}
+
+fn confirm_profile_close(hwnd: HWND, state: &State) -> Result<ProfileCloseDecision, String> {
     let dirty = state
         .app
         .try_borrow()
@@ -2910,7 +2917,7 @@ fn confirm_discard(hwnd: HWND, state: &State) -> Result<bool, String> {
         .as_ref()
         .is_some_and(|a| a.dirty);
     if !dirty {
-        return Ok(true);
+        return Ok(ProfileCloseDecision::Proceed);
     }
     let answer = unsafe {
         MessageBoxW(
@@ -2920,11 +2927,26 @@ fn confirm_discard(hwnd: HWND, state: &State) -> Result<bool, String> {
             MB_YESNOCANCEL | MB_ICONQUESTION,
         )
     };
+    profile_close_decision(answer, || save_dialog(hwnd, state))
+}
+
+fn profile_close_decision(
+    answer: i32,
+    save: impl FnOnce() -> Result<bool, String>,
+) -> Result<ProfileCloseDecision, String> {
     match answer {
-        IDYES => save_dialog(hwnd, state),
-        IDNO => Ok(true),
-        _ => Ok(false),
+        IDYES => Ok(if save()? {
+            ProfileCloseDecision::Proceed
+        } else {
+            ProfileCloseDecision::Cancel
+        }),
+        IDNO => Ok(ProfileCloseDecision::Discard),
+        _ => Ok(ProfileCloseDecision::Cancel),
     }
+}
+
+fn confirm_discard(hwnd: HWND, state: &State) -> Result<bool, String> {
+    Ok(confirm_profile_close(hwnd, state)? != ProfileCloseDecision::Cancel)
 }
 fn asset_dialog(hwnd: HWND, font: bool) -> Result<Option<PathBuf>, String> {
     let mut file = [0u16; 32768];
