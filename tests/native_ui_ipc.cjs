@@ -1,7 +1,7 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'..','src','ui','windows','web','app.js'),'utf8');
 const outputMapSource=fs.readFileSync(path.join(__dirname,'..','src','ui','windows','web','output-map.js'),'utf8');
-new vm.Script(fs.readFileSync(path.join(__dirname,'..','src','ui','windows','web','argb-channel.js'),'utf8'));
+const argbChannelScript=new vm.Script(fs.readFileSync(path.join(__dirname,'..','src','ui','windows','web','argb-channel.js'),'utf8'));
 const nodes=new Map(),commands=[],events={},rafQueue=[];
 class Node {constructor(){this.tagName='INPUT';this.validity={valid:true};this.dataset={};this.width=104;this.height=72;this.value='';this.disabled=false;this.innerHTML='';this.textContent='';}setAttribute(){}focus(){document.activeElement=this;}select(){}hasAttribute(name){return name==='data-target'&&this.dataset.target!==undefined;}before(){}append(){}addEventListener(){}setCustomValidity(){}reportValidity(){}showModal(){this.open=true;}close(){this.open=false;}getContext(){return {fillRect(){},clearRect(){},createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),putImageData:pixels=>{this.lastPixels=pixels;}};}}
 const find=s=>{if(!nodes.has(s))nodes.set(s,new Node());return nodes.get(s);};
@@ -1478,31 +1478,100 @@ console.log('PASS: scene lamp binding IPC, restart snapshot, ordinary Apply, dup
  assert.doesNotMatch(mainMarkup,/id="open-argb"/);
  receiveDeviceState('status',{argbDevice:controller.id});
  assert.match(mainMarkup,/id="open-argb"[^>]*>Каналы ARGB/);
- let reply, save;
- context.window.argbChannel={
-  open(device,label,api){
-   assert.equal(label,controller.label);
-   save=api.save;
-   return api.list({device,request:31});
-  },
-  receive(message){reply=message;},
+ for(const id of ['channel','template','dots']){
+  const field=find(`#argb-${id}`);
+  field.replaceChildren=(...children)=>{field.children=children;};
+ }
+ const createElement=document.createElement;
+ document.createElement=()=>Object.assign(createElement(),{style:{setProperty(){}}});
+ const dialog=find('#argb-dialog'),channel=find('#argb-channel'),count=find('#argb-count');
+ const save=find('#argb-save'),close=find('#argb-close'),status=find('#argb-status');
+ const attributes=new Map();
+ save.setAttribute=(name,value)=>attributes.set(name,value);
+ save.getAttribute=name=>attributes.get(name);
+ Object.defineProperty(count,'valueAsNumber',{get:()=>count.value===''?NaN:Number(count.value)});
+ argbChannelScript.runInContext(context);
+ const reply=message=>{context.argbReply=message;vm.runInContext('window.prismestraReceive(argbReply)',context);};
+ const submit=()=>find('#argb-form').onsubmit({preventDefault(){}});
+ const clickSave=()=>{
+  assert.equal(save.hidden,false);
+  save.focus();
+  let blocked=false;
+  save.onclick({preventDefault(){blocked=true;}});
+  if(!blocked)submit();
  };
+ const zone={id:'0',label:'Header A',mode:'manual',canSave:true,leds:8,min:1,max:64};
+ const inventory=(request,revision,leds)=>reply({kind:'argb_channels',device:controller.id,request,status:'ready',writable:true,revision,channels:[{...zone,leds}]});
  events.click({target:{closest:()=>({
   dataset:{action:'open-argb'},hasAttribute:name=>name==='data-mutation',
  })}});
- assert.deepEqual(commands.at(-1),{op:'argb_channels',device:controller.id,request:31});
- save({device:controller.id,request:32,revision:'confirmed-inventory',zone:0,leds:27});
- assert.deepEqual(commands.at(-1),{op:'argb_channel_save',device:controller.id,request:32,revision:'confirmed-inventory',zone:0,leds:27});
- const inventory={kind:'argb_channels',device:controller.id,request:31,status:'ready',writable:false,channels:[]};
- vm.runInContext('window.prismestraReceive('+JSON.stringify(inventory)+')',context);
- assert.deepEqual(JSON.parse(JSON.stringify(reply)),inventory);
- const rejected={kind:'argb_channel_saved',device:controller.id,request:32,revision:'confirmed-inventory',status:'failed'};
- vm.runInContext('window.prismestraReceive('+JSON.stringify(rejected)+')',context);
- assert.deepEqual(JSON.parse(JSON.stringify(reply)),rejected);
+ assert.deepEqual(commands.at(-1),{op:'argb_channels',device:controller.id,request:1});
+ assert.equal(find('#argb-label').textContent,controller.label);
+ inventory(1,'first-inventory',8);
+ channel.value='0';
+ channel.onchange();
+ assert.equal(save.hidden,false);
+ count.value='27';
+ count.oninput();
+ clickSave();
+ const firstSave=commands.at(-1);
+ assert.deepEqual(firstSave,{op:'argb_channel_save',device:controller.id,request:2,revision:'first-inventory',zone:0,leds:27});
+ const result={kind:'argb_channel_saved',device:controller.id,request:2,revision:'first-inventory'};
+ const confirmed={...result,status:'saved',zone:0,leds:27,topology:'a'.repeat(64)};
+ close.onclick();
+ assert.equal(dialog.open,true,'a pending write cannot be dismissed');
+ const beforePending=commands.length;
+ clickSave();
+ submit();
+ assert.equal(commands.length,beforePending);
+ for(const mismatch of [{request:1},{device:'other'},{revision:'older'},{zone:1},{leds:26},{topology:'invalid'}]){
+  reply({...confirmed,...mismatch});
+  assert.match(status.textContent,/Сохраняем/);
+  assert.match(find('#argb-current').textContent,/8 LED/);
+ }
+ reply({...result,status:'failed',message:'Запрос устарел или запись недоступна.',refresh:true});
+ assert.match(status.textContent,/устарел/);
+ assert.equal(save.hidden,false,'a stale offer exposes an in-dialog recovery action');
+ assert.match(save.textContent,/Обновить/);
+ assert.equal(save.formNoValidate,true,'refresh does not depend on validity of the rejected count');
+ assert.equal(count.readOnly,true);
+ clickSave();
+ assert.deepEqual(commands.at(-1),{op:'argb_channels',device:controller.id,request:3});
+ reply({...confirmed});
+ assert.match(status.textContent,/Загружаем/);
+ reply({kind:'argb_channels',device:controller.id,request:3,status:'failed',message:'Контроллер недоступен.'});
+ assert.match(status.textContent,/недоступен/);
+ clickSave();
+ assert.deepEqual(commands.at(-1),{op:'argb_channels',device:controller.id,request:4});
+ inventory(4,'fresh-inventory',12);
+ assert.equal(channel.value,'0');
+ assert.equal(Number(count.value),12,'fresh channel count replaces the rejected edit');
+ assert.match(save.textContent,/Сохранить/);
+ assert.equal(save.formNoValidate,false);
+ assert.equal(document.activeElement,count);
+ count.value='27';
+ count.oninput();
+ clickSave();
+ const retry=commands.at(-1);
+ assert.deepEqual(retry,{...firstSave,request:5,revision:'fresh-inventory'});
+ reply(confirmed);
+ assert.match(status.textContent,/Сохраняем/);
+ assert.match(find('#argb-current').textContent,/12 LED/);
+ reply({...confirmed,request:retry.request,revision:retry.revision});
+ assert.match(status.textContent,/Настройки канала сохранены/);
+ assert.match(find('#argb-current').textContent,/27 LED/);
+ assert.equal(save.getAttribute('aria-disabled'),'true');
+ assert.equal(document.activeElement,close);
+ const beforeSaved=commands.length;
+ submit();
+ assert.equal(commands.length,beforeSaved);
+ close.onclick();
+ assert.equal(dialog.open,false);
+ document.createElement=createElement;
  receiveDeviceState('status',{argbDevice:null});
  assert.doesNotMatch(mainMarkup,/id="open-argb"/);
 }
-console.log('PASS: managed ARGB editor routes typed inventory/save IPC and correlated save errors');
+console.log('PASS: managed ARGB dialog recovers with fresh inventory and confirms only a matching readback');
 
 {
  const controller={label:'<Controller 0/0>',channels:[{id:'0',label:'Header A',mode:'manual',leds:0,min:1,max:64},{id:'1',label:'Header B',mode:'manual',leds:0,min:1,max:120}]};
@@ -1512,7 +1581,7 @@ console.log('PASS: managed ARGB editor routes typed inventory/save IPC and corre
   const field=find(`#argb-${id}`);
   field.replaceChildren=(...children)=>{field.children=children;};
  }
- vm.runInContext(fs.readFileSync(path.join(__dirname,'..','src','ui','windows','web','argb-channel.js'),'utf8'),context);
+ argbChannelScript.runInContext(context);
  receiveDeviceState('status',{unconfiguredArgb:[controller]});
  assert.match(mainMarkup,/&lt;Controller 0\/0&gt;/);
  assert.match(mainMarkup,/id="preview-argb-0"/);
