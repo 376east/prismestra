@@ -33,13 +33,15 @@ nav button.active,#appearance-toggle[aria-expanded=true]{background:var(--ui-sel
 .native-palette-order{display:grid;gap:8px;margin-top:12px}
 .placement-object{position:absolute;transform:translate(-50%,-50%);z-index:2;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:5px 9px;border:1px solid #edf2f7;border-radius:8px;background:#080d15e6;color:#edf2f7;cursor:grab;touch-action:none}
 .placement-object:focus{z-index:3;outline:2px solid #edf2f7;outline-offset:2px}
+.placement-object[aria-pressed=true]{z-index:3;background:#edf2f7;color:#12151a;box-shadow:0 2px 8px #0008}
 .placement-object:active{cursor:grabbing}
 .placement-marker-above{transform:translate(-50%,calc(-100% - 5px))}
 .placement-marker-below{transform:translate(-50%,5px)}
 .stage #placement-leds{position:absolute;inset:0;pointer-events:none}
 .placement-actions{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin-top:16px;padding:14px;border:1px solid var(--ui-border);border-radius:var(--radius-field);background:var(--ui-panel)}
-.placement-transforms{display:flex;flex:0 0 100%;flex-wrap:wrap;gap:8px}
-.placement-transforms:empty{display:none}
+.placement-transforms{position:absolute;z-index:4;right:12px;bottom:12px;display:flex;gap:4px;padding:4px;border:1px solid #ffffff75;border-radius:12px;background:#080d15e6;color:#edf2f7}
+.placement-transforms .button{height:30px;min-width:32px;padding:0 6px;border-color:#ffffff75;background:#080d15;color:#edf2f7;font-size:12px}
+.placement-transforms .button:hover:not(:disabled){background:#2c3542}
 .placement-actions p{width:100%;font-size:13px;color:var(--ui-muted)}
 .placement-picker{flex:1 1 11rem;min-width:0}
 #focus-placement{align-self:end}
