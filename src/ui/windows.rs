@@ -1779,16 +1779,20 @@ impl App {
                 self.refresh_editor(false);
             }
             E_APPLY => {
+                if self.retry_lcd_sensor_publication() {
+                    self.poll_lcd_sensor_readings();
+                    return Ok(true);
+                }
                 let mut next = self
                     .editor
                     .as_ref()
                     .ok_or("Нет параметров")?
                     .merged(self.runtime.document())?;
-                let reading_scope = self.save_lcd_sensor_scope(&mut next)?;
+                let reading_scope = self.prepare_lcd_sensor_scope(&mut next)?;
                 let journal = journal_path(&self.state_dir, self.path.as_deref(), &next);
                 self.apply_editor_document(next, journal)?;
                 if let Some(scope) = reading_scope {
-                    self.arm_lcd_sensor_readings(scope);
+                    self.await_lcd_sensor_scope(scope);
                 }
                 self.was_pending =
                     self.runtime.pending_configuration() && !self.connection_switching();
@@ -1815,7 +1819,9 @@ impl App {
                 }
                 if self.runtime.pending_configuration() {
                     self.runtime.cancel_configuration()?;
+                    self.cancel_lcd_sensor_scope();
                 } else {
+                    self.guard_discard_lcd_publication()?;
                     let index = self.editor.as_ref().map_or(0, |e| e.index);
                     self.reset_editor_preserving_device(index);
                 }
@@ -1996,6 +2002,7 @@ impl App {
         Ok(true)
     }
     fn save(&mut self, path: &Path) -> Result<(), String> {
+        self.guard_lcd_profile_save()?;
         if self.editor_dirty {
             let document = self
                 .editor
@@ -2121,6 +2128,7 @@ impl App {
         offline_approval: Option<(&Document, u64)>,
     ) -> Result<(), String> {
         self.ready_to_save_installed_profile()?;
+        self.guard_lcd_profile_save()?;
         let local = self.installed_local_to_save()?.clone();
         let saved = self.saved_pair.as_ref().expect("installed pair checked");
         let connections = &self.connections;

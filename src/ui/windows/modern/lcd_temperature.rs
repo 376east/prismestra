@@ -114,7 +114,13 @@ pub(super) fn snapshot(app: &App) -> Value {
         value["scanAvailable"] =
             json!(app.sources.scan_factory.is_some() && app.preview_owner.is_none());
         value["bindingPending"] = json!(app.sources.lcd_sensor_pending());
-        value["readingState"] = json!(app.sources.lcd_sensor_reading_state());
+        value["readingState"] = json!(if app.sources.lcd_sensor_pending()
+            && app.runtime.configuration_error().is_some()
+        {
+            "unavailable"
+        } else {
+            app.sources.lcd_sensor_reading_state()
+        });
     }
     value
 }

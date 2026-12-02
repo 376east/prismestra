@@ -5,8 +5,34 @@ use crate::app::{sensor_bindings::Target, sensors};
 #[derive(Default)]
 pub(super) struct Setup {
     draft: Option<DraftSensor>,
+    publication: Option<PreparedScope>,
+    publication_failed: bool,
     start: Option<(Scope, Instant)>,
     failed: bool,
+}
+
+pub(in crate::ui::windows) struct PreparedScope {
+    scope: Scope,
+    previous: Catalog,
+    proposed: Catalog,
+}
+
+impl PreparedScope {
+    fn publish_if_applied(
+        &self,
+        applied: Option<&Scope>,
+        catalog: &Catalog,
+        publish: impl FnOnce(Catalog) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if applied != Some(&self.scope) {
+            return Ok(false);
+        }
+        if *catalog != self.previous {
+            return Err("The sensor catalog changed during LCD Apply".into());
+        }
+        publish(self.proposed.clone())?;
+        Ok(true)
+    }
 }
 
 struct DraftSensor {
@@ -95,14 +121,14 @@ impl Editor {
     }
 
     pub(in crate::ui::windows) fn lcd_sensor_pending(&self) -> bool {
-        self.lcd_setup.draft.is_some()
+        self.lcd_setup.draft.is_some() || self.lcd_setup.publication.is_some()
     }
 
     pub(in crate::ui::windows) fn lcd_sensor_reading_state(&self) -> &'static str {
-        if self.lcd_setup.start.is_some() {
-            "starting"
-        } else if self.lcd_setup.failed {
+        if self.lcd_setup.publication_failed || self.lcd_setup.failed {
             "unavailable"
+        } else if self.lcd_setup.start.is_some() || self.lcd_setup.publication.is_some() {
+            "starting"
         } else {
             "idle"
         }
@@ -214,10 +240,10 @@ impl App {
 
     // Called only by the explicit LCD Apply. New routes are for the proposed
     // digest; every old scope and its saved routes stay usable if Apply fails.
-    pub(in crate::ui::windows) fn save_lcd_sensor_scope(
+    pub(in crate::ui::windows) fn prepare_lcd_sensor_scope(
         &mut self,
         next: &mut Document,
-    ) -> Result<Option<Scope>, String> {
+    ) -> Result<Option<PreparedScope>, String> {
         let Some(draft) = &self.sources.lcd_setup.draft else {
             return Ok(None);
         };
@@ -256,17 +282,96 @@ impl App {
                 )
             )
         })?;
-        self.sources.save(catalog, self.language)?;
-        Ok(Some(proposed))
+        Ok(Some(PreparedScope {
+            scope: proposed,
+            previous: self.sources.catalog.clone(),
+            proposed: catalog,
+        }))
     }
 
-    pub(in crate::ui::windows) fn arm_lcd_sensor_readings(&mut self, scope: Scope) {
+    pub(in crate::ui::windows) fn await_lcd_sensor_scope(&mut self, scope: PreparedScope) {
         self.sources.discard_lcd_sensor_draft();
-        self.sources.lcd_setup.start = Some((scope, Instant::now()));
+        self.sources.lcd_setup.publication = Some(scope);
+        self.sources.lcd_setup.publication_failed = false;
         self.sources.lcd_setup.failed = false;
     }
 
+    pub(in crate::ui::windows) fn cancel_lcd_sensor_scope(&mut self) {
+        self.sources.lcd_setup.publication = None;
+    }
+
+    pub(in crate::ui::windows) fn retry_lcd_sensor_publication(&mut self) -> bool {
+        if !self.sources.lcd_setup.publication_failed {
+            return false;
+        }
+        self.sources.lcd_setup.publication_failed = false;
+        self.editor_dirty = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.document != *self.runtime.document());
+        true
+    }
+
+    pub(in crate::ui::windows) fn guard_discard_lcd_publication(&self) -> Result<(), String> {
+        if self.sources.lcd_setup.publication_failed {
+            return Err(self.language.text(
+                "Конфигурация LCD принята. Повторите «Применить», чтобы сохранить привязку датчика.",
+                "The LCD configuration was accepted. Select Apply to save the sensor binding.",
+            ).into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::ui::windows) fn guard_lcd_profile_save(&self) -> Result<(), String> {
+        if self.sources.lcd_setup.draft.is_some() || self.sources.lcd_setup.publication.is_some() {
+            return Err(self
+                .language
+                .text(
+                    "Сначала примените или отмените новую привязку датчика LCD.",
+                    "Apply or discard the new LCD sensor binding before saving the profile.",
+                )
+                .into());
+        }
+        Ok(())
+    }
+
     pub(in crate::ui::windows) fn poll_lcd_sensor_readings(&mut self) -> bool {
+        if self.sources.lcd_setup.publication.is_some()
+            && !self.sources.lcd_setup.publication_failed
+        {
+            if self.pending_open.is_some() || self.preview_owner.is_some() || self.shutdown.active()
+            {
+                self.cancel_lcd_sensor_scope();
+                return true;
+            }
+            if self.runtime.pending_configuration() || self.runtime.configuration_error().is_some()
+            {
+                return false;
+            }
+            let prepared = self.sources.lcd_setup.publication.take().unwrap();
+            let applied = self.source_scope_for(self.runtime.document()).ok();
+            let saved = self.sources.catalog.clone();
+            match prepared.publish_if_applied(applied.as_ref(), &saved, |catalog| {
+                self.sources.save(catalog, self.language)
+            }) {
+                Ok(true) => self.sources.lcd_setup.start = Some((prepared.scope, Instant::now())),
+                Ok(false) => return true,
+                Err(error) => {
+                    self.sources.lcd_setup.publication = Some(prepared);
+                    self.sources.lcd_setup.publication_failed = true;
+                    self.editor_dirty = true;
+                    self.status = self
+                        .language
+                        .text(
+                            "Не удалось сохранить привязку датчика. Повторите «Применить».",
+                            "The sensor binding could not be saved. Select Apply to retry.",
+                        )
+                        .into();
+                    self.detail = error;
+                    return true;
+                }
+            }
+        }
         let Some((scope, started)) = &self.sources.lcd_setup.start else {
             return false;
         };
@@ -402,6 +507,85 @@ mod tests {
                 extended_device_id: 0,
             },
         }
+    }
+
+    #[test]
+    fn rejected_lcd_apply_never_publishes_the_proposed_sensor_scope() {
+        let (_fixture, file, _, _) = crate::app::installed::tests::fresh_profile();
+        let catalog_path = file.with_file_name("lcd-cancelled-binding.json");
+        let mut editor = crate::ui::editor::Editor {
+            document: Document::load(&file).unwrap(),
+            page: Page::Lcd,
+            index: 0,
+        };
+        editor.add_lcd_device().unwrap();
+        let device = editor.selected_output_id().unwrap().to_owned();
+        let base = editor.document.clone();
+        let old_scope = Scope::lighting("fixture", &base).unwrap();
+        let foreign = Scope::lighting("unrelated", &base).unwrap();
+        let mut original = Catalog::default();
+        original.set_source("unrelated", target(0x5678)).unwrap();
+        original
+            .set_routes(&foreign, &[("other".into(), "unrelated".into())])
+            .unwrap();
+        original.save(&catalog_path).unwrap();
+        let original_bytes = std::fs::read(&catalog_path).unwrap();
+        let mut accepted = None;
+        for attempt in 0..3 {
+            editor.document = base.clone();
+            let draft = stage(
+                &mut editor,
+                &base,
+                &device,
+                "gpu".into(),
+                target(0x1234),
+                old_scope.clone(),
+            )
+            .unwrap();
+            let proposed_scope = Scope::lighting("fixture", &editor.document).unwrap();
+            let proposed =
+                catalog_for_apply(&original, &old_scope, &[], &proposed_scope, &draft).unwrap();
+            let pending = PreparedScope {
+                scope: proposed_scope,
+                previous: original.clone(),
+                proposed,
+            };
+            match attempt {
+                // Synchronous rejection never arms the publication.
+                0 => drop(pending),
+                // An in-flight or unsuccessful LCD ACK leaves the previous digest active.
+                1 => {
+                    for observed in [None, Some(&old_scope)] {
+                        assert!(
+                            !pending
+                                .publish_if_applied(observed, &original, |_| panic!(
+                                    "sensor catalog was written before Apply was accepted"
+                                ))
+                                .unwrap()
+                        );
+                    }
+                }
+                _ => accepted = Some((pending, draft)),
+            }
+            assert_eq!(std::fs::read(&catalog_path).unwrap(), original_bytes);
+        }
+        let (pending, draft) = accepted.unwrap();
+        assert!(
+            pending
+                .publish_if_applied(Some(&pending.scope), &original, |catalog| catalog
+                    .save(&catalog_path))
+                .unwrap()
+        );
+        let saved = Catalog::load(&catalog_path).unwrap();
+        assert_eq!(
+            saved.prepare(&pending.scope, &[draft.key]).unwrap()[0].source_id,
+            "gpu"
+        );
+        assert_eq!(
+            saved.prepare(&foreign, &["other".into()]).unwrap(),
+            original.prepare(&foreign, &["other".into()]).unwrap()
+        );
+        assert_eq!(saved.routes.len(), 2);
     }
 
     #[test]
