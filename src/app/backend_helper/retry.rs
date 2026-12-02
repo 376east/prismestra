@@ -119,6 +119,58 @@ impl Generation {
 // enumeration can prove absence; an API error never does.
 #[cfg(windows)]
 pub(super) fn old_processes_absent(pids: [u32; 2]) -> bool {
+    process_table_clear(|entry| pids.contains(&entry.th32ProcessID))
+}
+
+// The retained ticket names the resident and helper, but the managed child
+// could still be draining after its helper has exited and before it binds TCP.
+// Inspect matching installed images as well. A failed identity lookup blocks.
+#[cfg(windows)]
+pub(super) fn reinstalled_processes_absent(
+    pids: [u32; 2],
+    application: &std::path::Path,
+    backend: &std::path::Path,
+) -> bool {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    let [Ok(application), Ok(backend)] = [application, backend].map(std::path::Path::canonicalize)
+    else {
+        return false;
+    };
+    let installed = [application, backend];
+    let resident = std::process::id();
+    process_table_clear(|entry| {
+        let pid = entry.th32ProcessID;
+        if pids.contains(&pid) {
+            return true;
+        }
+        if pid == resident {
+            return false;
+        }
+        let Some(end) = entry.szExeFile.iter().position(|&ch| ch == 0) else {
+            return true;
+        };
+        let name = OsString::from_wide(&entry.szExeFile[..end]);
+        installed.iter().any(|image| {
+            image
+                .file_name()
+                .is_some_and(|expected| name.eq_ignore_ascii_case(expected))
+                && super::identity(pid).map_or(true, |process| {
+                    process
+                        .executable
+                        .as_os_str()
+                        .eq_ignore_ascii_case(image.as_os_str())
+                })
+        })
+    })
+}
+
+#[cfg(windows)]
+fn process_table_clear(
+    mut conflicts: impl FnMut(
+        &windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W,
+    ) -> bool,
+) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
         System::Diagnostics::ToolHelp::{
@@ -138,7 +190,7 @@ pub(super) fn old_processes_absent(pids: [u32; 2]) -> bool {
         false
     } else {
         loop {
-            if pids.contains(&entry.th32ProcessID) {
+            if conflicts(&entry) {
                 break false;
             }
             if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
@@ -324,5 +376,52 @@ mod tests {
     #[test]
     fn current_process_blocks_the_windows_absence_check() {
         assert!(!old_processes_absent([std::process::id(), u32::MAX]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reinstall_blocks_a_live_recorded_peer_and_an_installed_child_before_listen() {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+
+        let (_fixture, profile, _, _) = crate::app::installed::tests::fresh_profile();
+        let owner_image = profile.with_file_name("Prismestra-reinstall-observer.exe");
+        let backend_image = profile.with_file_name(format!(
+            "OpenRGB-reinstall-observer-{}.exe",
+            std::process::id()
+        ));
+        std::fs::write(&owner_image, []).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &backend_image).unwrap();
+        let mut child = Command::new(&backend_image)
+            .args([
+                "--exact",
+                "app::managed_backend::tests::fake_child_wait",
+                "--ignored",
+            ])
+            .env_remove("PRISMESTRA_TEST_BACKEND_ENDPOINT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let saved_pids = [child.id(), u32::MAX];
+        let peer_absent = reinstalled_processes_absent(saved_pids, &owner_image, &owner_image);
+        let drained_pids = [u32::MAX - 1, u32::MAX];
+        let child_absent = reinstalled_processes_absent(drained_pids, &owner_image, &backend_image);
+        let alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        child.wait().unwrap();
+        drop(child);
+        assert!(alive);
+        assert!(!peer_absent);
+        assert!(!child_absent);
+        assert!(reinstalled_processes_absent(
+            saved_pids,
+            &owner_image,
+            &backend_image
+        ));
     }
 }
