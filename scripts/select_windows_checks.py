@@ -2,6 +2,8 @@
 
 import argparse
 from enum import IntEnum
+import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -181,17 +183,45 @@ def select_checks(raw):
     return scope, inno
 
 
+def release_version(trailers):
+    requested = [line for line in trailers.splitlines()
+                 if line.lower().startswith(b"prismestra-setup-candidate:")]
+    if not requested:
+        return None
+    pattern = rb"Prismestra-Setup-Candidate: ((?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}\.0)"
+    match = re.fullmatch(pattern, requested[0])
+    if len(requested) != 1 or match is None:
+        raise ValueError("Expected one Prismestra-Setup-Candidate trailer with a four-part .0 version")
+    version = match[1].decode("ascii")
+    if any(int(part) > 65535 for part in version.split(".")):
+        raise ValueError("Installer version fields must fit in 16 bits")
+    return version
+
+
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--github-output", action="store_true")
+    parser.add_argument("--release-request", action="store_true")
+    args = parser.parse_args()
     try:
-        raw = subprocess.run(DIFF_COMMAND, check=True, stdout=subprocess.PIPE).stdout
-        scope, inno = select_checks(raw)
+        if args.release_request:
+            message = subprocess.check_output(("git", "log", "-1", "--format=%B"))
+            trailers = subprocess.check_output(("git", "interpret-trailers", "--parse"), input=message)
+            version = release_version(trailers)
+            output = f"version={version}\n" if version is not None else ""
+        else:
+            raw = subprocess.run(DIFF_COMMAND, check=True, stdout=subprocess.PIPE).stdout
+            scope, inno = select_checks(raw)
+            output = f"scope={scope.name.lower()}\ninno={str(inno).lower()}\n"
+        if args.github_output and output:
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+                stream.write(output)
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
-        print(f"Could not determine the PR check scope: {error}", file=sys.stderr)
+        action = "read the release candidate request" if args.release_request else "determine the PR check scope"
+        print(f"Could not {action}: {error}", file=sys.stderr)
         return 1
 
-    print(f"scope={scope.name.lower()}")
-    print(f"inno={str(inno).lower()}")
+    print(output, end="")
     return 0
 
 

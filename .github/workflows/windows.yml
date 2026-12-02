@@ -40,6 +40,9 @@ jobs:
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
       release_version: ${{ steps.release.outputs.version }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,58 +50,30 @@ jobs:
           fetch-depth: 2
       - name: Check the OpenRGB cache warm-up target
         if: github.event_name == 'workflow_dispatch' && inputs.validation == 'openrgb'
-        shell: pwsh
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if ($env:GITHUB_REPOSITORY_ID -cne '1450402221' -or
-              $env:GITHUB_REF -cne 'refs/heads/master' -or $env:DEFAULT_BRANCH -cne 'master') {
-            throw 'Warm the OpenRGB cache from master in the Prismestra repository.'
-          }
+          if [[ "$GITHUB_REPOSITORY_ID" != 1450402221 || "$GITHUB_REF" != refs/heads/master || "$DEFAULT_BRANCH" != master ]]; then
+            echo 'Warm the OpenRGB cache from master in the Prismestra repository.' >&2
+            exit 1
+          fi
       - name: Read the release candidate request
         id: release
         if: github.repository_id == '1450402221' && github.event_name == 'push' && github.ref == 'refs/heads/master'
-        shell: pwsh
-        run: |
-          $message = git log -1 --format=%B
-          if ($LASTEXITCODE -ne 0) { throw 'Could not read the exact checkout commit.' }
-          $trailers = $message | git interpret-trailers --parse
-          if ($LASTEXITCODE -ne 0) { throw 'Could not parse the release candidate request.' }
-          $request = @($trailers | Where-Object { $_ -match '^Prismestra-Setup-Candidate:' })
-          if (!$request.Count) { return }
-          if ($request.Count -ne 1 -or
-              $request[0] -cnotmatch '^Prismestra-Setup-Candidate: ((?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}\.0)$') {
-            throw 'Expected one Prismestra-Setup-Candidate trailer with a four-part .0 version.'
-          }
-          $version = $Matches[1]
-          if ($version.Split('.').Where({ [int]$_ -gt 65535 }).Count) {
-            throw 'Installer version fields must fit in 16 bits.'
-          }
-          "version=$version" >> $env:GITHUB_OUTPUT
+        run: python scripts/select_windows_checks.py --release-request --github-output
       - name: Select the required PR checks
         id: scope
         if: github.event_name == 'pull_request'
-        shell: pwsh
-        run: |
-          $selection = @(python scripts/select_windows_checks.py)
-          if ($LASTEXITCODE -ne 0) { throw 'Could not determine the PR check scope.' }
-          if ($selection.Count -ne 2 -or $selection[0] -cnotmatch '^scope=(quick|software|app|setup_light|package)$' -or
-              $selection[1] -cnotmatch '^inno=(true|false)$') {
-            throw 'Invalid PR check scope.'
-          }
-          $selection >> $env:GITHUB_OUTPUT
-          $selection | ForEach-Object { Write-Host $_ }
+        run: python scripts/select_windows_checks.py --github-output
       - name: Test Windows check selection
         run: python scripts/test_select_windows_checks.py
       - name: Check formatting
         run: |
-          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
           cargo fmt --all -- --check
       - name: Check embedded editor commands
         run: |
           node --check src/ui/windows/web/app.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/native_ui_ipc.cjs
       - name: Check OpenRGB device catalog generation
         run: python scripts/test_build_device_model_catalog.py
@@ -108,12 +83,6 @@ jobs:
         run: python scripts/test_pinned_setup_download.py
       - name: Check release packaging boundaries
         run: python scripts/test_package_release.py
-      - name: Check stable release tag verification
-        shell: pwsh
-        run: ./scripts/installer/test_release_tag.ps1
-      - name: Check clean client Setup evidence rules
-        shell: pwsh
-        run: ./scripts/installer/test_client_setup_evidence.ps1
       - name: Test release installation routing
         run: python scripts/test_release_minimum.py
       - name: Test release installation evidence retention
@@ -146,7 +115,15 @@ jobs:
           path: ${{ runner.temp }}/software-build-receipt.json
           if-no-files-found: error
           retention-days: 14
+      - name: Check stable release tag verification
+        shell: pwsh
+        run: ./scripts/installer/test_release_tag.ps1
+      - name: Check clean client Setup evidence rules
+        shell: pwsh
+        run: ./scripts/installer/test_client_setup_evidence.ps1
       - name: Check installer packaging boundaries
+        env:
+          PRISMESTRA_TEST_LEGACY_POWERSHELL: 1
         run: python scripts/test_package_installer.py
       - name: Check Stable promotion evidence
         if: >-
@@ -216,12 +193,15 @@ jobs:
     needs: quick
     runs-on: windows-2022
     timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
-        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Build and verify the Windows PR app
         run: python scripts/windows_build_environment.py --build-app
 
@@ -283,6 +263,9 @@ jobs:
       sums_sha256: ${{ steps.build.outputs.sums_sha256 }}
       staged_gui_attempt: ${{ steps.staged-gui-selftest.outputs.attempt }}
       version: ${{ steps.setup-version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -461,6 +444,9 @@ jobs:
       fail-fast: false
       matrix:
         test: [light-launch, offline-launch, stable-upgrade]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
