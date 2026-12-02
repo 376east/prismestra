@@ -78,6 +78,61 @@ pub(super) fn editor_device_removal_bindings(
     Ok(Some(candidate))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum EditorDeviceBinding {
+    DraftOnly,
+    Unbound,
+    Bound,
+}
+
+impl EditorDeviceBinding {
+    pub(super) fn guard_enable(self, language: Language) -> Result<(), String> {
+        let message = match self {
+            Self::DraftOnly => language.text(
+                "Сначала примените добавление выключенного устройства. Затем найдите и привяжите его в «Подключениях».",
+                "Apply the new device while it is off. Then find and bind it in Connections.",
+            ),
+            Self::Unbound => language.text(
+                "Сначала найдите устройство в «Подключениях» и примените его привязку.",
+                "Find the device in Connections and apply its binding before enabling it.",
+            ),
+            Self::Bound => return Ok(()),
+        };
+        Err(message.into())
+    }
+}
+
+pub(super) fn editor_device_binding(
+    editor: &crate::ui::editor::Editor,
+    applied: &Document,
+    local: Option<&Local>,
+) -> Option<EditorDeviceBinding> {
+    let local = local?;
+    let id = editor.selected_device_id()?;
+    let device = editor.document.lighting.setup.devices.get(editor.index)?;
+    if !applied
+        .lighting
+        .setup
+        .devices
+        .iter()
+        .any(|device| device.id == id)
+    {
+        return Some(EditorDeviceBinding::DraftOnly);
+    }
+    Some(
+        if local
+            .devices
+            .get(id)
+            .is_some_and(|binding| binding.validate(device).is_ok())
+        {
+            EditorDeviceBinding::Bound
+        } else {
+            EditorDeviceBinding::Unbound
+        },
+    )
+}
+
 struct Previous {
     document: Document,
     applied_document: Document,
@@ -1069,6 +1124,16 @@ impl App {
                     "Нет доступного выхода ARGB. Для привязки нужен выход с настроенными LED.",
                     "No ARGB output is available. A binding requires an output with configured LEDs.",
                 ).to_owned()
+            } else if count == 0 {
+                let message = language.text(
+                    "Подходящие подключения не найдены.",
+                    "No matching connections found.",
+                );
+                if issues.is_empty() {
+                    message.into()
+                } else {
+                    format!("{message} {issues}")
+                }
             } else {
                 let channels = if inventory.unconfigured_argb.is_empty() {
                     ""

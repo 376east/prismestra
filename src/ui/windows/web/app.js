@@ -405,6 +405,12 @@ function showError(message,fromCommand=false,{detail='',retrySearch=false,allowR
  box.innerHTML=`<button class="icon-button" data-action="dismiss-error" aria-label="${ui('Закрыть сообщение','Dismiss message')}">×</button><p>${esc(error)}</p>${stagedDirty()?`<button class="button" data-action="discard-fields">${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`:''}${recovery}${details}`;
 }
 function showRuntimeError(message,fromCommand=false) {
+ if(message==='Enabled ambient route has no local monitor binding'){
+  showError(ui('У источника нет активной привязки монитора. Выберите настроенный источник или края общей сцены.','This source has no active monitor binding. Choose a connected source or shared scene edges.'),fromCommand,{allowRetry:false});return;
+ }
+ if(message==='Выберите источник экранной подсветки перед включением.'){
+  showError(ui(message,'Choose a screen lighting source before enabling the output.'),fromCommand,{allowRetry:false});return;
+ }
  const bindingError=message==='Binding does not match supported device driver'
   ? ui('Локальная привязка не соответствует типу устройства. Проверьте устройство и его привязку.','The local binding does not match the device type. Check the device and its binding.')
   : message==='Этот протокол пока не поддерживается.'
@@ -914,13 +920,14 @@ function sceneParameters() {
 }
 const deviceFieldLabels=new Map([
  ['name','Name'],['enabled','Enabled'],['rate','Refresh rate'],['group','Lighting group'],
- ['preset','Device family'],['role','Output mode'],['layout_line','Arrange in a line'],
+ ['preset','Device family'],['role','Output mode'],['screen_source','Screen lighting source'],['layout_line','Arrange in a line'],
  ['layout_grid','Arrange in a grid'],['point','Move an LED'],['leds_line','LED count and layout'],
  ['replace_line','Replace device and layout'],['headers','LEDs per header'],['headers_line','Headers and layout'],
 ]);
 const deviceFieldHints=new Map([
  ['name','Name in the profile.'],['enabled','Allows output when the device is connected.'],
  ['group','Devices in the same group can be turned on or off together.'],
+ ['screen_source','Choose a monitor with an active binding, or use shared scene edges without screen capture.'],
  ['preset','To change the LED count, use Replace device and layout. The new family starts disabled.'],
  ['layout_line','x0,y0,x1,y1. Replaces the existing layout.'],
  ['layout_grid','x,y,width,height,columns,serpentine (true/false).'],
@@ -934,6 +941,7 @@ const deviceFieldChoices=new Map([
  ['enabled:true','Yes'],['enabled:false','No'],['group:pc','Primary lighting'],
  ['group:door','Secondary lighting'],['preset:current','Current'],
  ['role:canvas','Shared canvas'],['role:ambient','Screen lighting'],
+ ['screen_source:','Choose a source…'],['screen_source:@scene_edges','Shared scene edges'],
 ]);
 function deviceFieldHint(field) {
  if(!english||view!=='devices')return field.hint;
@@ -1029,17 +1037,24 @@ function nativeProperties() {
  const lcdActions=view==='lcd'&&aux?aux.actions.filter(item=>lcdDeviceActions.has(Number(item.id))):[];
  const management=lcdActions.length?`<div class="lcd-device-actions">${lcdActions.map(item=>nativeActionButton(aux,item)).join('')}</div>`:'';
  const remaining=lcdActions.length?{...aux,actions:aux.actions.filter(item=>!lcdDeviceActions.has(Number(item.id)))}:aux;
+ const binding=view==='devices'?editor.deviceBinding:null;
+ const bindingHint=binding==='draftOnly'
+  ? ui('Сначала примените добавление. Устройство пока выключено. Затем откройте «Подключения» и настройте привязку.','Apply the new device while it is off. Then open Connections to set up its binding.')
+  : binding==='unbound'
+   ? ui('Перед включением откройте «Подключения», найдите устройство и примените привязку.','Before enabling, open Connections, find the device, and apply its binding.')
+   : '';
  const argb=view==='devices'&&state.argbDevice
   ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
-  ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${ui('Открыть подключение устройства','Open device connection')}</button>` : '';
+  ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${binding==='unbound'?ui('Настроить привязку','Set up binding'):ui('Открыть подключение устройства','Open device connection')}</button>` : '';
  const copy=view==='devices'&&repair
   ? `<button class="button" data-action="copy-output-status" data-copy-output="${esc(editor.deviceId)}">${ui('Скопировать статус','Copy status')}</button><span id="output-copy-result" class="muted" role="status"></span>` : '';
  const target = view==='temperatures'&&!editor.targets.length
   ? `<p class="parameter-note" role="status">${ui('В профиле нет источников температур. Добавьте источник ниже.','There are no temperature sources in this profile. Add a source below.')}</p>`
   : renderDocumentTarget(editor);
  const fields=view==='lcd'&&editor.fields.some(field=>field.key==='overlay')?renderLcdFields(editor):
-  editor.fields.map(renderGenericField).join('');
+  editor.fields.map((field,index)=>renderGenericField(bindingHint&&field.key==='enabled'&&field.value==='false'
+   ? {...field,choices:field.choices.filter(choice=>choice.value!=='true')} : field,index)).join('');
  const technicalId=editor.deviceId&&['devices','lcd'].includes(view)
   ? `<details class="device-id-details"><summary>${ui('Идентификатор устройства','Device identifier')}</summary><code>${esc(editor.deviceId)}</code></details>` : '';
  const diagnostics=english&&!outputPage(view)
@@ -1047,7 +1062,7 @@ function nativeProperties() {
   : `<p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(outputDetail(state.detail||''))}</p>`;
  const empty=view==='temperatures'?'' : `<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`;
  return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}${management}</div>
-  <div class="parameter-panel">${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
+  <div class="parameter-panel">${bindingHint?`<p id="device-binding-hint" class="parameter-note" role="status">${bindingHint}</p>`:''}${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
   <div class="native-property-actions">${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
  </section>${remaining&&(view!=='lcd'||remaining.fields.length||remaining.actions.length||remaining.notes.length||remaining.notice)?renderNativeForm(remaining):''}`;
 }
@@ -1079,11 +1094,13 @@ function renderGenericField(field,index) {
  const translation=english&&view==='temperatures'?temperatureFields[field.key]:null;
  const label=translation?.[0]??(english&&view==='devices'?deviceFieldLabels.get(field.key)??field.label:field.label);
  const common=`id="${id}" data-field="${esc(field.key)}"`;
+ const needsScreenSource=view==='devices'&&field.key==='enabled'&&state.editor?.fields.some(item=>item.key==='screen_source'&&!item.value);
  const control=field.choices?.length
   ? `<select ${common} data-mutation ${disabled()}>${field.choices.map(choice=>{
    const localized=english&&view==='devices'?deviceFieldChoices.get(field.key+':'+choice.value):
     translation&&field.key==='kind'?{sensor:'Sensor',mean:'Average'}[choice.value]:null;
-   return `<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}>${esc(localized??choice.label)}</option>`;
+   const unavailable=(needsScreenSource&&choice.value==='true')||(field.key==='screen_source'&&!choice.value);
+   return `<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}${unavailable?' disabled':''}>${esc(localized??choice.label)}</option>`;
   }).join('')}</select>`
   : `<div class="native-field-file"><input ${common} value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>${ui('Выбрать…','Choose…')}</button>`:''}</div>`;
  const hint=translation?.[1]??deviceFieldHint(field);
@@ -1283,9 +1300,11 @@ const startupSearchSummary='<p id="startup-empty-search" class="device-summary" 
 
 function renderDevices(candidates) {
  const firstSetup=state.pending===true && !state.devices.length && candidates.length>0 && !pageHasEdits();
- const devices=state.devices.map(d=>{
+ const draft=state.editor?.page==='devices'?(state.draftDevices??state.devices):state.devices;
+ const devices=draft.map(d=>{
+  const live=state.devices.find(item=>item.id===d.id);
   const statusId=`device-status-${encodeURIComponent(d.id)}`;
-  const label=deviceLabel(d,state.devices);
+  const label=deviceLabel(d,draft);
   const type=d.driver?.type;
   const pixelOutput=d.role!=='lcd'&&type!=='home_assistant'&&type!=='unsupported';
   const capability=type==='unsupported'?''
@@ -1297,9 +1316,9 @@ function renderDevices(candidates) {
   return `<article class="device">
   <div class="device-symbol">${icon('devices')}</div>
   <div class="device-info"><h2>${esc(label)}</h2><p>${esc(description)}</p></div>
-  <div class="device-meta">${pixelOutput?`<span>${esc(d.leds)} LED · ${esc(d.rate_hz)} ${ui('Гц','Hz')}</span>`:''}<small id="${statusId}" data-output-status="${esc(d.id)}">${esc(deviceStatus(d))}</small></div>
+  <div class="device-meta">${pixelOutput?`<span>${esc(d.leds)} LED · ${esc(d.rate_hz)} ${ui('Гц','Hz')}</span>`:''}<small id="${statusId}"${live?` data-output-status="${esc(d.id)}"`:''}>${esc(live?deviceStatus(live):ui('В черновике','Draft'))}</small></div>
   <button class="icon-button" data-device-id="${esc(d.id)}" data-mutation aria-disabled="${busy()}" aria-label="${ui('Свойства','Properties')}: ${esc(label)}" aria-describedby="${statusId}">${icon('edit')}</button>
-  <div class="device-retry" hidden><span id="${statusId}-retry-help" data-retry-help hidden></span><button class="button" id="${statusId}-retry" data-output-retry="${esc(d.id)}" aria-describedby="${statusId}-retry-help ${statusId}-retry-status" aria-disabled="true" hidden>${ui('Повторить подключение','Retry connection')}</button><span id="${statusId}-retry-status" data-retry-status role="status"></span></div>
+  ${live?`<div class="device-retry" hidden><span id="${statusId}-retry-help" data-retry-help hidden></span><button class="button" id="${statusId}-retry" data-output-retry="${esc(d.id)}" aria-describedby="${statusId}-retry-help ${statusId}-retry-status" aria-disabled="true" hidden>${ui('Повторить подключение','Retry connection')}</button><span id="${statusId}-retry-status" data-retry-status role="status"></span></div>`:''}
  </article>`;
  });
  const found=candidates.map(candidate=>`<article class="device" data-candidate-id="${esc(candidate.id)}">
@@ -1450,8 +1469,8 @@ function render() {
  const hiddenNavFocused = node?.closest?.('nav') && !outputPageAvailable(node.dataset.view);
  renderedOutputEditor = outputPage(view)&&state?.editor?.page===view?state.editor:null;
  const selectedPage = settingsPages.includes(view)?'settings':view;
- const appliedIds = new Set(view==='devices' ? state?.devices.map(device=>device.id) : []);
- const candidates = view==='devices' ? (state?.deviceCandidates??[]).filter(candidate=>!appliedIds.has(candidate.id)) : [];
+ const knownIds = new Set(view==='devices' ? [...state?.devices??[],...state?.draftDevices??[]].map(device=>device.id) : []);
+ const candidates = view==='devices' ? (state?.deviceCandidates??[]).filter(candidate=>!knownIds.has(candidate.id)) : [];
  $('nav').innerHTML=Object.entries(pages).filter(([key])=>!settingsPages.includes(key)&&outputPageAvailable(key)).map(([key,title])=>`<button data-view="${key}" class="${selectedPage===key?'active':''}" aria-label="${title}" title="${title}" ${selectedPage===key?'aria-current="page"':''}>${icon(key)}<span>${title}</span></button>`).join('');
  if(!state)$('#main').innerHTML=`<div class="native-wait"><h1>${ui('Подключение к Prismestra…','Connecting to Prismestra…')}</h1><p>${ui('Ожидание локального профиля.','Waiting for the local profile.')}</p></div>`;
  else {$('#main').innerHTML=view==='library'?renderLibrary():view==='editor'?renderScene():view==='devices'?renderDevices(candidates):renderProfilePage();$('.project-context').innerHTML=`<span>${ui('Локальный профиль','Local profile')}</span><small title="${esc(state.profilePath||'')}">${esc(state.profilePath?.split(/[\\/]/).pop()||ui('Не сохранён','Not saved'))}</small>`;}
