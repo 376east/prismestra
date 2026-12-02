@@ -1486,12 +1486,16 @@ function renderDevices(candidates) {
   <div class="device-info"><h2>${esc(candidate.label)}</h2><p>${roleLabels.get(candidate.role)??ui('Устройство подсветки','Lighting device')}</p></div>
   <div class="device-meta"><small>${firstSetup?ui('Настраивается автоматически','Setting up automatically'):ui('Найдено','Found')}</small></div>
  </article>`);
- const argbLabel=ui('Посмотреть каналы ARGB','View ARGB channels');
- const unconfigured=(state.unconfiguredArgb??[]).map((controller,index)=>`<article class="device">
+ const unconfigured=(state.unconfiguredArgb??[]).map((controller,index)=>{
+  const argbLabel=discoveredArgbRef(controller)
+   ?ui('Открыть настройки ARGB','Open ARGB settings')
+   :ui('Посмотреть каналы ARGB','View ARGB channels');
+  return `<article class="device">
   <div class="device-symbol">${icon('devices')}</div>
   <div class="device-info"><h2>${esc(controller.label)}</h2><p>OpenRGB · ${ui('нет настроенных LED','no LEDs configured')}</p></div>
   <button id="preview-argb-${index}" class="button" data-action="preview-argb" data-argb-index="${index}" aria-label="${argbLabel}: ${esc(controller.label)}">${argbLabel}</button>
- </article>`);
+ </article>`;
+ });
  const entries=[...devices,...found,...unconfigured].join('')||`<div class="empty"><h2>${ui('В профиле нет устройств','No devices in this profile')}</h2><p>${state.startupDiscoveryRetry?ui('Подключите устройство и запустите поиск.','Connect a device and start a search.'):ui('Добавьте устройство в свойствах профиля.','You can add a device in the profile properties.')}</p></div>`;
  const add = !firstSetup && state.nativeAux?.page==='devices' && state.nativeAux.fields.some(field=>field.id===devicePresetField && field.enabled)
   ? action(ui('Добавить устройство','Add device'),'focus-device-setup',true)
@@ -1507,6 +1511,21 @@ function renderDevices(candidates) {
   + `<p id="startup-discovery-help" class="device-summary" hidden>${ui('OpenRGB не определил тип одного из устройств. Проверьте, есть ли подходящий тип в «Добавить устройство». После применения можно настроить привязку в «Подключениях».','OpenRGB could not identify a device type. Look for a matching type under Add device. After applying it, configure the binding in Connections.')}</p>`
   + `<div class="device-list">${entries}</div>`
   + (firstSetup?'':`<div id="device-properties" style="margin-top:24px">${nativeProperties()}</div>`);
+}
+function discoveredArgbRef(controller) {
+ return state?.native&&typeof controller?.setupRef==='string'&&controller.setupRef?controller.setupRef:null;
+}
+function openArgbChannels(device,label,restoreFocus,returnToDiscovery,fallbackChannels) {
+ window.argbChannel?.open(device,label,{
+  list: request=>send({op:'argb_channels',...request}),
+  save: request=>send({op:'argb_channel_save',...request}),
+  restoreFocus,
+  returnToDiscovery,
+  fallbackChannels,
+ });
+}
+function focusArgbDiscovery() {
+ restoreFocus('[data-action="retry-startup-discovery"]');
 }
 function emptySourceChoices(id, mode, searching) {
  if(id===1109)return ui('Добавьте датчик в разделе «Датчики».','Add a sensor under Sensors.');
@@ -2537,17 +2556,21 @@ document.addEventListener('click',event=>{
  case 'preview-argb': {
   const index=Number(b.dataset.argbIndex);
   const controller=state?.unconfiguredArgb?.[index];
-  if(controller&&view==='devices')window.argbChannel?.openPreview(controller,()=>restoreFocus(`#preview-argb-${index}`),
-   state.native?()=>changeView('connections'):undefined);
+  if(!controller||view!=='devices')return;
+  const reference=discoveredArgbRef(controller);
+  if(reference){
+   openArgbChannels(reference,controller.label,()=>{
+    const position=state?.unconfiguredArgb?.findIndex(item=>discoveredArgbRef(item)===reference);
+    if(position>=0)restoreFocus(`#preview-argb-${position}`);
+    else focusArgbDiscovery();
+   },focusArgbDiscovery,controller.channels);
+  }else window.argbChannel?.openPreview(controller,()=>restoreFocus(`#preview-argb-${index}`),
+    state.native?()=>changeView('connections'):undefined);
   return;
  }
  case 'open-argb': {
   const device=state?.devices.find(item=>item.id===state.argbDevice);
-  if(device&&view==='devices')window.argbChannel?.open(device.id,device.label,{
-   list: request=>send({op:'argb_channels',...request}),
-   save: request=>send({op:'argb_channel_save',...request}),
-   restoreFocus: ()=>restoreFocus('#open-argb'),
-  });
+  if(device&&view==='devices')openArgbChannels(device.id,device.label,()=>restoreFocus('#open-argb'));
   break;
  }
  case 'focus-device-setup':$(`[data-native-field="${devicePresetField}"]`)?.focus();break;

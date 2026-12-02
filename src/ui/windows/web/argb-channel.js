@@ -15,6 +15,7 @@ window.argbChannel = (() => {
   const save = element('save');
   const close = element('close');
   const connections = element('connections');
+  const discovery = element('discovery');
   const catalog = [
     {id:'custom', label:['Точное число LED','Exact LED count']},
     {id:'fan', label:['Универсальный вентилятор','Generic fan'], shape:'fan'},
@@ -27,6 +28,8 @@ window.argbChannel = (() => {
   ];
   let context = null, pending = null, channels = [], request = 0, saved = false, revision = null;
   let refreshRequired = false;
+  let unavailableReason = null;
+  let previewFallback = false;
   let exactCount = '';
 
   const current = () => channels.find(item => item.id === channel.value);
@@ -38,6 +41,23 @@ window.argbChannel = (() => {
   const validCount = limits => limits && /^\d+$/.test(count.value) &&
     count.valueAsNumber >= limits.min && count.valueAsNumber <= limits.max;
   const chosenTemplate = () => catalog.find(item => item.id === template.value);
+  const canRefresh = () => refreshRequired || unavailableReason === 'backendUnavailable';
+
+  function readOnlyReason() {
+    switch (unavailableReason) {
+      case 'inventoryChanged':
+        return ui('Раскладка контроллера изменилась. Вернитесь к найденным устройствам и откройте свежий результат поиска.',
+                  'The controller layout changed. Return to device discovery and open a fresh search result.');
+      case 'backendUnavailable':
+        return ui('Управляемый OpenRGB пока не готов к записи. Когда он станет доступен, обновите каналы.',
+                  'Managed OpenRGB is not ready to write. Refresh the channels when it becomes available.');
+      case 'unsupportedTopology':
+        return ui('Расположение каналов этого контроллера позволяет только предпросмотр.',
+                  'This controller layout supports preview only.');
+      default:
+        return '';
+    }
+  }
 
   function drawPreview(length) {
     const visible = length > 12 ? 11 : length;
@@ -61,25 +81,32 @@ window.argbChannel = (() => {
     const limits = bounds(item);
     const canPreview = validCount(limits);
     const writable = !!revision && item?.canSave === true;
-    channel.disabled = !!pending || saved || refreshRequired || !channels.length;
+    const refresh = canRefresh();
+    const locked = !!pending || saved || (refreshRequired && !previewFallback);
+    channel.disabled = locked || !channels.length;
     options.hidden = !limits;
-    template.disabled = !!pending || saved || refreshRequired || !limits;
+    template.disabled = locked || !limits;
     count.disabled = !limits;
-    count.readOnly = !!pending || saved || refreshRequired;
+    count.readOnly = locked;
     count.setAttribute('aria-invalid', String(!!limits && !!count.value && !canPreview));
     close.setAttribute('aria-disabled', String(pending?.operation === 'save'));
-    save.hidden = !writable && !refreshRequired;
-    save.textContent = refreshRequired ? ui('Обновить каналы','Refresh channels') : ui('Сохранить','Save');
-    save.formNoValidate = refreshRequired;
-    save.setAttribute('aria-disabled', String(!!pending || saved || (!refreshRequired && !canPreview)));
+    save.hidden = !writable && !refresh;
+    save.textContent = refresh ? ui('Обновить каналы','Refresh channels') : ui('Сохранить','Save');
+    save.formNoValidate = refresh;
+    save.setAttribute('aria-disabled', String(!!pending || saved || (!refresh && !canPreview)));
     const readOnly = element('read-only');
-    readOnly.hidden = !context.preview && (!limits || writable || refreshRequired);
-    readOnly.textContent = context.preview
+    const reason = readOnlyReason();
+    readOnly.hidden = !reason && !previewFallback && !context.preview && (!limits || writable || refreshRequired);
+    readOnly.textContent = reason || (previewFallback
+      ? ui('Доступен предпросмотр по результатам поиска. Обновите каналы, чтобы проверить возможность записи.',
+           'The search results are available for preview. Refresh the channels to check whether writing is available.')
+      : context.preview
       ? ui('Это предпросмотр найденного контроллера. Для записи нужна активная привязка OpenRGB с доступной настройкой каналов.',
            'This is a preview of the discovered controller. Saving requires an active OpenRGB binding that allows channel setup.')
       : ui('Доступен предпросмотр. Сохранение числа LED для этого канала недоступно.',
-           'You can preview the layout. Saving the LED count for this channel is unavailable.');
+           'You can preview the layout. Saving the LED count for this channel is unavailable.'));
     connections.hidden = !context.api.openConnections;
+    discovery.hidden = !context.api.returnToDiscovery || !!pending || !(refreshRequired || unavailableReason === 'inventoryChanged');
     preview.hidden = !canPreview;
     if (canPreview) drawPreview(count.valueAsNumber);
   }
@@ -102,14 +129,36 @@ window.argbChannel = (() => {
       }));
       template.value = 'custom';
       element('range').textContent = ui(`Допустимое число LED: ${limits.min}–${limits.max}.`,`Allowed LED count: ${limits.min}–${limits.max}.`);
-      status.textContent = '';
+      if (!refreshRequired) status.textContent = '';
     } else {
       count.value = '';
-      status.textContent = item?.mode === 'autoUnsupported'
+      if (!refreshRequired) status.textContent = item?.mode === 'autoUnsupported'
         ? ui(`Текущий размер: ${item.leds} LED. Ручная настройка для этой зоны недоступна.`,`Current count: ${item.leds} LEDs. This zone cannot be configured manually.`)
         : ui('Выберите канал.','Choose a channel.');
     }
     render();
+  }
+
+  function showChannels(items, selected) {
+    channels = items;
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = ui('Выберите канал…','Choose a channel…');
+    placeholder.disabled = true;
+    channel.replaceChildren(placeholder, ...channels.map(item => {
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.textContent = item.label;
+      return option;
+    }));
+    channel.value = channels.some(item => item.id === selected) ? selected : '';
+    selectChannel();
+  }
+
+  function useFallbackChannels() {
+    if (channels.length || !context.api.fallbackChannels?.length) return;
+    previewFallback = true;
+    showChannels(context.api.fallbackChannels, '');
   }
 
   function start(operation, data={}) {
@@ -120,7 +169,10 @@ window.argbChannel = (() => {
     render();
     if (!context.api[operation]({device:context.device,request:id,...data})) {
       pending = null;
-      if (operation === 'list') refreshRequired = true;
+      if (operation === 'list') {
+        refreshRequired = true;
+        useFallbackChannels();
+      }
       status.textContent = ui('Не удалось отправить запрос. Повторите попытку.','Could not send the request. Try again.');
       render();
     }
@@ -132,24 +184,14 @@ window.argbChannel = (() => {
     if (operation === 'list' && message.kind !== 'argb_channels') return;
     if (operation === 'save' && (message.kind !== 'argb_channel_saved' || pending.revision !== message.revision)) return;
     if (operation === 'list' && message.status === 'ready') {
-      const selected = refreshRequired ? channel.value : '';
+      const selected = canRefresh() ? channel.value : '';
       pending = null;
       refreshRequired = false;
-      channels = message.channels;
+      previewFallback = false;
       revision = message.writable === true && typeof message.revision === 'string' && message.revision
         && typeof context.api.save === 'function' ? message.revision : null;
-      const placeholder = document.createElement('option');
-      placeholder.value = '';
-      placeholder.textContent = ui('Выберите канал…','Choose a channel…');
-      placeholder.disabled = true;
-      channel.replaceChildren(placeholder, ...channels.map(item => {
-        const option = document.createElement('option');
-        option.value = item.id;
-        option.textContent = item.label;
-        return option;
-      }));
-      channel.value = channels.some(item => item.id === selected) ? selected : '';
-      selectChannel();
+      unavailableReason = revision ? null : message.reason ?? null;
+      showChannels(message.channels, selected);
       if (!channels.length) {
         status.textContent = ui('Контроллер не сообщил доступных каналов.','The controller reported no available channels.');
         if (document.activeElement === save) close.focus({preventScroll:true});
@@ -171,6 +213,8 @@ window.argbChannel = (() => {
       pending = null;
       refreshRequired = operation === 'list' || message.refresh === true;
       if (refreshRequired) revision = null;
+      unavailableReason = null;
+      if (operation === 'list') useFallbackChannels();
       status.textContent = operation === 'list'
         ? ui(message.message || 'Не удалось загрузить каналы.','Could not load channels.')
         : ui(message.message || 'Сохранение не подтверждено.','Could not confirm the save.');
@@ -185,6 +229,8 @@ window.argbChannel = (() => {
     saved = false;
     revision = null;
     refreshRequired = false;
+    unavailableReason = null;
+    previewFallback = false;
     channel.replaceChildren();
     channel.value = '';
     count.value = '';
@@ -225,7 +271,7 @@ window.argbChannel = (() => {
   form.onsubmit = event => {
     event.preventDefault();
     if (pending || saved) return;
-    if (refreshRequired) {
+    if (canRefresh()) {
       start('list');
       return;
     }
@@ -244,6 +290,12 @@ window.argbChannel = (() => {
     if (!openConnections || pending) return;
     dismiss();
     openConnections();
+  };
+  discovery.onclick = () => {
+    const returnToDiscovery = context?.api.returnToDiscovery;
+    if (!returnToDiscovery || pending) return;
+    dismiss();
+    returnToDiscovery();
   };
   dialog.addEventListener('cancel', event => {
     event.preventDefault();
