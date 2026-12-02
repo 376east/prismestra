@@ -404,6 +404,12 @@ function showError(message,fromCommand=false,{detail='',retrySearch=false,allowR
  box.innerHTML=`<button class="icon-button" data-action="dismiss-error" aria-label="${ui('Закрыть сообщение','Dismiss message')}">×</button><p>${esc(error)}</p>${stagedDirty()?`<button class="button" data-action="discard-fields">${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`:''}${recovery}${details}`;
 }
 function showRuntimeError(message,fromCommand=false) {
+ if(message==='Enabled ambient route has no local monitor binding'){
+  showError(ui('У источника нет активной привязки монитора. Выберите настроенный источник или края общей сцены.','This source has no active monitor binding. Choose a connected source or shared scene edges.'),fromCommand,{allowRetry:false});return;
+ }
+ if(message==='Выберите источник экранной подсветки перед включением.'){
+  showError(ui(message,'Choose a screen lighting source before enabling the output.'),fromCommand,{allowRetry:false});return;
+ }
  const bindingError=message==='Binding does not match supported device driver'
   ? ui('Локальная привязка не соответствует типу устройства. Проверьте устройство и его привязку.','The local binding does not match the device type. Check the device and its binding.')
   : message==='Этот протокол пока не поддерживается.'
@@ -913,13 +919,14 @@ function sceneParameters() {
 }
 const deviceFieldLabels=new Map([
  ['name','Name'],['enabled','Enabled'],['rate','Refresh rate'],['group','Lighting group'],
- ['preset','Device family'],['role','Output mode'],['layout_line','Arrange in a line'],
+ ['preset','Device family'],['role','Output mode'],['screen_source','Screen lighting source'],['layout_line','Arrange in a line'],
  ['layout_grid','Arrange in a grid'],['point','Move an LED'],['leds_line','LED count and layout'],
  ['replace_line','Replace device and layout'],['headers','LEDs per header'],['headers_line','Headers and layout'],
 ]);
 const deviceFieldHints=new Map([
  ['name','Name in the profile.'],['enabled','Allows output when the device is connected.'],
  ['group','Devices in the same group can be turned on or off together.'],
+ ['screen_source','Choose a monitor with an active binding, or use shared scene edges without screen capture.'],
  ['preset','To change the LED count, use Replace device and layout. The new family starts disabled.'],
  ['layout_line','x0,y0,x1,y1. Replaces the existing layout.'],
  ['layout_grid','x,y,width,height,columns,serpentine (true/false).'],
@@ -933,6 +940,7 @@ const deviceFieldChoices=new Map([
  ['enabled:true','Yes'],['enabled:false','No'],['group:pc','Primary lighting'],
  ['group:door','Secondary lighting'],['preset:current','Current'],
  ['role:canvas','Shared canvas'],['role:ambient','Screen lighting'],
+ ['screen_source:','Choose a source…'],['screen_source:@scene_edges','Shared scene edges'],
 ]);
 function deviceFieldHint(field) {
  if(!english||view!=='devices')return field.hint;
@@ -1074,11 +1082,13 @@ function renderGenericField(field,index) {
  const translation=english&&view==='temperatures'?temperatureFields[field.key]:null;
  const label=translation?.[0]??(english&&view==='devices'?deviceFieldLabels.get(field.key)??field.label:field.label);
  const common=`id="${id}" data-field="${esc(field.key)}"`;
+ const needsScreenSource=view==='devices'&&field.key==='enabled'&&state.editor?.fields.some(item=>item.key==='screen_source'&&!item.value);
  const control=field.choices?.length
   ? `<select ${common} data-mutation ${disabled()}>${field.choices.map(choice=>{
    const localized=english&&view==='devices'?deviceFieldChoices.get(field.key+':'+choice.value):
     translation&&field.key==='kind'?{sensor:'Sensor',mean:'Average'}[choice.value]:null;
-   return `<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}>${esc(localized??choice.label)}</option>`;
+   const unavailable=(needsScreenSource&&choice.value==='true')||(field.key==='screen_source'&&!choice.value);
+   return `<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}${unavailable?' disabled':''}>${esc(localized??choice.label)}</option>`;
   }).join('')}</select>`
   : `<div class="native-field-file"><input ${common} value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>${ui('Выбрать…','Choose…')}</button>`:''}</div>`;
  const hint=translation?.[1]??deviceFieldHint(field);
