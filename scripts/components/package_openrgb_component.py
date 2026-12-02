@@ -17,7 +17,7 @@ else:
     import verify_openrgb_component as verifier
 
 
-RECIPES = ("build_openrgb.ps1", "build_openrgb_dependencies.ps1", "build_hidapi.py",
+RECIPES = ("build_openrgb.py", "build_openrgb_dependencies.py", "build_hidapi.py",
            "verify_openrgb_component.py", "test_verify_openrgb_component.py",
            "test_actual_openrgb.py", "test_parent_pipe.py", "test_lighting_only.py", "pawniolib/CMakeLists.txt")
 LICENSES = {"OpenRGB-GPL-2.0.txt", "LICENSE-bsd.txt", "LICENSE-orig.txt", "LICENSE.txt",

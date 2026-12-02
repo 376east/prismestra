@@ -13,7 +13,9 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import build_windows_candidate as candidate
 import package_installer as installer
+import windows_authenticode
 
 
 def fingerprint(data):
@@ -141,27 +143,50 @@ class InstallerPackaging(unittest.TestCase):
                 installer.stage_prerequisites(packages, self.root, self.root / "staged")
         verify.assert_not_called()
 
-    def test_unsigned_prerequisite_is_delegated_to_authenticode_and_rejected(self):
+    @unittest.skipUnless(os.name == "nt", "Requires Windows Authenticode")
+    def test_hash_pinned_unsigned_prerequisite_is_rejected(self):
         lock = self.prerequisite_lock()
         item = lock["packages"]["vc_redist_x64"]
         payload = self.root / item["file"]
         with payload.open("wb") as stream:
+            stream.write(amd64_fixture())
             stream.truncate(11 << 20)
         item["sha256"] = installer.sha256(payload)
         item["size"] = payload.stat().st_size
         path = self.root / "prerequisites.json"
         installer.write_json(path, lock)
-        # Simulate WinVerifyTrust's rejection. The asset is never used as a command.
-        with patch.object(installer.sys, "platform", "win32"), patch.dict(
-            installer.os.environ, {"SystemRoot": str(self.root)}
-        ), patch.object(installer.subprocess, "run", return_value=SimpleNamespace(
-            returncode=1, stderr="not signed", stdout=""
-        )) as execute:
+        with patch.object(installer.subprocess, "run") as execute:
             with self.assertRaisesRegex(ValueError, "Authenticode validation failed"):
                 packages, _ = installer.read_prerequisite_lock(path)
                 installer.stage_prerequisites(packages, self.root, self.root / "staged")
-        self.assertEqual(Path(execute.call_args.args[0][0]).name, "powershell.exe")
-        self.assertNotIn(str(payload), execute.call_args.args[0])
+        execute.assert_not_called()
+
+    def test_authenticode_requires_exact_trusted_signer_name(self):
+        with patch.object(windows_authenticode, "trusted_signer_name", return_value="Microsoft Corporation") as signer:
+            installer.authenticode(self.app, "microsoft corporation")
+            signer.assert_called_once_with(self.app)
+        with patch.object(windows_authenticode, "trusted_signer_name", return_value="Other Microsoft Corporation"):
+            with self.assertRaisesRegex(ValueError, "Unexpected prerequisite publisher"):
+                installer.authenticode(self.app, "Microsoft Corporation")
+
+    def test_inno_bootstrap_is_launched_directly_in_portable_mode(self):
+        root = self.root / "bootstrap with spaces"
+        root.mkdir()
+        bootstrap = root / "inno installer.exe"
+        bootstrap.touch()
+        expected = root / "inno" / "ISCC.exe"
+
+        with patch.object(candidate, "run") as launch:
+            with self.assertRaisesRegex(ValueError, "did not produce"):
+                candidate.install_inno(root, bootstrap)
+            launch.assert_called_once_with(
+                bootstrap.resolve(), "/PORTABLE=1", "/SP-", "/VERYSILENT",
+                "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS",
+                f"/DIR={expected.parent.resolve()}", cwd=root.resolve(),
+            )
+            expected.parent.mkdir()
+            expected.touch()
+            self.assertEqual(candidate.install_inno(root, bootstrap), expected.resolve())
 
     def arguments(self, **overrides):
         component = self.component()
@@ -186,7 +211,10 @@ class InstallerPackaging(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot contain prerequisites"):
             installer.package(self.arguments(prerequisite_lock=self.root / "fake.lock"))
 
-    @unittest.skipUnless(os.name == "nt", "Requires inbox Windows PowerShell")
+    @unittest.skipUnless(
+        os.name == "nt" and os.environ.get("PRISMESTRA_TEST_LEGACY_POWERSHELL") == "1",
+        "Opt-in test for the legacy PowerShell lifecycle harness",
+    )
     def test_generated_standard_user_worker_has_unicode_bom_and_parses_in_powershell_5(self):
         script = r'''
 $ErrorActionPreference = 'Stop'

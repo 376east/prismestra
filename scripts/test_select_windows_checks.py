@@ -25,6 +25,20 @@ def raw_change(path, old_mode="100644", new_mode="100644", status="M"):
 
 
 class SelectionTest(unittest.TestCase):
+    def test_release_request_selects_one_exact_bounded_version(self):
+        self.assertIsNone(selector.release_version(b"Reviewed-by: example\n"))
+        self.assertEqual(selector.release_version(b"Other: 1\r\nPrismestra-Setup-Candidate: 0.2.5.0\r\n"),
+                         "0.2.5.0")
+        for invalid in (
+            b"Prismestra-Setup-Candidate: 0.2.5.1",
+            b"Prismestra-Setup-Candidate: 00.2.5.0",
+            b"Prismestra-Setup-Candidate: 0.2.65536.0",
+            b"prismestra-setup-candidate: 0.2.5.0",
+            b"Prismestra-Setup-Candidate: 0.2.5.0\nPrismestra-Setup-Candidate: 0.2.6.0",
+        ):
+            with self.subTest(trailer=invalid), self.assertRaises(ValueError):
+                selector.release_version(invalid)
+
     def test_scope_table(self):
         cases = {
             Scope.QUICK: (

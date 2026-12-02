@@ -15,7 +15,7 @@ from zlib import error as ZlibError
 
 import openrgb_cache
 from build_openrgb_component import (
-    POWERSHELL, REPO, build_component, checkout, read, recipe, run, verify_openrgb_gitlink,
+    REPO, build_component, checkout, read, recipe, run, verify_openrgb_gitlink,
 )
 from component_archive import sha256
 from package_installer import LEGACY_STARTUP_TOOL, POLICY_TOOL, WEBVIEW_PROBE, write_json
@@ -34,15 +34,13 @@ INNO_INPUT = (
 
 
 def install_inno(root, bootstrap):
-    inno = root / "inno"
-    run(POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
-        "$params = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=' + [char]34 + "
-        "$env:PRISMESTRA_INNO_DIRECTORY + [char]34; "
-        "$p = Start-Process -FilePath $env:PRISMESTRA_INNO_BOOTSTRAP "
-        "-Wait -PassThru -WindowStyle Hidden -ArgumentList $params; exit $p.ExitCode",
-        env=dict(os.environ, PRISMESTRA_INNO_BOOTSTRAP=str(bootstrap),
-                 PRISMESTRA_INNO_DIRECTORY=str(inno)))
-    return inno / "ISCC.exe"
+    inno = root.resolve() / "inno"
+    run(bootstrap.resolve(strict=True), "/PORTABLE=1", "/SP-", "/VERYSILENT",
+        "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", f"/DIR={inno}", cwd=inno.parent)
+    iscc = inno / "ISCC.exe"
+    if not iscc.is_file():
+        raise ValueError(f"Inno Setup bootstrap did not produce {iscc}")
+    return iscc
 
 
 def load_or_build_component(root, vsdevcmd, cache, key, *, write_cache=False):
@@ -235,7 +233,7 @@ def github_build_args(env):
     if env["GITHUB_EVENT_NAME"] == "pull_request":
         args.append("--pr-check")
     elif env.get("PRODUCTION_ONLY") == "true":
-        args.append("--release-minimum")
+        args.append("--stable-build")
     if env.get("PR_LIGHT_ONLY") == "true":
         args.append("--light-only")
     return args
@@ -264,7 +262,7 @@ def main(argv=None):
     parser.add_argument("--write-openrgb-cache", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--openrgb-only", action="store_true")
-    mode.add_argument("--release-minimum", action="store_true")
+    mode.add_argument("--stable-build", "--release-minimum", dest="release_minimum", action="store_true")
     mode.add_argument("--pr-check", action="store_true")
     parser.add_argument("--light-only", action="store_true")
     args = parser.parse_args(argv)

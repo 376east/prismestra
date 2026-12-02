@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 
 from build_openrgb_component import BUNDLE, CRT_FILES, REPO, verify_openrgb_gitlink
@@ -84,7 +85,8 @@ def hosted_cache_key(repo, env):
         "cmake": cmake / "CMake/bin/cmake.exe", "ninja": cmake / "Ninja/ninja.exe",
         **{Path(name).stem: crt / name for name in CRT_FILES},
         "7z": Path(env["ProgramFiles"]) / "7-Zip/7z.exe",
-        "powershell": Path(env["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe",
+        "python": Path(sys.executable),
+        "subst": Path(env["SystemRoot"]) / "System32/subst.exe",
     }
     return cache_key(repo, f"{image_os}/{image_version}", f"{toolset}/{sdk_version}", tools)
 

@@ -69,7 +69,9 @@ Merge changes to `master` through a pull request with **Required Windows checks*
 - Known prose, issue templates and JSON receipts directly under `docs/validation/` use quick checks. The Linux job validates the receipts and their documentation links.
 - Ordinary edits to the existing Inno scripts build Light and run compiler syntax checks for the Offline and lifecycle variants. Changes to component pins, packaging inputs or unknown paths build Light, Offline and Sources. PR Setup builds use the `ci` app profile. Stable candidates use the `release` profile and keep both installers. The [PR scope script](../scripts/select_windows_checks.py) defines the path rules.
 
-A master push with a release candidate trailer packages both installers and verifies the three release scenarios on those files. Use `software` or `setup` dispatches for the full Rust suite and Clippy. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) to prepare and promote the verified files.
+A master push with a release candidate trailer packages both installers and verifies their exact bytes. Use `software` or `setup` dispatches for the full Rust suite and Clippy. The extended `setup` run builds its own diagnostic installers and retains the portable QA archive. Follow the [release procedure](releasing.md#windows-actions-candidates-and-releases) for local QA and approval of the verified files.
+
+The required PR jobs run build commands through Git Bash and Python. Legacy tag and Windows diagnostic fixtures run through the manual software and Setup dispatches.
 
 The manual `openrgb` mode on hosted `master` warms only the verified OpenRGB cache. It uses the same Windows 2022 runner and exact input key as Setup. Pull requests can read a matching cache entry from `master`. Restored archives pass the bundle validator before use. A cold build exercises parent-pipe and lighting-only on the executable from the candidate component archive.
 
@@ -113,7 +115,7 @@ The command builds the portable application and a matching source archive with d
 
 To build the PC backend, initialize the pinned OpenRGB source with `git submodule update --init --depth 1 -- components/openrgb/upstream`. See [component verification](openrgb-component-verification.md) for the patch, build and verification steps.
 
-Maintained entrypoints are `scripts/components/build_openrgb_dependencies.ps1`, `build_openrgb.ps1`, `verify_openrgb_component.py`, `test_actual_openrgb.py` and `test_parent_pipe.py`. Execution gates are opt-in and distinct from static packaging. A component package must carry matching source archives, notices, pins, patch and recipes; use the distribution inventory in `components/openrgb/distribution-assets.json` and its `licenses/` files. Source archives are external build inputs, not repeated multi-megabyte Git attachments. Do not install a kernel driver as a side effect of building or verifying a package.
+Maintained entrypoints are `scripts/components/build_openrgb_dependencies.py`, `build_openrgb.py`, `verify_openrgb_component.py`, `test_actual_openrgb.py` and `test_parent_pipe.py`. Execution gates are opt-in and distinct from static packaging. A component package must carry matching source archives, notices, pins, patch and recipes; use the distribution inventory in `components/openrgb/distribution-assets.json` and its `licenses/` files. Source archives are external build inputs, not repeated multi-megabyte Git attachments. Do not install a kernel driver as a side effect of building or verifying a package.
 
 Package the already verified component with one maintained command:
 

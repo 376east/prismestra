@@ -14,7 +14,6 @@ from pinned_setup_download import fetch
 REPO = Path(__file__).resolve().parent.parent
 COMPONENT = REPO / "components/openrgb"
 OPENRGB_UPSTREAM = "components/openrgb/upstream"
-POWERSHELL = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
 BUNDLE = "Prismestra-OpenRGB-component.zip"
 PINNED_INPUTS = {
     "jom.zip": (
@@ -208,11 +207,9 @@ def build_component(root, vsdevcmd):
     run(seven_zip, "x", "-y", f"-o{qt}", tools["qtbase.7z"])
     (qmake,) = qt.rglob("qmake.exe")
     build = root / "openrgb-build"
-    run(POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-        "-File", REPO / "scripts/components/build_openrgb.ps1", "-SourceRoot", source,
-        "-BuildRoot", build, "-QtRoot", qmake.parent.parent, "-Jom", jom / "jom.exe",
-        "-VsDevCmd", vsdevcmd, "-MsvcToolset", hidapi_pins["msvc_toolset"],
-        "-WindowsSdk", hidapi_pins["windows_sdk"])
+    recipe("components/build_openrgb.py", "--source-root", source, "--build-root", build,
+           "--qt-root", qmake.parent.parent, "--jom", jom / "jom.exe", "--vsdevcmd", vsdevcmd,
+           "--msvc-toolset", hidapi_pins["msvc_toolset"], "--windows-sdk", hidapi_pins["windows_sdk"])
     shutil.copy2(build / "release/OpenRGB.exe", runtime)
     inventory = root / "openrgb-inventory.json"
     recipe("components/verify_openrgb_component.py", "--source-root", source, "--release-dir", runtime,

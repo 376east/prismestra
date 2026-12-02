@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ import build_openrgb_component as builder
 import build_windows_candidate as candidate
 import openrgb_cache as cache
 from components import verify_openrgb_component as verifier
-from components import build_hidapi
+from components import build_hidapi, build_openrgb
 from test_package_installer import amd64_fixture
 
 
@@ -99,6 +100,37 @@ class OpenRGBCacheTests(unittest.TestCase):
         env = build_hidapi.msvc_environment(script, pins)
         self.assertIn("-vcvars_ver=14.44.35207", env["PRISMESTRADEVCMDFIXTURE"])
         self.assertIn("-winsdk=10.0.26100.0", env["PRISMESTRADEVCMDFIXTURE"])
+
+    def test_build_releases_only_successful_mappings_after_mapping_failure(self):
+        source = self.root / "source-parent/source"
+        output = self.root / "build-parent/build"
+        qt = self.root / "qt-parent/qt"
+        with (
+            patch.dict(build_openrgb.os.environ, {"SystemRoot": str(self.root)}),
+            patch.object(Path, "exists", return_value=False),
+            patch.object(build_openrgb.subprocess, "run",
+                         side_effect=[None, subprocess.CalledProcessError(1, "subst"), None]) as run,
+            self.assertRaises(subprocess.CalledProcessError),
+            build_openrgb.mapped_paths(source, output, qt),
+        ):
+            self.fail("A failed mapping must abort the build")
+        subst = self.root / "System32/subst.exe"
+        self.assertEqual(run.call_args_list, [
+            call([subst, "Z:", source.parent], check=True),
+            call([subst, "Y:", output.parent], check=True),
+            call([subst, "Z:", "/D"], check=True),
+        ])
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows file locking")
+    def test_build_lock_is_exclusive_and_released_after_failure(self):
+        path = self.root / "build.lock"
+        with self.assertRaisesRegex(RuntimeError, "fixture"):
+            with build_openrgb.build_lock(path):
+                with self.assertRaises(OSError), build_openrgb.build_lock(path):
+                    self.fail("A second writer acquired the build lock")
+                raise RuntimeError("fixture")
+        with build_openrgb.build_lock(path):
+            self.assertTrue(path.is_file())
 
     def test_patched_hidapi_staging_requires_exact_build_tools_and_dll(self):
         runtime = self.root / "runtime"
@@ -251,7 +283,8 @@ class OpenRGBCacheTests(unittest.TestCase):
         paths = (
             ".gitmodules",
             "scripts/build_openrgb_component.py", "scripts/pinned_setup_download.py",
-            "scripts/openrgb_cache.py", "scripts/components/build_openrgb.ps1",
+            "scripts/openrgb_cache.py", "scripts/components/build_openrgb.py",
+            "scripts/components/build_openrgb_dependencies.py", "scripts/components/build_hidapi.py",
             "scripts/components/test_verify_openrgb_component.py", "scripts/components/test_lighting_only.py",
             "scripts/component_archive.py",
             "components/openrgb/source-lock.json", "components/openrgb/dependency-lock.json",
@@ -288,8 +321,10 @@ class OpenRGBCacheTests(unittest.TestCase):
         self.assertEqual((repo, image, toolchain), (self.repo, "win22/image", "14.44.35207\\/10.0.26100.0\\"))
         self.assertEqual(set(tools), {"vsdevcmd", "git", "cl", "link", "lib", "rc", "mt", "cmake", "ninja",
                                      "msvcp140", "msvcp140_codecvt_ids", "vcruntime140", "vcruntime140_1", "7z",
-                                     "powershell"})
+                                     "python", "subst"})
         self.assertEqual(tools["git"], git)
+        self.assertEqual(tools["python"], Path(sys.executable))
+        self.assertEqual(tools["subst"], self.root / "System32/subst.exe")
         self.assertEqual(tools["rc"], sdk / "bin/10.0.26100.0/x64/rc.exe")
         self.assertEqual(tools["cmake"], vs / "Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe")
 
@@ -441,7 +476,8 @@ class OpenRGBCacheTests(unittest.TestCase):
             patch("package_release.clean_commit"),
             patch.object(candidate, "verify_openrgb_gitlink"),
             patch.multiple(candidate, fetch=DEFAULT, checkout=DEFAULT, run=DEFAULT,
-                           load_or_build_component=DEFAULT, package_candidate=DEFAULT) as stages,
+                           install_inno=DEFAULT, load_or_build_component=DEFAULT,
+                           package_candidate=DEFAULT) as stages,
         ):
             candidate.main()
         stages["load_or_build_component"].assert_called_once_with(
@@ -540,15 +576,20 @@ class OpenRGBCacheTests(unittest.TestCase):
                 qmake = self.root / "qt/bin/qmake.exe"
                 qmake.parent.mkdir(parents=True)
                 qmake.touch()
-            elif exe == builder.POWERSHELL:
-                exe_file = self.root / "openrgb-build/release/OpenRGB.exe"
-                exe_file.parent.mkdir(parents=True)
-                exe_file.write_bytes(amd64_fixture())
             else:
                 self.fail(f"unexpected subprocess: {exe}")
 
         def recipe(name, *args):
             calls.append(call(name))
+            if name == "components/build_openrgb.py":
+                self.assertEqual(args, (
+                    "--source-root", source, "--build-root", self.root / "openrgb-build",
+                    "--qt-root", self.root / "qt", "--jom", self.root / "jom/jom.exe", "--vsdevcmd", vsdevcmd,
+                    "--msvc-toolset", "14.44.35207", "--windows-sdk", "10.0.26100.0",
+                ))
+                exe_file = self.root / "openrgb-build/release/OpenRGB.exe"
+                exe_file.parent.mkdir(parents=True)
+                exe_file.write_bytes(amd64_fixture())
             if name == "components/package_openrgb_component.py":
                 supplied = args[args.index("--patch") + 1]
                 self.assertEqual(supplied, patch_path)
@@ -583,6 +624,7 @@ class OpenRGBCacheTests(unittest.TestCase):
             call("git", "-C", source, "add", "--intent-to-add", "--all"),
             call("compile ENE fixture"),
             call("run ENE fixture"),
+            call("components/build_openrgb.py"),
             call("components/verify_openrgb_component.py"),
             call("components/package_openrgb_component.py"),
             call("components/test_parent_pipe.py"),

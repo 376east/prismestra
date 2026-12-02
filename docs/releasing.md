@@ -6,7 +6,7 @@ Follow the [Windows release procedure](#windows-actions-candidates-and-releases)
 
 The [packager](../scripts/package_installer.py) stages the installer inputs. The [Inno Setup script](../scripts/installer/Prismestra.iss) defines installation, and the [native policy tool](../scripts/installer/policy-tool) provisions protected tasks. Prerequisite downloads are locked by size, SHA-256, official origin and Authenticode publisher in `prerequisites.lock.json`. Build dependencies are not installed on the end user's machine.
 
-CI and local candidate builds use [`build_windows_candidate.py`](../scripts/build_windows_candidate.py). On a machine with the pinned Windows toolchain, run `python scripts/build_windows_candidate.py --commit COMMIT --version VERSION --output NEW_OUTPUT_DIRECTORY --release-minimum` from a clean checkout. Use `--vsdevcmd PATH` to choose a specific Visual Studio installation. CI uses the same builder and gets its version, cache and artifact metadata through Python. PowerShell remains in Windows acceptance and release verification.
+CI and local candidate builds use [`build_windows_candidate.py`](../scripts/build_windows_candidate.py). On a machine with the pinned Windows toolchain, run `python scripts/build_windows_candidate.py --commit COMMIT --version VERSION --output NEW_OUTPUT_DIRECTORY --stable-build` from a clean checkout. Use `--vsdevcmd PATH` to choose a specific Visual Studio installation. CI uses the same builder and gets its version, cache and artifact metadata through Python. PowerShell tools remain available for manual Windows diagnostics and historical evidence.
 
 For local Setup iteration, use `--lightweight` with an existing application package and verified OpenRGB component. Take the application commit and SHA-256 from the application package manifest and keep the component ZIP and its SHA-256. Reuse the prerequisite downloads and Inno compiler from an earlier build. Light needs the pinned WebView2 bootstrapper, VC runtime and PawnIO installer. Give each attempt a fresh output directory.
 
@@ -32,11 +32,11 @@ If an update stops during replacement or policy publication, rerun the same Setu
 
 Add the new version to [Changelog](../CHANGELOG.md) in the release request so the release notes can link to it at the candidate commit. Update `scripts/installer/stable-upgrade-baseline.lock.json` to the exact Light installer from the published Latest release. CI checks that pin against GitHub and requires a higher installer version. Merge the request into `master` with one `Prismestra-Setup-Candidate: X.Y.Z.0` trailer in the resulting commit message. When squash-merging, set a concise English commit title without a PR number and include the trailer in the message body.
 
-This single master push runs quick checks and builds one Light Setup, one Offline Setup and their source archive. Three disposable Windows jobs install and launch Light and Offline under ordinary accounts and verify that an update from the pinned Stable keeps the saved profile and bindings. CI retains `prismestra-minimum-candidate-<attempt>-<version>` after all three reports match the exact packages. The run summary gives the SHA-256 of `SHA256SUMS.txt`.
+This master push runs quick checks and builds Light Setup, Offline Setup and their source archive. A short Linux job verifies their checksums, manifests and build receipt before retaining `prismestra-stable-candidate-<attempt>-<version>`. The run summary contains the SHA-256 of `SHA256SUMS.txt`.
 
-The [Python dispatcher](../scripts/release_minimum.py) verifies the candidate, fetches the pinned previous Stable for the upgrade, and passes exact inputs to the Windows installation fixtures. The report and artifact comparison runs on Linux. For publication from the protected GitHub environment, [the Python entry point](../scripts/promote_stable.py) verifies the checkout and tag before handing the approved record to the publisher.
+When Setup, prerequisites or profile migration change, QA downloads the retained candidate and checks the affected scenario locally. Use the actual Light or Offline installer from the candidate and a disposable Windows profile. The [extended Windows diagnostics](#extended-windows-diagnostics) remain available for specific regressions.
 
-If a required job fails, reproduce that scenario first. Use **Re-run failed jobs** on the same commit only while its required input artifacts are available. Compiled Setup inputs are retained for 14 days and scenario reports for 30 days. The retention job reuses reports from that run only when they still match the exact candidate files and the pinned previous Setup used for the upgrade check.
+Use **Re-run failed jobs** on the same commit while its required input artifacts are available. Compiled Setup inputs are retained for 14 days. The verified candidate is retained for 30 days.
 
 Before sealing the release tag, rebuild expired or incomplete inputs with **Re-run all jobs** within GitHub's 30-day rerun window, while the pinned upgrade baseline still matches Latest and the commit remains eligible for promotion. Otherwise, prepare a new release commit against current Latest. Verify any replacement archive and prepare its approval record using its own attempt and digest. For a sealed tag, [recover the original candidate](#publish-the-approved-candidate). [Windows CI](../.github/workflows/windows.yml) · [GitHub reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 
@@ -44,42 +44,26 @@ The Windows 2022 build uses pinned Rust, Inno Setup and OpenRGB inputs. The Open
 
 ### Prepare the promotion record
 
-Save the retained archive and its digest before the artifact expires. Run these commands from the exact release checkout with PowerShell 7.4 and authenticated GitHub CLI. Obtain the run and artifact IDs and ZIP digest from that run and the checksum digest from its summary.
+Prepare the approval on your workstation from the exact release checkout. Use Python 3.11 or later and an authenticated GitHub CLI. Obtain the workflow, run, attempt and artifact IDs and the artifact ZIP digest from the successful run. Use the checksum-list digest from its summary. Choose a new output directory.
 
-```powershell
-./scripts/installer/verify_promotion_candidate.ps1 -ReleaseMinimum `
-    -WorkflowId $windowsWorkflowId -RunId $runId -RunAttempt $attempt `
-    -ArtifactId $artifactId -ArtifactSha256 $artifactSha256 `
-    -Commit $commit -InstallerVersion $installerVersion -SumsSha256 $sumsSha256 `
-    -OutputDirectory '.local/release'
-
-$release = @{
-    Tag = $tag
-    CandidateReceipt = '.local/release/promotion-candidate-receipt.json'
-    CandidateArchive = '.local/release/candidate.zip'
-    ApprovedAt = [DateTimeOffset]::UtcNow.ToString('o')
-}
-./scripts/installer/prepare_promotion_record.ps1 @release -OutputFile .local/release/approved-draft.json
+```text
+python scripts/prepare_stable.py prepare --tag TAG --commit COMMIT --workflow-id WORKFLOW_ID --run-id RUN_ID --run-attempt ATTEMPT --artifact-id ARTIFACT_ID --artifact-sha256 ARTIFACT_SHA256 --sums-sha256 SUMS_SHA256 --output-directory .local/release
 ```
 
-Review the draft against the results of the three hosted checks and the exact packages they used. Keep the ZIP, the approved draft and its SHA-256 together.
+Review the candidate and keep its ZIP, approval draft and printed SHA-256 together.
 
 ### Publish the approved candidate
 
-For an approved publication, create an annotated tag on the exact candidate commit and seal the same draft.
+Create an annotated tag on the candidate commit using the exact approval trailer printed by the preparation command, then seal the same draft locally.
 
-```powershell
-$approvedDraftSha256 = (Get-FileHash -LiteralPath .local/release/approved-draft.json).Hash.ToLowerInvariant()
-git tag -a $release.Tag -m "Prismestra $($release.Tag)" `
-    -m "Prismestra-Promotion-Draft-SHA256: $approvedDraftSha256" $commit
-./scripts/installer/prepare_promotion_record.ps1 @release -UseLocalTag `
-    -ApprovedDraft .local/release/approved-draft.json -ApprovedDraftSha256 $approvedDraftSha256 `
-    -OutputFile .local/release/stable-promotion-record.json
+```text
+git tag -a TAG -m "Prismestra TAG" -m "Prismestra-Promotion-Draft-SHA256: DRAFT_SHA256" COMMIT
+python scripts/prepare_stable.py seal --approved-draft .local/release/approved-draft.json --approved-draft-sha256 DRAFT_SHA256 --output-file .local/release/stable-promotion-record.json
 ```
 
 Store the sealed record in `STABLE_PROMOTION_RECORD` in the protected `stable-release` environment. The environment requires one deployment policy for the **master branch**. Use a repository tag ruleset to restrict creation, updates and deletions under `v*`. Push the tag, then dispatch **Promote Stable Setup** from `master` and enter the tag in **Annotated release tag to publish**.
 
-The workflow runs publication code from `master`. It checks the live tag, master ancestry, exact master push, current upgrade baseline and approved record. The retained receipt records the three hosted checks against the exact files. Update [release verification](status.md#release-verification) with that scope and any deferred scenarios after publishing. The workflow uploads the verified Light, Offline and Sources files to one draft and checks the GitHub asset digests before marking it Latest. It then deploys Pages and checks that both public pages serve the links and catalog for that release. For the public description, keep the main Windows download first. Briefly explain when Offline Setup is useful, add a short **What’s new** list from the shipped changelog entry, and link to that entry and the corresponding installer sources. Keep the digest lines and release marker when editing the description.
+The workflow runs publication code from `master`. It checks the live tag, master ancestry, exact master push, current upgrade baseline and approved record. The retained artifact records the exact build and file checksums. Update [release verification](status.md#release-verification) with the scenarios QA actually exercised after publishing. The workflow uploads the verified Light, Offline and Sources files to one draft and checks the GitHub asset digests before marking it Latest. It then deploys Pages and checks that both public pages serve the links and catalog for that release. For the public description, keep the main Windows download first. Briefly explain when Offline Setup is useful, add a short **What’s new** list from the shipped changelog entry, and link to that entry and the corresponding installer sources. Keep the digest lines and release marker when editing the description.
 
 If the retained candidate expires, **Recover a pending release from the protected exact ZIP reserve** is available when `STABLE_RESERVE_ARCHIVE_URL` points to the original ZIP.
 
@@ -93,11 +77,11 @@ Dispatch Windows CI with `validation=setup` to run the extended hosted checks, i
 
 ### Clean client installation
 
-For the clean client trials below, use the `candidate` directory and `promotion-candidate-receipt.json` from the [verified retained release minimum](#prepare-the-promotion-record). For a published release, verify its original retained archive from the exact release checkout with that release's baseline pin, and use the current collector to test those same package bytes. Keep the receipt and extracted directory together. These trials add client evidence independently of publication.
+For a quick local check, use the exact installer from the [retained Stable build](#prepare-the-promotion-record). The extended collector below uses its existing diagnostic or historical candidate receipt. Keep the receipt and extracted directory together. These trials add client evidence independently of publication.
 
 If you have the original ZIP and its verifier-issued receipt, run `python scripts/verify_candidate.py --help` for the [archive verification command](../scripts/verify_candidate.py). Extract into an empty directory using the receipt's artifact hash, commit, installer version and checksum-list hash. The same Python verifier checks the candidate files in CI.
 
-For a separate diagnostics build, dispatch Windows CI on `master` with `validation=setup` and a four-part `installer_version` ending in `.0` above the [pinned Stable upgrade baseline](../scripts/installer/stable-upgrade-baseline.lock.json). Verify its `prismestra-promotion-candidate-<attempt>-<version>` artifact with the same verifier command, omitting `-ReleaseMinimum` and using the dispatch's run and artifact pins. This receipt covers the staged editor, Offline lifecycle and upgrade recovery for that build. [Candidate verifier](../scripts/installer/verify_promotion_candidate.ps1) · [Client collector](../scripts/installer/test_client_setup.ps1)
+For a separate diagnostics build, dispatch Windows CI on `master` with `validation=setup` and a four-part `installer_version` ending in `.0` above the [pinned Stable upgrade baseline](../scripts/installer/stable-upgrade-baseline.lock.json). Verify its `prismestra-promotion-candidate-<attempt>-<version>` artifact with `verify_promotion_candidate.ps1` and the dispatch's run and artifact pins. This receipt covers the staged editor, Offline lifecycle and upgrade recovery for that build. [Candidate verifier](../scripts/installer/verify_promotion_candidate.ps1) · [Client collector](../scripts/installer/test_client_setup.ps1)
 
 Use the same verified candidate on Windows 10 build 18362 and Windows 11 build 22000. On each build, prepare a separate clean client for four scenarios. With WebView2 and Visual C++ already present, test Light with egress blocked. With both runtimes missing, test Light with egress allowed, Light with egress blocked, and Offline with egress blocked. The collector checks client Windows x64, an ordinary interactive account and the observed runtime states. A stale or broken runtime fails preflight. Windows 11 normally includes WebView2, so verify that the prepared image actually meets any missing-runtime scenario before running it. [Microsoft WebView2 Runtime distribution](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/evergreen-vs-fixed-version)
 

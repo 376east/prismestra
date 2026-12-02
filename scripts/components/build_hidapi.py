@@ -16,17 +16,19 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def msvc_environment(vsdevcmd, pins):
-    toolset, sdk = pins["msvc_toolset"], pins["windows_sdk"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", toolset) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", sdk):
-        raise ValueError("Invalid MSVC or Windows SDK version in the dependency lock")
-    cmd = os.environ["ComSpec"]
+def msvc_environment(vsdevcmd, pins, *, base_env=None):
+    selection = ""
+    if pins is not None:
+        toolset, sdk = pins["msvc_toolset"], pins["windows_sdk"]
+        if not re.fullmatch(r"\d+\.\d+\.\d+", toolset) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", sdk):
+            raise ValueError("Invalid MSVC or Windows SDK version")
+        selection = f" -vcvars_ver={toolset} -winsdk={sdk}"
+    env = {key.upper(): value for key, value in (os.environ if base_env is None else base_env).items()}
+    cmd = env["COMSPEC"]
     # cmd.exe parses the /c command itself. CRT argument quoting would escape
     # the quotes around the Visual Studio path as literal backslashes.
-    setup = (f'"{cmd}" /d /s /u /c "call "{vsdevcmd}" -no_logo -arch=x64 -host_arch=x64'
-             f' -vcvars_ver={toolset} -winsdk={sdk} >NUL && set"')
-    lines = subprocess.check_output(setup, executable=cmd, encoding="utf-16-le")
-    env = {key.upper(): value for key, value in os.environ.items()}
+    setup = f'"{cmd}" /d /s /u /c "call "{vsdevcmd}" -no_logo -arch=x64 -host_arch=x64{selection} >NUL && set"'
+    lines = subprocess.check_output(setup, executable=cmd, encoding="utf-16-le", env=env)
     for line in lines.splitlines():
         key, separator, value = line.partition("=")
         if key and separator:
@@ -35,7 +37,7 @@ def msvc_environment(vsdevcmd, pins):
         env.pop(key, None)
     actual_toolset = env.get("VCTOOLSVERSION", "").rstrip("\\/")
     actual_sdk = env.get("WINDOWSSDKVERSION", "").rstrip("\\/")
-    if (actual_toolset, actual_sdk) != (toolset, sdk):
+    if pins is not None and (actual_toolset, actual_sdk) != (toolset, sdk):
         raise ValueError(f"Expected MSVC {toolset}, SDK {sdk}; selected MSVC {actual_toolset}, SDK {actual_sdk}")
     return env
 
