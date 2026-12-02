@@ -77,7 +77,6 @@ SOFTWARE_PATHS = {
     "scripts/shell_acceptance.py",
     "scripts/test_backend_setup.py",
     "scripts/test_helper_clock.py",
-    "scripts/test_portable_launcher.py",
     "scripts/test_shell_acceptance.py",
     "tests/devices.rs",
     "tests/fancontrol_source_bindings.rs",

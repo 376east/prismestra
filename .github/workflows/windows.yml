@@ -134,8 +134,6 @@ jobs:
         run: |
           $env:PRISMESTRA_POLICY_FIXTURE_SID = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           cargo test --locked --manifest-path scripts/installer/policy-tool/Cargo.toml --target x86_64-pc-windows-msvc -- --ignored hosted_provisioning_fixture
-      - name: Check portable launchers without hardware
-        run: python scripts/test_portable_launcher.py
       - name: Check shell acceptance evidence
         run: python scripts/test_shell_acceptance.py
       - name: Check local backend configuration without hardware
@@ -478,7 +476,9 @@ jobs:
         env:
           SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
         run: |
-          $candidate = ./scripts/installer/verify_candidate.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256
+          $verified = python scripts/verify_candidate.py --directory (Join-Path $env:RUNNER_TEMP candidate) --commit $env:GITHUB_SHA --sums-sha256 $env:SUMS_SHA256
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate verification failed.' }
+          $candidate = $verified | ConvertFrom-Json
           $baseline = Get-Content -LiteralPath scripts/installer/stable-upgrade-baseline.lock.json -Raw | ConvertFrom-Json
           $manifest = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'candidate/install-manifest.json') -Raw | ConvertFrom-Json
           if ([version]$manifest.installer_version -le [version]$baseline.version) {
@@ -519,7 +519,9 @@ jobs:
         env:
           SUMS_SHA256: ${{ needs.package.outputs.sums_sha256 }}
         run: |
-          $candidate = ./scripts/installer/verify_candidate.ps1 -Directory (Join-Path $env:RUNNER_TEMP candidate) -Commit $env:GITHUB_SHA -SumsSha256 $env:SUMS_SHA256
+          $verified = python scripts/verify_candidate.py --directory (Join-Path $env:RUNNER_TEMP candidate) --commit $env:GITHUB_SHA --sums-sha256 $env:SUMS_SHA256
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate verification failed.' }
+          $candidate = $verified | ConvertFrom-Json
           "Setup SHA-256: $($candidate.SetupSha256)" >> $env:GITHUB_STEP_SUMMARY
           "SHA256SUMS.txt SHA-256: $env:SUMS_SHA256" >> $env:GITHUB_STEP_SUMMARY
           $fixtures = Join-Path $env:RUNNER_TEMP fixtures

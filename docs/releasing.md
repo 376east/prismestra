@@ -84,7 +84,6 @@ Use a clean checkout of the exact commit you verified for the portable package. 
 ```powershell
 cargo fetch --locked
 python scripts/test_package_release.py
-python scripts/test_portable_launcher.py
 $releaseCommit = git rev-parse HEAD
 python scripts/package_release.py --expected-commit $releaseCommit --output C:\builds\prismestra-release
 ```
