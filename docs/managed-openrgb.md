@@ -46,6 +46,8 @@ When troubleshooting, distinguish backend ownership, SDK responsiveness, invento
 
 An existing OpenRGB device can report a different zone layout after a configuration change or installation migration. The selected device shows the saved and detected LED totals and the detected zone sizes, or a separate message if compatible Direct mode is missing. Restore only manually configurable zones from a known previous layout for that controller. Leave fixed or firmware-detected zones to OpenRGB. The binding stores a topology hash and cannot reconstruct the previous sizes. The installed lighting-only SDK does not permit zone resizing. Once the automatic attempts are exhausted, choose **Retry connection** for that device. A managed retry uses the current owned backend and checks the full saved identity and topology again before activating Direct.
 
+**Save** in the [ARGB channel editor](desktop-editor.md#argb-channels) is available for eligible empty HID motherboard channels on the installed backend. The authenticated helper verifies the current SDK6 identity, map and limits, retires its own child, and updates the protected zone configuration. It checks the resulting size and neighboring zones from the restarted child before reporting success. An interrupted, unverified configuration is restored under the protected ownership lock before the next launch.
+
 ### Managed rescan and Skydimo coexistence
 
 The following procedures use the managed recovery and native Skydimo changes in Prismestra 0.2.4. [Changelog for 0.2.4](../CHANGELOG.md#release-024)

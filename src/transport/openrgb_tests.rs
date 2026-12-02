@@ -1002,6 +1002,54 @@ fn argb_inventory_reads_empty_manual_and_fixed_zones_without_writes() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn argb_preflight_and_readback_use_separate_sdk6_inventory_connections() {
+    let payload = |count| {
+        let mut bytes = controller_layout_at(
+            ("SERIAL", "HID: fixture"),
+            false,
+            &[None, None],
+            false,
+            Some(&[("ARGB 1/3", count), ("Fixed", 2)]),
+            "Direct",
+            &[(0, 64)],
+        );
+        bytes[4..8].copy_from_slice(&0u32.to_le_bytes()); // Physical motherboard device type.
+        bytes
+    };
+    let (endpoint, calls, server) =
+        matrix_server_sessions(vec![vec![payload(0), payload(0)], vec![payload(8)]]);
+    let mut before = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let controller = before.scan(deadline(), &|| false).unwrap().remove(0);
+    let identity = crate::devices::openrgb::identity(&controller);
+    let target = before
+        .read_zone_target(&identity, deadline(), &|| false)
+        .unwrap();
+    let request = ZoneSizeRequest {
+        controller: identity.clone(),
+        expected_topology: target.inventory.topology.clone(),
+        zone: 0,
+        leds: 8,
+        min: 1,
+        max: 64,
+    };
+    assert!(request.matches(&target.info, &target.inventory));
+    drop(before);
+    let mut after = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let observed = after
+        .read_zone_target(&identity, deadline(), &|| false)
+        .unwrap();
+    assert_eq!(observed.info.zones[0].leds, 8);
+    assert_ne!(observed.inventory.topology, request.expected_topology);
+    assert!(!request.matches(&observed.info, &observed.inventory));
+    drop(after);
+    server.join().unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|(_, id, _)| *id == 40).count(), 2);
+    assert!(calls.iter().all(|(_, id, _)| matches!(id, 0 | 1 | 40 | 52)));
+}
+
 #[test]
 fn argb_topology_notification_stops_active_led_c_until_fresh_rebind() {
     use crate::{

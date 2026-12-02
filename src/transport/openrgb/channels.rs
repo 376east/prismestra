@@ -12,7 +12,7 @@ pub(crate) type ZoneSizeWriter =
     std::sync::Arc<dyn Fn(ZoneSizeRequest) -> Result<ConfirmedZoneSize, String> + Send + Sync>;
 
 #[cfg(windows)]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ZoneSizeRequest {
     pub controller: String,
     pub expected_topology: String,
@@ -20,6 +20,28 @@ pub(crate) struct ZoneSizeRequest {
     pub leds: usize,
     pub min: usize,
     pub max: usize,
+}
+
+#[cfg(windows)]
+impl ZoneSizeRequest {
+    pub(crate) fn matches(&self, info: &ControllerInfo, inventory: &ChannelInventory) -> bool {
+        use crate::devices::openrgb::{identity, valid_hash};
+
+        if !valid_hash(&self.controller)
+            || !valid_hash(&self.expected_topology)
+            || identity(info) != self.controller
+            || inventory.topology != self.expected_topology
+        {
+            return false;
+        }
+        let id = self.zone.to_string();
+        let mut zones = inventory.channels.iter().filter(|channel| channel.id == id);
+        zones.next().is_some_and(|zone| {
+            zone.can_save()
+                && (zone.min, zone.max) == (self.min, self.max)
+                && (zone.min..=zone.max).contains(&self.leds)
+        }) && zones.next().is_none()
+    }
 }
 
 #[cfg(windows)]
@@ -55,6 +77,26 @@ pub(crate) struct ZoneChannel {
     pub empty_manual: bool,
 }
 
+#[cfg(windows)]
+pub(crate) struct ManualZoneTarget {
+    pub info: ControllerInfo,
+    pub inventory: ChannelInventory,
+    pub description: String,
+    pub version: String,
+    pub limits: Vec<(usize, usize)>,
+}
+
+#[cfg(windows)]
+impl ZoneChannel {
+    pub(crate) fn can_save(&self) -> bool {
+        self.empty_manual
+            && self.mode == "manual"
+            && self.leds == 0
+            && self.min > 0
+            && self.min <= self.max
+    }
+}
+
 #[cfg(any(windows, test))]
 impl OpenRgbSession {
     pub(crate) fn read_channels(
@@ -63,6 +105,46 @@ impl OpenRgbSession {
         deadline: Instant,
         cancelled: &impl Fn() -> bool,
     ) -> Result<ChannelInventory, String> {
+        self.read_channel_controller(identity, deadline, cancelled, |controller, info| {
+            describe_channels(controller, &info)
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn read_zone_target(
+        &mut self,
+        identity: &str,
+        deadline: Instant,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<ManualZoneTarget, String> {
+        self.read_channel_controller(identity, deadline, cancelled, |controller, info| {
+            let inventory = describe_channels(controller, &info)?;
+            let limits = controller
+                .get_all_zones()
+                .map(|zone| {
+                    if zone.segment_iter().next().is_some() {
+                        return Err(geometry_error("segmented controller cannot be configured"));
+                    }
+                    Ok((zone.leds_min(), zone.leds_max()))
+                })
+                .collect::<OpenRgbResult<_>>()?;
+            Ok(ManualZoneTarget {
+                info,
+                inventory,
+                description: controller.description().into(),
+                version: controller.version().into(),
+                limits,
+            })
+        })
+    }
+
+    fn read_channel_controller<T>(
+        &mut self,
+        identity: &str,
+        deadline: Instant,
+        cancelled: &impl Fn() -> bool,
+        read: impl FnOnce(&Controller, ControllerInfo) -> OpenRgbResult<T>,
+    ) -> Result<T, String> {
         let result = {
             let client = self.client.as_ref().ok_or("OpenRGB connection discarded")?;
             self.runtime.block_on(bounded(
@@ -72,7 +154,7 @@ impl OpenRgbSession {
                         identity_from_fields(fields) == identity
                     })?
                     .ok_or_else(|| geometry_error("bound controller is missing"))?;
-                    describe_channels(&controller, &describe(&controller)?)
+                    read(&controller, describe(&controller)?)
                 },
                 deadline,
                 cancelled,

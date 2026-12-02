@@ -22,7 +22,7 @@ Open **ARGB channels** from the properties of a device bound to managed OpenRGB.
 
 The starter counts are based on published specifications: 8 and 12 for fans, and 10, 30 and 60 for strips. Match the count to the actual model and strip length. [Corsair SP RGB Elite](https://www.corsair.com/newsroom/press-release/your-guiding-light-for-great-cooling-corsair-launches-sp-rgb-elite-fan-series) · [ARCTIC P12 PWM PST A-RGB](https://www.arctic.de/en/P12-PWM-PST/) · [Corsair Lighting Node PRO guide](https://assets.corsair.com/image/upload/corsairmedia/sys_master/productcontent/WW_LightingNodePRO_QSG_revAD_.pdf) · [Adafruit RGB NeoPixel strips](https://learn.adafruit.com/adafruit-neopixel-uberguide/neopixel-strips)
 
-The editor currently offers inventory and preview. Saving a new channel size requires the protected OpenRGB update path. [Managed OpenRGB](managed-openrgb.md)
+The installed app can save a size for an empty manual channel when its protected OpenRGB helper owns the selected controller. Saving briefly restarts that OpenRGB backend and checks the new count in SDK6. Other outputs using that backend can pause during the restart. After the controller reports the new layout, rediscover it and save and apply its updated binding. [Managed OpenRGB](managed-openrgb.md)
 
 ## Runtime and recovery
 

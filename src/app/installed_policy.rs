@@ -247,6 +247,13 @@ impl InstalledPolicy {
     }
 }
 
+pub(super) fn check_protected_config_file(file: &File, path: &Path) -> Result<(), String> {
+    if inspect_protected_handle(file.as_raw_handle(), path, false, 0, true)? {
+        return Err("Manual ARGB configuration must be a protected regular file".into());
+    }
+    Ok(())
+}
+
 struct ExpectedOwner {
     sid: String,
     session: u32,

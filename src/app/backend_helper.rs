@@ -236,6 +236,8 @@ struct Proxy {
     stop: Arc<AtomicBool>,
     restarting: Arc<AtomicBool>,
     live_ipc: bool,
+    #[cfg(windows)]
+    argb: Arc<ipc::ZoneInbox>,
     worker: Option<JoinHandle<bool>>,
     retirement: RetirementCompletion,
 }
@@ -441,6 +443,7 @@ impl Backend {
                 stop: Arc::new(AtomicBool::new(false)),
                 restarting: Arc::new(AtomicBool::new(false)),
                 live_ipc: true,
+                argb: Arc::default(),
                 worker: Some(worker),
                 retirement: retirement.clone(),
             }),
@@ -528,6 +531,43 @@ impl Backend {
             #[cfg(test)]
             Inner::Software(_) => Arc::new(|_| Err("Software fixture cannot own a backend".into())),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn argb_writer(&self) -> Option<crate::transport::openrgb::ZoneSizeWriter> {
+        let Inner::Task(proxy) = &self.inner else {
+            return None;
+        };
+        let initial = self.snapshot();
+        let pid = initial.backend_pid?;
+        if !proxy.live_ipc || !initial.ready || !proxy.restarting.load(Ordering::SeqCst) {
+            return None;
+        }
+        let generation = initial.ready_generation;
+        let argb = Arc::downgrade(&proxy.argb);
+        let guard = self.guard();
+        Some(Arc::new(move |request| {
+            guard(None)?;
+            let inbox = argb.upgrade().ok_or("Владелец OpenRGB завершился.")?;
+            let (reply, result) = mpsc::sync_channel(1);
+            {
+                let mut inbox = inbox.lock().unwrap_or_else(|p| p.into_inner());
+                if inbox.is_some() {
+                    return Err("Настройка канала уже сохраняется.".into());
+                }
+                *inbox = Some(ipc::ZoneJob {
+                    request,
+                    pid,
+                    generation,
+                    send_until: Instant::now() + Duration::from_secs(3),
+                    reply,
+                });
+            }
+            drop(inbox);
+            result.recv_timeout(Duration::from_secs(100)).map_err(|_| {
+                "OpenRGB не подтвердил операцию. Обновите список каналов.".to_owned()
+            })?
+        }))
     }
     pub fn stop_restarting(&self) {
         match &self.inner {
@@ -629,6 +669,10 @@ impl Proxy {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let restarting = Arc::new(AtomicBool::new(true));
+        #[cfg(windows)]
+        let argb = Arc::new(ipc::ZoneInbox::default());
+        #[cfg(windows)]
+        let argb_worker = argb.clone();
         let retirement_completion = RetirementCompletion::default();
         let worker_completion = retirement_completion.clone();
         let (output, cancel, restart, directory, status_dir) = (
@@ -657,6 +701,8 @@ impl Proxy {
                         client_lock: Arc::new(client_lock),
                         stop: cancel,
                         restarting: restart,
+                        #[cfg(windows)]
+                        argb: argb_worker,
                     },
                     launcher,
                     &polls,
@@ -686,6 +732,8 @@ impl Proxy {
             stop,
             restarting,
             live_ipc,
+            #[cfg(windows)]
+            argb,
             worker: Some(worker),
             retirement: retirement_completion,
         })
@@ -728,6 +776,8 @@ struct ProxyControl {
     client_lock: Arc<File>,
     stop: Arc<AtomicBool>,
     restarting: Arc<AtomicBool>,
+    #[cfg(windows)]
+    argb: Arc<ipc::ZoneInbox>,
 }
 
 struct ProxyPaths<'a> {
@@ -858,7 +908,12 @@ fn proxy_loop(
         if let Some(ipc) = &mut ipc_state
             && ipc.session.is_some()
         {
-            match ipc.tick(request, restarting.load(Ordering::SeqCst)) {
+            match ipc.tick(
+                request,
+                restarting.load(Ordering::SeqCst),
+                &control.argb,
+                output,
+            ) {
                 Ok(Some(mut status)) => {
                     if stop.load(Ordering::SeqCst) {
                         break;
@@ -1727,9 +1782,33 @@ fn own_backend(
     };
     let mut acknowledged_exit = None;
     #[cfg(windows)]
+    let zones = |command| {
+        use ipc::protocol::{ZoneCommand, ZoneReport};
+        let manager = manager.borrow();
+        if let Some((sequence, zone)) = command {
+            let zone: ZoneCommand = zone;
+            if !manager.as_ref().is_some_and(|manager| {
+                manager.queue_argb(sequence, zone.pid, zone.generation, zone.request())
+            }) {
+                return Some(ZoneReport::new(sequence, None));
+            }
+            return None;
+        }
+        let (sequence, result) = manager.as_ref()?.argb_result()?;
+        Some(ZoneReport::new(sequence, result.as_deref().ok()))
+    };
+    #[cfg(windows)]
     let result = if installed {
-        ipc::supervise(channels, request, helper, start, snapshot, backend_control)
-            .map(|command| acknowledged_exit = Some(command))
+        ipc::supervise(
+            channels,
+            request,
+            helper,
+            start,
+            snapshot,
+            backend_control,
+            zones,
+        )
+        .map(|command| acknowledged_exit = Some(command))
     } else {
         start(&|| Ok(()))?;
         supervise_channels(
@@ -3796,6 +3875,8 @@ mod tests {
             client_lock: Arc::new(client_lock(&directory).unwrap()),
             stop: Arc::new(AtomicBool::new(false)),
             restarting: Arc::new(AtomicBool::new(true)),
+            #[cfg(windows)]
+            argb: Arc::default(),
         };
         let snapshot = Mutex::new(Snapshot::default());
         let (launch, launched) = std::sync::mpsc::channel();
@@ -3874,6 +3955,8 @@ mod tests {
             client_lock: Arc::new(client_lock(&directory).unwrap()),
             stop: Arc::new(AtomicBool::new(false)),
             restarting: Arc::new(AtomicBool::new(true)),
+            #[cfg(windows)]
+            argb: Arc::default(),
         };
         let snapshot = Mutex::new(Snapshot::default());
         let attempts = Arc::new(AtomicU64::new(0));
@@ -3958,6 +4041,8 @@ mod tests {
             client_lock: Arc::new(client_lock(&directory).unwrap()),
             stop: Arc::new(AtomicBool::new(false)),
             restarting: Arc::new(AtomicBool::new(true)),
+            #[cfg(windows)]
+            argb: Arc::default(),
         };
         let snapshot = Mutex::new(Snapshot::default());
         let (entered, reading) = mpsc::channel();
@@ -4080,6 +4165,8 @@ mod tests {
                 client_lock: Arc::new(client_lock(&directory).unwrap()),
                 stop: Arc::new(AtomicBool::new(false)),
                 restarting: Arc::new(AtomicBool::new(true)),
+                #[cfg(windows)]
+                argb: Arc::default(),
             };
             let snapshot = Mutex::new(Snapshot::default());
             let (entered, reading) = mpsc::channel();
@@ -4388,6 +4475,8 @@ mod tests {
             stop,
             restarting: Arc::new(AtomicBool::new(true)),
             live_ipc: false,
+            #[cfg(windows)]
+            argb: Arc::default(),
             // An active proxy owns its worker handle until shutdown takes it.
             worker: Some(thread::spawn(|| false)),
             retirement: RetirementCompletion::default(),

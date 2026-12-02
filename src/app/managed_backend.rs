@@ -25,6 +25,8 @@ const POLL: Duration = Duration::from_millis(100);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 #[cfg(windows)]
+mod manual_argb;
+#[cfg(windows)]
 pub(crate) mod provision;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -256,12 +258,16 @@ struct Shared {
     restarting: AtomicBool,
     wake: Condvar,
     gate: Mutex<()>,
+    #[cfg(windows)]
+    argb: Mutex<manual_argb::Queue>,
 }
 
 pub struct Manager {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<bool>>,
     endpoint: SocketAddr,
+    #[cfg(windows)]
+    installed: bool,
     // Installed helpers retain admission through their terminal journal.
     // Direct backends keep the lock on the worker, as before.
     _ownership_lock: Option<File>,
@@ -350,6 +356,7 @@ impl Manager {
                 restarting: AtomicBool::new(true),
                 wake: Condvar::new(),
                 gate: Mutex::new(()),
+                argb: Mutex::default(),
             });
             let state = shared.clone();
             let endpoint = config.endpoint;
@@ -359,6 +366,7 @@ impl Manager {
                 (Some(lock), None)
             };
             before_launch()?;
+            let protected = installed.is_some();
             let worker = thread::Builder::new()
                 .name("managed-openrgb".into())
                 .spawn(move || {
@@ -370,6 +378,7 @@ impl Manager {
                 shared,
                 worker: Some(worker),
                 endpoint,
+                installed: protected,
                 _ownership_lock: ownership_lock,
             })
         }
@@ -380,6 +389,45 @@ impl Manager {
             .snapshot
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn queue_argb(
+        &self,
+        sequence: u64,
+        pid: u32,
+        generation: u64,
+        request: crate::transport::openrgb::ZoneSizeRequest,
+    ) -> bool {
+        let current = self.snapshot();
+        if !self.installed
+            || !self.shared.restarting.load(Ordering::SeqCst)
+            || self.shared.cancel.load(Ordering::SeqCst)
+            || !current.ready
+            || (current.backend_pid, current.ready_generation) != (Some(pid), generation)
+        {
+            return false;
+        }
+        self.shared
+            .argb
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .submit(manual_argb::Job {
+                sequence,
+                pid,
+                generation,
+                request,
+            })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn argb_result(&self) -> Option<(u64, Result<String, ()>)> {
+        self.shared
+            .argb
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .result
             .clone()
     }
 
@@ -804,14 +852,42 @@ fn installed_command(command: &mut Command, config: &Config, launch: &InstalledL
 fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) -> bool {
     let mut retry = Retry::default();
     let mut confirmed = true;
+    #[cfg(windows)]
+    let mut argb: Option<(u64, manual_argb::Change, Instant)> = None;
+    #[cfg(windows)]
+    if installed.is_some()
+        && let Err(error) = manual_argb::recover(&config.config_dir)
+    {
+        state.detail(error);
+        return false;
+    }
     while !state.cancel.load(Ordering::SeqCst) {
+        #[cfg(windows)]
+        if argb
+            .as_ref()
+            .is_some_and(|(_, _, deadline)| state.argb_cancelled() || Instant::now() >= *deadline)
+        {
+            let (sequence, _, _) = argb.take().unwrap();
+            if let Err(error) = manual_argb::recover(&config.config_dir) {
+                state.argb().fail_pending(Some(sequence), error.clone());
+                state.detail(error);
+                return false;
+            }
+            state
+                .argb()
+                .complete(sequence, Err("ARGB restart did not complete".into()));
+        }
         if !state.restarting.load(Ordering::SeqCst) {
             state.detail("Managed OpenRGB restarts stopped");
             // Avoid a hot loop once shutdown disables respawn.
             thread::sleep(POLL);
             continue;
         }
-        if !retry.permitted(Instant::now()) {
+        #[cfg(windows)]
+        let applying_argb = argb.is_some();
+        #[cfg(not(windows))]
+        let applying_argb = false;
+        if !applying_argb && !retry.permitted(Instant::now()) {
             state.detail("Managed OpenRGB crash limit: waiting 60 seconds");
             state.wait(Duration::from_secs(60));
             continue;
@@ -853,24 +929,54 @@ fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) -> b
                 // Launch can fail after process creation and before publishing its PID.
                 confirmed = false;
                 state.detail(format!("Managed OpenRGB launch failed: {e}"));
+                #[cfg(windows)]
+                if let Some((sequence, _, _)) = argb.as_ref() {
+                    state.argb().fail_pending(Some(*sequence), e.to_string());
+                }
+                if applying_argb {
+                    // This launch may have started a child before it failed.
+                    // A later protected owner can recover the durable journal.
+                    return false;
+                }
                 state.wait(retry.delay());
                 continue;
             }
         };
-        retry.starts.push_back(Instant::now());
-        monitor_owned(
-            &config,
-            state,
-            &mut owned,
-            &mut retry,
-            MonitorTiming::default(),
-            |endpoint, pid| probe_owned_sdk(endpoint, pid, &|| state.cancel.load(Ordering::SeqCst)),
-            |cause, pid, generation| {
-                if installed.is_some() {
-                    report_ready_change(cause, pid, generation);
+        if !applying_argb {
+            retry.starts.push_back(Instant::now());
+        }
+        #[cfg(windows)]
+        let rejected = argb.take().and_then(|(sequence, change, deadline)| {
+            let verified = change.confirm_after_restart(&config, &mut owned, state, deadline);
+            match verified {
+                Ok(confirmed) => {
+                    state.argb().complete(sequence, Ok(confirmed));
+                    None
                 }
-            },
-        );
+                Err(error) => Some((sequence, error)),
+            }
+        });
+        #[cfg(windows)]
+        let monitor = rejected.is_none();
+        #[cfg(not(windows))]
+        let monitor = true;
+        if monitor {
+            monitor_owned(
+                &config,
+                state,
+                &mut owned,
+                &mut retry,
+                MonitorTiming::default(),
+                |endpoint, pid| {
+                    probe_owned_sdk(endpoint, pid, &|| state.cancel.load(Ordering::SeqCst))
+                },
+                |cause, pid, generation| {
+                    if installed.is_some() {
+                        report_ready_change(cause, pid, generation);
+                    }
+                },
+            );
+        }
         let exited = owned.shutdown() && owned.job_drained();
         {
             let mut snapshot = state.snapshot.lock().unwrap_or_else(|p| p.into_inner());
@@ -881,13 +987,56 @@ fn run(config: Config, installed: Option<&InstalledLaunch>, state: &Shared) -> b
             }
         }
         if !exited {
-            state.detail("Managed OpenRGB exit could not be confirmed; restart blocked");
+            let error = "Managed OpenRGB exit could not be confirmed; restart blocked";
+            #[cfg(windows)]
+            state.argb().fail_pending(
+                rejected.as_ref().map(|(sequence, _)| *sequence),
+                error.into(),
+            );
+            state.detail(error);
             return false;
         }
         drop(owned);
+        #[cfg(windows)]
+        if let Some((sequence, error)) = rejected {
+            if let Err(recovery) = manual_argb::recover(&config.config_dir) {
+                state.argb().fail_pending(Some(sequence), recovery.clone());
+                state.detail(recovery);
+                return false;
+            }
+            state.argb().complete(sequence, Err(error));
+        }
+        #[cfg(windows)]
+        {
+            let prepared = state.argb().prepared.take();
+            if let Some((sequence, change)) = prepared {
+                if state.argb_cancelled() {
+                    state
+                        .argb()
+                        .complete(sequence, Err("Managed OpenRGB lease changed".into()));
+                } else if let Err(error) = change.publish(&config.config_dir) {
+                    if let Err(recovery) = manual_argb::recover(&config.config_dir) {
+                        state.argb().fail_pending(Some(sequence), recovery.clone());
+                        state.detail(recovery);
+                        return false;
+                    }
+                    state.argb().complete(sequence, Err(error));
+                } else {
+                    argb = Some((sequence, change, Instant::now() + Duration::from_secs(30)));
+                    continue;
+                }
+            }
+        }
         if !state.cancel.load(Ordering::SeqCst) {
             state.wait(retry.delay());
         }
+    }
+    #[cfg(windows)]
+    if argb.is_some()
+        && let Err(error) = manual_argb::recover(&config.config_dir)
+    {
+        state.detail(error);
+        return false;
     }
     state.detail("Managed OpenRGB stopped");
     confirmed
@@ -1073,6 +1222,10 @@ fn monitor_owned(
             }
             if began.elapsed() >= Duration::from_secs(60) {
                 retry.failures = 0;
+            }
+            #[cfg(windows)]
+            if state.stage_argb(config, owned.child.id()) {
+                break;
             }
         }
         let next_health = Instant::now() + timing.health_interval;
@@ -1700,11 +1853,14 @@ mod tests {
             restarting: AtomicBool::new(true),
             wake: Condvar::new(),
             gate: Mutex::new(()),
+            #[cfg(windows)]
+            argb: Mutex::default(),
         });
         let manager = Manager {
             shared: state.clone(),
             worker: None,
             endpoint: listener.local_addr().unwrap(),
+            installed: false,
             _ownership_lock: None,
         };
         let guard = manager.guard();
@@ -1915,6 +2071,8 @@ mod tests {
             restarting: AtomicBool::new(true),
             wake: Condvar::new(),
             gate: Mutex::new(()),
+            #[cfg(windows)]
+            argb: Mutex::default(),
         };
         let mut probes = 0;
         // The socket fixture runs inside the test process. The managed child
@@ -2227,6 +2385,8 @@ mod tests {
             restarting: AtomicBool::new(true),
             wake: Condvar::new(),
             gate: Mutex::new(()),
+            #[cfg(windows)]
+            argb: Mutex::default(),
         };
         let mut probes = 0;
         let mut changes = Vec::new();
@@ -2297,6 +2457,8 @@ mod tests {
             restarting: AtomicBool::new(true),
             wake: Condvar::new(),
             gate: Mutex::new(()),
+            #[cfg(windows)]
+            argb: Mutex::default(),
         };
         assert!(
             verify_image(&config, &state)

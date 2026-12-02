@@ -18,7 +18,8 @@ mod channels;
 pub(crate) use channels::UnconfiguredArgb;
 #[cfg(windows)]
 pub(crate) use channels::{
-    ChannelInventory, ConfirmedZoneSize, ZoneChannel, ZoneSizeRequest, ZoneSizeWriter,
+    ChannelInventory, ConfirmedZoneSize, ManualZoneTarget, ZoneChannel, ZoneSizeRequest,
+    ZoneSizeWriter,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

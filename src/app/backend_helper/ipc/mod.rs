@@ -1,6 +1,6 @@
 //! Local installed-helper transport adapted from the split-token fixture at 75389d3.
 mod pipe;
-mod protocol;
+pub(super) mod protocol;
 mod receipt;
 #[cfg(test)]
 mod tests;
@@ -10,8 +10,9 @@ use super::{
     Status, clock, identity_from_handle, ipc_offer::Offer, parse_control_record, retry, write_json,
     write_live_record,
 };
+use crate::transport::openrgb::{ConfirmedZoneSize, ZoneSizeRequest};
 use pipe::{AttestedPeer, PeerIdentity, Pipe, PipeError, Side, active_ms};
-use protocol::{Backend, Command, Control, Frame, Phase};
+use protocol::{Backend, Command, Control, Frame, Phase, ZoneCommand, ZoneReport};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -20,6 +21,7 @@ use std::{
     path::Path,
     ptr::{null, null_mut},
     sync::Mutex,
+    sync::mpsc::SyncSender,
     thread,
     time::{Duration, Instant},
 };
@@ -345,6 +347,7 @@ pub(super) fn supervise(
     start: impl FnOnce(&dyn Fn() -> Result<(), String>) -> Result<(), String>,
     snapshot: impl Fn() -> super::super::managed_backend::Snapshot,
     backend_control: impl Fn(BackendControl),
+    zones: impl Fn(Option<(u64, ZoneCommand)>) -> Option<ZoneReport>,
 ) -> Result<ExitCommand, String> {
     let authority = channels
         .authority
@@ -382,8 +385,11 @@ pub(super) fn supervise(
         &sid,
         verify,
         start,
-        snapshot,
-        backend_control,
+        BackendHooks {
+            snapshot: &snapshot,
+            control: &backend_control,
+            zones: &zones,
+        },
     )
     .map_err(|error| error.to_string())
 }
@@ -398,16 +404,23 @@ fn make_offer(request: &Request, helper: &Identity) -> Offer {
     }
 }
 
+type ZoneHandler<'a> = dyn Fn(Option<(u64, ZoneCommand)>) -> Option<ZoneReport> + 'a;
+
+struct BackendHooks<'a> {
+    snapshot: &'a dyn Fn() -> super::super::managed_backend::Snapshot,
+    control: &'a dyn Fn(BackendControl),
+    zones: &'a ZoneHandler<'a>,
+}
+
 fn serve(
     outbox: &Path,
     offer: Offer,
     logon_sid: &str,
     verify: impl Fn(u32) -> Result<(), String>,
     start: impl FnOnce(&dyn Fn() -> Result<(), String>) -> Result<(), String>,
-    snapshot: impl Fn() -> super::super::managed_backend::Snapshot,
-    backend_control: impl Fn(BackendControl),
+    hooks: BackendHooks<'_>,
 ) -> io::Result<ExitCommand> {
-    let stop = || backend_control(BackendControl::Stop);
+    let stop = || (hooks.control)(BackendControl::Stop);
     let mut control = Control::new(offer.epoch, offer.owner_tick, active_ms()?)
         .ok_or_else(|| io::Error::other("Installed IPC bootstrap expired"))?;
     let parent = offer.owner.clone();
@@ -436,6 +449,7 @@ fn serve(
     )
     .map_err(pipe_error)?;
     let mut start = Some(start);
+    let mut rejected_zone = None;
     loop {
         let frame = pipe.receive(control.deadline()).map_err(pipe_error)?;
         verify(parent.pid).map_err(io::Error::other)?;
@@ -446,7 +460,7 @@ fn serve(
                 ..
             }
         ) {
-            snapshot()
+            (hooks.snapshot)()
         } else {
             Default::default()
         };
@@ -455,6 +469,7 @@ fn serve(
             generation: current.ready_generation,
             ready: current.ready,
             inventory_confirmed: current.has_recent_inventory(),
+            zone: rejected_zone.or_else(|| (hooks.zones)(None)),
         };
         let reply = control
             .accept(frame, active_ms()?, report)
@@ -477,11 +492,26 @@ fn serve(
             })
             .map_err(io::Error::other)?;
         }
+        if let Frame::Command {
+            command: Command::ConfigureZone(zone),
+            seq,
+            ..
+        } = frame
+            && matches!(
+                reply,
+                Frame::Ack {
+                    phase: Phase::Active,
+                    ..
+                }
+            )
+        {
+            rejected_zone = (hooks.zones)(Some((seq, zone)));
+        }
         if let Frame::Ack { phase, .. } = reply {
             match phase {
-                Phase::Paused => backend_control(BackendControl::Pause),
+                Phase::Paused => (hooks.control)(BackendControl::Pause),
                 Phase::Closed => stop(),
-                Phase::Active => unreachable!(),
+                Phase::Active => {}
             }
         }
         pipe.offer(reply).map_err(pipe_error)?;
@@ -546,7 +576,19 @@ pub(super) struct Session<'a> {
     paused: bool,
     helper: Identity,
     receipt: receipt::Receipt,
+    backend: Option<Backend>,
+    zone: Option<(u64, ZoneJob)>,
 }
+
+pub(super) struct ZoneJob {
+    pub request: ZoneSizeRequest,
+    pub pid: u32,
+    pub generation: u64,
+    pub send_until: Instant,
+    pub reply: SyncSender<Result<ConfirmedZoneSize, String>>,
+}
+
+pub(super) type ZoneInbox = Mutex<Option<ZoneJob>>;
 
 impl<'a> Resident<'a> {
     pub(super) fn new() -> Self {
@@ -612,6 +654,8 @@ impl<'a> Resident<'a> {
             paused: false,
             helper: offer.helper,
             receipt: receipt::Receipt::default(),
+            backend: None,
+            zone: None,
         });
         Ok(())
     }
@@ -620,9 +664,11 @@ impl<'a> Resident<'a> {
         &mut self,
         request: &Request,
         restarting: bool,
+        argb: &ZoneInbox,
+        current: &Mutex<Snapshot>,
     ) -> io::Result<Option<Status>> {
         let session = self.session.as_mut().expect("installed IPC session");
-        let status = session.tick(request, restarting)?;
+        let status = session.tick(request, restarting, argb, current)?;
         if let Some(pid) = status.as_ref().and_then(|status| status.backend_pid)
             && let Some(drain) = &mut self.retired
         {
@@ -765,7 +811,13 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn tick(&mut self, request: &Request, restarting: bool) -> io::Result<Option<Status>> {
+    fn tick(
+        &mut self,
+        request: &Request,
+        restarting: bool,
+        argb: &ZoneInbox,
+        current: &Mutex<Snapshot>,
+    ) -> io::Result<Option<Status>> {
         let now = active_ms()?;
         if now >= self.deadline {
             return Err(io::Error::other("Installed IPC deadline expired"));
@@ -777,11 +829,50 @@ impl Session<'_> {
             restarting,
             self.paused,
         ) {
-            match self.send(command, now) {
-                Ok(()) => self.next_heartbeat = now.saturating_add(EXCHANGE_MS),
+            let request = if command == Command::Heartbeat && restarting && self.zone.is_none() {
+                let job = argb.lock().unwrap_or_else(|p| p.into_inner()).take();
+                job.and_then(|job| {
+                    let snapshot = current.lock().unwrap_or_else(|p| p.into_inner());
+                    let valid = Instant::now() < job.send_until
+                        && snapshot.ready
+                        && (snapshot.backend_pid, snapshot.ready_generation)
+                            == (Some(job.pid), job.generation);
+                    let command = self
+                        .backend
+                        .filter(|backend| valid && backend.ready && backend.pid == job.pid)
+                        .and_then(|backend| {
+                            ZoneCommand::new(backend.pid, backend.generation, &job.request)
+                        });
+                    if let Some(command) = command {
+                        Some((job, Command::ConfigureZone(command)))
+                    } else {
+                        let _ = job.reply.send(Err(
+                            "Владелец OpenRGB изменился. Откройте настройки снова.".into(),
+                        ));
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let to_send = request.as_ref().map_or(command, |(_, command)| *command);
+            match self.send(to_send, now) {
+                Ok(()) => {
+                    self.next_heartbeat = now.saturating_add(EXCHANGE_MS);
+                    if let Some((job, _)) = request {
+                        self.zone = Some((self.sequence, job));
+                    }
+                }
                 // Pause remains requested until acknowledged. Let the
                 // overlapped poll finish the prior write before retrying it.
-                Err(PipeError::Busy) => {}
+                Err(PipeError::Busy) => {
+                    if let Some((job, _)) = request {
+                        let mut inbox = argb.lock().unwrap_or_else(|p| p.into_inner());
+                        if inbox.is_none() {
+                            *inbox = Some(job);
+                        }
+                    }
+                }
                 Err(error) => return Err(pipe_error(error)),
             }
         }
@@ -810,6 +901,13 @@ impl Session<'_> {
             );
             return Ok(None);
         }
+        if matches!(command, Command::ConfigureZone(_))
+            && frame.ack_for(self.epoch, self.sequence, observed) == Some(Phase::Active)
+        {
+            self.expected = None;
+            self.next_heartbeat = observed;
+            return Ok(None);
+        }
         let Some(reply) = frame.reply_for(self.epoch, self.sequence, observed) else {
             return Ok(None);
         };
@@ -827,6 +925,27 @@ impl Session<'_> {
         self.deadline = sent
             .checked_add(clock::LEASE_MS)
             .ok_or_else(|| io::Error::other("IPC deadline overflow"))?;
+        self.backend = Some(reply.backend);
+        if let Some(report) = reply.backend.zone
+            && self
+                .zone
+                .as_ref()
+                .is_some_and(|(sequence, _)| *sequence == report.sequence)
+        {
+            let (_, job) = self.zone.take().unwrap();
+            let result = report
+                .observed()
+                .map(|topology| ConfirmedZoneSize {
+                    controller: job.request.controller,
+                    topology,
+                    zone: job.request.zone,
+                    leds: job.request.leds,
+                })
+                .ok_or_else(|| {
+                    "OpenRGB не подтвердил сохранение. Проверьте текущий размер канала.".into()
+                });
+            let _ = job.reply.send(result);
+        }
         Ok(Some(Status {
             version: request.version,
             clock_domain: request.clock_domain.clone(),

@@ -33,10 +33,6 @@ pub(in super::super) struct Session {
     pending: Option<PendingSave>,
 }
 
-fn can_save(zone: &ZoneChannel) -> bool {
-    zone.empty_manual && zone.min > 0 && zone.min <= zone.max
-}
-
 impl Session {
     pub(super) fn invalidate(&mut self) {
         self.offer = None;
@@ -57,11 +53,11 @@ impl Session {
     ) -> Value {
         let writable = writer.is_some()
             && valid_hash(&inventory.topology)
-            && inventory.channels.iter().any(can_save);
+            && inventory.channels.iter().any(ZoneChannel::can_save);
         let mut channels = json!(inventory.channels);
         if let Some(items) = channels.as_array_mut() {
             for (item, channel) in items.iter_mut().zip(&inventory.channels) {
-                item["canSave"] = json!(writable && can_save(channel));
+                item["canSave"] = json!(writable && channel.can_save());
             }
         }
         let topology = inventory.topology.clone();
@@ -108,7 +104,7 @@ impl Session {
             .channels
             .iter()
             .find(|zone| zone.id == zone_id)
-            .filter(|zone| can_save(zone) && (zone.min..=zone.max).contains(&request.leds))
+            .filter(|zone| zone.can_save() && (zone.min..=zone.max).contains(&request.leds))
             .ok_or("Выбранный канал или число LED недоступны для сохранения.")?;
         let Binding::OpenRgb { identity, .. } = binding else {
             return Err("Выход OpenRGB изменился.".into());
