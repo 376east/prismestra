@@ -2345,8 +2345,13 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
     assert_eq!(original.ready_generation, 1);
     let mut document = runtime().document().clone();
     document.lighting.setup.devices[0].driver = Driver::OpenRgb;
+    document.lighting.scene.effect = Effect::ColorCycle;
+    document.lighting.scene.colors = vec![0xff0000];
+    document.lighting.scene.brightness = 100;
     let (document, assets) = arrival_lcd_document(document, "pc-ready-loss", ARRIVAL_LCD_MEDIA);
-    let mut runtime = Runtime::new(document, None).unwrap();
+    let profile = state.join("profile.json");
+    document.save(&profile).unwrap();
+    let mut runtime = Runtime::new(Document::load(&profile).unwrap(), None).unwrap();
     runtime.managed_backend_ids.insert("a".into());
     runtime.managed_backend = Some(backend);
     let lcd_frames = Arc::new(AtomicUsize::new(0));
@@ -2430,6 +2435,11 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
     let mut now = 0;
     working(&mut runtime, "a", &mut now);
     let lan_source = sample_neighbors(&mut runtime, &mut now, [255, 0, 0], "before loss");
+    assert_eq!(
+        link.frames.lock().unwrap().first().map(Vec::as_slice),
+        Some([Rgb::new(255, 0, 0)].as_slice()),
+        "the first frame must come from the saved red scene"
+    );
     assert!(runtime.managed_backend.as_ref().unwrap().snapshot().ready);
     let lan_generation = runtime.host.status("b").unwrap().generation;
     let lcd_generation = runtime.lcd_status("lcd").unwrap().generation;
@@ -2481,6 +2491,9 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
     );
     assert_eq!(runtime.host.status("a").unwrap().generation, exhausted);
     assert_eq!(link.frames.lock().unwrap().len(), before);
+    runtime.document().save(&profile).unwrap();
+    let saved_during_loss = Document::load(&profile).unwrap();
+    assert_eq!(saved_during_loss.lighting.scene.colors, [0x00ff00]);
     deny_acl.store(false, Ordering::SeqCst);
     wait(|| runtime.managed_backend.as_ref().unwrap().snapshot().ready);
     let restored = runtime.managed_backend.as_ref().unwrap().snapshot();
@@ -2494,7 +2507,15 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
     now += 1_000_000;
     working(&mut runtime, "a", &mut now);
     assert_eq!(restored.ready_generation, original.ready_generation + 1);
-    assert!(link.frames.lock().unwrap().len() > before);
+    assert_eq!(
+        link.frames.lock().unwrap().get(before).map(Vec::as_slice),
+        Some([Rgb::new(0, 255, 0)].as_slice()),
+        "the first recovered frame must use the green scene saved during the outage"
+    );
+    assert_eq!(runtime.project().scene, saved_during_loss.lighting.scene);
+    eprintln!(
+        "Restored scene: first reopened RGB frame was [0, 255, 0], matching the re-read profile"
+    );
     assert_eq!(link.calls.load(Ordering::SeqCst), 2);
     let stable = runtime.host.status("a").unwrap().generation;
     assert_eq!(
@@ -2522,6 +2543,7 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
         "owner-cancel.json",
         "owner-request.json",
         "backend-client.lock",
+        "profile.json",
     ] {
         std::fs::remove_file(state.join(file)).unwrap();
     }
