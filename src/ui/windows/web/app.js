@@ -270,21 +270,27 @@ const sourceNeedsApply = () => !!state?.native && !!draft
 const savedDraft = () => selectedId && state?.library.find(item=>item.id===selectedId && same(item.scene,draft));
 const applyNeeded = () => changed() || sourceNeedsApply() || Boolean(state?.native && savedDraft()?.aliceLamp);
 let placementOpen=false, placementDrag=null, placementSelection=null;
-let placementLimited=false;
+let placementProblem=null, placementLastScalable=null;
 let placementPreview=null, placementRequest=0, placementTimer=null;
 const placementCanPreview=()=>state?.canvasPlacement?.devicePreview===true||state?.cardPreviewIntervalMs>0;
 const selectedPlacement=()=>state?.canvasPlacement?.objects.find(object=>object.id===placementSelection);
 const currentPlacementPreview=()=>placementPreview?.revision===state?.draftMapRevision
  ? placementPreview?.results.get(placementSelection) : null;
-const placementHelp=()=>placementLimited
- ? ui('Край холста. Все LED устройства должны оставаться внутри.','Canvas edge. Keep every LED on the canvas.')
+const placementScalable=()=>currentPlacementPreview()?.availability==='ready'&&
+ currentPlacementPreview().entries.length>1&&selectedPlacement()?.bounds?.some((value,index,bounds)=>index<2&&value!==bounds[index+2]);
+const placementHelp=()=>placementProblem==='edge'
+ ? ui('Все точки LED должны оставаться внутри холста.','Keep every LED point inside the canvas.')
+ : placementProblem==='overlap'
+ ? ui('При таком масштабе разные точки LED совпадут.','This scale would merge distinct LED points.')
  : !selectedPlacement()?.bounds
   ? ui('Геометрия LED этого устройства неизвестна. Проверьте раскладку в свойствах устройства.','LED geometry for this device is unavailable. Check the layout in device properties.')
   : placementCanPreview()&&(!currentPlacementPreview()||currentPlacementPreview().availability==='pending')
    ? ui('Загружаем точки LED…','Loading LED points…')
    : !currentPlacementPreview()?.entries.length
     ? ui('Доступна только позиция устройства. Точки LED и их цвета не получены.','Only the device position is available. LED points and colors are unavailable.')
-    : ui('Перетащите устройство или выберите его клавишей Tab и сдвиньте стрелками. Цвета точек берутся из черновика сцены.','Drag the device, or select it with Tab and move it with the arrow keys. LED colors come from the scene draft.');
+    : placementScalable()
+      ? ui('Перемещайте устройство за рамку. Потяните угол, чтобы изменить масштаб.','Drag inside the frame to move the device. Drag a corner to scale it.')
+      : ui('Перемещайте устройство за рамку. Чтобы менять масштаб, нужны точки в разных ячейках.','Drag inside the frame to move the device. Scaling requires points in different cells.');
 const placementDirty=()=>view==='editor' && placementOpen && state?.editor?.page==='devices' && state.editor.dirty;
 const unsavedDraft = () => !!draft && (!draftOrigin || !same(draft,draftOrigin.scene));
 const deviceFocusKey = id => `[data-device-id="${CSS.escape(id)}"]`;
@@ -307,8 +313,7 @@ function controlDisabled(node) {
  if(closing)return true;
  const code=node.dataset.action;
  if(code==='classic')return !state;
- if(node.dataset.placementTransform!==undefined)return busy()||!state?.draftMapRevision||
-  currentPlacementPreview()?.availability!=='ready'||!(currentPlacementPreview().entries.length>1);
+ if(node.dataset.placementTransform!==undefined)return busy()||!state?.draftMapRevision||!placementScalable();
  if(code==='retry-startup-discovery')return !state?.startupDiscoveryRetry||busy()||stagedDirty();
  if(code==='revert-document')return !state || !(busy()||state.editor?.dirty||stagedDirty());
  if(code==='retry-document')return !state || !(busy()||error||state.error);
@@ -497,7 +502,7 @@ function reconcileDraftAction() {
  else if(!state.pending){
   if(!pageHasEdits()){
    draftFeedback=null;
-   if(draftAction.kind==='layout')showPlacementLimit(false);
+   if(draftAction.kind==='layout')showPlacementProblem(null);
   }
   draftAction=null;
  }
@@ -601,7 +606,7 @@ function syncControls(keepRetryFocus) {
  document.querySelectorAll('[data-mutation]').forEach(node=>{
   const disabled=controlDisabled(node) || (view==='lcd'&&node.dataset.field==='add_source'&&invalidLcdReadings());
   // Keep the row focusable across the command acknowledgement and list updates.
-  if(node.dataset.deviceId!==undefined||node.dataset.apply!==undefined||node.id==='ui-language')node.setAttribute('aria-disabled',String(disabled));
+  if(node.dataset.deviceId!==undefined||node.dataset.apply!==undefined||node.dataset.placementTransform!==undefined||node.id==='ui-language')node.setAttribute('aria-disabled',String(disabled));
   else node.disabled=disabled;
  });
  document.querySelectorAll('[data-native-control]').forEach(node=>node.disabled=nativeControlDisabled(node));
@@ -836,7 +841,7 @@ function reorderPalette(actionCode) {
 function renderScene() {
  const effectIds=Object.keys(effects);
  if(!Object.hasOwn(effects,draft.effect))effectIds.unshift(draft.effect);
- return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):''))+`<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
+ return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):''))+`<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout${placementOpen?' placement-editing':''}"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
 }
 function deviceLabel(device,devices) {
  const ids=[...new Set(devices.filter(item=>item.label===device.label).map(item=>item.id))].sort();
@@ -865,15 +870,15 @@ function renderPlacementObjects() {
   const anchor=above?' placement-marker-above':below?' placement-marker-below':'';
   return `<button type="button" class="placement-object${anchor}" id="placement-${esc(id)}" data-placement-device="${esc(id)}" aria-pressed="${id===placementSelection}" aria-describedby="placement-help" aria-label="${name}" title="${name}" style="left:${left}%;top:${top}%">${name}</button>`;
  }).join('');
- const transforms=placementCanPreview()?[
-  ['rotate-left','↶',ui('Повернуть влево на 90°','Rotate left 90°')],
-  ['rotate-right','↷',ui('Повернуть вправо на 90°','Rotate right 90°')],
-  ['shrink','−20%',ui('Уменьшить выбранное устройство на 20%','Shrink the selected device by 20%')],
-  ['grow','+25%',ui('Увеличить выбранное устройство на 25%','Enlarge the selected device by 25%')],
- ].map(([kind,label,description])=>action(label,'transform-placement',false,
-  `id="placement-${kind}" data-placement-transform="${kind}" title="${description}" aria-label="${description}"`)).join(''):'';
+ const corners=[
+  ['nw',ui('Верхний левый угол','Top left corner')],
+  ['ne',ui('Верхний правый угол','Top right corner')],
+  ['sw',ui('Нижний левый угол','Bottom left corner')],
+  ['se',ui('Нижний правый угол','Bottom right corner')],
+ ].map(([corner,label])=>`<button type="button" class="placement-handle" id="placement-${corner}"
+  data-placement-corner="${corner}" aria-label="${label} · ${ui('Масштаб','Scale')}" aria-describedby="placement-help" hidden></button>`).join('');
  return '<canvas id="placement-leds" aria-hidden="true"></canvas>'+markers+
-  (transforms?`<div class="placement-transforms" role="group" aria-label="${ui('Поворот и масштаб RGB','RGB rotation and scale')}">${transforms}</div>`:'');
+  `<button type="button" id="placement-frame" aria-label="${ui('Переместить выбранное устройство','Move selected device')}" aria-describedby="placement-help" hidden></button>${corners}`;
 }
 function renderPlacementControls() {
  const objects=placementDevices();
@@ -883,14 +888,23 @@ function renderPlacementControls() {
  const picker=`<label class="native-field placement-picker" for="placement-picker">${ui('RGB-устройство','RGB device')}
   <select id="placement-picker">${objects.map(object=>`<option value="${esc(object.id)}" ${object.id===placementSelection?'selected':''}>${esc(placementLabel(object))}</option>`).join('')}</select>
  </label>`;
+ const transforms=placementCanPreview()?[
+  ['shrink',ui('Уменьшить масштаб','Scale down')],
+  ['grow',ui('Увеличить масштаб','Scale up')],
+  ['rotate-left',ui('Повернуть влево на 90°','Rotate left 90°')],
+  ['rotate-right',ui('Повернуть вправо на 90°','Rotate right 90°')],
+ ].map(([kind,label])=>`<button type="button" class="button" id="placement-${kind}" data-mutation
+  data-action="transform-placement" data-placement-transform="${kind}">${label}</button>`).join(''):'';
  return `<div class="placement-actions" aria-label="${ui('Раскладка RGB','RGB layout')}">
   ${picker}
-  <button type="button" id="focus-placement" class="button" data-action="focus-placement" ${selectedPlacement()?.bounds?'':'disabled'}>${ui('К метке','Go to marker')}</button>
+  <button type="button" id="focus-placement" class="button" data-action="focus-placement" ${selectedPlacement()?.bounds?'':'disabled'}>${ui('К устройству','Go to device')}</button>
+  <span id="placement-size"></span>
+  ${transforms?`<div class="placement-transforms" role="group" aria-label="${ui('Масштаб и поворот RGB','RGB scale and rotation')}">${transforms}</div>`:''}
   <p id="placement-help" role="status">${placementHelp()}</p>
   <span role="status">${placementDirty()?(applyNeeded()
-   ? ui('Сначала кнопка «Применить» сохранит раскладку. Затем ею можно применить сцену.','Apply commits the layout first. Use it again to apply the scene.')
-   : ui('Раскладка не применена','Layout not applied')):''}</span>
-  ${action(ui('Отменить изменения','Discard changes'),'revert-document')}
+   ? ui('Черновик раскладки. Кнопка «Применить» внизу сначала сохранит раскладку.','Layout draft. Apply at the bottom commits the layout first.')
+   : ui('Черновик раскладки','Layout draft')):''}</span>
+  ${action(ui('Отменить правки','Discard changes'),'revert-document')}
  </div>`;
 }
 function openPlacement() {
@@ -901,15 +915,27 @@ function openPlacement() {
  else placementOpen=false;
 }
 function movePlacement(device,revision,dx,dy) {
- if(placementOpen&&revision&&(dx||dy))send({op:'move_canvas_device',device,revision,dx,dy},true);
+ if(!placementOpen||!revision||!(dx||dy)||busy())return;
+ const {width,height,objects}=state.canvasPlacement;
+ const bounds=objects.find(object=>object.id===device)?.bounds;
+ if(!bounds)return;
+ const [left,top,right,bottom]=bounds;
+ const problem=left+dx<0||top+dy<0||right+dx>=width||bottom+dy>=height?'edge':null;
+ showPlacementProblem(problem);
+ if(!problem)return send({op:'move_canvas_device',device,revision,dx,dy},true);
 }
 function transformPlacement(kind) {
  const target={device:placementSelection,revision:state.draftMapRevision};
  if(kind==='rotate-left'||kind==='rotate-right'){
   send({op:'rotate_canvas_device',...target,quarter_turns:kind==='rotate-left'?-1:1},true);
  }else if(kind==='shrink'||kind==='grow'){
-  send({op:'scale_canvas_device',...target,percent:kind==='shrink'?80:125},true);
+  scalePlacement(target,kind==='shrink'?80:125);
  }
+}
+function scalePlacement(target,percent) {
+ const result=scaledPlacement(selectedPlacement().bounds,currentPlacementPreview().entries,percent,state.canvasPlacement);
+ showPlacementProblem(result.problem);
+ if(!result.problem&&percent!==100)send({op:'scale_canvas_device',...target,percent},true);
 }
 function selectPlacement(device) {
  if(device===placementSelection)return;
@@ -921,7 +947,13 @@ function selectPlacement(device) {
  document.querySelectorAll('[data-placement-device]').forEach(node=>{
   if(node.dataset.placementDevice!==undefined)node.setAttribute('aria-pressed',String(node.dataset.placementDevice===device));
  });
- placementLimited=false;
+ placementProblem=null;
+ placementLastScalable=null;
+ if(placementPreview?.pending&&placementPreview.pending.device!==device){
+  clearTimeout(placementTimer);
+  placementPreview.results.delete(placementPreview.pending.device);
+  placementPreview.pending=null;
+ }
  syncPlacementPreview();
  updatePlacementPreview();
 }
@@ -972,11 +1004,13 @@ function receivePlacementPreview(message) {
  clearTimeout(placementTimer);
  const result=placementPreview.results.get(message.device);
  const data=message.preview;
- if(message.availability==='ready'&&data?.offset===pending.offset&&Array.isArray(data.entries)&&
-  Number.isInteger(data.total)&&data.total>0&&data.total<=65536&&result.entries.length+data.entries.length<=data.total){
+ if(message.availability==='ready'&&data?.offset===pending.offset&&Array.isArray(data.entries)&&data.entries.length>0&&
+  Number.isInteger(data.total)&&data.total>0&&data.total<=65536&&(result.total===undefined||result.total===data.total)&&
+  result.entries.length+data.entries.length<=data.total){
+  result.total=data.total;
   result.entries.push(...data.entries);
-  if(Number.isInteger(data.next_offset)&&data.next_offset>pending.offset&&data.next_offset===result.entries.length&&data.next_offset<data.total){
-   requestPlacementPage(message.device,data.next_offset);
+  if(result.entries.length<data.total){
+   requestPlacementPage(message.device,result.entries.length);
    return;
   }else result.availability='ready';
  }else {
@@ -993,18 +1027,42 @@ function updatePlacementPreview() {
  syncControls();
  if(!placementDrag)paintPlacement();
 }
-function showPlacementLimit(limited) {
- if(placementLimited===limited)return;
- placementLimited=limited;
+function showPlacementProblem(problem) {
+ if(placementProblem===problem)return;
+ placementProblem=problem;
  const help=$('#placement-help');
  if(help)help.textContent=placementHelp();
 }
 function placementDelta(drag,clientX,clientY) {
- const rawX=Math.round((clientX-drag.x)/drag.cellX);
- const rawY=Math.round((clientY-drag.y)/drag.cellY);
- const dx=Math.min(drag.maxX,Math.max(drag.minX,rawX));
- const dy=Math.min(drag.maxY,Math.max(drag.minY,rawY));
- return {dx,dy,limited:dx!==rawX||dy!==rawY};
+ const dx=Math.round((clientX-drag.x)/drag.cellX);
+ const dy=Math.round((clientY-drag.y)/drag.cellY);
+ return {dx,dy,problem:dx<drag.minX||dx>drag.maxX||dy<drag.minY||dy>drag.maxY?'edge':null};
+}
+function scaledPlacement(bounds,entries,percent,{width,height}) {
+ const [xmin,ymin,xmax,ymax]=bounds;
+ const cx=xmin+xmax,cy=ymin+ymax;
+ const occupied=new Map(),points=[];
+ for(const point of entries){
+  // Match transform_canvas_device: validate the unrounded coordinate, then round half up.
+  const x=cx*100+(2*point.x-cx)*percent,y=cy*100+(2*point.y-cy)*percent;
+  if(x<0||y<0||x>(width-1)*200||y>(height-1)*200)return {problem:'edge'};
+  const nx=Math.floor((x+100)/200),ny=Math.floor((y+100)/200);
+  const destination=ny*width+nx,source=point.y*width+point.x;
+  if(occupied.has(destination)&&occupied.get(destination)!==source)return {problem:'overlap'};
+  occupied.set(destination,source);
+  points.push({...point,x:nx,y:ny});
+ }
+ const [left,top,right,bottom]=bounds.map((value,index)=>{
+  const center=index%2?cy:cx;
+  return Math.floor((center*100+(2*value-center)*percent+100)/200);
+ });
+ return {bounds:[left,top,right,bottom],entries:points,problem:null};
+}
+function placementGesture(drag,clientX,clientY) {
+ if(!drag.corner)return placementDelta(drag,clientX,clientY);
+ const x=(clientX-drag.x)/drag.cellX,y=(clientY-drag.y)/drag.cellY;
+ const percent=Math.max(1,Math.min(800,Math.round(100*(1+(x*drag.vectorX+y*drag.vectorY)/(drag.vectorX**2+drag.vectorY**2)))));
+ return {...scaledPlacement(drag.bounds,drag.entries,percent,drag.canvas),percent};
 }
 function sceneParameters() {
  const noise=draft.effect==='noise_map';
@@ -1695,7 +1753,40 @@ function paintPixels(canvas,pixelsFrame) {
  return true;
 }
 function paintPreview() {paintPixels($('#stage'),frame);}
-function paintPlacement(dx=0,dy=0) {
+function positionPlacementControls(bounds,cellX,cellY,cssWidth,cssHeight,percent) {
+ const box=$('#placement-frame');
+ if(box)box.hidden=!bounds;
+ let area=null;
+ if(bounds){
+  const [left,top,right,bottom]=bounds;
+  area=[left*cellX,top*cellY,(right+1)*cellX,(bottom+1)*cellY];
+  if(box)Object.assign(box.style,{left:area[0]+'px',top:area[1]+'px',width:(area[2]-area[0])+'px',height:(area[3]-area[1])+'px'});
+ }
+ const preview=currentPlacementPreview();
+ if(placementScalable())placementLastScalable=placementSelection;
+ else if(preview?.availability&&preview.availability!=='pending')placementLastScalable=null;
+ const canScale=bounds&&placementLastScalable===placementSelection;
+ const separate=(start,end,length)=>{
+  const low=Math.max(14,Math.min(length-42,start));
+  return [low,Math.max(low+28,Math.min(length-14,end))];
+ };
+ const coordinates=canScale?[...separate(area[0],area[2],cssWidth),...separate(area[1],area[3],cssHeight)]:null;
+ for(const [vertical,horizontal] of ['nw','ne','sw','se']){
+  const handle=$('#placement-'+vertical+horizontal);
+  if(!handle)continue;
+  handle.hidden=!coordinates;
+  handle.setAttribute('aria-disabled',String(!placementScalable()||busy()));
+  if(!coordinates)continue;
+  handle.style.left=coordinates[horizontal==='w'?0:1]+'px';
+  handle.style.top=coordinates[vertical==='n'?2:3]+'px';
+ }
+ const size=$('#placement-size');
+ if(size){
+  const value=bounds?`${bounds[0]}, ${bounds[1]} · ${bounds[2]-bounds[0]+1} × ${bounds[3]-bounds[1]+1}${percent===undefined?'':` · ${percent}%`}`:'';
+  if(size.textContent!==value)size.textContent=value;
+ }
+}
+function paintPlacement(change=null) {
  const overlay=$('#placement-leds'),object=selectedPlacement();
  if(!overlay||!state?.canvasPlacement)return;
  const cssWidth=overlay.clientWidth,cssHeight=overlay.clientHeight;
@@ -1706,10 +1797,18 @@ function paintPlacement(dx=0,dy=0) {
  const {width,height}=state.canvasPlacement;
  ctx.scale(overlay.width/width,overlay.height/height);
  ctx.lineWidth=width/cssWidth;
- if(object?.bounds){
-  const [left,top,right,bottom]=object.bounds;
+ const appliedChange=change?.problem?null:change;
+ const {dx=0,dy=0,entries:scaled,bounds:scaledBounds,percent}=appliedChange??{};
+ const bounds=scaledBounds??object?.bounds?.map((value,index)=>value+(index%2?dy:dx));
+ positionPlacementControls(bounds,cssWidth/width,cssHeight/height,cssWidth,cssHeight,percent);
+ if(bounds){
+  const [left,top,right,bottom]=bounds;
+  ctx.strokeStyle='#080d15';
+  ctx.lineWidth=3*width/cssWidth;
+  ctx.strokeRect(left,top,right-left+1,bottom-top+1);
   ctx.strokeStyle='#ffffff';
-  ctx.strokeRect(left+dx,top+dy,right-left+1,bottom-top+1);
+  ctx.lineWidth=width/cssWidth;
+  ctx.strokeRect(left,top,right-left+1,bottom-top+1);
  }
  if(!placementPreview||placementPreview.revision!==state.draftMapRevision)return;
  const order=[...placementPreview.results.keys()].filter(id=>id!==placementSelection);
@@ -1718,15 +1817,21 @@ function paintPlacement(dx=0,dy=0) {
   const selected=id===placementSelection;
   const [shiftX,shiftY]=selected?[dx,dy]:[0,0];
   const radius=selected?4:2.5;
-  ctx.strokeStyle=selected?'#ffffff':'#ffffff9e';
-  for(const {x,y,color} of placementPreview.results.get(id)?.entries??[]){
+  const preview=placementPreview.results.get(id);
+  const entries=selected&&scaled?scaled:preview?.availability==='ready'?preview.entries:[];
+  for(const {x,y,color} of entries){
    const px=x+shiftX+0.5,py=y+shiftY+0.5;
-   const sampled=(shiftX||shiftY)?frame?.colors?.[Math.floor(py/height*frame.height)*frame.width+Math.floor(px/width*frame.width)]:null;
+   const sampled=frame&&(scaled&&selected||shiftX||shiftY)?frame.colors?.[Math.floor(py/height*frame.height)*frame.width+Math.floor(px/width*frame.width)]:null;
    const pixel=sampled??color;
    ctx.beginPath();
    ctx.ellipse(px,py,radius*width/cssWidth,radius*height/cssHeight,0,0,2*Math.PI);
    ctx.fillStyle=Number.isInteger(pixel)?hex(pixel):'#657184';
    ctx.fill();
+   ctx.lineWidth=3*width/cssWidth;
+   ctx.strokeStyle='#080d15';
+   ctx.stroke();
+   ctx.lineWidth=width/cssWidth;
+   ctx.strokeStyle=selected?'#ffffff':'#ffffff9e';
    ctx.stroke();
   }
  }
@@ -1889,7 +1994,8 @@ function changeView(next, source) {
  placementOpen=false;
  placementSelection=null;
  placementPreview=null;
- placementLimited=false;
+ placementProblem=null;
+ placementLastScalable=null;
  view=next;render();focusHeading();
  if(!['library','editor'].includes(next)){
   pendingView={previous,next,opener};
@@ -2195,7 +2301,7 @@ window.prismestraReceive = message => {
     if(language)language.value=preferenceValue('language')??state.preferredUiLanguage;
     showError(ui('Не удалось сохранить язык приложения.','Could not save the application language.'),true,{detail:message.message,allowRetry:false});
    }else if(!captureDraftError(message.message))showRuntimeError(message.message,true);
-   syncControls();return;
+   syncControls();if(placementOpen&&!placementDrag)paintPlacement();return;
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
   if(message.kind==='snapshot') {
@@ -2771,39 +2877,46 @@ function syncProjectActions() {
 $('#save-status').before(projectActions);
 document.addEventListener('pointerdown',event=>{
  pointerGesture=true;
- const node=event.target?.closest?.('[data-placement-device]');
- if(!node||event.button!==0||placementDrag||busy()||!state.draftMapRevision)return;
- const {width,height,objects}=state.canvasPlacement;
- const object=objects.find(({id})=>id===node.dataset.placementDevice);
- if(!object)return;
- selectPlacement(object.id);
+ const node=event.target?.closest?.('[data-placement-device], #placement-frame, [data-placement-corner]');
+ if(!node||event.button!==0||placementDrag||busy()||!state?.draftMapRevision)return;
+ if(node.dataset.placementDevice)selectPlacement(node.dataset.placementDevice);
+ const object=selectedPlacement(),corner=node.dataset.placementCorner;
+ if(!object?.bounds||(corner&&!placementScalable()))return;
+ const {width,height}=state.canvasPlacement;
  const [left,top,right,bottom]=object.bounds;
- const stage=node.parentElement.getBoundingClientRect();
- showPlacementLimit(false);
- placementDrag={node,pointer:event.pointerId,x:event.clientX,y:event.clientY,
-  cellX:stage.width/width,cellY:stage.height/height,revision:state.draftMapRevision,
-  minX:-left,maxX:width-1-right,minY:-top,maxY:height-1-bottom};
+ const stage=$('#placement-leds');
+ showPlacementProblem(null);
+ placementDrag={node,device:object.id,pointer:event.pointerId,x:event.clientX,y:event.clientY,
+  cellX:stage.clientWidth/width,cellY:stage.clientHeight/height,revision:state.draftMapRevision,
+  minX:-left,maxX:width-1-right,minY:-top,maxY:height-1-bottom,corner,
+  bounds:object.bounds,entries:currentPlacementPreview()?.entries,canvas:state.canvasPlacement,
+  vectorX:(right-left)/2*(corner?.includes('w')?-1:1),vectorY:(bottom-top)/2*(corner?.includes('n')?-1:1)};
  node.setPointerCapture(event.pointerId);
 },true);
 document.addEventListener('pointermove',event=>{
  if(placementDrag?.pointer!==event.pointerId)return;
- const {dx,dy,limited}=placementDelta(placementDrag,event.clientX,event.clientY);
+ const change=placementGesture(placementDrag,event.clientX,event.clientY);
  const {node,cellX,cellY}=placementDrag;
- node.style.translate=`${dx*cellX}px ${dy*cellY}px`;
- paintPlacement(dx,dy);
- showPlacementLimit(limited);
+ if(node.dataset.placementDevice)node.style.translate=change.problem?'':`${change.dx*cellX}px ${change.dy*cellY}px`;
+ paintPlacement(change);
+ showPlacementProblem(change.problem);
 });
 function finishPlacementDrag(event) {
  if(!placementDrag||(event&&placementDrag.pointer!==event.pointerId))return;
  const drag=placementDrag;
  placementDrag=null;
  drag.node.style.translate='';
- if(event?.type==='pointerup'){
-  const {dx,dy,limited}=placementDelta(drag,event.clientX,event.clientY);
-  showPlacementLimit(limited);
-  movePlacement(drag.node.dataset.placementDevice,drag.revision,dx,dy);
-  if(!(dx||dy))paintPlacement();
- }else {showPlacementLimit(false);paintPlacement();}
+ if(drag.node.hasPointerCapture?.(drag.pointer))drag.node.releasePointerCapture(drag.pointer);
+ const change=event?.type==='pointerup'&&drag.revision===state?.draftMapRevision&&!busy()
+  ? placementGesture(drag,event.clientX,event.clientY):null;
+ showPlacementProblem(change?.problem??null);
+ let sent=false;
+ if(change&&!change.problem){
+  if(drag.corner&&change.percent!==100)
+   sent=send({op:'scale_canvas_device',device:drag.device,revision:drag.revision,percent:change.percent},true);
+  else if(!drag.corner)sent=movePlacement(drag.device,drag.revision,change.dx,change.dy);
+ }
+ if(!sent)paintPlacement();
  syncPlacementPreview();
 }
 document.addEventListener('pointerup',event=>{pointerGesture=false;finishPlacementDrag(event);releaseGesture();},true);
@@ -2822,11 +2935,21 @@ for(const name of ['pointerover','pointerout','focusout','visibilitychange']){
 }
 reducedCardMotion?.addEventListener('change',syncCardMotion);
 document.addEventListener('keydown',event=>{
- const device=event.target?.dataset?.placementDevice;
- const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
- if(device&&Array.isArray(delta)){
+ if(event.key==='Escape'&&placementDrag){
   event.preventDefault();
-  if(!placementDrag&&!event.isComposing){showPlacementLimit(false);movePlacement(device,state.draftMapRevision,...delta);}
+  finishPlacementDrag();
+  return;
+ }
+ const node=event.target;
+ const device=node?.dataset?.placementDevice??(node?.id==='placement-frame'?placementSelection:null);
+ const corner=node?.dataset?.placementCorner;
+ const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+ if((device||corner)&&Array.isArray(delta)){
+  event.preventDefault();
+  if(placementDrag||event.isComposing||busy())return;
+  if(device)movePlacement(device,state.draftMapRevision,...delta);
+  else if(placementScalable())scalePlacement({device:placementSelection,revision:state.draftMapRevision},
+   (event.key==='ArrowRight'||event.key==='ArrowUp')?125:80);
   return;
  }
  if((event.key===' '||event.key==='Spacebar')&&event.target.closest('button'))keyGesture=true;
@@ -2839,6 +2962,7 @@ document.addEventListener('keyup',()=>{keyGesture=false;releaseGesture();},true)
 document.addEventListener('compositionstart',()=>{composing=true;},true);
 document.addEventListener('compositionend',()=>{composing=false;releaseGesture();},true);
 window.addEventListener('blur',()=>{stopCardMotion();finishPlacementDrag();pointerGesture=false;keyGesture=false;composing=false;releaseGesture();});
+window.addEventListener('resize',()=>{if(placementOpen&&!placementDrag)paintPlacement();});
 document.addEventListener('toggle',event=>{if(event.target.id==='advanced-scene')advancedOpen=event.target.open;},true);
 window.addEventListener('pagehide',()=>flushPreview(true));
 window.addEventListener('beforeunload',()=>flushPreview(true));

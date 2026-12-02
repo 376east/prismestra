@@ -3,7 +3,7 @@ const source=fs.readFileSync(path.join(__dirname,'..','src','ui','windows','web'
 const outputMapSource=fs.readFileSync(path.join(__dirname,'..','src','ui','windows','web','output-map.js'),'utf8');
 const argbChannelScript=new vm.Script(fs.readFileSync(path.join(__dirname,'..','src','ui','windows','web','argb-channel.js'),'utf8'));
 const nodes=new Map(),commands=[],events={},rafQueue=[];
-class Node {constructor(){this.tagName='INPUT';this.validity={valid:true};this.dataset={};this.width=104;this.height=72;this.value='';this.disabled=false;this.innerHTML='';this.textContent='';}setAttribute(){}focus(){document.activeElement=this;}select(){}hasAttribute(name){return name==='data-target'&&this.dataset.target!==undefined;}before(){}append(){}addEventListener(){}setCustomValidity(){}reportValidity(){}showModal(){this.open=true;}close(){this.open=false;}getContext(){return {fillRect(){},clearRect(){},createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),putImageData:pixels=>{this.lastPixels=pixels;}};}}
+class Node {constructor(){this.tagName='INPUT';this.validity={valid:true};this.dataset={};this.style={};this.width=104;this.height=72;this.value='';this.disabled=false;this.innerHTML='';this.textContent='';}setAttribute(){}focus(){document.activeElement=this;}select(){}hasAttribute(name){return name==='data-target'&&this.dataset.target!==undefined;}before(){}append(){}addEventListener(){}setCustomValidity(){}reportValidity(){}showModal(){this.open=true;}close(){this.open=false;}getContext(){return {fillRect(){},clearRect(){},createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),putImageData:pixels=>{this.lastPixels=pixels;}};}}
 const find=s=>{if(!nodes.has(s))nodes.set(s,new Node());return nodes.get(s);};
 const main=find('#main');let mainMarkup='';Object.defineProperty(main,'innerHTML',{get:()=>mainMarkup,set:markup=>{mainMarkup=markup;for(const match of markup.matchAll(/<input id="(field-\d+)" data-field="([^"]*)" value="([^"]*)"/g)){const field=new Node();field.id=match[1];field.dataset.field=match[2];field.value=match[3];nodes.set('#'+match[1],field);}for(const match of markup.matchAll(/<input id="(native-field-\d+)" data-native-field="([^"]*)" data-native-kind="([^"]*)"[^>]*type="([^"]*)"[^>]*value="([^"]*)"/g)){const field=new Node();field.id=match[1];field.dataset.nativeField=match[2];field.dataset.nativeKind=match[3];field.type=match[4];field.value=match[5];nodes.set('#'+match[1],field);}if(markup.includes('data-local-discard')){const button=new Node();button.dataset.action='discard-page-fields';button.dataset.localDiscard='';nodes.set('local-discard',button);}for(const match of markup.matchAll(/<canvas data-library-preview="([^"]*)"/g)){const canvas=new Node();canvas.dataset.libraryPreview=match[1];nodes.set('library-canvas-'+match[1],canvas);}}});
 const document={querySelector:find,querySelectorAll:selector=>[...nodes.values()].filter(n=>selector==='[data-output-retry]'?n.dataset.outputRetry!==undefined:selector==='[data-local-discard]'?n.dataset.localDiscard!==undefined:selector==='[data-library-preview]'?n.dataset.libraryPreview!==undefined:selector==='[data-native-kind="secret"]'?n.dataset.nativeKind==='secret':selector==='[data-native-control]'?(n.dataset.nativeField!==undefined||n.dataset.nativeAction!==undefined):n.dataset.action),getElementById:id=>find('#'+id),createElement:()=>new Node(),body:new Node(),activeElement:null,addEventListener:(name,fn)=>events[name]=fn};
@@ -2417,9 +2417,9 @@ async function checkOutputStatusCopy() {
  evaluate('syncPlacementPreview()');
  const firstPreview=commands.at(-1);
  assert.equal(firstPreview.device,'overlap');
- const reply=(command,points)=>{
+ const reply=(command,points,total=points.length)=>{
   context.geometryReply={kind:'canvas_device_preview',device:command.device,request:command.request,
-   revision:command.revision,availability:'ready',preview:{offset:0,total:points.length,entries:points}};
+   revision:command.revision,availability:'ready',preview:{offset:command.offset,total,entries:points}};
   evaluate('window.prismestraReceive(geometryReply)');
  };
  reply(firstPreview,[{x:8,y:8,color:0xff6600}]);
@@ -2434,12 +2434,29 @@ async function checkOutputStatusCopy() {
  assert.equal(evaluate('placementSelection'),'strip');
  assert.equal(commands.length,beforeClick,'selecting a cached device sends no request');
  assert.match(evaluate('renderPlacementObjects()'),/id="placement-strip"[^>]*aria-pressed="true"/);
- assert.match(evaluate('renderPlacementObjects()'),/id="placement-grow"[^>]*>\+25%/);
+ assert.match(evaluate('renderPlacementControls()'),/id="placement-grow"[^>]*>Увеличить масштаб/);
+ assert.equal((evaluate('renderPlacementObjects()').match(/data-placement-corner=/g)||[]).length,4);
+ evaluate('placementPreview=null;syncPlacementPreview()');
+ const page1=commands.at(-1),first24=Array.from({length:24},(_,led)=>({x:1+led%6,y:1+Math.floor(led/6),color:led,led}));
+ reply(page1,first24,25);
+ const page2=commands.at(-1);
+ assert.equal(page2.device,'strip');assert.equal(page2.offset,24,'native pagination uses offset + entries with no next_offset');
+ assert.equal(evaluate('currentPlacementPreview().availability'),'pending');
+ reply(page2,[{x:7,y:3,led:24,color:0xff5500}],25);
+ assert.equal(evaluate('currentPlacementPreview().entries.length'),25);
+ assert.equal(evaluate('currentPlacementPreview().availability'),'ready');
+ const scale=(points,pct,bounds)=>JSON.parse(evaluate(`JSON.stringify(scaledPlacement(${JSON.stringify(bounds)},${JSON.stringify(points)},${pct},state.canvasPlacement))`));
+ const points=[{x:2,y:2,led:2,color:8},{x:3,y:2,led:0,color:9},{x:5,y:2,led:1,color:10}];
+ assert.deepEqual(scale(points,200,[2,2,5,2]).entries.map(({x,led,color})=>[x,led,color]),[[1,2,8],[3,0,9],[7,1,10]],'half-cell rounding matches Rust and keeps LED order');
+ assert.equal(scale(points,10,[2,2,5,2]).problem,'overlap');
+ assert.equal(scale([{x:0,y:0},{x:3,y:0}],101,[0,0,3,0]).problem,'edge','native rejects outside before rounding');
+ evaluate('clearTimeout(placementTimer);placementPreview.pending=null');
  canvas.clientWidth=0;
  const delta=(x,y)=>JSON.parse(evaluate(`JSON.stringify(placementDelta({x:100,y:100,cellX:10,cellY:20,minX:-1,maxX:3,minY:-2,maxY:1},${x},${y}))`));
- assert.deepEqual(delta(148,185),{dx:3,dy:1,limited:true});
- assert.deepEqual(delta(78,55),{dx:-1,dy:-2,limited:true});
- assert.deepEqual(delta(119,82),{dx:2,dy:-1,limited:false});
+ assert.deepEqual(delta(148,185),{dx:5,dy:4,problem:'edge'});
+ assert.deepEqual(delta(78,55),{dx:-2,dy:-2,problem:'edge'});
+ assert.deepEqual(delta(119,82),{dx:2,dy:-1,problem:null});
+ canvasPlacement.objects[0].bounds=[1,1,2,1];
  evaluate('movePlacement("strip","7",1,0)');
  assert.deepEqual(commands.at(-1),{op:'move_canvas_device',device:'strip',revision:'7',dx:1,dy:0});
  context.payload.state.editor.dirty=true;
@@ -2490,7 +2507,7 @@ async function checkOutputStatusCopy() {
  find('#footer-apply').onclick();
  evaluate('window.prismestraReceive({kind:"error",message:"Ошибка применения раскладки"})');
  assert.match(draftMessage.textContent,/Ошибка применения раскладки/);
- assert.equal(find('#native-error').hidden,true);
+ assert.equal(find('#native-error').hidden,true,find('#native-error').innerHTML);
  clickDraft('revert-document');
  assert.deepEqual(commands.at(-1),{op:'revert_document'});
  assert.match(draftMessage.textContent,/Ошибка применения раскладки/);
