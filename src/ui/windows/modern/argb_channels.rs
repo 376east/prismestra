@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     devices::Binding,
     runtime::output::SocketGuard,
-    transport::openrgb::{ChannelInventory, OpenRgbSession},
+    transport::openrgb::{ChannelInventory, OpenRgbSession, ZoneSizeWriter},
 };
 use std::thread::JoinHandle;
 
@@ -13,6 +13,7 @@ pub(super) struct Pending {
     request: u32,
     context: u64,
     binding: Binding,
+    writer: Option<ZoneSizeWriter>,
     thread: JoinHandle<Result<ChannelInventory, String>>,
 }
 
@@ -55,9 +56,13 @@ fn start(state: &State, device: &str, request: u32) -> Result<(), String> {
     else {
         unreachable!();
     };
-    let guard = app
+    let (guard, writer) = app
         .runtime
-        .read(|runtime| runtime.managed_argb_reader(device, *endpoint))
+        .read(|runtime| {
+            runtime
+                .managed_argb_reader(device, *endpoint)
+                .map(|guard| (guard, runtime.managed_argb_writer(device, *endpoint)))
+        })
         .ok_or("Для этого выхода нет управляемого OpenRGB.")?;
     let mut slot = state
         .modern_session
@@ -79,6 +84,7 @@ fn start(state: &State, device: &str, request: u32) -> Result<(), String> {
         request,
         context: app.context_revision,
         binding: binding.clone(),
+        writer,
         thread,
     });
     Ok(())
@@ -124,6 +130,7 @@ pub(super) fn maintain(state: &State) {
         request,
         context,
         binding: expected,
+        writer,
         thread,
     } = pending;
     let result = thread
@@ -144,10 +151,9 @@ pub(super) fn maintain(state: &State) {
         Ok(inventory) => {
             let mut slot = state.modern_session.borrow_mut();
             let Some(session) = slot.as_mut() else { return };
-            // The protected owner must supply the writer for this revision.
             session
                 .argb_save
-                .inventory(device, request, context, expected, inventory, None)
+                .inventory(device, request, context, expected, inventory, writer)
         }
     };
     let _ = send(state, &reply);

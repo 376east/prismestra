@@ -50,6 +50,7 @@ fn fixture_manager(
         restarting: AtomicBool::new(true),
         wake: Condvar::new(),
         gate: Mutex::new(()),
+        argb: Mutex::default(),
     });
     let child_state = state.clone();
     let directory = directory.to_path_buf();
@@ -107,6 +108,7 @@ fn fixture_manager(
             shared: state,
             worker: Some(worker),
             endpoint,
+            installed: false,
             _ownership_lock: None,
         },
         endpoint,

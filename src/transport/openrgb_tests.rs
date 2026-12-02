@@ -145,7 +145,7 @@ fn controller_layout_with_manual_zone(
     controller_layout_at(
         (serial, "USB:fixture"),
         future,
-        matrices,
+        (matrices, None),
         effects_only,
         zone_layout,
         mode,
@@ -156,7 +156,7 @@ fn controller_layout_with_manual_zone(
 fn controller_layout_at(
     (serial, location): (&str, &str),
     future: bool,
-    matrices: &[Option<&[u32]>],
+    (matrices, segmented_zone): (&[Option<&[u32]>], Option<usize>),
     effects_only: bool,
     zone_layout: Option<&[(&str, u32)]>,
     mode: &str,
@@ -220,7 +220,17 @@ fn controller_layout_at(
         } else {
             u16v(&mut b, 0);
         }
-        u16v(&mut b, 0); // segments
+        let segmented = segmented_zone == Some(zone);
+        u16v(&mut b, u16::from(segmented));
+        if segmented {
+            string(&mut b, "Fixture segment");
+            for value in [1, 0, count] {
+                // Linear, offset, count
+                u32v(&mut b, value);
+            }
+            u16v(&mut b, 0); // no segment matrix
+            u32v(&mut b, 0); // segment flags
+        }
         u32v(
             &mut b,
             (1 << 30)
@@ -1002,6 +1012,106 @@ fn argb_inventory_reads_empty_manual_and_fixed_zones_without_writes() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn argb_matrix_neighbor_allows_preview_but_blocks_save() {
+    assert_argb_neighbor_is_read_only(Some(&[0, 1]), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn argb_segmented_neighbor_allows_preview_but_blocks_save() {
+    assert_argb_neighbor_is_read_only(None, Some(1));
+}
+
+#[cfg(windows)]
+fn assert_argb_neighbor_is_read_only(matrix: Option<&[u32]>, segmented_zone: Option<usize>) {
+    let mut payload = controller_layout_at(
+        ("SERIAL", "HID: fixture"),
+        false,
+        (&[None, matrix], segmented_zone),
+        false,
+        Some(&[("ARGB", 0), ("Neighbor", 2)]),
+        "Direct",
+        &[(0, 64)],
+    );
+    payload[4..8].copy_from_slice(&0u32.to_le_bytes()); // Physical motherboard device type.
+    let (endpoint, calls, server) = matrix_server(vec![payload.clone(), payload.clone(), payload]);
+    let mut sdk = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let entry = sdk.scan_inventory(deadline(), &|| false).unwrap().remove(0);
+    let identity = crate::devices::openrgb::identity(&entry.description.unwrap());
+    let preview = entry.unconfigured_argb.expect("still shows ARGB preview");
+    let inventory = sdk.read_channels(&identity, deadline(), &|| false).unwrap();
+    assert_eq!(preview.channels, inventory.channels);
+    let [manual, neighbor] = &inventory.channels[..] else {
+        panic!("expected both channels")
+    };
+    assert_eq!((manual.mode, manual.min, manual.max), ("manual", 1, 64));
+    assert_eq!(neighbor.leds, 2);
+    assert!(!manual.can_save());
+    assert!(
+        sdk.read_zone_target(&identity, deadline(), &|| false)
+            .is_err()
+    );
+    drop(sdk);
+    server.join().unwrap();
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, id, _)| matches!(id, 0 | 1 | 40 | 52))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn argb_preflight_and_readback_use_separate_sdk6_inventory_connections() {
+    let payload = |count| {
+        let mut bytes = controller_layout_at(
+            ("SERIAL", "HID: fixture"),
+            false,
+            (&[None, None], None),
+            false,
+            Some(&[("ARGB 1/3", count), ("Fixed", 2)]),
+            "Direct",
+            &[(0, 64)],
+        );
+        bytes[4..8].copy_from_slice(&0u32.to_le_bytes()); // Physical motherboard device type.
+        bytes
+    };
+    let (endpoint, calls, server) =
+        matrix_server_sessions(vec![vec![payload(0), payload(0)], vec![payload(8)]]);
+    let mut before = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let controller = before.scan(deadline(), &|| false).unwrap().remove(0);
+    let identity = crate::devices::openrgb::identity(&controller);
+    let target = before
+        .read_zone_target(&identity, deadline(), &|| false)
+        .unwrap();
+    let request = ZoneSizeRequest {
+        controller: identity.clone(),
+        expected_topology: target.inventory.topology.clone(),
+        zone: 0,
+        leds: 8,
+        min: 1,
+        max: 64,
+    };
+    assert!(request.matches(&target.info, &target.inventory));
+    drop(before);
+    let mut after = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let observed = after
+        .read_zone_target(&identity, deadline(), &|| false)
+        .unwrap();
+    assert_eq!(observed.info.zones[0].leds, 8);
+    assert_ne!(observed.inventory.topology, request.expected_topology);
+    assert!(!request.matches(&observed.info, &observed.inventory));
+    drop(after);
+    server.join().unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|(_, id, _)| *id == 40).count(), 2);
+    assert!(calls.iter().all(|(_, id, _)| matches!(id, 0 | 1 | 40 | 52)));
+}
+
 #[test]
 fn argb_topology_notification_stops_active_led_c_until_fresh_rebind() {
     use crate::{
@@ -1148,7 +1258,7 @@ fn resize_applied_before_lost_ack_requires_fresh_binding() {
         controller_layout_at(
             device,
             false,
-            &[None, None],
+            (&[None, None], None),
             false,
             Some(&[("ARGB_V2_1/ARGB_V2_3", argb_leds), ("LED_C", 1)]),
             "Direct",
@@ -1939,7 +2049,7 @@ fn incomplete_sdk6_native_alias_blocks_autostart_but_allows_manual_discovery() {
             controller_layout_at(
                 (serial, location),
                 false,
-                &[None],
+                (&[None], None),
                 false,
                 None,
                 "Direct",

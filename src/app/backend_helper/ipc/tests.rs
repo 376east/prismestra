@@ -71,6 +71,58 @@ const CHILD_DIRECTORY: &str = "PRISMESTRA_TEST_IPC_DIRECTORY";
 const CHILD_ENDPOINT: &str = "PRISMESTRA_TEST_IPC_ENDPOINT";
 const CHILD_OFFER_ONLY: &str = "PRISMESTRA_TEST_IPC_OFFER_ONLY";
 
+fn zone_request() -> ZoneSizeRequest {
+    ZoneSizeRequest {
+        controller: "a".repeat(64),
+        expected_topology: "b".repeat(64),
+        zone: 0,
+        leds: 8,
+        min: 1,
+        max: 64,
+    }
+}
+
+#[test]
+fn argb_control_rejects_bad_wire_bounds_replays_and_paused_admission() {
+    let zone = ZoneCommand::new(27, 4, &zone_request()).unwrap();
+    let frame = |seq, command| Frame::Command {
+        epoch: 5,
+        seq,
+        tick: 100,
+        command,
+    };
+    let save = frame(2, Command::ConfigureZone(zone));
+    assert_eq!(Frame::decode(save.encode()), Some(save));
+    let mut invalid = save.encode();
+    invalid[106..108].copy_from_slice(&0u16.to_le_bytes());
+    assert!(Frame::decode(invalid).is_none());
+    let mut control = Control::new(5, 100, 100).unwrap();
+    assert_eq!(
+        control
+            .accept(save, 100, Backend::default())
+            .unwrap()
+            .ack_for(5, 2, 100),
+        Some(Phase::Active)
+    );
+    assert!(control.accept(save, 100, Backend::default()).is_none());
+    assert!(
+        control
+            .accept(frame(3, Command::Pause), 100, Backend::default())
+            .is_some()
+    );
+    assert_eq!(
+        control
+            .accept(
+                frame(4, Command::ConfigureZone(zone)),
+                100,
+                Backend::default()
+            )
+            .unwrap()
+            .ack_for(5, 4, 100),
+        Some(Phase::Paused)
+    );
+}
+
 struct FixtureSdk {
     child: Child,
     ready: PathBuf,
@@ -143,6 +195,7 @@ fn heartbeat_waits_for_a_reply_past_the_normal_send_interval() {
                     generation: 1,
                     ready: true,
                     inventory_confirmed: true,
+                    zone: None,
                 },
             },
         };
@@ -270,19 +323,126 @@ fn inert_helper_child() {
             sdk.borrow_mut().take();
         }
     };
+    let argb_result = std::cell::Cell::new(None);
+    let zones = |command: Option<(u64, ZoneCommand)>| {
+        if let Some((sequence, zone)) = command {
+            let valid = directory.join("fixture-argb").is_file()
+                && !paused.get()
+                && sdk.borrow_mut().as_mut().and_then(FixtureSdk::ready_pid) == Some(zone.pid)
+                && zone.generation == 1
+                && zone.request() == zone_request();
+            if valid {
+                argb_result.set(Some(ZoneReport::new(sequence, Some(&"c".repeat(64)))));
+                return None;
+            }
+            return Some(ZoneReport::new(sequence, None));
+        }
+        argb_result.get()
+    };
     let exit = serve(
         &output,
         offer,
         &crate::app::installed_policy::fixture_logon_sid().unwrap(),
         verify,
         started,
-        observe,
-        control,
+        BackendHooks {
+            snapshot: &observe,
+            control: &control,
+            zones: &zones,
+        },
     )
     .unwrap();
     assert!(paused.get());
     assert!(sdk.borrow().is_none());
     publish_retirement(&output, &request, &helper, exit).unwrap();
+}
+
+#[test]
+fn argb_save_round_trips_over_the_attested_resident_pipe() {
+    let fixture = Fixtures::new();
+    fs::write(fixture.directory.join("fixture-argb"), []).unwrap();
+    let reservation =
+        crate::app::backend_helper::reservation::Reservation::acquire(&fixture.directory).unwrap();
+    let endpoint = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let request = Request {
+        version: clock::PROTOCOL,
+        clock_domain: clock::DOMAIN.into(),
+        nonce: reservation.token().unwrap().into(),
+        parent: identity(std::process::id()).unwrap(),
+        timestamp_ms: active_ms().unwrap(),
+        previous_timestamp_ms: None,
+        restarting: true,
+    };
+    write_live_record(&fixture.directory.join("owner-request.json"), &request).unwrap();
+    fixture
+        .children
+        .lock()
+        .unwrap()
+        .push(fixture.spawn_helper(endpoint).unwrap());
+    let path = fixture.directory.join("outbox").join(OFFER_FILE);
+    let mut offer = None;
+    until(|| {
+        offer = read_json_typed::<Offer>(&path).ok();
+        offer.is_some()
+    });
+    let output = Mutex::new(Snapshot::default());
+    let inbox = ZoneInbox::default();
+    let mut resident = Resident::new();
+    resident.open(offer.unwrap(), &request, &output).unwrap();
+    let mut pid = None;
+    until(|| {
+        let status = resident.tick(&request, true, &inbox, &output).unwrap();
+        pid = status
+            .filter(|status| status.ready)
+            .and_then(|status| status.backend_pid);
+        pid.is_some()
+    });
+    *output.lock().unwrap() = Snapshot {
+        ready: true,
+        ready_generation: 7, // The resident and helper generation counters differ.
+        backend_pid: pid,
+        ..Default::default()
+    };
+    for generation in [6, 7] {
+        let (reply, result) = mpsc::sync_channel(1);
+        *inbox.lock().unwrap() = Some(ZoneJob {
+            request: zone_request(),
+            pid: pid.unwrap(),
+            generation,
+            send_until: Instant::now() + Duration::from_secs(8),
+            reply,
+        });
+        let mut received = None;
+        until(|| {
+            resident.tick(&request, true, &inbox, &output).unwrap();
+            received = result.try_recv().ok();
+            received.is_some()
+        });
+        if generation == 7 {
+            let confirmed = received.unwrap().unwrap();
+            assert_eq!(confirmed.topology, "c".repeat(64));
+            assert_eq!((confirmed.zone, confirmed.leds), (0, 8));
+        } else {
+            assert!(received.unwrap().is_err());
+        }
+    }
+    until(|| {
+        resident.tick(&request, false, &inbox, &output).unwrap();
+        resident.session.as_ref().unwrap().paused
+    });
+    assert!(matches!(
+        resident.exit(&request, |_| {}),
+        Retirement::Acknowledged(_)
+    ));
+    until(|| {
+        fixture.children.lock().unwrap()[0]
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
 }
 
 struct Fixtures {
@@ -447,7 +607,11 @@ fn failed_first_heartbeat_keeps_retirement_unconfirmed_after_session_loss() {
     resident.open(offer.unwrap(), &request, &output).unwrap();
     // Force send to fail before it can advance the sequence or see any reply.
     resident.session.as_mut().unwrap().sequence = u64::MAX;
-    assert!(resident.tick(&request, true).is_err());
+    assert!(
+        resident
+            .tick(&request, true, &ZoneInbox::default(), &Mutex::default())
+            .is_err()
+    );
     {
         let mut children = fixture.children.lock().unwrap();
         children[0].kill().unwrap();
@@ -534,12 +698,14 @@ fn failed_pipe_admission_does_not_block_a_later_helpers_retirement() {
         .unwrap();
     until(|| {
         resident
-            .tick(&request, true)
+            .tick(&request, true, &ZoneInbox::default(), &Mutex::default())
             .unwrap()
             .is_some_and(|status| status.ready)
     });
     until(|| {
-        resident.tick(&request, false).unwrap();
+        resident
+            .tick(&request, false, &ZoneInbox::default(), &Mutex::default())
+            .unwrap();
         resident.session.as_ref().unwrap().paused
     });
     let Retirement::Acknowledged(ticket) =
@@ -595,7 +761,7 @@ fn pause_waits_behind_a_staged_heartbeat_and_preserves_owned_listener_until_exit
     let mut sdk_pid = None;
     until(|| {
         sdk_pid = resident
-            .tick(&request, true)
+            .tick(&request, true, &ZoneInbox::default(), &Mutex::default())
             .unwrap()
             .filter(|status| status.ready)
             .and_then(|status| status.backend_pid);
@@ -617,11 +783,15 @@ fn pause_waits_behind_a_staged_heartbeat_and_preserves_owned_listener_until_exit
     assert_eq!(session.sequence, sequence);
     assert_eq!(session.expected, expected);
     assert!(!session.paused);
-    resident.tick(&request, false).unwrap();
+    resident
+        .tick(&request, false, &ZoneInbox::default(), &Mutex::default())
+        .unwrap();
     // Busy did not consume a sequence.
     assert_eq!(resident.session.as_ref().unwrap().sequence, sequence);
     until(|| {
-        resident.tick(&request, false).unwrap();
+        resident
+            .tick(&request, false, &ZoneInbox::default(), &Mutex::default())
+            .unwrap();
         resident.session.as_ref().unwrap().paused
     });
     assert_eq!(resident.session.as_ref().unwrap().sequence, sequence + 1);
