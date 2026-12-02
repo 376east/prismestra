@@ -6,7 +6,7 @@ Follow the [Windows release procedure](#windows-actions-candidates-and-releases)
 
 The [packager](../scripts/package_installer.py) stages the installer inputs. The [Inno Setup script](../scripts/installer/Prismestra.iss) defines installation, and the [native policy tool](../scripts/installer/policy-tool) provisions protected tasks. Prerequisite downloads are locked by size, SHA-256, official origin and Authenticode publisher in `prerequisites.lock.json`. Build dependencies are not installed on the end user's machine.
 
-CI and local candidate builds use [`build_windows_candidate.py`](../scripts/build_windows_candidate.py). On a machine with the pinned Windows toolchain, run `python scripts/build_windows_candidate.py --commit COMMIT --version VERSION --output NEW_OUTPUT_DIRECTORY --stable-build` from a clean checkout. Use `--vsdevcmd PATH` to choose a specific Visual Studio installation. CI uses the same builder and gets its version, cache and artifact metadata through Python. PowerShell tools remain available for manual Windows diagnostics and historical evidence.
+CI and local candidate builds use [`build_windows_candidate.py`](../scripts/build_windows_candidate.py). On a machine with the pinned Windows toolchain, run `python scripts/build_windows_candidate.py --commit COMMIT --version VERSION --output NEW_OUTPUT_DIRECTORY --stable-build` from a clean checkout. Use `--vsdevcmd PATH` to choose a specific Visual Studio installation. CI uses the same builder and gets its version, cache and artifact metadata through Python. PowerShell remains in the manual Windows installer checks.
 
 For local Setup iteration, use `--lightweight` with an existing application package and verified OpenRGB component. Take the application commit and SHA-256 from the application package manifest and keep the component ZIP and its SHA-256. Reuse the prerequisite downloads and Inno compiler from an earlier build. Light needs the pinned WebView2 bootstrapper, VC runtime and PawnIO installer. Give each attempt a fresh output directory.
 
@@ -15,8 +15,6 @@ python scripts/package_installer.py --lightweight --app-exe APP_EXE --app-sha256
 ```
 
 Add `--stage-only` to inspect the staged inputs and generated Inno definitions without compiling Setup. For both installers, add `--offline-output NEW_OFFLINE_DIRECTORY`. The two variants share one native helper build and keep separate manifests and receipts. For public releases, build the app/source package and matching component from the release revision via the [Windows release procedure](#windows-actions-candidates-and-releases).
-
-`--test-namespace GUID` creates a separately named lifecycle fixture without drivers, prerequisites or elevated tasks. `test_lifecycle.ps1` distinguishes ordinary interactive startup/live-drain checks from elevated disposable-runner file/repair/upgrade/uninstall checks. Those are different gates. Keep the observed results in [release verification](status.md#release-verification). Software fixtures cover the lifecycle paths above. Hardware and cold boot have separate checks.
 
 ### Upgrade recovery
 
@@ -73,136 +71,11 @@ If Pages fails after publication, check which stable tag is expected to be Lates
 
 ## Extended Windows diagnostics
 
-Dispatch Windows CI with `validation=setup` to run the extended hosted checks, including interrupted upgrades and runtime repair. Set `signed_out_uninstall=true` in that dispatch to include the legacy Run reproduction. The clean Windows client matrix and physical device checks run separately. [Windows CI](../.github/workflows/windows.yml)
+Dispatch [Windows CI](../.github/workflows/windows.yml) with `validation=setup` after changing Setup. It retains the compiled candidate as `prismestra-compiled-<attempt>` and the matching portable ZIP. The hosted check installs Light Setup, starts the app under a fresh standard user and verifies removal of the owned startup task and application while preserving the test user's data. Use a disposable clean Windows installation for an interactive UAC or prerequisite check.
 
-### Clean client installation
+For a migration, recovery or upgrade change, also enable `test_stable_upgrade`. Use a candidate version above the pinned previous Stable. The job verifies the baseline installer and runs the existing update and recovery check. Record the candidate commit, installer SHA-256, Windows build, and the scenarios actually exercised in [verification status](status.md).
 
-For a quick local check, use the exact installer from the [retained Stable build](#prepare-the-promotion-record). The extended collector below uses its existing diagnostic or historical candidate receipt. Keep the receipt and extracted directory together. These trials add client evidence independently of publication.
-
-If you have the original ZIP and its verifier-issued receipt, run `python scripts/verify_candidate.py --help` for the [archive verification command](../scripts/verify_candidate.py). Extract into an empty directory using the receipt's artifact hash, commit, installer version and checksum-list hash. The same Python verifier checks the candidate files in CI.
-
-For a separate diagnostics build, dispatch Windows CI on `master` with `validation=setup` and a four-part `installer_version` ending in `.0` above the [pinned Stable upgrade baseline](../scripts/installer/stable-upgrade-baseline.lock.json). Verify its `prismestra-promotion-candidate-<attempt>-<version>` artifact with `verify_promotion_candidate.ps1` and the dispatch's run and artifact pins. This receipt covers the staged editor, Offline lifecycle and upgrade recovery for that build. [Candidate verifier](../scripts/installer/verify_promotion_candidate.ps1) · [Client collector](../scripts/installer/test_client_setup.ps1)
-
-Use the same verified candidate on Windows 10 build 18362 and Windows 11 build 22000. On each build, prepare a separate clean client for four scenarios. With WebView2 and Visual C++ already present, test Light with egress blocked. With both runtimes missing, test Light with egress allowed, Light with egress blocked, and Offline with egress blocked. The collector checks client Windows x64, an ordinary interactive account and the observed runtime states. A stale or broken runtime fails preflight. Windows 11 normally includes WebView2, so verify that the prepared image actually meets any missing-runtime scenario before running it. [Microsoft WebView2 Runtime distribution](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/evergreen-vs-fixed-version)
-
-Make Python 3.11 or newer available as `python` to the clean-client collector before starting the trial. It verifies the pinned candidate files locally. Run the collector from non-elevated x64 PowerShell in the signed-in test account.
-
-Start the egress measurement at the stand boundary before Setup. It must cover the elevated installer and Windows update services for the full run. Collect the UAC observation when Setup requests credentials. Setup opens normally and records its own exit and log. Keep the optional startup, launch and driver tasks clear in the clean-install cases. The collector checks the test account for both a legacy startup entry and a managed sign-in task before and after Setup.
-
-```powershell
-$test = @{
-    Scenario = 'windows-11-offline-clean-no-egress'
-    CandidateDirectory = '.local/release/candidate'
-    CandidateReceipt = '.local/release/promotion-candidate-receipt.json'
-    EvidenceDirectory = '.local/release/trials/windows-11-offline-clean-no-egress'
-}
-./scripts/installer/test_client_setup.ps1 @test
-```
-
-The trial directory contains the initial state, actual Setup exit, and log. Keep those files alongside the original network measurement. Write a witness JSON object with integer `schema: 1`, the `trial_id` and `setup_sha256` from the trial, the observed `elevation` (`alternate-account` for the standard-user case), the observed `egress` (`allowed` or `blocked`), the measurement's UTC `started_at` and `finished_at`, and its lowercase `measurement_sha256`. Use the measured time range and state from the stand record. The original measurement and witness stay local.
-
-For a successful install, open Prismestra from Start in the original user session after Setup has exited. If Setup requested a restart, restart first and sign in as the same ordinary user. For the expected network refusal, close Setup on the preparation error and complete the observation without a restart.
-
-```powershell
-$witness = '.local/release/trials/network-witness.json'
-$measurement = '.local/release/trials/egress-observation.txt'
-./scripts/installer/test_client_setup.ps1 @test -Complete -WitnessPath $witness -NetworkMeasurement $measurement
-```
-
-Keep the completed `<scenario>.json` with the trial directory. The schema 1 record builder can use this report and rechecks its observations, Setup result and witness. If an archived report lacks a witness, retain it and rerun `-Complete` with the original trial, witness and measurement.
-
-For extended editor and output checks, run JSON and ZIP import in both the Win32 and WebView2 editors and check that output changes only after Apply. Confirm layout changes for OpenRGB, WLED and Surplife. Verify that renaming keeps frames advancing, a route change keeps other outputs running, and an invalid OpenRGB controller description leaves a healthy controller recoverable.
-
-### Uninstall with the startup owner signed out
-
-For the installed task, run the exact candidate Setup from a dedicated standard account and approve elevation with another administrator. Enable **Start Prismestra when I sign in**. Check that the task names the original account in both the principal and the logon trigger, uses ordinary privileges, and starts the protected `Prismestra.exe` with `--installed --autostart`. Observe an actual sign-in and verify the resident's process identity and saved scene. Before signing out, save the profile and local bindings and add a separately named, inert binary Run value. Verify the task is gone after uninstall from the other account and before the original account signs in again. Confirm the saved files and independent Run value still match their original hashes.
-
-Keep the unmigrated Run trial separate. Start with a verified older Prismestra Run value that names the installed executable with `--installed --autostart`. Add a separately named, inert binary Run value and hash its registry value kind and bytes together. Record the hashes of the saved profile and local bindings. Use a separate account to initiate uninstall and record the effective elevated account.
-
-Sign out the target account. Hold exclusive control of its credentials for the trial, with automatic and scheduled target logons disabled. Have an independent observer record the controlled interval from the pre-uninstall check through the immediate post-uninstall check. At both checks, confirm that `Win32_UserProfile.Loaded` is false and both the SID and SID-with-`_Classes` keys are absent in `HKEY_USERS`. Before uninstall, hash the registered uninstaller and the actual installed manifest, app and OpenRGB executable. Run the registered uninstaller and record its exit code. Verify that the app and its uninstall registration have disappeared before signing back in as the target. Then record whether the Prismestra Run value survived and verify both saved files and the independent Run value retain their original hashes. Removal of the Prismestra value is the acceptance criterion for this legacy scenario.
-
-Keep the private observation trace and the original trial report together. Put `uninstall_observations` beside `receipt` in the original report. Use lowercase SHA-256 and the same trial-local salt for all account identifiers. Keep raw SIDs and paths in the private trace.
-
-| Object | Required observations |
-| --- | --- |
-| `before` | `account_sha256`, `owned_startup_present` and `unrelated_startup_present` as true, plus `unrelated_startup_sha256`, `profile_sha256` and `bindings_sha256` |
-| `unloaded_before`, `unloaded_after` | `account_sha256` and false for `loaded`, `hku_sid_present` and `hku_classes_present` |
-| `signed_out_window` | `account_sha256`, `method` set to `controlled-account`, observed UTC `started_at` and `finished_at`, `target_logon_observed` as false and `evidence_sha256` of the original trace |
-| `uninstaller` | `initiating_account_sha256`, `effective_account_sha256`, the uninstaller's `sha256`, `manifest_sha256`, `app_sha256`, `backend_sha256` and integer `exit_code` of 0 |
-| `after` | `account_sha256`, `startup_name_present` as false, `unrelated_startup_present`, `app_removed` and `registration_removed` as true, plus the three preserved hashes from `before` |
-
-### Historical acceptance records
-
-The earlier schema 1 promotion process used the extended acceptance matrix. For that record format, keep one original JSON report per scenario in a local evidence directory. Name the file `<scenario>.json` and include integer `schema: 1` and a `receipt` object with the scenario, observed candidate hashes, conditions, result and timestamps required by the validator. The builder computes `evidence_sha256` from the exact report bytes. Keep the collector's `observations` object intact for the eight clean-install reports. Other reports can use `observations` for additional measurements. The six physical reports also require the [typed physical observations](openrgb-component-verification.md#required-release-observations). The protected record includes normalized receipts, applicable typed observations and each original report's digest. Receipt validity is capped at 30 days from the test.
-
-For `upgrade-incomplete-intent`, record `interrupted-intent-reconciled-and-install-verified` after the intent has been reconciled and the installed files, policy and task are verified. For `upgrade-task-failure`, record `task-failed-then-retry-verified` after observing the injected failure and verifying the installation after retry. Record the final successful Setup exit code and any required restart for both. For `uninstall-other-profile`, record `original_account` for the account starting uninstall and `effective_uninstaller_account` for the elevated uninstaller process. Both must be `different-user` relative to the signed-out target. Record `same-account` or `alternate-account` for the elevation actually used. Verify removal of the exact Prismestra startup entry and preservation of unrelated entries and user data.
-
-Use the candidate verifier to acquire the higher-version recovery build from GitHub Actions. Supply the exact workflow, branch, run, attempt, artifact and digests from the recovery build. The verifier downloads `candidate.zip`, extracts both installers under `candidate` and writes `recovery-setup-receipt.json` with the Light Setup hashes and the authenticated artifact pins.
-
-```powershell
-./scripts/installer/verify_promotion_candidate.ps1 -ForRecovery -HeadBranch $recoveryBranch `
-    -WorkflowId $windowsWorkflowId -RunId $recoveryRunId -RunAttempt $recoveryAttempt `
-    -ArtifactId $recoveryArtifactId -ArtifactSha256 $recoveryArtifactSha256 `
-    -Commit $recoveryCommit -InstallerVersion $recoveryVersion -SumsSha256 $recoverySumsSha256 `
-    -OutputDirectory '.local/release/recovery'
-```
-
-The higher Light Setup must have a different hash from both candidate installers. Use the Light EXE from the verified recovery ZIP to upgrade the exact release candidate with an existing managed installation and sign-in task. Run it from the installed owner's ordinary session and approve elevation with that same account.
-
-Capture each state from an elevated PowerShell 7.4 session of the installed owner. Use the retained archive and pins of the installed Light build. Start with the exact candidate installed and both managed tasks enabled.
-
-```powershell
-$trial = '.local/release/recovery-trial'
-$null = New-Item -ItemType Directory -Path $trial
-$trialSalt = [guid]::NewGuid()
-$trialSalt.ToString('D') | Set-Content (Join-Path $trial 'salt.txt')
-$candidate = Get-Content '.local/release/promotion-candidate-receipt.json' -Raw | ConvertFrom-Json
-./scripts/installer/capture_recovery_setup.ps1 -Phase Before -TrialSalt $trialSalt `
-    -CandidateArchive '.local/release/candidate.zip' -ArtifactSha256 $candidate.artifact_sha256 `
-    -Commit $candidate.commit -InstallerVersion $candidate.installer_version -SumsSha256 $candidate.sums_sha256 |
-    Set-Content (Join-Path $trial 'before.json')
-```
-
-Run the higher Light Setup from the owner's ordinary session and observe the same-account UAC approval. After Setup and any required restart, reopen the release checkout in the owner's elevated session and capture the recovery installation with the saved trial salt.
-
-```powershell
-$trial = '.local/release/recovery-trial'
-$trialSalt = [guid](Get-Content (Join-Path $trial 'salt.txt') -Raw).Trim()
-$before = Get-Content (Join-Path $trial 'before.json') -Raw | ConvertFrom-Json -AsHashtable
-$recovery = Get-Content '.local/release/recovery/recovery-setup-receipt.json' -Raw | ConvertFrom-Json
-$after = ./scripts/installer/capture_recovery_setup.ps1 -Phase After -TrialSalt $trialSalt `
-    -CandidateArchive '.local/release/recovery/candidate.zip' -ArtifactSha256 $recovery.artifact_sha256 `
-    -Commit $recovery.commit -InstallerVersion $recovery.installer_version -SumsSha256 $recovery.sums_sha256 |
-    ConvertFrom-Json -AsHashtable
-$recoveryObservations = [ordered]@{ before = $before; after = $after }
-```
-
-Put `$recoveryObservations` in `recovery_observations` beside `receipt` in `recovery-upgrade-compatible.json`. Retain the observed Setup launch, UAC and restart evidence with the original trial. The read-only capture measures the following fields.
-
-| Fields | What to record |
-| --- | --- |
-| `setup_sha256`, `manifest_sha256`, `app_sha256`, `backend_sha256` | Hashes of the Setup used and the observed installed files. The first set must match the release candidate and the second must match the pinned recovery build. |
-| `profile_sha256`, `bindings_sha256` | Hashes of the saved profile and local bindings before and after recovery. |
-| `policy_owner_sha256`, `task_authority_sha256` | Hash the canonical policy owner SID with a trial-local salt. Hash an ordered record of the verified managed backend and ordinary sign-in tasks. Include each exact task name, principal SID, logon type, privilege level, trigger, executable, arguments and access rules. Use the same representation in both captures and keep raw identifiers and paths in the private trace. |
-| `policy_app_sha256`, `policy_backend_sha256` | App and OpenRGB hashes read back from the installed policy. They must match the files at each capture. |
-| `payload_verified`, `tasks_enabled` | Record JSON `true` after verifying the installed manifest and its protected payload, and after independently verifying that both expected tasks are enabled. |
-
-In `after`, also copy `manifest_commit` and `manifest_installer_version` from the installed recovery manifest. They must match the recovery build's pins, and the installed manifest hash must differ from the candidate's. Keep the recovery ZIP, the original build pins and the private observation trace with the protected evidence.
-
-Historical records retain their original draft, tag object and evidence hashes.
-
-A workflow rerun reads the promotion record currently stored in the environment. To check an older published release after that record has advanced, use the original sealed record for the older tag and authenticated GitHub read access. Run this from a checkout containing the promotion tools:
-
-```powershell
-$archiveRecord = '.local/release/archived/stable-promotion-record.json'
-$releaseRecord = Get-Content -LiteralPath $archiveRecord -Raw | ConvertFrom-Json
-./scripts/installer/publish_promoted_candidate.ps1 -VerifyExisting `
-    -PromotionRecordPath $archiveRecord -Tag $releaseRecord.tag `
-    -Commit $releaseRecord.candidate.commit -TagObject $releaseRecord.tag_object `
-    -OutputDirectory (Join-Path ([IO.Path]::GetTempPath()) 'prismestra-archive-check')
-```
-
-This check verifies the published tag, sealed record and asset digests. It can run after the Actions artifact expires and while the environment is configured for a newer release.
+Physical output and cold boot require a separate check on the relevant devices. Earlier diagnostics and their acceptance records remain at the [historical revision](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/docs/releasing.md#extended-windows-diagnostics).
 
 ## Portable package
 

@@ -15,7 +15,7 @@ from zipfile import ZipFile
 import prepare_stable as approve
 from stable_candidate_provenance import BUILD, QUICK, RETAIN_BUILD, ROUTE
 from stable_release_record import BUILD_SCHEMA, BUILD_SCOPE, REPOSITORY_ID, TRAILER, WORKFLOW_PATH, read_record
-from test_promote_stable import fixture
+from test_promote_stable import package_fixture
 
 
 TAG, VERSION = "v0.2.5", "0.2.5.0"
@@ -54,7 +54,7 @@ class LocalApproval(unittest.TestCase):
         self.git("add", approve.BASELINE)
         self.git("commit", "--quiet", "-m", "Exact Stable candidate")
         self.commit = self.git("rev-parse", "HEAD").strip()
-        files, receipt = fixture.PromotionCandidate.package_fixture(
+        files, receipt = package_fixture(
             self.commit, VERSION, b"fixture-light", b"fixture-offline", "a" * 64, "c" * 64,
         )
         self.archive = self.root / "retained.zip"

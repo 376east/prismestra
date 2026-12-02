@@ -2,17 +2,17 @@
 
 These offline fixtures contain synthetic RGB, arithmetic and profile data. The Rust tests read the checked-in files without a C++ compiler, an installed app or hardware.
 
-## C++ oracles
+## Historical C++ generators
 
 | Source | Reference implementation |
 |---|---|
-| [Protocol](protocol-oracle.cpp) | Original door `Protocol.cpp` |
-| [Math](math-oracle.cpp) | Original OpenRGB `hsv.cpp` and `SimplexNoise.cpp` |
-| [Patterns](patterns-oracle.cpp) | Breathing and RainbowWave step arithmetic with the original `hsv.cpp` |
-| [Noise](noise-oracle.cpp) | NoiseMap step and color arithmetic with the original HSV and Simplex sources |
-| [Gradient](gradient-oracle.cpp) and [gradient palettes](gradient-palettes-oracle.cpp) | NoiseMap gradient generation using Qt 6.8.3 `QPainter` |
+| [Protocol](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/lighting/fixtures/protocol-oracle.cpp) | Original door `Protocol.cpp` |
+| [Math](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/lighting/fixtures/math-oracle.cpp) | Original OpenRGB `hsv.cpp` and `SimplexNoise.cpp` |
+| [Patterns](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/lighting/fixtures/patterns-oracle.cpp) | Breathing and RainbowWave step arithmetic with the original `hsv.cpp` |
+| [Noise](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/lighting/fixtures/noise-oracle.cpp) | NoiseMap step and color arithmetic with the original HSV and Simplex sources |
+| [Gradient](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/lighting/fixtures/gradient-oracle.cpp) and [gradient palettes](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/lighting/fixtures/gradient-palettes-oracle.cpp) | NoiseMap gradient generation using Qt 6.8.3 `QPainter` |
 
-The original build used MSVC C++17. The Qt oracles also used `/Zc:__cplusplus`, `/permissive-` and Qt Core/Gui. The executables emit their named fixture files in the working directory. Run the noise oracle with `gradient-fixtures.bin` in that directory. The oracles use GPL-2.0-or-later OpenRGB Effects and MIT HSV/Simplex code. See the HSV source notice and the [SimplexNoise license](SimplexNoise-LICENSE.txt).
+The original build used MSVC C++17. The Qt oracles also used `/Zc:__cplusplus`, `/permissive-` and Qt Core/Gui. The executables wrote their fixture files in the working directory. The noise generator also read `gradient-fixtures.bin` from that directory. The generators used GPL-2.0-or-later OpenRGB Effects and MIT HSV/Simplex code. See the HSV source notice and the [SimplexNoise license](SimplexNoise-LICENSE.txt).
 
 ## Record formats
 

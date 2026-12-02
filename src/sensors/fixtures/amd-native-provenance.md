@@ -21,7 +21,7 @@ The same script statically traverses direct control flow and callees, without ex
 
 Craft Anything independently observed the selected176-byte indexed-call block exactly once at file0x21CC in this image: evidence `ev_6be5ef70b2572075b8468fea2acca59d5d03c3543902632cf22e41c4ce03d6d1`, full result in ignored `work/amd-runtime-stand/craft-evidence.json`. The initial80-byte function prefix also occurs at another export and is not unique. These are file-byte observations; the separate script supplies CFG interpretation, and neither observation executes the module.
 
-`amd-tctl-make.py` and `amd-tctl-oracle.cpp` reproduce the pinned float32 arithmetic for16384 code/flag combinations. `amd-tctl-f32-bits.bin` SHA256 `2d04cec24495a97de554333528531749064d29e48b81ae2f343286b6451484a0`; Rust compares every result bit. Runtime provider rejects observations outside-20..150C, errors do not produce zero, and a successful raw zero is separately tested as0C.
+The historical [builder](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/sensors/fixtures/amd-tctl-make.py) and [C++ oracle](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/src/sensors/fixtures/amd-tctl-oracle.cpp) evaluated the pinned float32 arithmetic for 16,384 code/flag combinations. The [fixture manifest](amd-tctl-provenance.json) records the source and output hashes. `amd-tctl-f32-bits.bin` SHA256 `2d04cec24495a97de554333528531749064d29e48b81ae2f343286b6451484a0`; Rust compares every result bit. Runtime provider rejects observations outside-20..150C, errors do not produce zero, and a successful raw zero is separately tested as0C.
 
 ## Native policy and stand scope
 

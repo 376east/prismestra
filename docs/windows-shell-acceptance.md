@@ -20,10 +20,10 @@ Normalize one JSON file per scenario with `scenario`, `revision` (the full Git S
 
 Every non-null parent must be present in the trace and refer to the current process instance at the child's start. If a parent cannot be resolved and the missing process affects coverage, set `process_start_stop` to false.
 
-For process capture, open an elevated PowerShell session in a disposable guest. Set the interval long enough for the planned scenario, wait for the capture-ready message, and perform the scenario from the intended desktop. The harness writes start and stop events plus a short `cmd.exe` control on each side of the measured interval. [CIM event capture](https://learn.microsoft.com/en-us/powershell/module/cimcmdlets/register-cimindicationevent)
+For process capture, copy the [historical collector](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/scripts/installer/capture_process_events.ps1) to an elevated PowerShell session's working directory in a disposable guest. Set the interval long enough for the planned scenario, wait for the capture-ready message, and perform the scenario from the intended desktop. The harness writes start and stop events plus a short `cmd.exe` control on each side of the measured interval. [CIM event capture](https://learn.microsoft.com/en-us/powershell/module/cimcmdlets/register-cimindicationevent)
 
 ```powershell
-.\scripts\installer\capture_process_events.ps1 -DisposableGuest -DurationSeconds 900 -OutputPath .\uninstall-processes.json
+.\capture_process_events.ps1 -DisposableGuest -DurationSeconds 900 -OutputPath .\uninstall-processes.json
 python scripts/normalize_process_events.py uninstall-processes.json --scenario uninstall --revision $commit --artifact-sha256 $artifactSha256 --product-root $productRoot --output uninstall-partial.json
 ```
 
