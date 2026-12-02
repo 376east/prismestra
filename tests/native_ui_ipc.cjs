@@ -1951,6 +1951,9 @@ console.log('PASS: managed ARGB dialog recovers with fresh inventory and confirm
  events.click({target:{closest:()=>({dataset:{action:'preview-argb',argbIndex:'0'},hasAttribute:()=>false})}});
  assert.equal(find('#argb-dialog').open,true);
  assert.equal(find('#argb-label').textContent,controller.label);
+ assert.equal(find('#argb-read-only').hidden,false);
+ assert.match(find('#argb-read-only').textContent,/активная привязка OpenRGB/);
+ assert.equal(find('#argb-connections').hidden,false);
  const channel=find('#argb-channel');
  assert.deepEqual(channel.children.slice(1).map(item=>item.textContent),['Header A','Header B']);
  channel.value='1';
@@ -1960,6 +1963,14 @@ console.log('PASS: managed ARGB dialog recovers with fresh inventory and confirm
  assert.equal(find('#argb-save').hidden,true);
  find('#argb-form').onsubmit({preventDefault(){}});
  assert.equal(commands.length,before,'the unbound preview sends no IPC');
+ find('#argb-connections').onclick();
+ assert.equal(find('#argb-dialog').open,false);
+ assert.deepEqual(commands.slice(before),[{op:'page',page:'connections'}]);
+ vm.runInContext('view="devices";pendingView=null',context);
+ receiveDeviceState('snapshot',{...initial,native:false,devices:[],unconfiguredArgb:[controller]});
+ events.click({target:{closest:()=>({dataset:{action:'preview-argb',argbIndex:'0'},hasAttribute:()=>false})}});
+ assert.equal(find('#argb-connections').hidden,true);
+ assert.equal(find('#argb-read-only').hidden,false);
  find('#argb-close').onclick();
  receiveDeviceState('status',{unconfiguredArgb:[]});
  assert.doesNotMatch(mainMarkup,/id="preview-argb-0"/);
@@ -2382,7 +2393,7 @@ function checkEnglishApplicationLanguage() {
  receive('status',{startupStatus:'unconfiguredArgb',startupEmptySearchResult:null,
   status:'Найдены контроллеры ARGB',unconfiguredArgb:[{label:'Empty ARGB',channels:[]}]});
  assert.match(find('#player-status').textContent,/Found ARGB controllers with no LEDs configured/);
- assert.match(mainMarkup,/aria-label="ARGB channels: Empty ARGB">ARGB channels/);
+ assert.match(mainMarkup,/aria-label="View ARGB channels: Empty ARGB">View ARGB channels/);
  assert.equal(find('#startup-empty-search').hidden,true);
  const retry={dataset:{action:'retry-startup-discovery'},hasAttribute:()=>true};
  events.click({target:{closest:()=>retry}});

@@ -1489,7 +1489,7 @@ function renderDevices(candidates) {
   <div class="device-info"><h2>${esc(candidate.label)}</h2><p>${roleLabels.get(candidate.role)??ui('Устройство подсветки','Lighting device')}</p></div>
   <div class="device-meta"><small>${firstSetup?ui('Настраивается автоматически','Setting up automatically'):ui('Найдено','Found')}</small></div>
  </article>`);
- const argbLabel=ui('Каналы ARGB','ARGB channels');
+ const argbLabel=ui('Посмотреть каналы ARGB','View ARGB channels');
  const unconfigured=(state.unconfiguredArgb??[]).map((controller,index)=>`<article class="device">
   <div class="device-symbol">${icon('devices')}</div>
   <div class="device-info"><h2>${esc(controller.label)}</h2><p>OpenRGB · ${ui('нет настроенных LED','no LEDs configured')}</p></div>
@@ -2506,7 +2506,8 @@ document.addEventListener('click',event=>{
  case 'preview-argb': {
   const index=Number(b.dataset.argbIndex);
   const controller=state?.unconfiguredArgb?.[index];
-  if(controller&&view==='devices')window.argbChannel?.openPreview(controller,()=>restoreFocus(`#preview-argb-${index}`));
+  if(controller&&view==='devices')window.argbChannel?.openPreview(controller,()=>restoreFocus(`#preview-argb-${index}`),
+   state.native?()=>changeView('connections'):undefined);
   return;
  }
  case 'open-argb': {
