@@ -1963,12 +1963,14 @@ const englishAliceStatus=new Map([
  ['Не удалось разобрать ответ Яндекса.','Prismestra received an unreadable response from Yandex.'],
  ['Не удалось связаться с Prismestra.','Could not reach Prismestra.'],
  ['Выберите лампу.','Choose a light.'],
+ ['Нет доступных ламп.','No lights are available.'],
  ['Нет доступных ламп с регулировкой яркости.','No dimmable lights are available.'],
  ['Вы вышли из Алисы в Prismestra.','Signed out of Alice in Prismestra.'],
  ['Завершаем выход из Алисы…','Signing out of Alice…'],
  ['Яндекс подтвердил изменение яркости.','Yandex confirmed the brightness change.'],
  ['Яндекс подтвердил включение лампы.','Yandex confirmed that the light is on.'],
  ['Яндекс подтвердил выключение лампы.','Yandex confirmed that the light is off.'],
+ ['Яндекс не подтвердил все команды. Часть ламп могла измениться. Автоматического повтора не будет.','Yandex didn’t confirm every command. Some lights may already have changed. Prismestra won’t retry automatically.'],
 ]);
 function aliceStatusText(message) {
  if(message==='Применяем яркость лампы сцены…')return ui('Отправляем разовую команду лампе сцены…','Sending one command to the scene light…');
@@ -2169,7 +2171,8 @@ window.prismestraReceive = message => {
  }
 };
 let aliceTimer, aliceState, aliceSequence=0, aliceAction, aliceScene, aliceBindingPending=false, alicePickerStarted=false;
-let aliceLamps=[];
+let aliceCatalog;
+const aliceBatchLimit=16;
 function aliceRequest(action, options={}) {
  clearTimeout(aliceTimer);
  aliceAction=action;
@@ -2180,16 +2183,50 @@ function aliceWait() {
  clearTimeout(aliceTimer);
  aliceTimer=setTimeout(()=>{if($('#alice-dialog')?.open)aliceRequest('status');},500);
 }
+function aliceBatchMode() {return !aliceScene&&Array.isArray(aliceState?.lampCapabilities);}
+function aliceCan(index,capability) {
+ if(!Number.isInteger(index)||index<0||index>=aliceState.lamps.length)return false;
+ const capabilities=aliceState.lampCapabilities;
+ return Array.isArray(capabilities)?capabilities[index]?.[capability]===true:capability!=='color';
+}
+function aliceTargets() {
+ if(aliceBatchMode())return Array.from($('#alice-lamp-list').querySelectorAll('input:checked'),item=>Number(item.value));
+ const value=$('#alice-lamp').value;
+ return value===''?[]:[Number(value)];
+}
 function aliceSelection() {
  const level=$('#alice-brightness');
  const picker=$('#alice-lamp');
- picker.disabled=level.disabled=Boolean(aliceState?.busy);
- const chosen=Boolean(aliceState?.ticket) && !aliceState.busy && picker.value!=='';
- $('#alice-turn-on').disabled=!chosen;
- $('#alice-turn-off').disabled=!chosen;
- $('#alice-apply').disabled=!chosen || !level.value || !level.checkValidity();
- $('#alice-bind').disabled=aliceBindingPending || $('#alice-apply').disabled;
+ const batch=aliceBatchMode(), pending=Boolean(aliceState?.busy);
+ const targets=aliceTargets();
+ const overLimit=batch&&targets.length>aliceBatchLimit;
+ const available=Boolean(aliceState?.ticket)&&!pending&&!overLimit;
+ const can=kind=>targets.length>0&&targets.every(index=>aliceState&&aliceCan(index,kind));
+ const power=can('power'), brightness=can('brightness'), color=can('color');
+ const validBrightness=brightness&&Boolean(level.value)&&level.checkValidity();
+ picker.disabled=level.disabled=pending;
+ $('#alice-batch-picker').disabled=pending;
+ $('#alice-batch-picker').hidden=!batch;
+ $('#alice-single-lamp').hidden=batch;
+ $('#alice-brightness-control').hidden=batch&&!brightness;
+ $('#alice-turn-on').hidden=$('#alice-turn-off').hidden=batch&&!power;
+ $('#alice-turn-on').disabled=$('#alice-turn-off').disabled=!available||!power;
+ $('#alice-apply').hidden=batch&&!brightness;
+ $('#alice-apply').disabled=!available||!validBrightness;
+ $('#alice-color-actions').hidden=!batch||!color;
+ $('#alice-color').disabled=pending;
+ $('#alice-apply-color').disabled=!available||!color;
+ $('#alice-allow-power-control').hidden=Boolean(aliceScene)&&!power;
+ $('#alice-bind').disabled=aliceBindingPending||!available||!validBrightness;
  $('#alice-unbind').disabled=aliceBindingPending;
+ const note=$('#alice-selection-note');
+ const text=overLimit?ui(`Выберите до ${aliceBatchLimit} ламп за раз.`,`Select up to ${aliceBatchLimit} lights at a time.`)
+  : batch&&targets.length&&!power&&!brightness&&!color
+  ? ui('У выбранных ламп нет общего действия. Измените выбор.','The selected lights share no controls. Change your selection.')
+  : aliceScene&&aliceState?.lamps.length&&!aliceState.lamps.some((_,index)=>aliceCan(index,'brightness'))
+   ? ui('Для сцены подходит лампа с управлением яркостью.','Scenes require a light with brightness control.') : '';
+ if(note.textContent!==text)note.textContent=text;
+ note.hidden=!text;
 }
 function openAlice(scene) {
  aliceScene=scene;
@@ -2206,6 +2243,7 @@ function openAlice(scene) {
  $('#alice-direct-actions').hidden=Boolean(scene);
  $('#alice-scene-actions').hidden=!scene;
  $('#alice-lamp').value='';
+ $('#alice-color').value='#ffffff';
  $('#alice-brightness').value=String(binding?.brightness??40);
  $('#alice-allow-power').checked=binding?.allowPowerOn??false;
  $('#alice-dialog').showModal();
@@ -2250,15 +2288,21 @@ function receiveAlice(message) {
  retry.hidden=state.busy || !state.saved || state.needsLogin || Boolean(state.ticket);
  signOut.hidden=!state.saved && !state.ticket;
  signOut.disabled=state.busy;
- if(aliceLamps.length!==state.lamps.length || aliceLamps.some((label,index)=>label!==state.lamps[index])){
-  aliceLamps=state.lamps;
+ const catalog=[Boolean(aliceScene),state.lamps,state.lampCapabilities];
+ if(!same(aliceCatalog,catalog)){
+  aliceCatalog=catalog;
+  const batch=aliceBatchMode();
+  $('#alice-lamp-list').innerHTML=batch?state.lamps.map((label,index)=>
+   `<label><input type="checkbox" value="${index}"> <span>${esc(label)}</span></label>`).join(''):'';
   const picker=$('#alice-lamp');
+  picker.value='';
   picker.replaceChildren();
   const placeholder=document.createElement('option');
   placeholder.value='';
   placeholder.textContent=ui('Выберите лампу','Choose a light');
   picker.append(placeholder);
   state.lamps.forEach((label,index)=>{
+   if(batch||(aliceScene&&!aliceCan(index,'brightness')))return;
    const option=document.createElement('option');
    option.value=String(index);
    option.textContent=label;
@@ -2281,6 +2325,7 @@ $('#alice-dialog')?.addEventListener('close',()=>{
  alicePickerStarted=false;
 });
 $('#alice-lamp')?.addEventListener('change',aliceSelection);
+$('#alice-lamp-list')?.addEventListener('change',aliceSelection);
 $('#alice-brightness')?.addEventListener('input',aliceSelection);
 document.addEventListener('click',event=>{
  const b=event.target.closest('button');if(!b||b.disabled||(busy()&&b.hasAttribute('data-mutation')&&!recoveryAction(b.dataset.action)))return;
@@ -2349,17 +2394,31 @@ document.addEventListener('click',event=>{
  case 'alice-turn-on':
  case 'alice-turn-off':
  case 'alice-bind':
- case 'alice-apply':{
+ case 'alice-apply':case 'alice-apply-color':{
   const ticket=aliceState?.ticket;
-  if(!ticket||aliceState.busy||$('#alice-lamp').value==='')break;
-  const lamp=Number($('#alice-lamp').value);
+  if(!ticket||aliceState.busy)break;
+  const lamps=aliceTargets();
+  if(!lamps.length||lamps.length>aliceBatchLimit)break;
+  const lamp=lamps[0];
+  const level=$('#alice-brightness');
+  const action=b.dataset.action;
   if(b.dataset.action==='alice-bind'){
-   configureAliceBinding({ticket,lamp,brightness:Number($('#alice-brightness').value),allow_power_on:$('#alice-allow-power').checked});
+   if(aliceScene&&aliceCan(lamp,'brightness')&&level.value&&level.checkValidity())
+    configureAliceBinding({ticket,lamp,brightness:Number(level.value),allow_power_on:aliceCan(lamp,'power')&&$('#alice-allow-power').checked});
    break;
   }
+  if(aliceScene)break;
+  const change=action==='alice-apply'?{kind:'brightness',brightness:Number(level.value)}:
+   action==='alice-apply-color'?{kind:'color',rgb:Number.parseInt($('#alice-color').value.slice(1),16)}:
+   {kind:'power',on:action==='alice-turn-on'};
+  if(!lamps.every(index=>aliceCan(index,change.kind))||
+   (change.kind==='brightness'&&(!level.value||!level.checkValidity()))||
+   (change.kind==='color'&&!/^#[\da-f]{6}$/i.test($('#alice-color').value)))break;
+  const batch=aliceBatchMode();
   receiveAlice({state:{...aliceState,busy:true}});
-  if(b.dataset.action!=='alice-apply')aliceRequest('power',{ticket,lamp,on:b.dataset.action==='alice-turn-on'});
-  else aliceRequest('apply',{ticket,lamp,brightness:Number($('#alice-brightness').value)});
+  if(batch)aliceRequest('batch',{ticket,lamps,change});
+  else if(change.kind==='power')aliceRequest('power',{ticket,lamp,on:change.on});
+  else aliceRequest('apply',{ticket,lamp,brightness:change.brightness});
   break;
  }
  case 'alice-unbind':configureAliceBinding(null);break;

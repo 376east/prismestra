@@ -1514,6 +1514,81 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
 }
 console.log('PASS: Alice uses saved access, distinguishes identical lamp names by room, and ignores a late reply after sign-out');
 
+const aliceEmptyCatalog='Нет доступных ламп.';
+const alicePartialBatch='Яндекс не подтвердил все команды. Часть ламп могла измениться. Автоматического повтора не будет.';
+{
+ const list=find('#alice-lamp-list');
+ let markup='', selected=[];
+ Object.defineProperty(list,'innerHTML',{configurable:true,get:()=>markup,set:value=>{markup=value;selected=[];}});
+ list.querySelectorAll=()=>selected.map(value=>({value:String(value)}));
+ const click=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>false})}});
+ const reply=state=>{
+  context.aliceReply={kind:'alice',sequence:commands.at(-1).sequence,state};
+  vm.runInContext('window.prismestraReceive(aliceReply)',context);
+ };
+ const choose=(...indices)=>{selected=indices;vm.runInContext('aliceSelection()',context);};
+ const ready={saved:true,needsLogin:false,lamps:['Дом · Кабинет · Лампа <A>','Дом · Кабинет · Лампа B','Дом · Кухня · Лампа'],
+  lampCapabilities:[{power:true,brightness:true,color:true},{power:true,brightness:false,color:true},{power:false,brightness:true,color:false}],
+  ticket:'batch-ticket',message:'Выберите лампы',busy:false};
+ click('alice-open');
+ const open=commands.at(-1);
+ reply({...ready,ticket:null,lamps:[],lampCapabilities:[],message:aliceEmptyCatalog});
+ assert.equal(find('#alice-status').textContent,aliceEmptyCatalog);
+ assert.equal(find('#alice-choice').hidden,true);
+ assert.equal(commands.at(-1),open,'an empty catalog never submits a command');
+ reply(ready);
+ assert.match(markup,/Лампа &lt;A&gt;/);
+ assert.equal(find('#alice-single-lamp').hidden,true);
+ assert.equal(find('#alice-batch-picker').hidden,false);
+ assert.equal(find('#alice-color-actions').hidden,true);
+ click('alice-turn-on');
+ assert.equal(commands.at(-1),open,'opening the dialog does not select or control lights');
+ choose(0,1);
+ assert.equal(find('#alice-apply').hidden,true);
+ assert.equal(find('#alice-turn-off').hidden,false);
+ assert.equal(find('#alice-color-actions').hidden,false);
+ click('alice-apply');
+ assert.equal(commands.at(-1),open,'a hidden action cannot address an incompatible selection');
+ find('#alice-color').value='#2a80ef';
+ click('alice-apply-color');
+ const color=commands.at(-1);
+ assert.deepEqual(color.request,{action:'batch',ticket:'batch-ticket',lamps:[0,1],change:{kind:'color',rgb:0x2a80ef}});
+ assert.equal(find('#alice-apply-color').disabled,true);
+ click('alice-turn-off');
+ assert.equal(commands.at(-1),color,'the same in-flight selection cannot submit another action');
+ const beforePartial=commands.length;
+ reply({...ready,ticket:'next-ticket',message:alicePartialBatch});
+ assert.equal(find('#alice-status').textContent,alicePartialBatch);
+ assert.equal(commands.length,beforePartial,'a partial result does not retry the batch');
+ assert.equal(find('#alice-apply-color').disabled,false,'a fresh ticket retains the explicitly selected lights');
+ click('alice-turn-off');
+ const power=commands.at(-1);
+ assert.deepEqual(power.request,{action:'batch',ticket:'next-ticket',lamps:[0,1],change:{kind:'power',on:false}});
+ reply({...ready,ticket:'brightness-ticket'});
+ choose(0,2);
+ assert.equal(find('#alice-apply').hidden,false);
+ assert.equal(find('#alice-color-actions').hidden,true);
+ assert.equal(find('#alice-turn-off').hidden,true);
+ find('#alice-brightness').value='65';
+ click('alice-apply');
+ assert.deepEqual(commands.at(-1).request,{action:'batch',ticket:'brightness-ticket',lamps:[0,2],change:{kind:'brightness',brightness:65}});
+ reply({...ready,ticket:'another-ticket'});
+ choose(1,2);
+ assert.match(find('#alice-selection-note').textContent,/нет общего действия/);
+ choose(...Array.from({length:17},(_,index)=>index));
+ assert.match(find('#alice-selection-note').textContent,/до 16 ламп/);
+ const overLimit=commands.length;
+ click('alice-turn-on');
+ assert.equal(commands.length,overLimit);
+ choose(0,1);
+ vm.runInContext('aliceRequest("status")',context);
+ reply({...ready,ticket:'updated-ticket',lamps:[ready.lamps[1],ready.lamps[0],ready.lamps[2]],
+  lampCapabilities:[ready.lampCapabilities[1],ready.lampCapabilities[0],ready.lampCapabilities[2]]});
+ assert.deepEqual(selected,[],'a reordered catalog clears selections tied to indices');
+ find('#alice-dialog').close();
+}
+console.log('PASS: Alice sends one explicit batch, intersects capabilities, and clears indices when the catalog changes');
+
 {
  const light={id:'lamp-scene',name:'Кабинет',scene};
  const plain={id:'plain-scene',name:'Обычная',scene:{...scene,brightness:70}};
@@ -1533,8 +1608,13 @@ console.log('PASS: Alice uses saved access, distinguishes identical lamp names b
  click({aliceScene:light.id});
  const pickerRequest=commands.at(-1);
  assert.deepEqual(pickerRequest,{op:'alice',sequence:pickerRequest.sequence,request:{action:'open'}});
- const ready={busy:false,saved:true,needsLogin:false,lamps:['Соседняя','Настольная'],ticket:'fixture-ticket',message:'Выберите лампу'};
+ const ready={busy:false,saved:true,needsLogin:false,lamps:['Соседняя','Настольная'],ticket:'fixture-ticket',message:'Выберите лампу',
+  lampCapabilities:[{power:true,brightness:false,color:true},{power:true,brightness:true,color:false}]};
  aliceReply(ready);
+ assert.equal(find('#alice-batch-picker').hidden,true,'scenes always use a single light');
+ find('#alice-lamp').value='0';
+ click({action:'alice-bind'});
+ assert.equal(commands.at(-1),pickerRequest,'scenes cannot bind lights without brightness');
  find('#alice-lamp').value='1';
  find('#alice-brightness').value='41';
  find('#alice-allow-power').checked=true;
@@ -1671,7 +1751,7 @@ console.log('PASS: Alice uses saved access, distinguishes identical lamp names b
  click({action:'alice-reconfigure'});
  const reconfigure=commands.at(-1);
  assert.deepEqual(reconfigure,{op:'alice',sequence:reconfigure.sequence,request:{action:'open'}});
- aliceReply({...ready,lamps:['Настольная'],ticket:'new-fixture-ticket'});
+ aliceReply({...ready,lamps:['Настольная'],lampCapabilities:[ready.lampCapabilities[1]],ticket:'new-fixture-ticket'});
  assert.equal(find('#alice-bind').disabled,true,'a fresh lamp choice is required');
  find('#alice-lamp').value='0';
  find('#alice-brightness').value='35';
@@ -2207,6 +2287,11 @@ function checkEnglishApplicationLanguage() {
   structuredClone,TextEncoder,performance,setTimeout:()=>1,clearTimeout(){},console
  });
  vm.runInContext(source,preview);
+ preview.alicePartialBatch=alicePartialBatch;
+ preview.aliceEmptyCatalog=aliceEmptyCatalog;
+ assert.equal(vm.runInContext('aliceStatusText(aliceEmptyCatalog)',preview),'No lights are available.');
+ assert.equal(vm.runInContext('aliceStatusText(alicePartialBatch)',preview),
+  'Yandex didn’t confirm every command. Some lights may already have changed. Prismestra won’t retry automatically.');
  const receive=(kind,state)=> {
   preview.payload={kind,state};
   vm.runInContext('window.prismestraReceive(payload)',preview);
