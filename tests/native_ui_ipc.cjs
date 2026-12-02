@@ -316,8 +316,8 @@ console.log('PASS: first click saves staged connection text only when the host c
  const save={id:1811,label:'Save binding',enabled:false,accepts_staged_text:true};
  const activate={id:1818,label:'Apply bindings',enabled:true};
  const form={page:'connections',dirty:false,needsApply:false,fields:[field],actions:[save,activate],notes:[]};
- const snapshot=nativeForm=>{
-  context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm}};
+ const snapshot=(nativeForm,connectionBindingSaved)=>{
+  context.payload={kind:'snapshot',connectionBindingSaved,state:{...structuredClone(initial),nativeForm}};
   vm.runInContext('window.prismestraReceive(payload)',context);
  };
  const footer=find('#footer-apply');
@@ -331,16 +331,38 @@ console.log('PASS: first click saves staged connection text only when the host c
  const start=commands.length;
  footer.onclick();
  footer.onclick();
- const staged={op:'native_action',id:1811,fields:[{id:1806,value:input.value}],editor_fields:[]};
+ const {request}=commands.at(-1);
+ const staged={op:'native_action',id:1811,request,fields:[{id:1806,value:input.value}],editor_fields:[]};
  assert.deepEqual(commands.slice(start),[staged]);
- vm.runInContext('window.prismestraReceive({kind:"error",message:"Binding cannot be saved"})',context);
+ snapshot(form);
+ snapshot({...form,needsApply:true},request+1);
+ vm.runInContext('window.prismestraReceive({kind:"error",message:"Unrelated editor notification"})',context);
  assert.deepEqual(commands.slice(start),[staged]);
+ assert.equal(find('#native-field-0').value,input.value,'background snapshots keep staged text');
+ assert.equal(footer.disabled,true,'only a matching result releases the save command');
+ context.payload={kind:'connection_binding_save_failed',request,message:'Binding cannot be saved'};
+ vm.runInContext('window.prismestraReceive(payload)',context);
+ assert.deepEqual(commands.slice(start),[staged]);
+ assert.equal(find('#native-field-0').value,input.value,'save errors leave the input available');
  assert.equal(footer.disabled,false,'failed binding saves can be retried');
  footer.onclick();
- snapshot({...form,needsApply:true,fields:[{...field,value:input.value}]});
- assert.deepEqual(commands.slice(start),[staged,staged,{op:'native_action',id:1818,fields:[],editor_fields:[]}]);
+ const retry=commands.at(-1);
+ assert.deepEqual(retry,{...staged,request:request+1});
+ snapshot(form);
+ snapshot({...form,needsApply:true,fields:[{...field,value:input.value}]},retry.request);
+ assert.deepEqual(commands.slice(start),[staged,retry,{op:'native_action',id:1818,fields:[],editor_fields:[]}]);
  snapshot(form);
  assert.equal(footer.disabled,true);
+ const sameAddress={...form,dirty:true,actions:[{...save,enabled:true},{...activate,enabled:false}]};
+ snapshot(sameAddress);
+ const beforeDiscovery=commands.length;
+ footer.onclick();
+ const discoverySave=commands.at(-1);
+ assert.deepEqual(commands.slice(beforeDiscovery),[{op:'native_action',id:1811,request:retry.request+1,fields:[],editor_fields:[]}]);
+ snapshot({...form,needsApply:true},discoverySave.request);
+ assert.deepEqual(commands.at(-1),{op:'native_action',id:1818,fields:[],editor_fields:[]});
+ snapshot(form);
+ assert.equal(footer.disabled,true,'after the detected map is applied the same binding stays clean');
 }
 console.log('PASS: the common Apply saves a connection before requesting its existing activation workflow');
 

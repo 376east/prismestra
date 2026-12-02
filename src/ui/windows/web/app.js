@@ -149,7 +149,7 @@ let draftDisplayName = draftName;
 let view = 'library', search = '', previewTimer = null, frame = null, commandPending = false, error = '', dialogMode = 'new', dialogReturn = null, savedSceneRequest = null, previewQueued = false, closing = false, nativeAwaitingAck = false, pendingView = null, advancedOpen = false, submittedStages = [], pointerGesture = false, keyGesture = false, composing = false, renderQueued = false, awaitingCommandAck = false, errorIsCommand = false;
 const formStages = new Map();
 let draftFeedback = null, draftAction = null;
-let applyConnectionsAfterSave = false, settingsInFlight = null;
+let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '';
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
@@ -340,7 +340,7 @@ function nativeControlDisabled(node) {
  return closing || commandPending || !(item?.enabled || staged);
 }
 function footerCommand() {
- if(!state||closing||pendingView||commandPending)return null;
+ if(!state||closing||pendingView||commandPending||connectionSave!==null)return null;
  const nativeAction=id=>nativeControlDisabled({dataset:{nativeAction:String(id)}})?null:{op:'native_action',id};
  const form=state.nativeForm;
  if(view==='connections'&&form?.page===view){
@@ -1874,9 +1874,15 @@ window.prismestraReceive = message => {
   }
   if(message.kind==='close_cancelled'){closing=false;syncControls();queueCardPoster();return;}
   if(message.kind==='draft_error'){showRuntimeError(message.message,true);syncControls();return;}
+  if(message.kind==='connection_binding_save_failed'){
+   if(connectionSave===null||connectionSave!==message.request)return;
+   connectionSave=null;awaitingCommandAck=false;commandPending=false;nativeAwaitingAck=false;submittedStages=[];
+   showRuntimeError(message.message,true);syncControls();return;
+  }
   if(message.kind==='error'){
+   if(connectionSave!==null){closing=false;showRuntimeError(message.message,true);syncControls();return;}
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
-   applyConnectionsAfterSave=false;settingsInFlight=null;
+   settingsInFlight=null;
    if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading();}
    if(message.code==='startupDiscoveryRetry'){
     showError(ui('Не удалось повторить поиск устройств. Попробуйте снова, когда поиск станет доступен.',
@@ -1890,7 +1896,11 @@ window.prismestraReceive = message => {
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
   if(message.kind==='snapshot') {
-   const acknowledged=awaitingCommandAck;awaitingCommandAck=false;completeStageAck();
+   const bindingSaved=connectionSave!==null&&message.connectionBindingSaved===connectionSave;
+   const waitingForBinding=connectionSave!==null&&!bindingSaved;
+   const acknowledged=awaitingCommandAck&&!waitingForBinding;
+   if(!waitingForBinding){awaitingCommandAck=false;completeStageAck();}
+   if(bindingSaved)connectionSave=null;
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
    state=message.state;
    if(english&&state.editor&&outputPage(state.editor.page)){
@@ -1911,7 +1921,8 @@ window.prismestraReceive = message => {
    }
    reconcileRetryActivity(message.state.deviceActivity);
    window.outputMap?.update(state);
-   if(acknowledged&&errorIsCommand&&!state.error){error='';errorIsCommand=false;$('#native-error').hidden=true;$('#native-error').innerHTML='';}commandPending=false;nativeAwaitingAck=false;
+   if(acknowledged&&errorIsCommand&&!state.error){error='';errorIsCommand=false;$('#native-error').hidden=true;$('#native-error').innerHTML='';}
+   if(!waitingForBinding){commandPending=false;nativeAwaitingAck=false;}
    if(pendingView){
     if(pendingView.next==='settings')settingsFocusReturn=settingsOpener;
     settingsOpener=pendingView.opener??null;
@@ -1919,10 +1930,7 @@ window.prismestraReceive = message => {
    }
    reconcileDraftAction();
    reconcileSettings();
-   if(acknowledged&&applyConnectionsAfterSave){
-    applyConnectionsAfterSave=false;
-    if(view==='connections'&&footerCommand()?.id===applySavedConnections)send({op:'native_action',id:applySavedConnections},true);
-   }
+   if(bindingSaved&&view==='connections'&&footerCommand()?.id===applySavedConnections)send({op:'native_action',id:applySavedConnections},true);
    if(!draft){
     draft=clone(state.draftScene??state.scene);
     setDraftOrigin(state.draftScene?state.draftOrigin??null:{id:null,name:null,scene:state.scene});
@@ -2288,8 +2296,11 @@ function applyFooter() {
  if(!command)return;
  if(command.op==='apply_scene'){applyEditorScene();return;}
  if(command.op==='native_action'){
-  const {id}=command;
-  if(send(command,true)&&id===saveConnectionBinding)applyConnectionsAfterSave=true;
+  if(command.id===saveConnectionBinding){
+   connectionSave=++connectionSaveSequence;
+   command.request=connectionSave;
+  }
+  if(!send(command,true)&&command.id===saveConnectionBinding)connectionSave=null;
   return;
  }
  if(view==='settings'){applySettings();return;}
