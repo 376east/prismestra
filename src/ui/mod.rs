@@ -19,6 +19,8 @@ pub enum Page {
     Sources,
 }
 pub struct View<'a> {
+    #[cfg(windows)]
+    english: bool,
     pub native_lighting: bool,
     pub project: &'a Project,
     pub colors: &'a [Rgb],
@@ -31,6 +33,12 @@ pub struct View<'a> {
     pub lcd_preview: Option<Surface<'a>>,
     pub lcd_hint: &'a str,
     pub ambient_colors: Option<&'a [Rgb]>,
+}
+#[cfg(windows)]
+impl View<'_> {
+    fn text<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
+        if self.english { en } else { ru }
+    }
 }
 pub struct Surface<'a> {
     pub width: u32,
