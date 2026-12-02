@@ -15,7 +15,7 @@ pub(in super::super) struct Request {
 struct Offer {
     device: String,
     context: u64,
-    binding: Binding,
+    target: Target,
     revision: String,
     inventory: ChannelInventory,
     writer: ZoneSizeWriter,
@@ -47,13 +47,21 @@ impl Session {
         device: String,
         request: u32,
         context: u64,
-        binding: Binding,
+        target: Target,
         inventory: ChannelInventory,
         writer: Option<ZoneSizeWriter>,
     ) -> Value {
-        let writable = writer.is_some()
-            && valid_hash(&inventory.topology)
-            && inventory.channels.iter().any(ZoneChannel::can_save);
+        let reason =
+            if !valid_hash(&inventory.topology) || !target.accepts_topology(&inventory.topology) {
+                Some("inventoryChanged")
+            } else if writer.is_none() {
+                Some("backendUnavailable")
+            } else if !inventory.channels.iter().any(ZoneChannel::can_save) {
+                Some("unsupportedTopology")
+            } else {
+                None
+            };
+        let writable = reason.is_none();
         let mut channels = json!(inventory.channels);
         if let Some(items) = channels.as_array_mut() {
             for (item, channel) in items.iter_mut().zip(&inventory.channels) {
@@ -66,7 +74,7 @@ impl Session {
             Offer {
                 device: device.clone(),
                 context,
-                binding,
+                target,
                 revision: self.revision.to_string(),
                 inventory,
                 writer,
@@ -74,7 +82,7 @@ impl Session {
         });
         json!({
             "kind":"argb_channels","device":device,"request":request,"status":"ready",
-            "channels":channels,"topology":topology,"writable":writable,
+            "channels":channels,"topology":topology,"writable":writable,"reason":reason,
             "revision":self.offer.as_ref().map(|offer| &offer.revision),
         })
     }
@@ -83,7 +91,7 @@ impl Session {
         &mut self,
         request: &Request,
         context: u64,
-        binding: &Binding,
+        target: &Target,
     ) -> Result<(ZoneSizeRequest, ZoneSizeWriter), String> {
         if self.pending() {
             return Err("Настройка канала уже сохраняется.".into());
@@ -95,7 +103,7 @@ impl Session {
                 offer.device == request.device
                     && offer.revision == request.revision
                     && offer.context == context
-                    && &offer.binding == binding
+                    && &offer.target == target
             })
             .ok_or("Запрос устарел или запись недоступна. Откройте настройки снова.")?;
         let zone_id = request.zone.to_string();
@@ -106,11 +114,8 @@ impl Session {
             .find(|zone| zone.id == zone_id)
             .filter(|zone| zone.can_save() && (zone.min..=zone.max).contains(&request.leds))
             .ok_or("Выбранный канал или число LED недоступны для сохранения.")?;
-        let Binding::OpenRgb { identity, .. } = binding else {
-            return Err("Выход OpenRGB изменился.".into());
-        };
         let operation = ZoneSizeRequest {
-            controller: identity.clone(),
+            controller: target.identity().to_owned(),
             expected_topology: offer.inventory.topology.clone(),
             zone: request.zone,
             leds: request.leds,
@@ -173,7 +178,7 @@ pub(in super::super) fn request(state: &State, request: Request) -> Result<(), S
         if busy(app) || app.editor_dirty {
             return Err("Завершите текущую операцию или правки свойств.".into());
         }
-        let current = binding(app, &request.device).ok_or("Выбранный выход изменился.")?;
+        let current = target(app, &request.device).ok_or("Выбранный выход изменился.")?;
         let mut slot = state
             .modern_session
             .try_borrow_mut()
@@ -181,7 +186,7 @@ pub(in super::super) fn request(state: &State, request: Request) -> Result<(), S
         let session = slot.as_mut().ok_or("Нет интерфейса")?;
         session
             .argb_save
-            .admit(&request, app.context_revision, current)
+            .admit(&request, app.context_revision, &current)
     })();
     let (operation, writer) = match result {
         Ok(value) => value,
@@ -265,8 +270,93 @@ mod tests {
     }
 
     #[test]
+    fn discovered_controller_with_zero_leds_uses_the_same_one_shot_writer() {
+        let reference = "argb-discovery:fixture";
+        let target = Target::Discovered {
+            identity: "a".repeat(64),
+            topology: "c".repeat(64),
+        };
+        let request = |revision: &str| Request {
+            device: reference.into(),
+            request: 17,
+            revision: revision.into(),
+            zone: 0,
+            leds: 27,
+        };
+        let inventory = || {
+            let mut snapshot = inventory();
+            snapshot.channels.truncate(1);
+            snapshot
+        };
+        let writer: ZoneSizeWriter = Arc::new(|message| {
+            assert_eq!(message.controller, "a".repeat(64));
+            assert_eq!(message.expected_topology, "c".repeat(64));
+            assert_eq!(
+                (message.zone, message.leds, message.min, message.max),
+                (0, 27, 1, 32)
+            );
+            Ok(ConfirmedZoneSize {
+                controller: message.controller,
+                topology: "d".repeat(64),
+                zone: message.zone,
+                leds: message.leds,
+            })
+        });
+        let mut session = Session::default();
+        let unavailable =
+            session.inventory(reference.into(), 15, 9, target.clone(), inventory(), None);
+        assert_eq!(unavailable["reason"], "backendUnavailable");
+        assert!(unavailable["revision"].is_null());
+
+        let mut unsupported = inventory();
+        unsupported.channels[0].empty_manual = false;
+        let unavailable = session.inventory(
+            reference.into(),
+            15,
+            9,
+            target.clone(),
+            unsupported,
+            Some(writer.clone()),
+        );
+        assert_eq!(unavailable["reason"], "unsupportedTopology");
+        assert!(unavailable["revision"].is_null());
+
+        let ready = session.inventory(
+            reference.into(),
+            16,
+            9,
+            target.clone(),
+            inventory(),
+            Some(writer.clone()),
+        );
+        assert_eq!(ready["channels"][0]["canSave"], true);
+        let command = request(ready["revision"].as_str().unwrap());
+        assert!(session.admit(&command, 10, &target).is_err());
+        assert!(
+            session
+                .admit(&command, 9, &Target::Bound(binding()))
+                .is_err()
+        );
+        let (operation, authorized_writer) = session.admit(&command, 9, &target).unwrap();
+        assert!(session.admit(&command, 9, &target).is_err());
+        let confirmed = reply(&command, apply(authorized_writer, operation));
+        assert_eq!(confirmed["device"], reference);
+        assert_eq!(confirmed["status"], "saved");
+        assert_eq!(confirmed["leds"], 27);
+
+        let mut refreshed = inventory();
+        refreshed.topology = "d".repeat(64);
+        refreshed.channels[0].leds = 27;
+        let changed = session.inventory(reference.into(), 18, 9, target, refreshed, Some(writer));
+        assert_eq!(changed["reason"], "inventoryChanged");
+        assert_eq!(changed["channels"][0]["leds"], 27);
+        assert_eq!(changed["channels"][0]["canSave"], false);
+        assert!(changed["revision"].is_null());
+    }
+
+    #[test]
     fn new_template_bridge_requires_owned_revision_and_observed_size() {
-        let binding = binding();
+        let binding = Target::Bound(binding());
         let mut session = Session::default();
         let initial = session.inventory("board".into(), 5, 9, binding.clone(), inventory(), None);
         assert_eq!(initial["writable"], false);

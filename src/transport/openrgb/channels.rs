@@ -62,6 +62,15 @@ pub(crate) struct ChannelInventory {
 pub(crate) struct UnconfiguredArgb {
     pub(crate) label: String,
     pub(crate) channels: Vec<ZoneChannel>,
+    #[cfg(windows)]
+    #[serde(rename = "setupRef", skip_serializing_if = "Option::is_none")]
+    pub(crate) setup_ref: Option<String>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub(crate) identity: String,
+    #[cfg(windows)]
+    #[serde(skip)]
+    pub(crate) topology: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -198,7 +207,8 @@ pub(super) fn unconfigured_argb(
     if !info.zones.iter().any(|zone| zone.leds == 0) {
         return None;
     }
-    let channels = describe_channels(controller, info).ok()?.channels;
+    let inventory = describe_channels(controller, info).ok()?;
+    let channels = inventory.channels;
     if !channels
         .iter()
         .any(|zone| zone.mode == "manual" && zone.leds == 0)
@@ -218,6 +228,12 @@ pub(super) fn unconfigured_argb(
             label
         },
         channels,
+        #[cfg(windows)]
+        setup_ref: None,
+        #[cfg(windows)]
+        identity: crate::devices::openrgb::identity(info),
+        #[cfg(windows)]
+        topology: inventory.topology,
     })
 }
 
