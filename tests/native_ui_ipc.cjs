@@ -2238,7 +2238,7 @@ function checkEnglishApplicationLanguage() {
  assert.doesNotMatch(find('#native-error').innerHTML,/data-action="retry-document"/);
  receive('status',{startupStatus:'failed',status:'Сбой SDK'});
  assert.match(find('#player-status').textContent,/Automatic setup could not finish/);
- assert.equal(find('#player-status').title,'Сбой SDK');
+ assert.equal(find('#player-status').title,find('#player-status').textContent);
  receive('status',{startupStatus:null,status:'Сцена сохранена'});
  assert.equal(find('#player-status').textContent,'Scene saved');
  const device={id:'output1',label:'Личный RGB',role:'rgb',enabled:true,driver:{type:'open_rgb'},leds:8,rate_hz:30};
@@ -2403,6 +2403,12 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.match(mainMarkup,isEnglish?/Home Assistant · Light commands.*Commands sent/s:/Home Assistant · Команды светильнику.*Команды отправлены/s);
  assert.match(mainMarkup,isEnglish?/Legacy fixture<\/h2><p>Unsupported<\/p>/:/Legacy fixture<\/h2><p>Не поддерживается<\/p>/);
  assert.doesNotMatch(mainMarkup,/(?:0|1|7) LED/);
+ const candidates=[{id:'found-canvas',label:'Fixture Canvas',role:'canvas'},
+  {id:'found-screen',label:'Fixture Ambient',role:'ambient'},{id:'found-unknown',label:'Fixture Unknown',role:'future'}];
+ receive('snapshot',{...base,deviceCandidates:candidates});
+ assert.match(mainMarkup,isEnglish?/Fixture Canvas<\/h2><p>Shared canvas/:/Fixture Canvas<\/h2><p>Общий холст/);
+ assert.match(mainMarkup,isEnglish?/Fixture Ambient<\/h2><p>Screen lighting/:/Fixture Ambient<\/h2><p>Экранная подсветка/);
+ assert.match(mainMarkup,isEnglish?/Fixture Unknown<\/h2><p>Lighting device/:/Fixture Unknown<\/h2><p>Устройство подсветки/);
  selectPage('connections');
  receive('snapshot',base);
  for(const message of isEnglish?[
@@ -2420,6 +2426,22 @@ function checkOutputPageLanguage(target,isEnglish) {
   :'Передача на подсветку и LCD остановлена. Prismestra продолжает работу. На LCD может остаться последнее изображение. Нажмите «Включить свет», чтобы возобновить вывод.';
  receive('status',{startupStatus:null,status:stopped});
  assert.equal(find('#player-status').textContent,stopped);
+ receive('status',{status:'Profile copy saved.'});
+ assert.equal(find('#player-status').textContent,isEnglish?'Profile copy saved.':'Копия профиля сохранена.');
+ assert.equal(find('#player-status').title,find('#player-status').textContent);
+ const profileSwitch=isEnglish?'The previous profile is still active. Apply Connections to switch the outputs.':
+  'Предыдущий профиль продолжает работу. Примените подключения, чтобы переключить вывод.';
+ receive('status',{status:profileSwitch});
+ assert.equal(find('#player-status').textContent,profileSwitch,'native localized guidance remains visible');
+ assert.equal(find('#player-name').textContent,isEnglish?'Noise map':'Эффект сцены');
+ selectPage('temperatures');
+ receive('snapshot',{...base,detail:'Нет показаний',editor:{page:'temperatures',index:0,targets:[],fields:[]}});
+ assert.equal(find('#native-runtime-detail').textContent,isEnglish?'No readings':'Нет показаний');
+ receive('error','Недопустимое имя входа');
+ assert.match(find('#native-error').innerHTML,isEnglish?/Enter a valid reading input name/:/Недопустимое имя входа/);
+ receive('error','Sensor transport disconnected');
+ assert.match(find('#native-error').innerHTML,isEnglish?/Could not complete the operation.*Technical details.*Sensor transport disconnected/i:
+  /Не удалось выполнить операцию.*Технические подробности.*Sensor transport disconnected/s);
  target.payload=[
   'Яндекс не подтвердил команду. Автоматического повтора не будет.',
   'Результат команды не подтверждён. Автоматического повтора не будет. Текущая доступность неизвестна.',

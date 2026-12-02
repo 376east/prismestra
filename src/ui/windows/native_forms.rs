@@ -121,6 +121,9 @@ fn label(app: &App, id: i32, hwnd: HWND, kind: Kind, language: Language) -> Stri
     if language == Language::En {
         let output_label = match (app.page, id) {
             (Page::Lcd, E_ADD) => Some("Add TT LCD"),
+            (Page::Temperatures, E_ADD) => Some("Add temperature source"),
+            (Page::Temperatures, E_REMOVE) => Some("Remove temperature source"),
+            (Page::Temperatures, E_TEST) => Some("Use test reading"),
             (Page::Ambient, E_ROUTE_DEVICE) => Some("Lighting output"),
             (Page::Ambient, E_ROUTE_SOURCE) => Some("Capture source"),
             (Page::Ambient, E_ADD) => Some("Add route"),
@@ -160,7 +163,7 @@ fn label(app: &App, id: i32, hwnd: HWND, kind: Kind, language: Language) -> Stri
         E_LED_COUNT => "Число LED",
         E_ROUTE_DEVICE => "Устройство подсветки",
         E_ROUTE_SOURCE => "Источник экрана",
-        _ => "Параметр",
+        _ => language.text("Параметр", "Setting"),
     }
     .into()
 }
