@@ -208,9 +208,15 @@ impl Painter {
         self.text(
             hdc,
             if view.native_lighting {
-                "Аппаратная подсветка · проверяйте статусы устройств"
+                view.text(
+                    "Аппаратная подсветка · проверяйте статусы устройств",
+                    "Hardware lighting · Check output status in Devices",
+                )
             } else {
-                "Предпросмотр · аппаратная подсветка выключена"
+                view.text(
+                    "Предпросмотр · аппаратная подсветка выключена",
+                    "Preview · Hardware lighting is off",
+                )
             },
             self.rect(24, 52, width - 48, 22),
             false,
@@ -231,7 +237,11 @@ impl Painter {
         }
         fill(hdc, self.rect(0, height - 45, width, 1), LINE)?;
         let status = if view.dirty {
-            format!("* {} · Есть несохранённые изменения", view.status)
+            format!(
+                "* {} · {}",
+                view.status,
+                view.text("Есть несохранённые изменения", "Unsaved changes")
+            )
         } else {
             view.status.to_owned()
         };
@@ -248,12 +258,12 @@ impl Painter {
 
     fn properties(&self, hdc: HDC, width: i32, view: &View<'_>) -> Result<(), String> {
         let title = match view.page {
-            Page::Devices => "Устройства и расположение",
-            Page::Ambient => "Подсветка экрана",
+            Page::Devices => view.text("Устройства и расположение", "Devices and layout"),
+            Page::Ambient => view.text("Подсветка экрана", "Screen lighting"),
             Page::Lcd => "LCD",
-            Page::Temperatures => "Температуры и источники",
-            Page::Sources => "Датчики и привязки",
-            Page::Connections => "Подключения устройств",
+            Page::Temperatures => view.text("Температуры и источники", "Temperatures and sources"),
+            Page::Sources => view.text("Датчики и привязки", "Sensors and bindings"),
+            Page::Connections => view.text("Подключения устройств", "Device connections"),
             _ => return Ok(()),
         };
         self.text(
@@ -275,7 +285,7 @@ impl Painter {
         // The native target/property lists, accessible descriptions, value
         // editors and action buttons are drawn by their actual child controls.
         match view.page {
-            Page::Ambient => self.ambient_preview(hdc, right_panel(width), view.ambient_colors),
+            Page::Ambient => self.ambient_preview(hdc, right_panel(width), view),
             Page::Lcd => self.lcd_preview(
                 hdc,
                 right_panel(width),
@@ -286,20 +296,15 @@ impl Painter {
         }
     }
 
-    fn ambient_preview(
-        &self,
-        hdc: HDC,
-        x: i32,
-        colors: Option<&[crate::lighting::color::Rgb]>,
-    ) -> Result<(), String> {
+    fn ambient_preview(&self, hdc: HDC, x: i32, view: &View<'_>) -> Result<(), String> {
         let frame = self.rect(x, 430, 280, 50);
         fill(hdc, frame, LINE)?;
         let inner = self.rect(x + 1, 431, 278, 48);
         fill(hdc, inner, HEADER)?;
-        let Some(colors) = colors.filter(|colors| !colors.is_empty()) else {
+        let Some(colors) = view.ambient_colors.filter(|colors| !colors.is_empty()) else {
             self.text(
                 hdc,
-                "Кадр ещё не получен",
+                view.text("Кадр ещё не получен", "Waiting for a frame"),
                 self.rect(x + 10, 436, 260, 36),
                 false,
                 MUTED,
@@ -307,7 +312,10 @@ impl Painter {
             )?;
             return self.text(
                 hdc,
-                "Цвета появятся после получения кадра.",
+                view.text(
+                    "Цвета появятся после получения кадра.",
+                    "Colors appear when a frame is available.",
+                ),
                 self.rect(x, 490, 280, 40),
                 false,
                 MUTED,
@@ -339,7 +347,14 @@ impl Painter {
                 rgb(color.r, color.g, color.b),
             )?;
         }
-        let caption = if colors.len() > count {
+        let caption = if view.english {
+            let sampled = if colors.len() > count {
+                ", sampled"
+            } else {
+                ""
+            };
+            format!("Preview · {} points{sampled}", colors.len())
+        } else if colors.len() > count {
             format!("Предпросмотр · {} точек, выборка", colors.len())
         } else {
             format!("Предпросмотр · {} точек", colors.len())
@@ -441,7 +456,7 @@ impl Painter {
         let content_width = right - CONTENT_LEFT - 24;
         self.text(
             hdc,
-            "Сцена",
+            view.text("Сцена", "Scene"),
             self.rect(CONTENT_LEFT, 110, content_width, 32),
             true,
             TEXT,
@@ -452,14 +467,24 @@ impl Painter {
             self.canvas(hdc, area, view)?;
         }
         let canvas = &view.project.setup.canvas;
-        self.text(
-            hdc,
-            &format!(
+        let canvas_summary = if view.english {
+            format!(
+                "Layout {} × {} · {} points · Palette",
+                canvas.width,
+                canvas.height,
+                canvas.points.len()
+            )
+        } else {
+            format!(
                 "Схема {} × {} · точек: {} · палитра",
                 canvas.width,
                 canvas.height,
                 canvas.points.len()
-            ),
+            )
+        };
+        self.text(
+            hdc,
+            &canvas_summary,
             self.rect(CONTENT_LEFT, height - 172, content_width, 24),
             false,
             MUTED,
@@ -477,17 +502,31 @@ impl Painter {
                 rgb((color >> 16) as u8, (color >> 8) as u8, color as u8),
             )?;
         }
-        let on = |value| if value { "вкл." } else { "выкл." };
+        let on = |value| {
+            if value {
+                view.text("вкл.", "on")
+            } else {
+                view.text("выкл.", "off")
+            }
+        };
         self.text(
             hdc,
             &format!(
-                "ПК: {} · дверь: {}. {}",
+                "{}: {} · {}: {}. {}",
+                view.text("ПК", "PC"),
                 on(view.pc_on),
+                view.text("дверь", "door strip"),
                 on(view.door_on),
                 if view.native_lighting {
-                    "Аппаратный вывод · статусы передачи на вкладке устройств."
+                    view.text(
+                        "Аппаратный вывод · статусы передачи на вкладке устройств.",
+                        "Hardware output · Check output status in Devices.",
+                    )
                 } else {
-                    "Изменения видны только в предпросмотре."
+                    view.text(
+                        "Изменения видны только в предпросмотре.",
+                        "Changes only affect the preview.",
+                    )
                 }
             ),
             self.rect(CONTENT_LEFT, height - 92, content_width, 40),
@@ -508,7 +547,10 @@ impl Painter {
         if canvas.points.is_empty() {
             self.text(
                 hdc,
-                "В проекте пока нет точек.\nОткройте сохранённую сцену со схемой устройств.",
+                view.text(
+                    "В проекте пока нет точек.\nОткройте сохранённую сцену со схемой устройств.",
+                    "The layout has no points yet.\nOpen a saved scene with a device layout.",
+                ),
                 RECT {
                     left: area.left + self.px(24),
                     top: area.top + (area.bottom - area.top) / 2 - self.px(30),
@@ -532,7 +574,10 @@ impl Painter {
         if view.colors.len() != canvas.points.len() {
             self.text(
                 hdc,
-                "Кадр предпросмотра ещё не рассчитан.",
+                view.text(
+                    "Кадр предпросмотра ещё не рассчитан.",
+                    "Waiting for the preview frame.",
+                ),
                 RECT {
                     left: area.left + self.px(24),
                     top: area.top + self.px(24),
@@ -604,7 +649,7 @@ impl Painter {
     fn schedule(&self, hdc: HDC, width: i32, _height: i32, view: &View<'_>) -> Result<(), String> {
         self.text(
             hdc,
-            "Расписание",
+            view.text("Расписание", "Schedule"),
             self.rect(CONTENT_LEFT, 110, width - CONTENT_LEFT - 24, 32),
             true,
             TEXT,
@@ -612,7 +657,7 @@ impl Painter {
         )?;
         self.text(
             hdc,
-            "Суточные правила проекта. Системное время и работающие устройства не меняются.",
+            view.text("Суточные правила проекта. Системное время и работающие устройства не меняются.", "Daily schedule for this profile. System time and current device states are unchanged."),
             self.rect(CONTENT_LEFT, 148, width - CONTENT_LEFT - 24, 24),
             false,
             MUTED,
@@ -625,8 +670,8 @@ impl Painter {
             return Ok(());
         }
         for (start, y, color, label) in [
-            (schedule.times[0], 454, WARM, "ПК"),
-            (schedule.times[1], 482, DOOR, "Дверь"),
+            (schedule.times[0], 454, WARM, view.text("ПК", "PC")),
+            (schedule.times[1], 482, DOOR, view.text("Дверь", "Door")),
         ] {
             self.text(
                 hdc,
@@ -665,9 +710,12 @@ impl Painter {
         self.text(
             hdc,
             &format!(
-                "ПК {} · дверь {} · всё выключается {}",
+                "{} {} · {} {} · {} {}",
+                view.text("ПК", "PC"),
                 time(schedule.times[0]),
+                view.text("дверь", "door strip"),
                 time(schedule.times[1]),
+                view.text("всё выключается", "all lights off"),
                 time(schedule.times[2])
             ),
             self.rect(CONTENT_LEFT, 540, width - CONTENT_LEFT - 24, 22),
@@ -676,19 +724,25 @@ impl Painter {
             false,
         )?;
         let state = if !schedule.enabled {
-            "выключено"
+            view.text("выключено", "off")
         } else if schedule.paused {
-            "на паузе"
+            view.text("на паузе", "paused")
         } else {
             if view.native_lighting {
-                "включено для устройств"
+                view.text("включено для устройств", "on for devices")
             } else {
-                "включено для предпросмотра"
+                view.text("включено для предпросмотра", "on for preview")
             }
         };
         self.text(
             hdc,
-            &format!("Часовой пояс: {} · расписание {}", schedule.timezone, state),
+            &format!(
+                "{}: {} · {} {}",
+                view.text("Часовой пояс", "Time zone"),
+                schedule.timezone,
+                view.text("расписание", "schedule"),
+                state
+            ),
             self.rect(CONTENT_LEFT, 568, width - CONTENT_LEFT - 24, 22),
             false,
             MUTED,
