@@ -1779,6 +1779,18 @@ console.log('PASS: Alice sends one explicit batch, intersects capabilities, and 
  const beforePreview=commands.length;
  click({preview:light.id});
  assert.equal(commands.length,beforePreview);
+ assert.match(mainMarkup,/data-alice-scene="lamp-scene"[^>]*>Лампа · Настольная/,'the editor shows the saved scene lamp');
+ click({aliceScene:light.id});
+ assert.equal(find('#alice-scene-scope').hidden,false);
+ assert.equal(find('#alice-direct-actions').hidden,true);
+ assert.equal(find('#alice-color-actions').hidden,true);
+ assert.equal(find('#alice-bound-lamp').textContent,'Выбрана лампа «Настольная».');
+ assert.deepEqual(commands.slice(beforePreview).map(command=>command.op),['alice'],'opening binding settings does not apply the scene');
+ click({action:'alice-close'});
+ vm.runInContext('loadEntry(state.library.find(entry=>entry.id==="plain-scene"))',context);
+ assert.match(mainMarkup,/data-alice-scene="plain-scene"[^>]*>Добавить лампу/);
+ assert.doesNotMatch(mainMarkup,/data-alice-scene="lamp-scene"/,'the plain scene does not inherit the previous binding');
+ assert.match(vm.runInContext('selectedId=null;renderScene()',context),/Сохраните сцену в библиотеку/);
  click({apply:plain.id});
  const plainApply=commands.at(-1);
  assert.equal(plainApply.id,plain.id);
