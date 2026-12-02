@@ -1776,7 +1776,9 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     "prismestra-local-input.json",
                 )
             };
-            if let Some(path) = super::file_dialog_named(hwnd, true, filter, extension, name)? {
+            if let Some(path) =
+                super::file_dialog_named(hwnd, state.language, true, filter, extension, name)?
+            {
                 if game {
                     let valid_name = path
                         .file_name()

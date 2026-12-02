@@ -2766,30 +2766,55 @@ struct State {
     pending_power: Cell<resident::PowerIntent>,
     final_stop_render: Cell<FinalStopRender>,
 }
-fn dialog(hwnd: HWND, save: bool) -> Result<Option<PathBuf>, String> {
-    profile_dialog(hwnd, save, false)
+fn dialog(hwnd: HWND, language: Language, save: bool) -> Result<Option<PathBuf>, String> {
+    profile_dialog(hwnd, language, save, false)
 }
-fn profile_dialog(hwnd: HWND, save: bool, bundle: bool) -> Result<Option<PathBuf>, String> {
-    let filter = if bundle {
-        "Профиль с GIF и шрифтами (*.zip)\0*.zip\0\0"
+fn profile_dialog_filter(language: Language, save: bool, bundle: bool) -> &'static str {
+    if bundle {
+        language.text(
+            "Профиль с GIF и шрифтами (*.zip)\0*.zip\0\0",
+            "Profile with GIFs and fonts (*.zip)\0*.zip\0\0",
+        )
     } else if save {
-        "Профиль без файлов медиа (*.json)\0*.json\0\0"
+        language.text(
+            "Профиль без файлов медиа (*.json)\0*.json\0\0",
+            "Profile without media files (*.json)\0*.json\0\0",
+        )
     } else {
-        "Профили (*.json;*.zip)\0*.json;*.zip\0\0"
-    };
-    file_dialog(hwnd, save, filter, if bundle { "zip" } else { "json" })
+        language.text(
+            "Профили (*.json;*.zip)\0*.json;*.zip\0\0",
+            "Profiles (*.json;*.zip)\0*.json;*.zip\0\0",
+        )
+    }
+}
+fn profile_dialog(
+    hwnd: HWND,
+    language: Language,
+    save: bool,
+    bundle: bool,
+) -> Result<Option<PathBuf>, String> {
+    let filter = profile_dialog_filter(language, save, bundle);
+    file_dialog(
+        hwnd,
+        language,
+        save,
+        filter,
+        if bundle { "zip" } else { "json" },
+    )
 }
 fn file_dialog(
     hwnd: HWND,
+    language: Language,
     save: bool,
     filter: &str,
     extension: &str,
 ) -> Result<Option<PathBuf>, String> {
-    file_dialog_named(hwnd, save, filter, extension, "")
+    file_dialog_named(hwnd, language, save, filter, extension, "")
 }
 
 fn file_dialog_named(
     hwnd: HWND,
+    language: Language,
     save: bool,
     filter: &str,
     extension: &str,
@@ -2798,14 +2823,22 @@ fn file_dialog_named(
     let mut file = [0u16; 32768];
     let name = wide(initial_name);
     if name.len() > file.len() {
-        return Err("File name is too long".into());
+        return Err(language
+            .text("Имя файла слишком длинное", "The file name is too long")
+            .into());
     }
     file[..name.len()].copy_from_slice(&name);
     let filter = wide(filter);
+    let title = wide(if save {
+        language.text("Сохранить файл", "Save file")
+    } else {
+        language.text("Открыть файл", "Open file")
+    });
     let mut o = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
         lpstrFilter: filter.as_ptr(),
+        lpstrTitle: title.as_ptr(),
         lpstrFile: file.as_mut_ptr(),
         nMaxFile: file.len() as u32,
         lpstrDefExt: null(),
@@ -2819,7 +2852,9 @@ fn file_dialog_named(
         ..Default::default()
     };
     let ext = wide(extension);
-    o.lpstrDefExt = ext.as_ptr();
+    if !extension.is_empty() {
+        o.lpstrDefExt = ext.as_ptr();
+    }
     let okay = unsafe {
         if save {
             GetSaveFileNameW(&mut o)
@@ -2832,14 +2867,21 @@ fn file_dialog_named(
         if e == 0 {
             return Ok(None);
         }
-        return Err(format!("Ошибка диалога файла0x{e:x}"));
+        return Err(format!(
+            "{} (0x{e:x})",
+            language.text(
+                "Не удалось открыть окно выбора файла",
+                "Could not open the file dialog"
+            )
+        ));
     }
     let end = file
         .iter()
         .position(|c| *c == 0)
-        .ok_or("Незавершённый путь файла")?;
+        .ok_or(language.text("Незавершённый путь файла", "Incomplete file path"))?;
     Ok(Some(PathBuf::from(
-        String::from_utf16(&file[..end]).map_err(|_| "Путь неUTF16")?,
+        String::from_utf16(&file[..end])
+            .map_err(|_| language.text("Неверный путь файла", "Invalid file path"))?,
     )))
 }
 fn save_dialog(hwnd: HWND, state: &State) -> Result<bool, String> {
@@ -2885,7 +2927,7 @@ fn save_dialog(hwnd: HWND, state: &State) -> Result<bool, String> {
         }
     }
     let standalone_path = if root.is_none() {
-        let Some(path) = dialog(hwnd, true)? else {
+        let Some(path) = dialog(hwnd, state.language, true)? else {
             return Ok(false);
         };
         Some(path)
@@ -2966,33 +3008,27 @@ fn profile_close_decision(
 fn confirm_discard(hwnd: HWND, state: &State) -> Result<bool, String> {
     Ok(confirm_profile_close(hwnd, state)? != ProfileCloseDecision::Cancel)
 }
-fn asset_dialog(hwnd: HWND, font: bool) -> Result<Option<PathBuf>, String> {
-    let mut file = [0u16; 32768];
-    let filter = wide(if font {
-        "Шрифт (*.ttf;*.otf)\0*.ttf;*.otf\0Все файлы\0*.*\0\0"
+fn asset_dialog_filter(language: Language, font: bool) -> &'static str {
+    if font {
+        language.text(
+            "Шрифт (*.ttf;*.otf)\0*.ttf;*.otf\0Все файлы\0*.*\0\0",
+            "Fonts (*.ttf;*.otf)\0*.ttf;*.otf\0All files\0*.*\0\0",
+        )
     } else {
-        "Анимация / изображение\0*.gif;*.png;*.apng;*.jpg;*.jpeg;*.bmp\0Все файлы\0*.*\0\0"
-    });
-    let mut o = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFilter: filter.as_ptr(),
-        lpstrFile: file.as_mut_ptr(),
-        nMaxFile: file.len() as u32,
-        Flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST,
-        ..Default::default()
-    };
-    if unsafe { GetOpenFileNameW(&mut o) } == 0 {
-        let e = unsafe { CommDlgExtendedError() };
-        if e == 0 {
-            return Ok(None);
-        }
-        return Err(format!("Не удалось выбрать файл: {e:x}"));
+        language.text(
+            "Анимация / изображение\0*.gif;*.png;*.apng;*.jpg;*.jpeg;*.bmp\0Все файлы\0*.*\0\0",
+            "Animations and images\0*.gif;*.png;*.apng;*.jpg;*.jpeg;*.bmp\0All files\0*.*\0\0",
+        )
     }
-    let end = file.iter().position(|c| *c == 0).ok_or("Неверный путь")?;
-    Ok(Some(PathBuf::from(
-        String::from_utf16(&file[..end]).map_err(|_| "Неверный путь")?,
-    )))
+}
+fn asset_dialog(hwnd: HWND, language: Language, font: bool) -> Result<Option<PathBuf>, String> {
+    file_dialog(
+        hwnd,
+        language,
+        false,
+        asset_dialog_filter(language, font),
+        "",
+    )
 }
 fn import_asset(app: &mut App, path: &Path, key: &str) -> Result<(), String> {
     let limit = if key == "font" {
@@ -3072,7 +3108,7 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
                 a.context_revision,
             )
         };
-        let Some(path) = asset_dialog(hwnd, key == "font")? else {
+        let Some(path) = asset_dialog(hwnd, state.language, key == "font")? else {
             return Ok(());
         };
         let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
@@ -3102,7 +3138,7 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
             .as_ref()
             .and_then(|app| app.installed_profile_root.clone())
             .ok_or("Profile copy is only available in installed mode")?;
-        let Some(path) = dialog(hwnd, true)? else {
+        let Some(path) = dialog(hwnd, state.language, true)? else {
             return Ok(());
         };
         let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
@@ -3116,7 +3152,7 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
         return Ok(());
     }
     if id == EXPORT {
-        let Some(path) = profile_dialog(hwnd, true, true)? else {
+        let Some(path) = profile_dialog(hwnd, state.language, true, true)? else {
             return Ok(());
         };
         let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
@@ -3137,7 +3173,7 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
         let fixture: Option<PathBuf> = None;
         let selected = match fixture {
             Some(path) => Some(path),
-            None => dialog(hwnd, false)?,
+            None => dialog(hwnd, state.language, false)?,
         };
         let Some(path) = selected else {
             return Ok(());
@@ -5108,6 +5144,26 @@ mod webview_recovery_stand;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_dialog_translations_keep_the_same_extensions() {
+        fn filters(filter: &str) -> Vec<&str> {
+            assert!(filter.ends_with("\0\0"));
+            filter.split_terminator('\0').skip(1).step_by(2).collect()
+        }
+        for (restricted, full) in [(false, false), (true, false), (true, true)] {
+            let en = profile_dialog_filter(Language::En, restricted, full);
+            let ru = profile_dialog_filter(Language::Ru, restricted, full);
+            assert_ne!(en, ru);
+            assert_eq!(filters(en), filters(ru));
+        }
+        for font in [true, false] {
+            let en = asset_dialog_filter(Language::En, font);
+            let ru = asset_dialog_filter(Language::Ru, font);
+            assert_ne!(en, ru);
+            assert_eq!(filters(en), filters(ru));
+        }
+    }
 
     #[test]
     fn installed_startup_preserves_diagnostics_and_leaves_the_dialog_to_the_executable() {
