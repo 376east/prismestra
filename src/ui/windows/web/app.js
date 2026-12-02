@@ -180,6 +180,7 @@ const glyphs = {
 glyphs.settings='<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="var(--ui-sidebar)"/><circle cx="15" cy="12" r="2" fill="var(--ui-sidebar)"/><circle cx="10" cy="18" r="2" fill="var(--ui-sidebar)"/>';
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${glyphs[name] ?? ''}</svg>`;
 let state = null, draft = null, draftOrigin = null, draftName = ui('Текущая сцена','Current scene'), selectedId = null, draftSwitchId = null;
+const activeSceneTarget = Symbol('active scene');
 let draftDisplayName = draftName;
 let view = 'library', search = '', previewTimer = null, frame = null, commandPending = false, error = '', dialogMode = 'new', dialogReturn = null, savedSceneRequest = null, previewQueued = false, closing = false, nativeAwaitingAck = false, pendingView = null, advancedOpen = false, submittedStages = [], pointerGesture = false, keyGesture = false, composing = false, renderQueued = false, awaitingCommandAck = false, errorIsCommand = false;
 const formStages = new Map();
@@ -1893,7 +1894,7 @@ function checkDraftOrigin() {
 function loadEntry(entry, message=null) {
  editorSceneResult=message?{scene:entry.scene,message}:null;
  draft=clone(entry.scene);
- setDraftOrigin({id:entry.builtIn?null:entry.id,name:entry.name,scene:entry.scene},sceneLabel(entry));
+ setDraftOrigin({id:entry.builtIn?null:entry.id,name:entry.name,scene:entry.scene},entry.displayName??sceneLabel(entry));
  if(view==='editor')render();else changeView('editor');
  requestPreview();
  flushPreview();
@@ -1901,8 +1902,32 @@ function loadEntry(entry, message=null) {
 function openEntry(entry) {
  if(entry.id===selectedId){changeView('editor');return;}
  if(!unsavedDraft()){loadEntry(entry);return;}
- draftSwitchId=entry.id;
- $('#draft-switch-description').textContent=ui(`Сохранить изменения в сцене «${draftName}» перед открытием «${entry.name}»?`,`Save changes to “${draftDisplayName}” before opening “${sceneLabel(entry)}”?`);
+ confirmDraftSwitch(entry.id,entry.name,sceneLabel(entry));
+}
+function activeSceneForEditor() {
+ if(!state)return null;
+ const entry=Object.hasOwn(state,'activeSceneId')?state.library.find(item=>item.id===state.activeSceneId):
+  state.library.find(item=>same(item.scene,state.scene));
+ if(entry&&same(entry.scene,state.scene))return entry;
+ return {id:null,name:null,scene:state.scene,displayName:entry?sceneLabel(entry):ui('Текущая сцена','Current scene')};
+}
+function resolveSceneTarget(id) {
+ return id===activeSceneTarget?activeSceneForEditor():state?.library.find(item=>item.id===id);
+}
+function openActiveScene() {
+ if(!state||busy()||pendingView)return;
+ if(view!=='editor'&&(pageHasEdits()||draftAction)){
+  showDraftBlock(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));
+  return;
+ }
+ const entry=activeSceneForEditor();
+ if(same(draft,entry.scene)&&entry.id===selectedId){changeView('editor');return;}
+ if(!unsavedDraft()){loadEntry(entry);return;}
+ confirmDraftSwitch(activeSceneTarget,entry.name??entry.displayName,entry.displayName??sceneLabel(entry));
+}
+function confirmDraftSwitch(target, name, displayName) {
+ draftSwitchId=target;
+ $('#draft-switch-description').textContent=ui(`Сохранить изменения в сцене «${draftName}» перед открытием «${name}»?`,`Save changes to “${draftDisplayName}” before opening “${displayName}”?`);
  $('#draft-switch').showModal();
  $('#draft-stay').focus();
 }
@@ -2180,7 +2205,7 @@ window.prismestraReceive = message => {
      }
      setDraftOrigin({id:saved.id,name:saved.name,scene:saved.scene});
      requestPreview();
-     const next=state.library.find(item=>item.id===nextId);
+     const next=resolveSceneTarget(nextId);
      if(next){loadEntry(next);return;}
      editorSceneResult={scene:saved.scene,message:savedMessage};
     }
@@ -2627,14 +2652,14 @@ function applyFooter() {
  sendDraftAction(command.op);
 }
 $('#footer-apply').onclick=applyFooter;
-$('#open-active').onclick=()=>changeView('editor');
+$('#open-active').onclick=openActiveScene;
 $('.brand').onclick=event=>{event.preventDefault();changeView('library');};
 $('#sun-icon').innerHTML=icon('sun');
 $('#draft-stay').onclick=stayInDraft;
 $('#draft-switch').addEventListener('cancel',event=>{event.preventDefault();stayInDraft();});
 $('#draft-discard').onclick=()=>{
  if(busy())return;
- const id=closeDraftSwitch(),entry=state.library.find(item=>item.id===id);
+ const id=closeDraftSwitch(),entry=resolveSceneTarget(id);
  if(entry)loadEntry(entry);
 };
 $('#draft-save').onclick=()=>{

@@ -1178,6 +1178,40 @@ context.payload={kind:'snapshot',state:{...draftState,library:[entryA,entryB,{id
 evaluate('window.prismestraReceive(payload)');
 assert.equal(evaluate('selectedId'),entryB.id);
 
+{
+ const ready={...draftState,scene:entryB.scene,activeSceneId:entryB.id,draftScene:entryA.scene,draftOrigin:entryA};
+ const openActive=()=>find('#open-active').onclick();
+ restoreDraft(ready);
+ openActive();
+ assert.equal(evaluate('selectedId'),entryB.id);
+ evaluate('changeView("library")');
+ restoreDraft({...ready,draftScene:draftA.scene,draftOrigin:draftA.origin});
+ const before=commands.length;
+ openActive();
+ assert.equal(find('#draft-switch').open,true);
+ assert.equal(commands.length,before);
+ find('#draft-stay').onclick();
+ assert.equal(evaluate('draft.colors[0]'),0xaabbcc);
+ evaluate('changeView("library")');
+ openActive();
+ find('#draft-save').onclick();
+ assert.equal(commands.at(-1).op,'save_scene');
+ assert.equal(commands.at(-1).id,entryA.id);
+ context.payload={kind:'snapshot',state:{...ready,library:[{...entryA,scene:draftA.scene},entryB]}};
+ evaluate('window.prismestraReceive(payload)');
+ assert.equal(evaluate('selectedId'),entryB.id);
+ assert.ok(!commands.slice(before).some(command=>command.op==='apply_scene'));
+
+ // Active brightness can differ from the saved copy without turning opening into a write.
+ restoreDraft({...ready,scene:{...entryB.scene,brightness:17}});
+ openActive();
+ assert.equal(evaluate('draft.brightness'),17);
+ assert.equal(evaluate('draftDisplayName'),'B');
+ assert.equal(evaluate('selectedId'),null);
+ assert.equal(evaluate('unsavedDraft()'),false);
+}
+console.log('PASS: footer opens the applied scene, protects another draft, and shows its current brightness');
+
 restoreDraft({...draftState,draftScene:draftA.scene,draftOrigin:draftA.origin,library:[{...entryA,name:'Reused ID'},entryB]});
 assert.equal(evaluate('selectedId'),null,'reused source ID does not silently reattach');
 assert.equal(evaluate('draftName'),'A');
