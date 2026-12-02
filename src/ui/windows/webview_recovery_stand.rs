@@ -587,13 +587,13 @@ pub(super) fn exercise_profile_import(state: &State) -> Result<(), String> {
             wait(state, &format!("{case} Connections Apply enabled"), || {
                 eval(
                     view,
-                    "!!document.querySelector('[data-native-action=\"1818\"]:enabled')",
+                    "state?.nativeForm?.page==='connections'&&!!document.querySelector('#footer-apply:enabled')",
                 )
                 .as_deref()
                     == Ok("true")
             })
             .map_err(diagnostics)?;
-            click_import_control(view, "[data-native-action=\"1818\"]")?;
+            click_import_control(view, "#footer-apply")?;
         } else {
             unsafe { SendMessageW(hwnd, WM_COMMAND, NAV_CONNECTIONS as usize, 0) };
             if extension == "json" {

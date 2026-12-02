@@ -1959,6 +1959,7 @@ async function checkOutputStatusCopy() {
  evaluate('changeView("library")');
  assert.equal(evaluate('view'),'editor');
  assert.equal(evaluate('send({op:"save"},true)'),false);
+ evaluate('draft.brightness=(state.scene.brightness+1)%100;syncControls()');
  const draftMessage=find('#draft-feedback-message');
  assert.match(draftMessage.textContent,/Раскладка не применена/);
  assert.equal(find('#footer-apply').disabled,false);
@@ -1976,6 +1977,8 @@ async function checkOutputStatusCopy() {
  assert.match(draftMessage.textContent,/Раскладка не применена/);
  receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:false}});
  assert.equal(draftMessage.textContent,'');
+ assert.equal(find('#footer-apply').title,'Применить сцену','the scene draft stays available after confirming the layout');
+ assert.equal(find('#footer-apply').disabled,false);
  receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:true}});
  evaluate('changeView("library")');
  find('#footer-apply').onclick();
