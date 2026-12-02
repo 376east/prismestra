@@ -344,6 +344,7 @@ pub(super) fn module_dialog(hwnd: HWND, state: &State) -> Result<(), String> {
     };
     let Some(path) = file_dialog(
         hwnd,
+        language,
         false,
         if draft.family == Family::FanControl {
             language.text(

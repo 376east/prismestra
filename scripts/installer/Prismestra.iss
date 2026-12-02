@@ -62,6 +62,64 @@ en.OpenFromStartMenu=Open Prismestra from the Start menu.
 ru.OpenFromStartMenu=Откройте Prismestra из меню «Пуск».
 en.OpenFromInstallFolder=Open %1 (use the --installed argument).
 ru.OpenFromInstallFolder=Запустите %1 с параметром --installed.
+en.DowngradeVersion=Prismestra %1 is already installed. This Setup is for %2.
+ru.DowngradeVersion=Уже установлена Prismestra %1. Этот установщик предназначен для версии %2.
+en.DowngradeAdvice=Use Setup for your installed version or a newer release.
+ru.DowngradeAdvice=Запустите установщик текущей или более новой версии.
+en.ConflictingStartupOptions=Select only one sign-in startup option.
+ru.ConflictingStartupOptions=Выберите только один вариант запуска при входе.
+en.ExistingInstallUnverified=Setup could not verify the existing installation. If an update was interrupted, run the same Setup again. See the Setup log for details.
+ru.ExistingInstallUnverified=Не удалось проверить существующую установку. Если обновление прервалось, снова запустите тот же установщик. Подробности есть в журнале установки.
+en.ManagedUpdateAccount=Open Setup from the ordinary Windows session that owns Prismestra and use the same account for elevation. The existing managed PC installation must be available.
+ru.ManagedUpdateAccount=Запустите установщик из обычной учётной записи Windows, которой принадлежит установка Prismestra. Для повышения прав используйте ту же учётную запись. Существующая управляемая установка должна быть доступна.
+en.WebViewStartFailed=Could not start the WebView2 installer.
+ru.WebViewStartFailed=Не удалось запустить установщик WebView2.
+en.WebViewInstallFailed=The required WebView2 Runtime could not be installed.
+ru.WebViewInstallFailed=Не удалось установить необходимую среду выполнения WebView2.
+en.WebViewUnverified=Setup could not verify the required WebView2 Runtime.
+ru.WebViewUnverified=Не удалось проверить наличие необходимой среды выполнения WebView2.
+en.WebViewOfflineAdvice=Check your Internet connection or use Prismestra Offline Setup from the release page.
+ru.WebViewOfflineAdvice=Проверьте подключение к интернету или скачайте автономный установщик Prismestra со страницы выпуска.
+en.VcStartFailed=Could not start the offline Visual C++ installer.
+ru.VcStartFailed=Не удалось запустить автономный установщик Visual C++.
+en.VcInstallFailed=The required x64 Visual C++ runtime could not be installed.
+ru.VcInstallFailed=Не удалось установить необходимые компоненты Visual C++ для x64.
+en.VcVersionUnverified=Setup could not verify the minimum x64 Visual C++ runtime version.
+ru.VcVersionUnverified=Не удалось проверить, что установлена необходимая версия компонентов Visual C++ для x64.
+en.SetupCloseFailed=Setup could not close Prismestra or verify its installation folder.%n%nIf Prismestra is running, apply or discard any pending changes, then choose Exit Prismestra from the notification area and run Setup again. If Prismestra is already closed, check the Setup log for details.
+ru.SetupCloseFailed=Установщик не смог закрыть Prismestra или проверить папку установки.%n%nЕсли Prismestra запущена, примените или отмените правки и выберите «Выйти» в области уведомлений. Затем запустите установщик снова. Если Prismestra уже закрыта, проверьте журнал установки.
+en.InstallDirectoryFailed=Setup could not prepare the protected Program Files directory.
+ru.InstallDirectoryFailed=Не удалось подготовить защищённую папку в Program Files.
+en.UpdatePreparationFailed=Setup could not prepare a recoverable installation update. See the Setup log for details.
+ru.UpdatePreparationFailed=Не удалось подготовить обновление с возможностью восстановления. Подробности есть в журнале установки.
+en.UpdateUnfinished=Prismestra Setup did not finish the update. Run the same Setup again to recover. See the Setup log for details.
+ru.UpdateUnfinished=Установщик Prismestra не завершил обновление. Для восстановления снова запустите тот же установщик. Подробности есть в журнале установки.
+en.StartupPreferenceDeferred=Setup could not change sign-in startup. To try again, double-click Setup from your usual Windows account.
+ru.StartupPreferenceDeferred=Не удалось изменить запуск при входе. Чтобы повторить попытку, запустите установщик двойным щелчком из своей обычной учётной записи Windows.
+en.PawnIODeferred=Setup could not install PawnIO. Some RAM and motherboard lights may be unavailable.
+ru.PawnIODeferred=Не удалось установить PawnIO. Подсветка некоторых модулей памяти и материнских плат может быть недоступна.
+en.InstalledAccessCheckFailed=The installed Prismestra files did not pass access checks.
+ru.InstalledAccessCheckFailed=Не удалось подтвердить права доступа к установленным файлам Prismestra.
+en.LegacyStartupPermissionsDeferred=Your Prismestra profile was imported. Setup kept the old Prismestra sign-in tasks enabled because it could not verify Task Scheduler permissions.%n%nIn Task Scheduler, review only the entries whose actions reference the folder where you ran the previous version of Prismestra. See the Setup log for the exact reason.
+ru.LegacyStartupPermissionsDeferred=Профиль Prismestra импортирован. Установщик оставил прежние задачи запуска при входе включёнными, поскольку не удалось проверить разрешения планировщика заданий.%n%nВ планировщике заданий проверьте только записи, в действиях которых указана папка запуска прежней версии Prismestra. Точная причина указана в журнале установки.
+en.UninstallUpdatePending=Finish the interrupted update with the same Prismestra Setup before uninstalling.
+ru.UninstallUpdatePending=Перед удалением завершите прерванное обновление с помощью того же установщика Prismestra.
+en.UninstallPolicyOwnerInvalid=The Prismestra policy ownership entry is invalid. See the uninstall log for details.
+ru.UninstallPolicyOwnerInvalid=Запись о владельце политики Prismestra недействительна. Подробности есть в журнале удаления.
+en.UninstallPolicyUnverified=Could not verify the installer-owned managed PC policy. See the uninstall log for details.
+ru.UninstallPolicyUnverified=Не удалось проверить политику управляемого ПК, настроенную установщиком Prismestra. Подробности есть в журнале удаления.
+en.UninstallAppUnverified=Could not verify the installer-owned Prismestra application. See the uninstall log for details.
+ru.UninstallAppUnverified=Не удалось проверить экземпляр Prismestra, добавленный установщиком. Подробности есть в журнале удаления.
+en.UninstallCloseFailed=The uninstaller could not close Prismestra or verify its installation folder.%n%nIf Prismestra is running, apply or discard any pending changes, then choose Exit Prismestra from the notification area and try uninstalling again. If Prismestra is already closed, check the uninstall log for details.
+ru.UninstallCloseFailed=Программа удаления не смогла закрыть Prismestra или проверить папку установки.%n%nЕсли Prismestra запущена, примените или отмените правки и выберите «Выйти» в области уведомлений. Затем повторите удаление. Если Prismestra уже закрыта, проверьте журнал удаления.
+en.UninstallStartupRemoveFailed=Could not remove installer-owned Prismestra sign-in tasks. See the uninstall log for details.
+ru.UninstallStartupRemoveFailed=Не удалось удалить задачи запуска Prismestra при входе, созданные установщиком. Подробности есть в журнале удаления.
+en.UninstallRestartedApp=Prismestra started again during uninstall and could not be closed. Exit Prismestra from the notification area and try uninstalling again.
+ru.UninstallRestartedApp=Во время удаления Prismestra запустилась снова, и её не удалось закрыть. Выберите «Выйти» в области уведомлений и повторите удаление.
+en.UninstallPolicyRemoveFailed=Could not remove the installer-owned managed PC policy.
+ru.UninstallPolicyRemoveFailed=Не удалось удалить политику управляемого ПК, настроенную установщиком Prismestra.
+en.UninstallPolicyOwnerRemoveFailed=Could not remove the Prismestra policy ownership entry.
+ru.UninstallPolicyOwnerRemoveFailed=Не удалось удалить запись о владельце политики Prismestra.
 
 [Tasks]
 #ifdef LifecycleTest
@@ -601,14 +659,14 @@ begin
     StrToVersion(DisplayVersion, InstalledVersion) and
     StrToVersion('{#InstallerVersion}', SetupVersion) and
     (ComparePackedVersion(InstalledVersion, SetupVersion) > 0) then begin
-    Result := 'Prismestra ' + DisplayVersion + ' is already installed. This Setup is for {#InstallerVersion}.'#13#10#13#10 +
-      'Use Setup for your installed version or a newer release.';
+    Result := FmtMessage(CustomMessage('DowngradeVersion'), [DisplayVersion, '{#InstallerVersion}']) + #13#10#13#10 +
+      CustomMessage('DowngradeAdvice');
     Log(Result);
     Exit;
   end;
 #ifndef LifecycleTest
   if StartupUpdate and WizardIsTaskSelected('autostart') and WizardIsTaskSelected('disableautostart') then begin
-    Result := 'Select only one sign-in startup option.';
+    Result := CustomMessage('ConflictingStartupOptions');
     Log(Result);
     Exit;
   end;
@@ -616,50 +674,48 @@ begin
   if not GuardInstall('Check') or not ReadUpdateOwner(UpdateOwner) or
     not RunSetupUpgrade('--inspect-upgrade', UpdateOwner, State) or
     ((State <> 'managed') and (State <> 'ordinary')) then begin
-    Result := 'Setup could not verify the existing installation. If an update was interrupted, run the same Setup again. See the Setup log for details.';
+    Result := CustomMessage('ExistingInstallUnverified');
     Exit;
   end;
   ManagedUpdate := State = 'managed';
   if ManagedUpdate and ((CurrentSID <> UpdateOwner) or not ProbeOriginalUser(UpdateOwner) or
     not PawnIOPresent) then begin
-    Result := 'Open Setup from the ordinary Windows session that owns Prismestra and use the same account for elevation. The existing managed PC installation must be available.';
+    Result := CustomMessage('ManagedUpdateAccount');
     Exit;
   end;
   { Resolve required runtimes before stopping the existing resident.
     Light can reject missing network access before installing the local VC runtime. }
   if not WebViewReady then begin
     if not InstallPrerequisite('{#WebViewInstaller}', '/silent /install', Code) then
-      Result := 'Could not start the WebView2 installer.'
+      Result := CustomMessage('WebViewStartFailed')
     else if (Code = 3010) or (Code = 1641) then RebootRequired := True
     else if (Code <> 0) and (Code <> 1638) then
-      Result := 'The required WebView2 Runtime could not be installed.'
+      Result := CustomMessage('WebViewInstallFailed')
     else if not WebViewReady then
-      Result := 'Setup could not verify the required WebView2 Runtime.';
+      Result := CustomMessage('WebViewUnverified');
     if Result <> '' then begin
 #ifdef DownloadWebView
       Result := Result + #13#10#13#10 +
-        'Check your Internet connection or use Prismestra Offline Setup from the release page.';
+        CustomMessage('WebViewOfflineAdvice');
 #endif
       Exit;
     end;
   end;
   if not VcRuntimeReady then begin
     if not InstallPrerequisite('vc_redist.x64.exe', '/install /quiet /norestart', Code) then
-      Result := 'Could not start the offline Visual C++ installer.'
+      Result := CustomMessage('VcStartFailed')
     else if (Code = 3010) or (Code = 1641) then begin
       RebootRequired := True;
     end
     else if (Code <> 0) and (Code <> 1638) then
-      Result := 'The required x64 Visual C++ runtime could not be installed.'
+      Result := CustomMessage('VcInstallFailed')
     else if not VcRuntimeReady then
-      Result := 'Setup could not verify the minimum x64 Visual C++ runtime version.';
+      Result := CustomMessage('VcVersionUnverified');
     if Result <> '' then Exit;
   end;
 #endif
   if not GuardInstall('Stop') then begin
-    Result := 'Setup could not close Prismestra or verify its installation folder.'#13#10#13#10 +
-      'If Prismestra is running, apply or discard any pending changes, then choose Exit Prismestra from the notification area and run Setup again. ' +
-      'If Prismestra is already closed, check the Setup log for details.';
+    Result := ExpandConstant('{cm:SetupCloseFailed}');
     Exit;
   end;
 #ifndef LifecycleTest
@@ -679,17 +735,17 @@ begin
 #endif
 #endif
   if (Result = '') and not GuardInstall('Prepare') then
-    Result := 'Setup could not prepare the protected Program Files directory.';
+    Result := CustomMessage('InstallDirectoryFailed');
 #ifndef LifecycleTest
   if (Result = '') and not RunSetupUpgrade('--begin-upgrade', UpdateOwner, State) then
-    Result := 'Setup could not prepare a recoverable installation update. See the Setup log for details.';
+    Result := CustomMessage('UpdatePreparationFailed');
 #endif
 end;
 
 #ifndef LifecycleTest
 function UnfinishedUpdateMessage: String;
 begin
-  Result := 'Prismestra Setup did not finish the update. Run the same Setup again to recover. See the Setup log for details.';
+  Result := CustomMessage('UpdateUnfinished');
 end;
 
 function GetCustomSetupExitCode: Integer;
@@ -733,10 +789,10 @@ begin
   end;
   if StartupPreferenceDeferred then
     Message := Message + #13#10#13#10 +
-      'Setup could not change sign-in startup. To try again, double-click Setup from your usual Windows account.';
+      CustomMessage('StartupPreferenceDeferred');
   if PawnIODeferred then
     Message := Message + #13#10#13#10 +
-      'Setup could not install PawnIO. Some RAM and motherboard lights may be unavailable.';
+      CustomMessage('PawnIODeferred');
   WizardForm.FinishedLabel.Caption := Message;
 end;
 #endif
@@ -751,7 +807,7 @@ var
 begin
   if Step = ssPostInstall then begin
     if not GuardInstall('Check') then
-      RaiseException('The installed Prismestra files did not pass access checks.');
+      RaiseException(CustomMessage('InstalledAccessCheckFailed'));
 #ifndef LifecycleTest
     if not RunSetupUpgrade('--finish-upgrade', UpdateOwner, State) then
       RaiseException(UnfinishedUpdateMessage);
@@ -782,8 +838,7 @@ begin
 #else
   if (Step = ssDone) and not WizardSilent and LegacyStartupPermissionsDeferred then
     SuppressibleMsgBox(
-      'Your Prismestra profile was imported. Setup kept the old Prismestra sign-in tasks enabled because it could not verify Task Scheduler permissions.'#13#10#13#10 +
-      'In Task Scheduler, review only the entries whose actions reference the folder where you ran the previous version of Prismestra. See the Setup log for the exact reason.',
+      ExpandConstant('{cm:LegacyStartupPermissionsDeferred}'),
       mbInformation, MB_OK, IDOK);
 #endif
 end;
@@ -818,31 +873,29 @@ begin
 #ifndef LifecycleTest
   if FileExists(ExpandConstant('{commonappdata}\Prismestra\update-pending.json')) or
     DirExists(ExpandConstant('{commonappdata}\Prismestra\update-pending.json')) then
-    RaiseException('Finish the interrupted update with the same Prismestra Setup before uninstalling.');
+    RaiseException(CustomMessage('UninstallUpdatePending'));
   if not ReadUpdateOwner(SID) then
-    RaiseException('The Prismestra policy ownership entry is invalid. See the uninstall log for details.');
+    RaiseException(CustomMessage('UninstallPolicyOwnerInvalid'));
   if SID <> '-' then begin
     if not RunManagedPolicy('--verify-uninstall', SID) then
-      RaiseException('Could not verify the installer-owned managed PC policy. See the uninstall log for details.');
+      RaiseException(CustomMessage('UninstallPolicyUnverified'));
   end;
   if not RunInstalledPolicy('--verify-uninstall-app') then
-    RaiseException('Could not verify the installer-owned Prismestra application. See the uninstall log for details.');
+    RaiseException(CustomMessage('UninstallAppUnverified'));
 #endif
   if not GuardInstall('Stop') then
-    RaiseException('The uninstaller could not close Prismestra or verify its installation folder.'#13#10#13#10 +
-      'If Prismestra is running, apply or discard any pending changes, then choose Exit Prismestra from the notification area and try uninstalling again. ' +
-      'If Prismestra is already closed, check the uninstall log for details.');
+    RaiseException(ExpandConstant('{cm:UninstallCloseFailed}'));
 #ifndef LifecycleTest
   if not RunInstalledPolicy('--startup-remove-all') then
-    RaiseException('Could not remove installer-owned Prismestra sign-in tasks. See the uninstall log for details.');
+    RaiseException(CustomMessage('UninstallStartupRemoveFailed'));
   { A logon may have started the resident after the first graceful stop. }
   if not GuardInstall('Stop') then
-    RaiseException('Prismestra started again during uninstall and could not be closed. Exit Prismestra from the notification area and try uninstalling again.');
+    RaiseException(CustomMessage('UninstallRestartedApp'));
   if SID <> '-' then begin
     if not RunManagedPolicy('--uninstall', SID) then
-      RaiseException('Could not remove the installer-owned managed PC policy.');
+      RaiseException(CustomMessage('UninstallPolicyRemoveFailed'));
     if not RegDeleteValue(HKLM64, ProductKey, 'PolicySid') then
-      RaiseException('Could not remove the Prismestra policy ownership entry.');
+      RaiseException(CustomMessage('UninstallPolicyOwnerRemoveFailed'));
     RegDeleteKeyIfEmpty(HKLM64, ProductKey);
   end;
 #else

@@ -192,27 +192,47 @@ struct LayoutReview {
 }
 
 impl LayoutReview {
-    fn message(&self) -> String {
+    fn message(&self, language: Language) -> String {
         let mut rows = Vec::new();
         if !self.changes.is_empty() {
-            rows.push("These device maps will be replaced:".to_owned());
+            rows.push(
+                language
+                    .text(
+                        "Раскладка этих устройств изменится:",
+                        "These device maps will be replaced:",
+                    )
+                    .to_owned(),
+            );
             rows.extend(self.changes.iter().map(|change| {
                 if change.configured == change.detected {
                     format!(
-                        "{}: LED positions will change ({} LEDs)",
-                        change.label, change.configured
+                        "{}: {} ({} {})",
+                        change.label,
+                        language.text(
+                            "изменится положение светодиодов",
+                            "LED positions will change"
+                        ),
+                        change.configured,
+                        language.text("светодиодов", "LEDs")
                     )
                 } else {
                     format!(
-                        "{}: {} → {} LEDs",
-                        change.label, change.configured, change.detected
+                        "{}: {} → {} {}",
+                        change.label,
+                        change.configured,
+                        change.detected,
+                        language.text("светодиодов", "LEDs")
                     )
                 }
             }));
         }
         if !self.openrgb_topologies.is_empty() {
             rows.push(
-                "OpenRGB reported a different LED layout or output mode for these devices."
+                language
+                    .text(
+                        "OpenRGB сообщил другую раскладку или режим вывода этих устройств.",
+                        "OpenRGB reported a different LED layout or output mode for these devices.",
+                    )
                     .to_owned(),
             );
             rows.extend(
@@ -223,11 +243,22 @@ impl LayoutReview {
         }
         if !self.disabled.is_empty() {
             rows.push(format!(
-                "These devices will be turned off because their binding was removed: {}.",
+                "{}: {}.",
+                language.text(
+                    "Эти устройства выключатся, потому что их привязки удалены",
+                    "These devices will be turned off because their binding was removed"
+                ),
                 self.disabled.join(", ")
             ));
         }
-        rows.push("\nApply these changes to this session?".into());
+        rows.push(
+            language
+                .text(
+                    "\nПрименить эти изменения в текущем сеансе?",
+                    "\nApply these changes to this session?",
+                )
+                .into(),
+        );
         rows.join("\n")
     }
 }
@@ -366,6 +397,7 @@ fn review_layout(
 }
 
 pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), String> {
+    let language = state.language;
     let (review, stop_epoch, revision) = {
         let mut slot = state.app.try_borrow_mut().map_err(|_| "Editor is busy")?;
         let app = slot.as_mut().ok_or("Editor is unavailable")?;
@@ -390,13 +422,22 @@ pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), 
     let answer = unsafe {
         MessageBoxW(
             hwnd,
-            wide(&review.message()).as_ptr(),
-            wide("Review connection changes").as_ptr(),
+            wide(&review.message(language)).as_ptr(),
+            wide(language.text(
+                "Проверка изменений подключений",
+                "Review connection changes",
+            ))
+            .as_ptr(),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
         )
     };
     if answer == 0 {
-        return Err("Couldn’t open the layout confirmation. Apply again to retry.".into());
+        return Err(language
+            .text(
+                "Не удалось открыть подтверждение раскладки. Нажмите «Применить» ещё раз.",
+                "Couldn’t open the layout confirmation. Apply again to retry.",
+            )
+            .into());
     }
     if answer != IDYES {
         return Ok(());
@@ -2486,8 +2527,22 @@ mod activation_tests {
         assert!(editor.saved_connections_need_apply(&document, &local, &local));
         let (_, cancelled) = proposed_layout(&editor, 42, &document, &local, None).unwrap();
         let cancelled = cancelled.unwrap();
-        assert!(cancelled.message().contains("Desk strip: 120 → 153 LEDs"));
-        assert!(!cancelled.message().contains(&neighbor.label));
+        assert!(
+            cancelled
+                .message(Language::En)
+                .contains("Desk strip: 120 → 153 LEDs")
+        );
+        assert!(
+            cancelled
+                .message(Language::Ru)
+                .contains("Desk strip: 120 → 153 светодиодов")
+        );
+        assert!(
+            cancelled
+                .message(Language::Ru)
+                .contains("Применить эти изменения")
+        );
+        assert!(!cancelled.message(Language::En).contains(&neighbor.label));
         drop(cancelled);
         assert_eq!(document.lighting.setup.devices[0].leds, 120);
         assert_eq!(document.lighting.setup.canvas.points[0].y, 1);
@@ -2608,8 +2663,16 @@ mod activation_tests {
                 .collect::<Vec<_>>(),
             ["sdk", "wled"]
         );
-        assert!(review.message().contains("SDK keys: 1 → 3 LEDs"));
-        assert!(review.message().contains("WLED strip: 1 → 4 LEDs"));
+        assert!(
+            review
+                .message(Language::En)
+                .contains("SDK keys: 1 → 3 LEDs")
+        );
+        assert!(
+            review
+                .message(Language::En)
+                .contains("WLED strip: 1 → 4 LEDs")
+        );
         local.validate(&proposed).unwrap();
 
         let mut edited_local = local.clone();
@@ -2730,10 +2793,10 @@ mod activation_tests {
         );
         assert!(
             approved
-                .message()
+                .message(Language::En)
                 .contains("OpenRGB reported a different LED layout")
         );
-        assert!(approved.message().contains("SDK keys"));
+        assert!(approved.message(Language::En).contains("SDK keys"));
         assert!(review(&previous, Some(&approved)).unwrap().is_none());
         assert!(review(&next, None).unwrap().is_none());
 

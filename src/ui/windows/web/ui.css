@@ -119,12 +119,23 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 .device-id-details{margin-top:12px;overflow-wrap:anywhere}
 .scene-card .art-wrap{height:auto;aspect-ratio:16/9}
 .native-form>.lcd-section,.lcd-readings{grid-column:1/-1}
-.native-properties .lcd-section h2{margin-bottom:12px}
+.native-properties .lcd-section h2{margin-bottom:8px}
+.native-properties .lcd-section .native-form{gap:12px 16px}
+.lcd-device-actions{display:flex;flex-wrap:wrap;gap:8px}
+.lcd-reading-controls{grid-column:1/-1;display:grid;gap:10px;justify-items:stretch}
 .lcd-readings{display:grid;gap:8px}
 .lcd-readings h3{margin:0;font-size:14px}
+.lcd-readings :is(h3,p,small){grid-column:1/-1}
+@media(min-width:781px){.lcd-readings{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .lcd-readings input:invalid{border-color:#d47070}
 .lcd-readings small{color:var(--ui-muted)}
 .settings-links .button,#alice-dialog .button{height:auto;min-height:var(--command-height);max-width:100%;padding-block:6px;white-space:normal}
 #alice-dialog :is(p,label,.native-target){margin-block:8px}
 #alice-dialog p:empty{display:none}
 .alice-actions{display:flex;flex-wrap:wrap;gap:8px}
+#alice-batch-picker{min-inline-size:0;margin:8px 0;padding:8px 12px;border:1px solid var(--ui-border);border-radius:8px}
+#alice-lamp-list{max-block-size:12rem;overflow:auto}
+#alice-dialog #alice-lamp-list label{display:flex;align-items:baseline;gap:8px;margin:0;padding:7px 4px;overflow-wrap:anywhere;cursor:pointer}
+#alice-lamp-list input{flex:none}
+#alice-color-actions{align-items:center;margin-block:8px}
+#alice-dialog #alice-color{width:54px;margin:0;padding:4px}

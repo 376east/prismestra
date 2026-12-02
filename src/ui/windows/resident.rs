@@ -1304,7 +1304,7 @@ fn create_tray_menu(
                     submenu,
                     MF_STRING,
                     SCENE_FIRST as usize + index,
-                    wide(&entry.name.replace('&', "&&")).as_ptr(),
+                    wide(&tray_scene_label(entry, language).replace('&', "&&")).as_ptr(),
                 ) != 0
             });
             if !complete
@@ -1324,6 +1324,19 @@ fn create_tray_menu(
     }
     unsafe { SetMenuDefaultItem(menu, OPEN, 0) };
     Some(menu)
+}
+
+fn tray_scene_label(entry: &Entry, language: Language) -> &str {
+    use crate::lighting::scene::Effect;
+    if language == Language::En {
+        match (entry.id.as_str(), entry.name.as_str(), entry.scene.effect) {
+            ("noise", "Мягкий свет", Effect::NoiseMap) => return "Soft light",
+            ("breathing", "Дыхание", Effect::Breathing) => return "Breathing",
+            ("rainbow", "Радуга", Effect::RainbowWave) => return "Rainbow",
+            _ => {}
+        }
+    }
+    &entry.name
 }
 
 fn tray_menu_placement(
@@ -2725,6 +2738,35 @@ mod tests {
             };
             assert_eq!(commands, [OPEN, OPEN, CHECK_UPDATES, EXIT]);
             assert_eq!(labels, (open.to_owned(), exit.to_owned()));
+        }
+    }
+
+    #[test]
+    fn native_tray_menu_localizes_seed_names_and_preserves_user_titles() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetSubMenu;
+        let scene = default_scene();
+        let mut scenes = Catalog::seeded(&scene).entries;
+        scenes[1].name = "Моя сцена & свет".into();
+        for (language, seed) in [(Language::En, "Soft light"), (Language::Ru, "Мягкий свет")]
+        {
+            let menu = create_tray_menu(language, None, &scenes).expect("native popup menu");
+            let submenu = unsafe { GetSubMenu(menu, 1) };
+            let label = |id| {
+                let mut buffer = [0u16; 64];
+                let length = unsafe {
+                    GetMenuStringW(
+                        submenu,
+                        id,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as i32,
+                        MF_BYCOMMAND,
+                    )
+                };
+                String::from_utf16_lossy(&buffer[..length as usize])
+            };
+            let labels = (label(SCENE_FIRST), label(SCENE_FIRST + 1));
+            unsafe { DestroyMenu(menu) };
+            assert_eq!(labels, (seed.into(), "Моя сцена && свет".into()));
         }
     }
 
