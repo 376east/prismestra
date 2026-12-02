@@ -7,7 +7,7 @@ class Node {constructor(){this.tagName='INPUT';this.validity={valid:true};this.d
 const find=s=>{if(!nodes.has(s))nodes.set(s,new Node());return nodes.get(s);};
 const main=find('#main');let mainMarkup='';Object.defineProperty(main,'innerHTML',{get:()=>mainMarkup,set:markup=>{mainMarkup=markup;for(const match of markup.matchAll(/<input id="(field-\d+)" data-field="([^"]*)" value="([^"]*)"/g)){const field=new Node();field.id=match[1];field.dataset.field=match[2];field.value=match[3];nodes.set('#'+match[1],field);}for(const match of markup.matchAll(/<input id="(native-field-\d+)" data-native-field="([^"]*)" data-native-kind="([^"]*)"[^>]*type="([^"]*)"[^>]*value="([^"]*)"/g)){const field=new Node();field.id=match[1];field.dataset.nativeField=match[2];field.dataset.nativeKind=match[3];field.type=match[4];field.value=match[5];nodes.set('#'+match[1],field);}if(markup.includes('data-local-discard')){const button=new Node();button.dataset.action='discard-page-fields';button.dataset.localDiscard='';nodes.set('local-discard',button);}for(const match of markup.matchAll(/<canvas data-library-preview="([^"]*)"/g)){const canvas=new Node();canvas.dataset.libraryPreview=match[1];nodes.set('library-canvas-'+match[1],canvas);}}});
 const document={querySelector:find,querySelectorAll:selector=>[...nodes.values()].filter(n=>selector==='[data-output-retry]'?n.dataset.outputRetry!==undefined:selector==='[data-local-discard]'?n.dataset.localDiscard!==undefined:selector==='[data-library-preview]'?n.dataset.libraryPreview!==undefined:selector==='[data-native-kind="secret"]'?n.dataset.nativeKind==='secret':selector==='[data-native-control]'?(n.dataset.nativeField!==undefined||n.dataset.nativeAction!==undefined):n.dataset.action),getElementById:id=>find('#'+id),createElement:()=>new Node(),body:new Node(),activeElement:null,addEventListener:(name,fn)=>events[name]=fn};
-const context=vm.createContext({document,window:{addEventListener:(name,fn)=>events[name]=fn,ipc:{postMessage:v=>commands.push(JSON.parse(v))}},requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:s=>s},structuredClone,setTimeout:()=>1,clearTimeout(){},console});
+const context=vm.createContext({document,window:{addEventListener:(name,fn)=>events[name]=fn,ipc:{postMessage:v=>commands.push(JSON.parse(v))}},requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:s=>s},structuredClone,TextEncoder,performance,setTimeout:()=>1,clearTimeout(){},console});
 vm.runInContext(source,context);
 const nativeClick=events.click;
 assert.equal(commands[0].op,'snapshot');
@@ -317,7 +317,8 @@ console.log('PASS: first click saves staged connection text only when the host c
  const activate={id:1818,label:'Apply bindings',enabled:true};
  const form={page:'connections',dirty:false,needsApply:false,fields:[field],actions:[save,activate],notes:[]};
  const snapshot=(nativeForm,connectionBindingSaved)=>{
-  context.payload={kind:'snapshot',connectionBindingSaved,state:{...structuredClone(initial),nativeForm}};
+  context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm}};
+  if(connectionBindingSaved!==undefined)context.payload.connectionBindingSaved=connectionBindingSaved;
   vm.runInContext('window.prismestraReceive(payload)',context);
  };
  const footer=find('#footer-apply');
@@ -363,6 +364,78 @@ console.log('PASS: first click saves staged connection text only when the host c
  assert.deepEqual(commands.at(-1),{op:'native_action',id:1818,fields:[],editor_fields:[]});
  snapshot(form);
  assert.equal(footer.disabled,true,'after the detected map is applied the same binding stays clean');
+
+ const originalTimers={setTimeout:context.setTimeout,clearTimeout:context.clearTimeout,performance:context.performance};
+ const timeoutMs=vm.runInContext('connectionSaveTimeoutMs',context);
+ const deadlines=new Map(),cancelled=new Set();
+ let clock=0;
+ context.performance={now:()=>clock};
+ context.setTimeout=(callback,delay)=>{
+  if(delay!==timeoutMs)return originalTimers.setTimeout(callback,delay);
+  const id=deadlines.size+2;
+  deadlines.set(id,callback);
+  return id;
+ };
+ context.clearTimeout=id=>{if(deadlines.has(id))cancelled.add(id);};
+ const edit=value=>{
+  const input=find('#native-field-0');
+  input.value=value;
+  events.input({target:input});
+ };
+ try {
+  const oversized='я'.repeat(33_000);
+  edit(oversized);
+  const beforeOversize=commands.length;
+  footer.onclick();
+  assert.equal(commands.length,beforeOversize,'the UTF-8 limit is checked before posting');
+  assert.equal(footer.disabled,false);
+  assert.equal(find('#native-field-0').value,oversized);
+  assert.equal(deadlines.size,0);
+  assert.match(find('#native-error').innerHTML,/Слишком много данных/);
+  assert.doesNotMatch(find('#native-error').innerHTML,/retry-document/);
+
+  const next=vm.runInContext('connectionSaveSequence+1',context);
+  const envelope={...staged,request:next,fields:[{id:1806,value:''}]};
+  const boundary='x'.repeat(65_536-Buffer.byteLength(JSON.stringify(envelope)));
+  edit(boundary);
+  footer.onclick();
+  assert.equal(Buffer.byteLength(JSON.stringify(commands.at(-1))),65_536,'accept the exact transport limit');
+  const expired=commands.at(-1);
+  const firstTimer=deadlines.get(2);
+  assert.equal(footer.disabled,true);
+  clock+=timeoutMs;
+  firstTimer();
+  assert.equal(footer.disabled,false);
+  assert.equal(find('#native-field-0').value,boundary);
+  assert.match(find('#native-error').innerHTML,/Сохранение привязки не подтверждено/);
+  assert.doesNotMatch(find('#native-error').innerHTML,/retry-document/);
+  const savedForm={...form,needsApply:true,fields:[{...field,value:boundary}]};
+  snapshot(savedForm,expired.request);
+  assert.equal(find('#native-field-0').value,boundary);
+  assert.deepEqual(commands.slice(beforeOversize),[expired]);
+
+  edit('192.0.2.28:4048');
+  footer.onclick();
+  const current=commands.at(-1);
+  firstTimer();
+  snapshot(savedForm,expired.request);
+  assert.equal(footer.disabled,true,'an old timer and receipt cannot interrupt the current request');
+  assert.equal(find('#native-field-0').value,'192.0.2.28:4048');
+  clock+=timeoutMs;
+  snapshot(savedForm,current.request);
+  assert.equal(footer.disabled,false,'an ACK at the deadline expires even if the timer has not run');
+  assert.deepEqual(commands.slice(beforeOversize),[expired,current]);
+
+  footer.onclick();
+  const accepted=commands.at(-1);
+  snapshot({...savedForm,fields:[{...field,value:'192.0.2.28:4048'}]},accepted.request);
+  assert.equal(cancelled.has(4),true,'a timely ACK cancels its own deadline');
+  deadlines.get(4)();
+  assert.deepEqual(commands.slice(beforeOversize),[expired,current,accepted,{op:'native_action',id:1818,fields:[],editor_fields:[]}]);
+  snapshot(form);
+ } finally {
+  Object.assign(context,originalTimers);
+ }
 }
 console.log('PASS: the common Apply saves a connection before requesting its existing activation workflow');
 
@@ -2067,7 +2140,7 @@ function checkEnglishApplicationLanguage() {
   document,window:{addEventListener:(name,fn)=>events[name]=fn,
    ipc:{postMessage:value=>commands.push(JSON.parse(value))},location:{protocol:'http:',search:'?lang=ru'},prismestraLanguage:'en'},
   requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:value=>value},URLSearchParams,
-  structuredClone,setTimeout:()=>1,clearTimeout(){},console
+  structuredClone,TextEncoder,performance,setTimeout:()=>1,clearTimeout(){},console
  });
  vm.runInContext(source,preview);
  const receive=(kind,state)=> {

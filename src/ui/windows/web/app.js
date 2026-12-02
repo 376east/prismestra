@@ -148,6 +148,9 @@ let state = null, draft = null, draftOrigin = null, draftName = ui('Текуща
 let draftDisplayName = draftName;
 let view = 'library', search = '', previewTimer = null, frame = null, commandPending = false, error = '', dialogMode = 'new', dialogReturn = null, savedSceneRequest = null, previewQueued = false, closing = false, nativeAwaitingAck = false, pendingView = null, advancedOpen = false, submittedStages = [], pointerGesture = false, keyGesture = false, composing = false, renderQueued = false, awaitingCommandAck = false, errorIsCommand = false;
 const formStages = new Map();
+const ipcMaxMessageBytes = 65_536; // WebView's incoming queue limit per UTF-8 message.
+const ipcEncoder = new TextEncoder();
+const connectionSaveTimeoutMs = 5_000;
 let draftFeedback = null, draftAction = null;
 let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
@@ -502,7 +505,34 @@ function send(command, mutation=false) {
  if(stagedCommand&&!discardNative){if(nativeCommand){command.fields=currentNativeStages();command.editor_fields=state.pending?[]:currentGenericStages().filter(item=>state.editor.fields.find(field=>field.key===item.key)?.enabled!==false);}else command.fields=currentGenericStages();}
  if(['apply_scene','open','save','export'].includes(command.op))flushPreview(true);
  if(!window.ipc || typeof window.ipc.postMessage !== 'function') {showError(ui('Нет подключения к приложению Prismestra. Откройте интерфейс из нативного приложения.','Prismestra is disconnected. Open the editor from the application.'));return false;}
- try {window.ipc.postMessage(JSON.stringify(command));if(mutation||command.op==='page')awaitingCommandAck=true;if(stagedCommand){const keys=discardNative?[...formStages].filter(([,record])=>record.page===view).map(([key])=>key):nativeCommand?[...(command.fields||[]).map(item=>stageKey('native',item.id)),...(command.editor_fields||[]).map(item=>stageKey('generic',item.key))]:(command.fields||[]).map(item=>stageKey('generic',item.key));submittedStages=keys.filter(key=>formStages.has(key)).map(key=>[key,formStages.get(key).value]);if(nativeCommand&&!discardNative){for(const [key] of submittedStages)if(formStages.get(key)?.secret)formStages.delete(key);document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{if(!formStages.has(stageKey('native',input.dataset.nativeField)))input.value='';});}}if(mutation){commandPending=true;nativeAwaitingAck=nativeCommand||stagedCommand;syncControls();}return true;}catch(e){awaitingCommandAck=false;commandPending=false;showError(e.message);syncControls();return false;}
+ try {
+  const payload=JSON.stringify(command);
+  if(payload.length>ipcMaxMessageBytes||ipcEncoder.encode(payload).length>ipcMaxMessageBytes){
+   showError(ui('Слишком много данных для одной команды. Сократите введённый текст и нажмите «Применить» ещё раз.','This request is too large. Shorten the input and select Apply again.'),true,{allowRetry:false});
+   return false;
+  }
+  window.ipc.postMessage(payload);
+  if(mutation||command.op==='page')awaitingCommandAck=true;
+  if(stagedCommand){const keys=discardNative?[...formStages].filter(([,record])=>record.page===view).map(([key])=>key):nativeCommand?[...(command.fields||[]).map(item=>stageKey('native',item.id)),...(command.editor_fields||[]).map(item=>stageKey('generic',item.key))]:(command.fields||[]).map(item=>stageKey('generic',item.key));submittedStages=keys.filter(key=>formStages.has(key)).map(key=>[key,formStages.get(key).value]);if(nativeCommand&&!discardNative){for(const [key] of submittedStages)if(formStages.get(key)?.secret)formStages.delete(key);document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{if(!formStages.has(stageKey('native',input.dataset.nativeField)))input.value='';});}}
+  if(mutation){commandPending=true;nativeAwaitingAck=nativeCommand||stagedCommand;syncControls();}
+  return true;
+ }catch(e){awaitingCommandAck=false;commandPending=false;showError(e.message);syncControls();return false;}
+}
+function finishConnectionSave(request) {
+ if(!connectionSave||connectionSave.request!==request)return false;
+ clearTimeout(connectionSave.timer);
+ connectionSave=null;
+ return true;
+}
+function rejectConnectionSave(request) {
+ if(!finishConnectionSave(request))return false;
+ awaitingCommandAck=false;commandPending=false;nativeAwaitingAck=false;submittedStages=[];
+ return true;
+}
+function expireConnectionSave(request) {
+ if(!rejectConnectionSave(request))return;
+ showError(ui('Сохранение привязки не подтверждено. Переключение не запускалось. Нажмите «Применить», чтобы попробовать снова.','The binding save was not confirmed. Activation was not started. Select Apply to try again.'),true,{allowRetry:false});
+ syncControls();
 }
 function syncControls(keepRetryFocus) {
  syncDraftFeedback();
@@ -1875,8 +1905,7 @@ window.prismestraReceive = message => {
   if(message.kind==='close_cancelled'){closing=false;syncControls();queueCardPoster();return;}
   if(message.kind==='draft_error'){showRuntimeError(message.message,true);syncControls();return;}
   if(message.kind==='connection_binding_save_failed'){
-   if(connectionSave===null||connectionSave!==message.request)return;
-   connectionSave=null;awaitingCommandAck=false;commandPending=false;nativeAwaitingAck=false;submittedStages=[];
+   if(!rejectConnectionSave(message.request))return;
    showRuntimeError(message.message,true);syncControls();return;
   }
   if(message.kind==='error'){
@@ -1896,11 +1925,13 @@ window.prismestraReceive = message => {
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
   if(message.kind==='snapshot') {
-   const bindingSaved=connectionSave!==null&&message.connectionBindingSaved===connectionSave;
+   const bindingSaved=connectionSave!==null&&message.connectionBindingSaved===connectionSave.request;
+   if(Object.hasOwn(message,'connectionBindingSaved')&&!bindingSaved)return;
+   if(bindingSaved&&performance.now()>=connectionSave.deadline){expireConnectionSave(connectionSave.request);return;}
    const waitingForBinding=connectionSave!==null&&!bindingSaved;
    const acknowledged=awaitingCommandAck&&!waitingForBinding;
    if(!waitingForBinding){awaitingCommandAck=false;completeStageAck();}
-   if(bindingSaved)connectionSave=null;
+   if(bindingSaved)finishConnectionSave(message.connectionBindingSaved);
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
    state=message.state;
    if(english&&state.editor&&outputPage(state.editor.page)){
@@ -2296,11 +2327,15 @@ function applyFooter() {
  if(!command)return;
  if(command.op==='apply_scene'){applyEditorScene();return;}
  if(command.op==='native_action'){
-  if(command.id===saveConnectionBinding){
-   connectionSave=++connectionSaveSequence;
-   command.request=connectionSave;
-  }
-  if(!send(command,true)&&command.id===saveConnectionBinding)connectionSave=null;
+  if(command.id!==saveConnectionBinding){send(command,true);return;}
+  const request=++connectionSaveSequence;
+  const pending={request,deadline:performance.now()+connectionSaveTimeoutMs,timer:null};
+  connectionSave=pending;
+  command.request=request;
+  if(!send(command,true)){
+   finishConnectionSave(request);
+   syncControls();
+  }else if(connectionSave===pending)pending.timer=setTimeout(()=>expireConnectionSave(request),connectionSaveTimeoutMs);
   return;
  }
  if(view==='settings'){applySettings();return;}
