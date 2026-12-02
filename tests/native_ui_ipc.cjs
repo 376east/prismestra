@@ -1178,6 +1178,40 @@ context.payload={kind:'snapshot',state:{...draftState,library:[entryA,entryB,{id
 evaluate('window.prismestraReceive(payload)');
 assert.equal(evaluate('selectedId'),entryB.id);
 
+{
+ const ready={...draftState,scene:entryB.scene,activeSceneId:entryB.id,draftScene:entryA.scene,draftOrigin:entryA};
+ const openActive=()=>find('#open-active').onclick();
+ restoreDraft(ready);
+ openActive();
+ assert.equal(evaluate('selectedId'),entryB.id);
+ evaluate('changeView("library")');
+ restoreDraft({...ready,draftScene:draftA.scene,draftOrigin:draftA.origin});
+ const before=commands.length;
+ openActive();
+ assert.equal(find('#draft-switch').open,true);
+ assert.equal(commands.length,before);
+ find('#draft-stay').onclick();
+ assert.equal(evaluate('draft.colors[0]'),0xaabbcc);
+ evaluate('changeView("library")');
+ openActive();
+ find('#draft-save').onclick();
+ assert.equal(commands.at(-1).op,'save_scene');
+ assert.equal(commands.at(-1).id,entryA.id);
+ context.payload={kind:'snapshot',state:{...ready,library:[{...entryA,scene:draftA.scene},entryB]}};
+ evaluate('window.prismestraReceive(payload)');
+ assert.equal(evaluate('selectedId'),entryB.id);
+ assert.ok(!commands.slice(before).some(command=>command.op==='apply_scene'));
+
+ // Active brightness can differ from the saved copy without turning opening into a write.
+ restoreDraft({...ready,scene:{...entryB.scene,brightness:17}});
+ openActive();
+ assert.equal(evaluate('draft.brightness'),17);
+ assert.equal(evaluate('draftDisplayName'),'B');
+ assert.equal(evaluate('selectedId'),null);
+ assert.equal(evaluate('unsavedDraft()'),false);
+}
+console.log('PASS: footer opens the applied scene, protects another draft, and shows its current brightness');
+
 restoreDraft({...draftState,draftScene:draftA.scene,draftOrigin:draftA.origin,library:[{...entryA,name:'Reused ID'},entryB]});
 assert.equal(evaluate('selectedId'),null,'reused source ID does not silently reattach');
 assert.equal(evaluate('draftName'),'A');
@@ -1962,6 +1996,9 @@ console.log('PASS: managed ARGB dialog recovers with fresh inventory and confirm
  events.click({target:{closest:()=>({dataset:{action:'preview-argb',argbIndex:'0'},hasAttribute:()=>false})}});
  assert.equal(find('#argb-dialog').open,true);
  assert.equal(find('#argb-label').textContent,controller.label);
+ assert.equal(find('#argb-read-only').hidden,false);
+ assert.match(find('#argb-read-only').textContent,/активная привязка OpenRGB/);
+ assert.equal(find('#argb-connections').hidden,false);
  const channel=find('#argb-channel');
  assert.deepEqual(channel.children.slice(1).map(item=>item.textContent),['Header A','Header B']);
  channel.value='1';
@@ -1971,6 +2008,14 @@ console.log('PASS: managed ARGB dialog recovers with fresh inventory and confirm
  assert.equal(find('#argb-save').hidden,true);
  find('#argb-form').onsubmit({preventDefault(){}});
  assert.equal(commands.length,before,'the unbound preview sends no IPC');
+ find('#argb-connections').onclick();
+ assert.equal(find('#argb-dialog').open,false);
+ assert.deepEqual(commands.slice(before),[{op:'page',page:'connections'}]);
+ vm.runInContext('view="devices";pendingView=null',context);
+ receiveDeviceState('snapshot',{...initial,native:false,devices:[],unconfiguredArgb:[controller]});
+ events.click({target:{closest:()=>({dataset:{action:'preview-argb',argbIndex:'0'},hasAttribute:()=>false})}});
+ assert.equal(find('#argb-connections').hidden,true);
+ assert.equal(find('#argb-read-only').hidden,false);
  find('#argb-close').onclick();
  receiveDeviceState('status',{unconfiguredArgb:[]});
  assert.doesNotMatch(mainMarkup,/id="preview-argb-0"/);
@@ -2393,7 +2438,7 @@ function checkEnglishApplicationLanguage() {
  receive('status',{startupStatus:'unconfiguredArgb',startupEmptySearchResult:null,
   status:'Найдены контроллеры ARGB',unconfiguredArgb:[{label:'Empty ARGB',channels:[]}]});
  assert.match(find('#player-status').textContent,/Found ARGB controllers with no LEDs configured/);
- assert.match(mainMarkup,/aria-label="ARGB channels: Empty ARGB">ARGB channels/);
+ assert.match(mainMarkup,/aria-label="View ARGB channels: Empty ARGB">View ARGB channels/);
  assert.equal(find('#startup-empty-search').hidden,true);
  const retry={dataset:{action:'retry-startup-discovery'},hasAttribute:()=>true};
  events.click({target:{closest:()=>retry}});

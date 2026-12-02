@@ -14,6 +14,7 @@ window.argbChannel = (() => {
   const status = element('status');
   const save = element('save');
   const close = element('close');
+  const connections = element('connections');
   const catalog = [
     {id:'custom', label:['Точное число LED','Exact LED count']},
     {id:'fan', label:['Универсальный вентилятор','Generic fan'], shape:'fan'},
@@ -71,7 +72,14 @@ window.argbChannel = (() => {
     save.textContent = refreshRequired ? ui('Обновить каналы','Refresh channels') : ui('Сохранить','Save');
     save.formNoValidate = refreshRequired;
     save.setAttribute('aria-disabled', String(!!pending || saved || (!refreshRequired && !canPreview)));
-    element('read-only').hidden = !limits || writable || refreshRequired;
+    const readOnly = element('read-only');
+    readOnly.hidden = !context.preview && (!limits || writable || refreshRequired);
+    readOnly.textContent = context.preview
+      ? ui('Это предпросмотр найденного контроллера. Для записи нужна активная привязка OpenRGB с доступной настройкой каналов.',
+           'This is a preview of the discovered controller. Saving requires an active OpenRGB binding that allows channel setup.')
+      : ui('Доступен предпросмотр. Сохранение числа LED для этого канала недоступно.',
+           'You can preview the layout. Saving the LED count for this channel is unavailable.');
+    connections.hidden = !context.api.openConnections;
     preview.hidden = !canPreview;
     if (canPreview) drawPreview(count.valueAsNumber);
   }
@@ -171,8 +179,8 @@ window.argbChannel = (() => {
     }
   }
 
-  function open(device, label, api) {
-    context = {device, api};
+  function open(device, label, api, preview = false) {
+    context = {device, api, preview};
     channels = [];
     saved = false;
     revision = null;
@@ -185,14 +193,15 @@ window.argbChannel = (() => {
     start('list');
   }
 
-  function openPreview(controller, restoreFocus) {
+  function openPreview(controller, restoreFocus, openConnections) {
     open('preview', controller.label, {
       list(request) {
         receive({...request, kind:'argb_channels', status:'ready', writable:false, channels:controller.channels});
         return true;
       },
       restoreFocus,
-    });
+      openConnections,
+    }, true);
   }
 
   function dismiss() {
@@ -230,6 +239,12 @@ window.argbChannel = (() => {
     if (save.getAttribute('aria-disabled') === 'true') event.preventDefault();
   };
   close.onclick = dismiss;
+  connections.onclick = () => {
+    const openConnections = context?.api.openConnections;
+    if (!openConnections || pending) return;
+    dismiss();
+    openConnections();
+  };
   dialog.addEventListener('cancel', event => {
     event.preventDefault();
     dismiss();
