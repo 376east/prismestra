@@ -10,7 +10,7 @@ Request, status, cancel and pause controls now require `version: 2` and `clock_d
 
 The helper deadline is the heartbeat's absolute active timestamp plus five seconds. Rereading an unchanged or unavailable request never renews it. Future timestamps, overflow, clock-query errors, mixed versions and wrong clock domains fail closed. PID, process creation time, executable path, nonce, exclusive client lock, endpoint ownership and matching cancellation remain required. Process identity still rejects pre-reboot files; a clock-domain tag is not authorization on its own.
 
-`backend-task.json` and native core-startup acknowledgements use version 1. Pair a version 2 owner with a version 2 helper and retain a matching pair for rollback. Existing private PowerShell launchers must use [Helper Clock.ps1](../scripts/windows/Helper%20Clock.ps1). Windows Setup handles the installed product's tasks. [Installed permissions](windows-installer.md)
+The portable `backend-task.json` reference and native core-startup acknowledgements use version 1. The native portable owner and helper use version 2 for the controls described above. Keep matching owner and helper versions when restoring a portable backup. Windows Setup handles the installed product's tasks. [Portable task compatibility](managed-openrgb.md#administrator-access) · [Installed permissions](windows-installer.md)
 
 ## Diagnostic history
 

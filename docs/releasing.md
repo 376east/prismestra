@@ -6,7 +6,7 @@ Follow the [Windows release procedure](#windows-actions-candidates-and-releases)
 
 The [packager](../scripts/package_installer.py) stages the installer inputs. The [Inno Setup script](../scripts/installer/Prismestra.iss) defines installation, and the [native policy tool](../scripts/installer/policy-tool) provisions protected tasks. Prerequisite downloads are locked by size, SHA-256, official origin and Authenticode publisher in `prerequisites.lock.json`. Build dependencies are not installed on the end user's machine.
 
-CI and local candidate builds use [`build_windows_candidate.py`](../scripts/build_windows_candidate.py). On a machine with the pinned Windows toolchain, run `python scripts/build_windows_candidate.py --commit COMMIT --version VERSION --output NEW_OUTPUT_DIRECTORY --stable-build` from a clean checkout. Use `--vsdevcmd PATH` to choose a specific Visual Studio installation. CI uses the same builder and gets its version, cache and artifact metadata through Python. PowerShell remains in the manual Windows installer checks.
+CI and local candidate builds use [`build_windows_candidate.py`](../scripts/build_windows_candidate.py). On a machine with the pinned Windows toolchain, run `python scripts/build_windows_candidate.py --commit COMMIT --version VERSION --output NEW_OUTPUT_DIRECTORY --stable-build` from a clean checkout. Use `--vsdevcmd PATH` to choose a specific Visual Studio installation. CI uses the same builder and gets its version, cache and artifact metadata through Python.
 
 For local Setup iteration, use `--lightweight` with an existing application package and verified OpenRGB component. Take the application commit and SHA-256 from the application package manifest and keep the component ZIP and its SHA-256. Reuse the prerequisite downloads and Inno compiler from an earlier build. Light needs the pinned WebView2 bootstrapper, VC runtime and PawnIO installer. Give each attempt a fresh output directory.
 
@@ -32,7 +32,7 @@ Add the new version to [Changelog](../CHANGELOG.md) in the release request so th
 
 This master push runs quick checks and builds Light Setup, Offline Setup and their source archive. A short Linux job verifies their checksums, manifests and build receipt before retaining `prismestra-stable-candidate-<attempt>-<version>`. The run summary contains the SHA-256 of `SHA256SUMS.txt`.
 
-When Setup, prerequisites or profile migration change, QA downloads the retained candidate and checks the affected scenario locally. Use the actual Light or Offline installer from the candidate and a disposable Windows profile. The [extended Windows diagnostics](#extended-windows-diagnostics) remain available for specific regressions.
+For local acceptance of a Setup, prerequisite or profile migration change, use Light or Offline Setup from that exact retained candidate in an isolated Windows environment. Record the candidate commit, installer SHA-256, Windows build and observed scenarios with the result. Physical output and cold boot require separate observations on the relevant devices. [Verification status](status.md) · [Historical Windows diagnostics](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/docs/releasing.md#extended-windows-diagnostics)
 
 Use **Re-run failed jobs** on the same commit while its required input artifacts are available. Compiled Setup inputs are retained for 14 days. The verified candidate is retained for 30 days.
 
@@ -69,14 +69,6 @@ If the retained candidate expires, **Recover a pending release from the protecte
 
 If Pages fails after publication, check which stable tag is expected to be Latest. After a Pages fix merges, or if the staged Pages artifact expires after one day, start a fresh **Device lookup** run with **Run workflow** on current `master`. When recovering Pages for a specific published release, enter its tag in the optional `release_tag` input. The standalone workflow deploys Pages from the existing release without republishing it. In the post-deploy check, confirm `Verified Latest` names the expected tag and the Windows Setup links and OpenRGB catalog both pass verification. [Device lookup workflow](https://github.com/376east/prismestra/actions/workflows/device-lookup.yml)
 
-## Extended Windows diagnostics
-
-Dispatch [Windows CI](../.github/workflows/windows.yml) with `validation=setup` after changing Setup. It retains the compiled candidate as `prismestra-compiled-<attempt>` and the matching portable ZIP. The hosted check installs Light Setup, starts the app under a fresh standard user and verifies removal of the owned startup task and application while preserving the test user's data. Use a disposable clean Windows installation for an interactive UAC or prerequisite check.
-
-For a migration, recovery or upgrade change, also enable `test_stable_upgrade`. Use a candidate version above the pinned previous Stable. The job verifies the baseline installer and runs the existing update and recovery check. Record the candidate commit, installer SHA-256, Windows build, and the scenarios actually exercised in [verification status](status.md).
-
-Physical output and cold boot require a separate check on the relevant devices. Earlier diagnostics and their acceptance records remain at the [historical revision](https://github.com/376east/prismestra/blob/ff279870cccebd3364efc66a9a883f2f2846f5a7/docs/releasing.md#extended-windows-diagnostics).
-
 ## Portable package
 
 Use a clean checkout of the exact commit you verified for the portable package. Packaging requires Python 3.11+, Git, Cargo and a native `x86_64-pc-windows-msvc` toolchain.
@@ -104,10 +96,8 @@ Apache-2.0-only dependencies cannot be combined into this GPL-2.0-only distribut
 
 To rebuild from the source archive, install the recorded compiler/toolchain and Windows build tools, then run `cargo build --release --locked --offline --target x86_64-pc-windows-msvc --bin pc-control-ui` inside `prismestra-source`. The archive records the build inputs and commands. Byte-for-byte reproducibility across machines is still unverified.
 
-Before publishing, test the packaged executable with a clean state directory, verify its checksum, and complete the applicable editor, engine lifecycle, device and resource checks. Passing software CI does not certify physical devices. Never package credentials or private hardware bindings. Release artifacts must match the tested final commit.
+Verify the packaged executable checksum against the manifest and confirm that the archives match the final commit. For troubleshooting startup, use the exact packaged executable with a clean state directory and record the outcome separately from software CI. Keep credentials and private hardware bindings out of the archives.
 
 The MSVC binary dynamically imports `VCRUNTIME140.dll`. The launch notes point to [Microsoft's supported x64 Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist#latest-supported-redistributable-version); the runtime installer is not bundled. Execution on a clean Windows installation without development tools remains a separate acceptance check.
 
-The [portable entry point](portable-launch.md) is `Prismestra.exe`. The package copies its supporting files from an explicit source allowlist and records their hashes in `launch_files_sha256` in the manifest. No `data` directory, personal profile, local connection file or credential is copied into the release. Test direct startup from the extracted package with an isolated writable folder and fixture data.
-
-The Windows CI dispatch with `validation=setup` retains the original Windows x64 portable ZIP as the Actions artifact `prismestra-portable-candidate-<attempt>`. Verify it with the accompanying `SHA256SUMS.txt`, then compare the ZIP's `Prismestra/release-manifest.json` commit and executable hash with the Setup candidate's `commit` and `app_sha256`. Use it to test portable startup against the same app binary as Setup.
+The [portable entry point](portable-launch.md) is `Prismestra.exe`. The package copies its supporting files from an explicit source allowlist and records their hashes in `launch_files_sha256` in the manifest. No `data` directory, personal profile, local connection file or credential is copied into the release.
