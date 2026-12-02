@@ -1075,6 +1075,7 @@ fn command_for(
         return Err("Яндекс вернул несколько состояний питания лампы.".into());
     }
     let on = live_power.and_then(|cap| cap["state"]["value"].as_bool());
+    let reports_power = live_power.is_some() || catalog_caps.iter().any(|cap| cap["type"] == ON);
     let missing_power = "Яндекс не вернул состояние питания лампы.";
     let value = match change {
         Change::Brightness(value) => value,
@@ -1095,16 +1096,16 @@ fn command_for(
             if on == Some(false) {
                 return Err("Сначала включите выбранную лампу.".into());
             }
-            if on.is_none()
-                && (live_power.is_some() || catalog_caps.iter().any(|cap| cap["type"] == ON))
-            {
+            if on.is_none() && reports_power {
                 return Err(missing_power.into());
             }
             let action = manual::color_action(caps, catalog_caps, rgb)?;
             return Ok(json!({"devices":[{"id":lamp.id,"actions":[action]}]}));
         }
     };
-    let on = on.ok_or(missing_power)?;
+    let on = on
+        .or_else(|| (batch && !reports_power).then_some(true))
+        .ok_or(missing_power)?;
     if !on && !allow_power_on {
         return Err("Сначала включите выбранную лампу.".into());
     }

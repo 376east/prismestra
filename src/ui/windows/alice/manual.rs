@@ -383,6 +383,27 @@ mod tests {
     }
 
     #[test]
+    fn brightness_only_lamp_receives_no_power_action() {
+        let mut catalog = catalog_fixture();
+        catalog["devices"][0]["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let listed = lamps(&catalog).unwrap();
+        let caps = catalog["devices"][0]["capabilities"].as_array().unwrap();
+        let data = json!({"status":"ok","id":"a","room":"r","state":"online","capabilities":[
+            {"type":RANGE,"parameters":{"instance":"brightness"}}
+        ]});
+        let payload =
+            command_for(&listed[0], &data, caps, Change::Brightness(60), false, true).unwrap();
+        assert_eq!(
+            payload["devices"][0]["actions"],
+            json!([{"type":RANGE,
+            "state":{"instance":"brightness","value":60,"relative":false}}])
+        );
+    }
+
+    #[test]
     fn power_and_brightness_commands_respect_live_state_and_bounds() {
         let catalog = catalog_fixture();
         let listed = lamps(&catalog).unwrap();
