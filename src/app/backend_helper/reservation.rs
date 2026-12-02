@@ -204,11 +204,9 @@ fn reconcile_locked(state: &Path, path: &Path, expected: Record) -> bool {
                 [ticket.owner.pid, ticket.helper.pid],
                 &image,
                 &policy.backend,
-            ) && matches!(
-                super::super::managed_backend::reserve_listener_conflict(policy.endpoint),
-                Ok(None)
             )
         },
+        || super::super::managed_backend::reserve_listener_conflict(policy.endpoint),
     )
 }
 
@@ -217,13 +215,18 @@ fn reconcile_exit(
     ticket: &CloseTicket,
     outbox: &Path,
     old_retirement: impl FnOnce() -> bool,
-    runtime_drained: impl FnOnce() -> bool,
+    processes_absent: impl FnOnce() -> bool,
+    listener_conflict: impl FnOnce() -> Result<Option<u32>, String>,
 ) -> bool {
     // Reinstall can replace the verified protected outbox, taking the old
     // proof with it. An empty outbox also excludes the manager's exclusive
     // ownership file. Only accept that case with an independent OS drain check.
     let empty_outbox = || fs::read_dir(outbox).is_ok_and(|mut entries| entries.next().is_none());
-    (old_retirement() || (empty_outbox() && runtime_drained() && empty_outbox()))
+    (old_retirement()
+        || (empty_outbox()
+            && processes_absent()
+            && matches!(listener_conflict(), Ok(None))
+            && empty_outbox()))
         && Record::read(path).is_ok_and(|current| {
             current.token == ticket.nonce && current.close.as_ref() == Some(ticket)
         })
@@ -259,6 +262,22 @@ mod tests {
         write_marker();
         let expected = Record::read(&path).unwrap();
         let ticket = expected.verified_close(&request).unwrap();
+        fn reconcile_fixture(
+            path: &Path,
+            ticket: &CloseTicket,
+            outbox: &Path,
+            old_retirement: impl FnOnce() -> bool,
+            processes_absent: impl FnOnce() -> bool,
+        ) -> bool {
+            reconcile_exit(
+                path,
+                ticket,
+                outbox,
+                old_retirement,
+                processes_absent,
+                || Ok(None),
+            )
+        }
         let offer = outbox.join("helper-ipc-offer.json");
         let terminal = outbox.join("helper-ipc-retirement.json");
         let manager = outbox.join("prismestra-manager.lock");
@@ -271,21 +290,39 @@ mod tests {
             fs::remove_file(file).unwrap();
         }
         fs::remove_dir(&outbox).unwrap();
-        assert!(!reconcile_exit(&path, ticket, &outbox, || false, || true));
+        assert!(!reconcile_fixture(
+            &path,
+            ticket,
+            &outbox,
+            || false,
+            || true
+        ));
         fs::create_dir(&outbox).unwrap();
-        assert!(reconcile_exit(&path, ticket, &outbox, || false, || true));
+        assert!(reconcile_fixture(&path, ticket, &outbox, || false, || true));
         assert!(!path.exists());
         write_marker();
 
         for file in [&offer, &terminal, &manager] {
             fs::write(file, b"unverified protected state").unwrap();
-            assert!(!reconcile_exit(&path, ticket, &outbox, || false, || true));
+            assert!(!reconcile_fixture(
+                &path,
+                ticket,
+                &outbox,
+                || false,
+                || true
+            ));
             assert!(path.exists());
             fs::remove_file(file).unwrap();
         }
-        assert!(!reconcile_exit(&path, ticket, &outbox, || false, || false));
+        assert!(!reconcile_fixture(
+            &path,
+            ticket,
+            &outbox,
+            || false,
+            || false
+        ));
         assert!(path.exists());
-        assert!(!reconcile_exit(
+        assert!(!reconcile_fixture(
             &path,
             ticket,
             &outbox,
@@ -296,7 +333,7 @@ mod tests {
             }
         ));
         fs::remove_file(&manager).unwrap();
-        assert!(!reconcile_exit(
+        assert!(!reconcile_fixture(
             &path,
             ticket,
             &outbox,
@@ -312,7 +349,36 @@ mod tests {
         ));
         assert!(Record::read(&path).unwrap().close.is_none());
         write_marker();
-        assert!(reconcile_exit(&path, ticket, &outbox, || false, || true));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let probe = || super::super::super::managed_backend::reserve_listener_conflict(endpoint);
+        assert!(!reconcile_exit(
+            &path,
+            ticket,
+            &outbox,
+            || false,
+            || true,
+            probe
+        ));
+        assert!(path.exists());
+        assert!(!reconcile_exit(
+            &path,
+            ticket,
+            &outbox,
+            || false,
+            || true,
+            || Err("unavailable".into())
+        ));
+        assert!(path.exists());
+        drop(listener);
+        assert!(reconcile_exit(
+            &path,
+            ticket,
+            &outbox,
+            || false,
+            || true,
+            probe
+        ));
         assert!(!path.exists());
         assert_eq!(fs::read(profile).unwrap(), profile_bytes);
     }

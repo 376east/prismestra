@@ -133,11 +133,11 @@ pub(super) fn reinstalled_processes_absent(
 ) -> bool {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
 
-    let [Ok(application), Ok(backend)] = [application, backend].map(std::path::Path::canonicalize)
+    let [Some(application_name), Some(backend_name)] = [application, backend].map(native_file_path)
     else {
         return false;
     };
-    let installed = [application, backend];
+    let installed = [(application, application_name), (backend, backend_name)];
     let resident = std::process::id();
     process_table_clear(|entry| {
         let pid = entry.th32ProcessID;
@@ -151,18 +151,59 @@ pub(super) fn reinstalled_processes_absent(
             return true;
         };
         let name = OsString::from_wide(&entry.szExeFile[..end]);
-        installed.iter().any(|image| {
+        installed.iter().any(|(image, native)| {
             image
                 .file_name()
                 .is_some_and(|expected| name.eq_ignore_ascii_case(expected))
-                && super::identity(pid).map_or(true, |process| {
-                    process
-                        .executable
-                        .as_os_str()
-                        .eq_ignore_ascii_case(image.as_os_str())
-                })
+                && live_native_image(pid).is_none_or(|actual| actual.eq_ignore_ascii_case(native))
         })
     })
+}
+
+// Only open the two verified local package files. Never open a path taken
+// from another process: it may point to a slow or disconnected share.
+#[cfg(windows)]
+fn native_file_path(path: &std::path::Path) -> Option<std::ffi::OsString> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut buffer = vec![0; 32768];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            VOLUME_NAME_NT,
+        )
+    } as usize;
+    (len > 0 && len < buffer.len()).then(|| std::ffi::OsString::from_wide(&buffer[..len]))
+}
+
+#[cfg(windows)]
+fn live_native_image(pid: u32) -> Option<std::ffi::OsString> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT,
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        },
+    };
+
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if process.is_null() {
+        return None;
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let image = super::super::installed_policy::native_image(process.as_raw_handle()).ok()?;
+    (unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT).then_some(image)
 }
 
 #[cfg(windows)]
