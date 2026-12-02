@@ -2121,6 +2121,7 @@ console.log('PASS: an unconfigured ARGB controller opens a local preview without
  assert.match(status.textContent,/Сохраняем/);
  reply({...result,device:freshRef,request:write.request,revision:write.revision,status:'saved'});
  assert.match(status.textContent,/Настройки канала сохранены/);
+ assert.match(status.textContent,/«Каналы ARGB» в свойствах подключённого OpenRGB-устройства/);
  assert.match(find('#argb-current').textContent,/27 LED/);
  find('#argb-close').onclick();
  clickCard();

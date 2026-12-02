@@ -206,7 +206,11 @@ window.argbChannel = (() => {
       saved = true;
       current().leds = message.leds;
       element('current').textContent = ui(`Сейчас в канале: ${message.leds} LED.`,`Current count: ${message.leds} LEDs.`);
-      status.textContent = ui(message.message || 'Настройки канала сохранены.','Channel settings saved.');
+      const confirmation = ui(message.message || 'Настройки канала сохранены.','Channel settings saved.');
+      const reopen = context.api.returnToDiscovery ? ui(
+        'Если после поиска эта карточка исчезнет, откройте «Каналы ARGB» в свойствах подключённого OpenRGB-устройства.',
+        'If this card disappears after discovery, open ARGB channels in the properties of the connected OpenRGB device.') : '';
+      status.textContent = [confirmation,reopen].filter(Boolean).join(' ');
       render();
       if (document.activeElement === save) close.focus({preventScroll:true});
     } else if (message.status === 'failed') {
