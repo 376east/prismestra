@@ -12,7 +12,7 @@ let reactiveEffects = new Map();
 let directEffects = new Set();
 const titleFromId = id => id.replace(/[_-]/g,' ').replace(/^./,letter=>letter.toUpperCase())
  .replace(/\b(cpu|lcd|rgb|led|ansi|cs2|wled)\b/gi,word=>word.toUpperCase());
-const effectLabel = id => effects[id] ?? id;
+const effectLabel = id => effects[id] ?? ui('Эффект сцены',titleFromId(id));
 const seededSceneNames = new Map([
  ['current',['Моя сцена','Current scene']],
  ['noise',['Мягкий свет','Soft light','noise_map']],
@@ -67,10 +67,33 @@ const englishRuntimeStatus=new Map([
  ['Параметры обновлены на программном стенде.','Settings updated in the software test environment.'],
  ['Завершаем операции подсветки, LCD и датчиков…','Finishing lighting, LCD and sensor operations…'],
  ['Операции завершены.','Operations finished.'],
+ ['Аппаратная подсветка · проверьте статусы устройств.','Hardware lighting is enabled. Check output status in Devices.'],
+ ['Сцена, карта и расписание · Предпросмотр без подключения устройств','Preview scenes, layout and schedule without connecting devices.'],
+ ['Состояние группы изменено. Проверьте статусы устройств.','Lighting group updated. Check output status in Devices.'],
+ ['Видимость изменена только в предпросмотре.','Visibility changed in the preview.'],
+ ['Расписание обновлено для подключённых устройств.','Schedule updated for the connected devices.'],
+ ['Расписание применяется к предпросмотру. Устройства не подключены.','The schedule applies to the preview. No devices are connected.'],
+ ['Открываю профиль в предпросмотре…','Opening the profile in preview…'],
+ ['Ожидаю завершения поиска метаданных устройств…','Waiting for device discovery to finish…'],
+ ['Поданы явно тестовые 40°C; они устареют через 5 секунд.','Using a test reading of 40 °C for five seconds.'],
+ ['Настройки локального входа экспортированы.','Local sign-in settings exported.'],
  ['Lighting and LCD output stopped. Prismestra is still running. The LCD may keep its last image. Select Turn lights on to resume.','Lighting and LCD output stopped. Prismestra is still running. The LCD may keep its last image. Select Turn lights on to resume.'],
  ['Lighting and LCD output stopped. Prismestra is still running. The LCD may keep its last image. To resume, open Connections and select Apply.','Lighting and LCD output stopped. Prismestra is still running. The LCD may keep its last image. To resume, open Connections and select Apply.'],
  ['Removed draft bindings for devices and screen sources outside this profile.','Removed draft bindings for devices and screen sources outside this profile.'],
 ]);
+const russianRuntimeStatus=new Map([
+ ['Profile copy saved.','Копия профиля сохранена.'],
+ ['Removed draft bindings for devices and screen sources outside this profile.','Из черновика удалены привязки устройств и источников экрана, которых нет в профиле.'],
+]);
+const hasCyrillic = text => /[А-Яа-яЁё]/u.test(text);
+function runtimeStatusText(text) {
+ if(!text)return '';
+ if(!english)return russianRuntimeStatus.get(text)??text;
+ if(englishRuntimeStatus.has(text))return englishRuntimeStatus.get(text);
+ if(text.startsWith('Не удалось применить:'))return outputPage(view)?'Could not apply the output settings.':'Could not apply the settings.';
+ if(!hasCyrillic(text)&&text!==state?.error)return text;
+ return state?.pending?'Working…':'See profile status in Devices';
+}
 const outputDetails=new Map([
  ['Экранная подсветка выключена','Screen lighting is off'],
  ['Источник кадров — края общей сцены','Frame source: Scene edges'],
@@ -82,8 +105,10 @@ const outputDetails=new Map([
  ['Сохранён старый маршрут Home Assistant. Чтобы вернуть свет в сцены, откройте «Устройства», выберите «Общий холст» и снова включите свет.','This Home Assistant light uses an older screen-lighting route. To use it in scenes, open Devices, select Shared canvas, then turn the light back on.'],
  ['Добавьте TT LCD кнопкой ниже, затем выберите анимацию.','Add a TT LCD below, then choose a background or animation.'],
  ['Анимация и панель температур. Передача выполняется в памяти, без доступа к помпе.','Configure display media and the temperature panel. The preview runs in memory.'],
+ ['Логические источники. Тестовые показания задаются отдельной кнопкой и действуют 5 секунд.','Profile temperature sources. A test reading lasts five seconds.'],
+ ['Нет показаний','No readings'],
 ]);
-const outputErrors=new Map([
+const editorErrors=new Map([
  ['Выберите устройство','Select an output.'],
  ['Выберите устройство экранной подсветки','Select a screen lighting output.'],
  ['Выберите связь с экраном','Select a screen lighting route.'],
@@ -106,9 +131,18 @@ const outputErrors=new Map([
  ['Достигнут предел показателей LCD.','The LCD has reached its temperature source limit.'],
  ['Выберите хотя бы один показатель для панели температур.','Select at least one reading for the temperature panel.'],
  ['Показатель: имя=подпись','Use key=label for each reading.'],
+ ['Имя должно быть уникальным: латинские буквы, цифры, - или _','Use a unique name made of Latin letters, digits, hyphens or underscores.'],
+ ['Выберите тип источника','Select a temperature source type.'],
+ ['Недопустимое имя входа','Enter a valid reading input name.'],
+ ['Неизвестный параметр','This setting is unavailable. Reopen the page and try again.'],
+ ['Значение слишком длинное или содержит нулевой символ','Shorten the value and remove any null characters.'],
+ ['Неверный пункт списка','Select a valid option.'],
+ ['Пункт списка недоступен','This option is no longer available. Choose another option.'],
+ ['Расписание изменено. Примените его или нажмите «Отменить изменения».','Apply or discard your schedule changes before leaving.'],
 ]);
 function outputDetail(text) {
- if(english&&view==='temperatures'&&text&&/[А-Яа-яЁё]/u.test(text)){
+ if(english&&outputDetails.has(text))return outputDetails.get(text);
+ if(english&&view==='temperatures'&&text&&hasCyrillic(text)){
   return state?.temperatureStatus?.message || 'Open Temperature sources for provider diagnostics.';
  }
  if(view==='ambient'&&text==='Базовая сцена · кадр монитора устарел')
@@ -121,7 +155,7 @@ function outputDetail(text) {
  }
  if(!english||!outputPage(view))return text;
  if(text.startsWith('Предпросмотр недоступен: '))return 'LCD preview unavailable. Check the device connection.';
- return outputDetails.get(text)??text;
+ return text;
 }
 const settingsPages = ['temperatures','connections','sources','schedule'];
 const devicePresetField = 714;
@@ -416,7 +450,8 @@ function showRuntimeError(message,fromCommand=false) {
    ? ui('Этот протокол пока не поддерживается. Выберите поддерживаемый тип устройства.','This protocol is not supported. Choose a supported device type.')
    : '';
  if(bindingError){showError(bindingError,fromCommand,{allowRetry:false});return;}
- if(english)showError((outputPage(view)&&outputErrors.get(message))||'Prismestra could not complete the operation.',fromCommand,{detail:message});
+ if(english)showError(editorErrors.get(message)||'Prismestra could not complete the operation.',fromCommand,{detail:message});
+ else if(!hasCyrillic(message))showError('Не удалось выполнить операцию.',fromCommand,{detail:message});
  else showError(message,fromCommand);
 }
 const lcdMissingReading = 'Выберите хотя бы один показатель для панели температур.';
@@ -485,7 +520,7 @@ function syncDraftFeedback() {
    : ui('Нет доступных показаний. Выключите панель температур, чтобы применить остальные настройки LCD.','No readings are available. Turn off the temperature panel to apply the other LCD settings.'))
   : ui('Проверьте изменения LCD и нажмите «Применить» ещё раз.','Review the LCD changes and select Apply again.');
  else if(feedback)text=problem
-  ? ui(problem,outputErrors.get(problem)||'Could not apply or discard the LCD settings.')
+  ? ui(problem,editorErrors.get(problem)||'Could not apply or discard the LCD settings.')
   : ui('Примените настройки LCD или отмените изменения перед переходом.','Apply the LCD settings or discard the changes before leaving.');
  const message=$('#draft-feedback-message');
  if(message.textContent!==text)message.textContent=text;
@@ -567,15 +602,13 @@ function syncControls(keepRetryFocus) {
  const startupStatus=english?englishStartupStatus.get(state?.startupStatus):null;
  const playerStatus=$('#player-status');
  const runtimeStatus=state?.status==='Сцена изменена и ещё не сохранена.'?'':state?.status;
- const profileRepair=state?.startupStatus==='profileNeedsAttention'?runtimeStatus:'';
+ const profileRepair=state?.startupStatus==='profileNeedsAttention'?runtimeStatusText(runtimeStatus):'';
  const repairNotice=$('#startup-profile-repair');
  if(repairNotice.textContent!==profileRepair)repairNotice.textContent=profileRepair;
  repairNotice.hidden=!profileRepair;
- playerStatus.textContent=profileRepair?ui('Предпросмотр','Preview'):startupStatus||(runtimeStatus&&ui(runtimeStatus,
-  englishRuntimeStatus.get(runtimeStatus)??(outputPage(view)&&runtimeStatus.startsWith('Не удалось применить:')
-   ?'Could not apply the output settings.':state.pending?'Working…':'See profile status in Devices')))
+ playerStatus.textContent=profileRepair?ui('Предпросмотр','Preview'):startupStatus||runtimeStatusText(runtimeStatus)
   ||(state?'':ui('Подключение к приложению…','Connecting to the app…'));
- playerStatus.title=(english||startupStatus)&&!(outputPage(view)&&englishRuntimeStatus.has(runtimeStatus))?runtimeStatus||'':'';
+ playerStatus.title=playerStatus.textContent;
  const runtimeDetail=$('#native-runtime-detail');
  if(runtimeDetail){
   const detail=state?.detail||'';
@@ -1203,7 +1236,7 @@ function rawDeviceStatus(device) {
  if(labels&&Object.hasOwn(labels,device.id))return labels[device.id];
  return !device.enabled?'Выключено':state.native?'Нет данных о состоянии':'Предпросмотр';
 }
-const roleLabels = new Map([['canvas','RGB'],['lcd','LCD'],['ambient','Screen lighting']]);
+const roleLabels = new Map([['canvas',ui('Общий холст','Shared canvas')],['lcd','LCD'],['ambient',ui('Экранная подсветка','Screen lighting')]]);
 const transportLabels = new Map([
  ['skydimo_serial',ui('Последовательный порт','Serial port')],['door_ble','Bluetooth LE'],
  ['surplife_e1_pixels','Bluetooth LE'],['wled_ddp','WLED (DDP)'],['open_rgb','OpenRGB'],
@@ -1315,7 +1348,7 @@ function renderDevices(candidates) {
  });
  const found=candidates.map(candidate=>`<article class="device" data-candidate-id="${esc(candidate.id)}">
   <div class="device-symbol">${icon('devices')}</div>
-  <div class="device-info"><h2>${esc(candidate.label)}</h2><p>${esc(ui(candidate.role,roleLabels.get(candidate.role)??candidate.role))}</p></div>
+  <div class="device-info"><h2>${esc(candidate.label)}</h2><p>${roleLabels.get(candidate.role)??ui('Устройство подсветки','Lighting device')}</p></div>
   <div class="device-meta"><small>${firstSetup?ui('Настраивается автоматически','Setting up automatically'):ui('Найдено','Found')}</small></div>
  </article>`);
  const argbLabel=ui('Каналы ARGB','ARGB channels');
@@ -1370,7 +1403,7 @@ function renderNativeForm(form=nativeFormForView()) {
    const emptyChoices=emptySourceChoices(Number(field.id),sourceMode,searching);
    return `<div class="native-field"><span>${esc(label)}</span><small>${emptyChoices}</small></div>`;
   }
-  if(field.kind==='checkbox')return `<label class="native-group" for="${id}"><input type="checkbox" ${common} ${field.value==='true'?'checked':''}>${esc(field.label)}</label>`;
+  if(field.kind==='checkbox')return `<label class="native-group" for="${id}"><input type="checkbox" ${common} ${field.value==='true'?'checked':''}>${esc(label)}</label>`;
   const control=field.kind==='select'?`<select ${common}>${!field.choices.some(choice=>String(choice.value)===String(field.value))?`<option value="" disabled selected>${ui('Выберите…','Choose…')}</option>`:''}${field.choices.map(choice=>{
    const label=english&&form.page==='sources'
     ? ({1100:['Sensors','Bindings','Discovery'],1108:['Lighting and LCD']}[field.id]?.[choice.value]??choice.label)
