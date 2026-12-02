@@ -21,7 +21,7 @@ const SCAN: i32 = 1802;
 const LIST: i32 = 1803;
 const NOTE: i32 = 1804;
 const ENDPOINT_LABEL: i32 = 1805;
-const ENDPOINT: i32 = 1806;
+pub(super) const ENDPOINT: i32 = 1806;
 const IDENTITY_LABEL: i32 = 1807;
 const IDENTITY: i32 = 1808;
 const SERIAL_LABEL: i32 = 1809;
@@ -1620,7 +1620,7 @@ impl App {
                         .as_ref()
                         .and_then(|saved| saved.local.as_ref())
                 });
-            let local = if self.installed_profile_root.is_some() {
+            let mut local = if self.installed_profile_root.is_some() {
                 let workspace = self
                     .connections
                     .workspace
@@ -1643,6 +1643,8 @@ impl App {
             } else {
                 crate::app::lighting_outputs::Local::read_draft(&self.connections.path, &document)?
             };
+            // The draft can serve several profiles. Apply only the current targets.
+            local.retain_document_targets(&document);
             let review = review_layout(
                 &self.connections,
                 self.context_revision,

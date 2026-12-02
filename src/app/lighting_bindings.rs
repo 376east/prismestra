@@ -367,13 +367,7 @@ impl Workspace {
     }
     pub fn prune_orphans(&mut self, document: &Document) {
         let before = self.local.devices.len() + self.local.monitors.monitors.len();
-        self.local
-            .devices
-            .retain(|id, _| document.lighting.setup.devices.iter().any(|d| &d.id == id));
-        self.local
-            .monitors
-            .monitors
-            .retain(|m| document.ambient.sources.iter().any(|s| s.key == m.source));
+        self.local.retain_document_targets(document);
         self.dirty |= before != self.local.devices.len() + self.local.monitors.monitors.len();
     }
     pub fn save(&mut self, document: &Document) -> Result<(), String> {
