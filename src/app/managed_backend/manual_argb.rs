@@ -600,6 +600,21 @@ mod tests {
     }
 
     #[test]
+    fn protected_configuration_accepts_the_first_leds_on_an_empty_controller() {
+        let before = target([0, 0, 0]);
+        let request = request(&before, 0);
+        let bytes = candidate(&request, &before, None).unwrap();
+        let record: Value = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(record["controllers"][0]["zones"][0]["leds_count"], 8);
+        assert_eq!(record["controllers"][0]["zones"][1]["leds_count"], 0);
+        assert!(confirm(&request, &before, &before).is_err());
+        assert_eq!(
+            confirm(&request, &before, &target([8, 0, 0])).unwrap().leds,
+            8
+        );
+    }
+
+    #[test]
     fn confirmation_requires_the_fresh_count_and_unchanged_neighbor_map() {
         let before = target([0, 0, 1]);
         let request = request(&before, 0);

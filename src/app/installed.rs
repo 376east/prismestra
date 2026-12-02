@@ -34,7 +34,8 @@ use windows_sys::Win32::{
 };
 
 const BACKEND_PATH: &str = "components/openrgb/runtime/OpenRGB.exe";
-const BUNDLED_ENDPOINT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17422);
+pub(crate) const BUNDLED_ENDPOINT: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 17422);
 const CONFIG_LIMIT: usize = 16 * 1024;
 const MANIFEST_LIMIT: usize = 256 * 1024;
 static BUNDLED_BACKEND: OnceLock<BundledBackend> = OnceLock::new();

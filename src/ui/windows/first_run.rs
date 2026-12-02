@@ -136,7 +136,18 @@ impl Startup {
         // Other probes and interim or unreadable SDK inventories cannot prove
         // that a controller from the previous complete inventory has gone.
         if complete || self.unconfigured_argb.is_empty() {
-            reports.clone_into(&mut self.unconfigured_argb);
+            let previous = std::mem::take(&mut self.unconfigured_argb);
+            self.unconfigured_argb
+                .extend(reports.iter().cloned().map(|mut report| {
+                    report.setup_ref = previous
+                        .iter()
+                        .find(|known| {
+                            known.identity == report.identity && known.topology == report.topology
+                        })
+                        .and_then(|known| known.setup_ref.clone())
+                        .or_else(discovery_setup_ref);
+                    report
+                }));
         }
     }
 
@@ -150,6 +161,17 @@ impl Startup {
         }
         &self.unconfigured_argb
     }
+}
+
+fn discovery_setup_ref() -> Option<String> {
+    use std::fmt::Write as _;
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).ok()?;
+    let mut reference = String::from("argb-discovery:");
+    for byte in random {
+        write!(reference, "{byte:02x}").expect("writing to a String");
+    }
+    Some(reference)
 }
 
 impl App {
@@ -672,7 +694,7 @@ impl App {
             self.set_first_run_status("applying", "Устройства найдены. Подключаю к общей сцене…");
             return Ok(true);
         }
-        let endpoint = "127.0.0.1:17422".parse().unwrap();
+        let endpoint = crate::app::installed::BUNDLED_ENDPOINT;
         if let Some(inventory) = self.first_run.worker.poll_inventory() {
             self.first_run.refresh_argb_preview(
                 &inventory.unconfigured_argb,
@@ -807,6 +829,9 @@ mod tests {
         assert!(document.lighting.setup.devices.is_empty());
         let controller = UnconfiguredArgb {
             label: "B650 EAGLE AX".into(),
+            setup_ref: None,
+            identity: "a".repeat(64),
+            topology: "b".repeat(64),
             channels: vec![ZoneChannel {
                 id: "0".into(),
                 label: "ARGB 1".into(),
@@ -826,6 +851,21 @@ mod tests {
                 .coordinator
                 .retry_search(&document, &profile, 1, Instant::now());
             startup.refresh_argb_preview(std::slice::from_ref(&controller), true);
+            let displayed = startup.unconfigured_argb_for(Some(&profile), 1)[0].clone();
+            let dto = serde_json::to_value(&displayed).unwrap();
+            assert!(
+                dto["setupRef"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("argb-discovery:")
+            );
+            assert!(dto.get("identity").is_none());
+            assert!(dto.get("topology").is_none());
+            startup.refresh_argb_preview(std::slice::from_ref(&controller), true);
+            assert_eq!(
+                startup.unconfigured_argb_for(Some(&profile), 1),
+                std::slice::from_ref(&displayed)
+            );
             startup
                 .coordinator
                 .record_search_result(true, Instant::now());
@@ -833,7 +873,7 @@ mod tests {
             startup.refresh_argb_preview(&[], false);
             assert_eq!(
                 startup.unconfigured_argb_for(Some(&profile), 1),
-                std::slice::from_ref(&controller)
+                std::slice::from_ref(&displayed)
             );
 
             startup.cancel(reason);
@@ -842,7 +882,7 @@ mod tests {
             assert_eq!(startup.coordinator.cancellation_reason(), Some(reason));
             assert_eq!(
                 startup.unconfigured_argb_for(Some(&profile), 1),
-                std::slice::from_ref(&controller)
+                std::slice::from_ref(&displayed)
             );
             assert!(startup.unconfigured_argb_for(Some(&profile), 2).is_empty());
             assert!(startup.unconfigured_argb_for(None, 1).is_empty());
@@ -852,10 +892,9 @@ mod tests {
             assert!(startup.unconfigured_argb_for(Some(&profile), 1).is_empty());
 
             startup.refresh_argb_preview(std::slice::from_ref(&controller), false);
-            assert_eq!(
-                startup.unconfigured_argb_for(Some(&profile), 1),
-                std::slice::from_ref(&controller)
-            );
+            let rediscovered = &startup.unconfigured_argb_for(Some(&profile), 1)[0];
+            assert_eq!(rediscovered.channels, controller.channels);
+            assert_ne!(rediscovered.setup_ref, displayed.setup_ref);
             startup.cancel(CancellationReason::Shutdown);
             assert!(startup.unconfigured_argb_for(Some(&profile), 1).is_empty());
         }

@@ -1861,21 +1861,23 @@ fn discovery_previews_zero_led_argb_without_applying_a_binding() {
         lighting_bindings::discovery::{Target, openrgb_factory},
     };
 
-    let payload = controller_layout_with_manual_zone(
-        "EMPTY-ARGB",
+    let mut payload = controller_layout_at(
+        ("EMPTY-ARGB", "HID: fixture"),
         false,
-        &[None, None],
+        (&[None, None], None),
         false,
         Some(&[("Header A", 0), ("Header B", 0)]),
         "Direct",
         &[(0, 64), (1, 120)],
     );
+    payload[4..8].copy_from_slice(&0u32.to_le_bytes()); // Physical motherboard device type.
     let target = Target::Device(
         device_setup::preset("openrgb-controller")
             .unwrap()
             .device("fixture")
             .unwrap(),
     );
+    let mut discovered_identity = None;
     for duplicate in [false, true] {
         let rows = if duplicate {
             vec![payload.clone(); 2]
@@ -1899,6 +1901,9 @@ fn discovery_previews_zero_led_argb_without_applying_a_binding() {
                 panic!("expected one read-only controller")
             };
             assert_eq!(preview.label, "Fixture");
+            assert!(preview.setup_ref.is_none());
+            assert!(preview.channels.iter().all(|zone| zone.can_save()));
+            discovered_identity = Some(preview.identity.clone());
             let channels: Vec<_> = preview
                 .channels
                 .iter()
@@ -1929,6 +1934,26 @@ fn discovery_previews_zero_led_argb_without_applying_a_binding() {
                 .all(|(_, id, _)| matches!(id, 0 | 1 | 40 | 52))
         );
     }
+
+    // The setup reference was issued before a second copy of the controller
+    // appeared. The protected preflight uses a new SDK6 inventory.
+    let (endpoint, calls, server) =
+        matrix_server_with_controllers(&[7, 8], vec![vec![payload.clone(), payload]]);
+    let mut session = OpenRgbSession::connect(endpoint, deadline(), &|| false).unwrap();
+    let error = session
+        .read_zone_target(&discovered_identity.unwrap(), deadline(), &|| false)
+        .err()
+        .expect("a late duplicate must block the protected preflight");
+    assert!(error.contains("ambiguous"));
+    drop(session);
+    server.join().unwrap();
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, id, _)| matches!(id, 0 | 1 | 40 | 52))
+    );
 }
 
 #[test]

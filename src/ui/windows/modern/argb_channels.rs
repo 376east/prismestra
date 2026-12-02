@@ -12,9 +12,56 @@ pub(super) struct Pending {
     device: String,
     request: u32,
     context: u64,
-    binding: Binding,
+    target: Target,
     writer: Option<ZoneSizeWriter>,
     thread: JoinHandle<Result<ChannelInventory, String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    Bound(Binding),
+    Discovered { identity: String, topology: String },
+}
+
+impl Target {
+    fn identity(&self) -> &str {
+        match self {
+            Self::Bound(Binding::OpenRgb { identity, .. }) | Self::Discovered { identity, .. } => {
+                identity
+            }
+            Self::Bound(_) => unreachable!("only OpenRGB bindings are accepted"),
+        }
+    }
+
+    fn accepts_topology(&self, current: &str) -> bool {
+        match self {
+            Self::Bound(_) => true,
+            Self::Discovered { topology, .. } => topology == current,
+        }
+    }
+}
+
+fn target(app: &App, device: &str) -> Option<Target> {
+    if device.starts_with("argb-discovery:") {
+        if app.page != Page::Devices || app.native_lighting.is_none() || app.first_run.configuring()
+        {
+            return None;
+        }
+        let mut matches = app
+            .startup_unconfigured_argb()
+            .iter()
+            .filter(|entry| entry.setup_ref.as_deref() == Some(device));
+        let entry = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(Target::Discovered {
+            identity: entry.identity.clone(),
+            topology: entry.topology.clone(),
+        })
+    } else {
+        binding(app, device).cloned().map(Target::Bound)
+    }
 }
 
 fn binding<'a>(app: &'a App, device: &str) -> Option<&'a Binding> {
@@ -49,21 +96,24 @@ fn start(state: &State, device: &str, request: u32) -> Result<(), String> {
     if app.shutdown.active() || app.pending_open.is_some() {
         return Err("Дождитесь завершения текущей операции.".into());
     }
-    let binding = binding(app, device).ok_or("Выберите привязанный выход OpenRGB.")?;
-    let Binding::OpenRgb {
-        endpoint, identity, ..
-    } = binding
-    else {
-        unreachable!();
+    let target =
+        target(app, device).ok_or("Выбранный выход изменился. Откройте настройки снова.")?;
+    let (endpoint, access) = match &target {
+        Target::Bound(Binding::OpenRgb { endpoint, .. }) => (
+            *endpoint,
+            app.runtime.read(|runtime| {
+                runtime
+                    .managed_argb_reader(device, *endpoint)
+                    .map(|guard| (guard, runtime.managed_argb_writer(device, *endpoint)))
+            }),
+        ),
+        Target::Discovered { .. } => (
+            crate::app::installed::BUNDLED_ENDPOINT,
+            app.runtime.read(Runtime::discovered_argb_access),
+        ),
+        Target::Bound(_) => unreachable!("only OpenRGB bindings are accepted"),
     };
-    let (guard, writer) = app
-        .runtime
-        .read(|runtime| {
-            runtime
-                .managed_argb_reader(device, *endpoint)
-                .map(|guard| (guard, runtime.managed_argb_writer(device, *endpoint)))
-        })
-        .ok_or("Для этого выхода нет управляемого OpenRGB.")?;
+    let (guard, writer) = access.ok_or("Управляемый OpenRGB пока недоступен. Повторите поиск.")?;
     let mut slot = state
         .modern_session
         .try_borrow_mut()
@@ -73,8 +123,7 @@ fn start(state: &State, device: &str, request: u32) -> Result<(), String> {
         return Err("Предыдущий запрос ещё завершается. Откройте настройки снова.".into());
     }
     session.argb_save.invalidate();
-    let endpoint = *endpoint;
-    let identity = identity.clone();
+    let identity = target.identity().to_owned();
     let thread = std::thread::Builder::new()
         .name("openrgb-argb-inventory".into())
         .spawn(move || inventory(endpoint, &identity, guard))
@@ -83,7 +132,7 @@ fn start(state: &State, device: &str, request: u32) -> Result<(), String> {
         device: device.into(),
         request,
         context: app.context_revision,
-        binding: binding.clone(),
+        target,
         writer,
         thread,
     });
@@ -129,7 +178,7 @@ pub(super) fn maintain(state: &State) {
         device,
         request,
         context,
-        binding: expected,
+        target: expected,
         writer,
         thread,
     } = pending;
@@ -138,7 +187,7 @@ pub(super) fn maintain(state: &State) {
         .unwrap_or_else(|_| Err("Не удалось прочитать каналы OpenRGB.".into()));
     let current = state.app.try_borrow().ok().is_some_and(|slot| {
         slot.as_ref().is_some_and(|app| {
-            app.context_revision == context && binding(app, &device) == Some(&expected)
+            app.context_revision == context && target(app, &device).as_ref() == Some(&expected)
         })
     });
     let reply = match result {

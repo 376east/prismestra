@@ -698,18 +698,7 @@ function syncControls(keepRetryFocus) {
   const message=editorSceneResult?.message??(changed()?ui('Изменения ещё не применены','Changes not yet applied'):sourceNeedsApply()?ui('Для источника нужно применить сцену','Apply the scene to use this source'):'');
   if(status.textContent!==message)status.textContent=message;
  }
- if(state){
-  const art=$('#player-art');
-  art.hidden=!sceneUsesPalette(state.scene);
-  if(!art.hidden){
-   const ctx=art.getContext('2d');
-   art.setAttribute('aria-label',ui('Палитра применённой сцены','Applied scene palette'));
-   state.scene.colors.forEach((c,i)=>{
-    ctx.fillStyle=hex(c);
-    ctx.fillRect(i*art.width/state.scene.colors.length,0,Math.ceil(art.width/state.scene.colors.length),art.height);
-   });
-  }
- }
+ paintFooterPreview();
  if(state?.error&&!draftAction&&state.error!==draftFeedback?.problem)showRuntimeError(state.error,true);
 }
 function palette(scene) {
@@ -1728,12 +1717,21 @@ function flushPreview(force=false) {
 }
 function requestPreview() {if(closing)return;previewQueued=true;clearTimeout(previewTimer);previewTimer=setTimeout(()=>flushPreview(),90);}
 function editDraft() {syncControls();requestPreview();}
+let paintedFooterFrame;
+function paintFooterPreview() {
+ const next=state?.footerPreview;
+ if(next===paintedFooterFrame)return;
+ paintedFooterFrame=next;
+ const canvas=$('#player-art');
+ canvas.hidden=!paintPixels(canvas,next);
+}
 function paintPixels(canvas,pixelsFrame) {
  if(!canvas || !pixelsFrame || !Number.isInteger(pixelsFrame.width)||!Number.isInteger(pixelsFrame.height)||pixelsFrame.width<1||pixelsFrame.height<1||pixelsFrame.width*pixelsFrame.height>1048576||!Array.isArray(pixelsFrame.colors)||pixelsFrame.colors.length!==pixelsFrame.width*pixelsFrame.height)return;
  if(canvas.width!==pixelsFrame.width)canvas.width=pixelsFrame.width;
  if(canvas.height!==pixelsFrame.height)canvas.height=pixelsFrame.height;
  const ctx=canvas.getContext('2d'),pixels=ctx.createImageData(pixelsFrame.width,pixelsFrame.height);
  pixelsFrame.colors.forEach((c,i)=>{pixels.data[i*4]=(c>>>16)&255;pixels.data[i*4+1]=(c>>>8)&255;pixels.data[i*4+2]=c&255;pixels.data[i*4+3]=255;});ctx.putImageData(pixels,0,0);
+ return true;
 }
 function paintPreview() {paintPixels($('#stage'),frame);}
 function positionPlacementControls(bounds,cellX,cellY,cssWidth,cssHeight,percent) {
@@ -2365,10 +2363,12 @@ window.prismestraReceive = message => {
     && !same(state.temperatureStatus,message.state.temperatureStatus);
    const lcdTemperatureChanged=view==='lcd'&&Object.hasOwn(message.state,'lcdTemperature')&&
     !same(lcdTemperatureShape(state.lcdTemperature),lcdTemperatureShape(message.state.lcdTemperature));
+   const appliedSceneChanged=message.state.scene&&!same(state.scene,message.state.scene);
    const activeChanged=view==='library'&&(
     (Object.hasOwn(message.state,'activeSceneId')&&state.activeSceneId!==message.state.activeSceneId)||
-    (message.state.scene&&!same(state.scene,message.state.scene)));
+    appliedSceneChanged);
    if(message.state.deviceActivity&&retryScope()!==message.state.deviceActivity.retryScope)outputRetries.clear();
+   if(appliedSceneChanged&&!Object.hasOwn(message.state,'footerPreview'))state.footerPreview=null;
    Object.assign(state,message.state);
    if(pendingDraftFault())captureDraftError(state.error,true);
    reconcileSceneLamp();

@@ -113,6 +113,18 @@ impl Runtime {
         self.managed_backend.as_ref()?.argb_writer()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn discovered_argb_access(
+        &self,
+    ) -> Option<(
+        SocketGuard,
+        Option<crate::transport::openrgb::ZoneSizeWriter>,
+    )> {
+        let backend = self.managed_backend.as_ref()?;
+        (backend.endpoint() == installed::BUNDLED_ENDPOINT)
+            .then(|| (backend.guard(), backend.argb_writer()))
+    }
+
     pub(super) fn managed_openrgb_retry_available(&self, id: &str) -> bool {
         let Some((backend, spec)) = self.managed_backend.as_ref().zip(self.rgb_specs.get(id))
         else {
