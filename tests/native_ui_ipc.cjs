@@ -139,15 +139,30 @@ vm.runInContext('draft.effect="rainbow_wave";render()',context);
 assert.ok(!find('#main').innerHTML.includes('id="palette-position"'));
 assert.ok(!find('#main').innerHTML.includes('id="palette-color-0"'));
 assert.equal(vm.runInContext('palette(draft)',context),'','generated rainbow has no palette fallback');
-vm.runInContext('const savedPaletteScene=state.scene;state.scene=clone(draft);render()',context);
-assert.equal(find('#player-art').hidden,true);
-vm.runInContext('state.scene=savedPaletteScene;render()',context);
-assert.equal(find('#player-art').hidden,false);
 vm.runInContext('draft=clone(paletteScene);draft.effect="breathing";state.pending=true;render()',context);
 assert.equal(paletteControl('insert-palette-color'),true);
 paletteAction('insert-palette-color');assert.equal(vm.runInContext('draft.colors.length',context),5);
 vm.runInContext('state.pending=false;draft=null;previewQueued=false',context);
 console.log('PASS: palette insertion and reorder preview ordered RGB, scene untouched, palette mode and bounds respected');
+
+const rainbowFrame={width:2,height:1,colors:[0x123456,0x098765]};
+const breathingFrame={width:2,height:1,colors:[0x090101,0x180303]};
+const footerArt=find('#player-art');
+context.payload={kind:'snapshot',state:{...structuredClone(initial),scene:{...scene,effect:'rainbow_wave'},footerPreview:rainbowFrame}};
+vm.runInContext('window.prismestraReceive(payload)',context);
+assert.equal(footerArt.hidden,false,'a generated effect shows a frame even without a palette');
+assert.deepEqual([...footerArt.lastPixels.data],[0x12,0x34,0x56,255,9,0x87,0x65,255]);
+const rainbowPaint=footerArt.lastPixels;
+context.payload={kind:'status',state:{preview:{width:1,height:1,colors:[0xffffff]}}};
+vm.runInContext('window.prismestraReceive(payload)',context);
+assert.equal(footerArt.lastPixels,rainbowPaint,'draft preview never paints the footer');
+context.payload={kind:'status',state:{scene:{...scene,effect:'breathing'},footerPreview:breathingFrame}};
+vm.runInContext('window.prismestraReceive(payload)',context);
+assert.deepEqual([...footerArt.lastPixels.data],[9,1,1,255,24,3,3,255]);
+context.payload={kind:'status',state:{scene:{...scene,effect:'breathing',brightness:25}}};
+vm.runInContext('window.prismestraReceive(payload)',context);
+assert.equal(footerArt.hidden,true,'the old frame cannot remain visible with a changed scene');
+console.log('PASS: footer frames follow the applied scene, independently of the palette and draft frame');
 
 // Built-in templates are available beside existing entries and edit as unsaved copies.
 const plumDawn={id:'builtin:plum-dawn',name:'Сливовый рассвет',builtIn:true,scene:{...structuredClone(scene),speed:24,colors:[0x243467,0x7452a4,0xcc9dd5,0xfdb87d]}};
