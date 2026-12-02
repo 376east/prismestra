@@ -147,6 +147,7 @@ let state = null, draft = null, draftOrigin = null, draftName = ui('Текуща
 let draftDisplayName = draftName;
 let view = 'library', search = '', previewTimer = null, frame = null, commandPending = false, error = '', dialogMode = 'new', dialogReturn = null, savedSceneRequest = null, previewQueued = false, closing = false, nativeAwaitingAck = false, pendingView = null, advancedOpen = false, submittedStages = [], pointerGesture = false, keyGesture = false, composing = false, renderQueued = false, awaitingCommandAck = false, errorIsCommand = false;
 const formStages = new Map();
+let draftFeedback = null, draftAction = null;
 const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '';
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
@@ -280,7 +281,6 @@ function controlDisabled(node) {
 const advancedPage = () => ['connections','sources','schedule'].includes(view);
 function nativeFormForView() {return advancedPage()?state?.nativeForm:state?.nativeAux;}
 const outputPage = page => page==='lcd' || page==='ambient';
-const lcdApplyLabel = () => ui('Применить настройки LCD','Apply LCD settings');
 const canApplyLcd = () => !busy() && !pendingView && renderedOutputEditor?.page==='lcd'
  && state?.editor?.page==='lcd' && state.editor.targets.length>0 && !detachedOutputEdits()
  && !invalidLcdReadings()
@@ -361,6 +361,84 @@ function showRuntimeError(message,fromCommand=false) {
  if(english)showError((outputPage(view)&&outputErrors.get(message))||'Prismestra could not complete the operation.',fromCommand,{detail:message});
  else showError(message,fromCommand);
 }
+const lcdMissingReading = 'Выберите хотя бы один показатель для панели температур.';
+const lcdOverlayField = () => state?.editor?.fields?.find(field=>field.key==='overlay');
+function draftScope() {
+ const editor=state?.editor, profile=state?.profileRevision;
+ if(view==='lcd'&&editor?.page==='lcd')return {kind:'lcd',profile,target:fieldTarget(editor)};
+ if(view==='editor'&&placementOpen&&editor?.page==='devices')return {kind:'layout',profile};
+ return null;
+}
+function showDraftBlock(fallback) {
+ const scope=draftScope();
+ const editing=scope?.kind==='layout'?placementDirty():state?.editor?.dirty||currentPageStaged();
+ if(!scope||(!editing&&!same(draftAction,scope))){showError(fallback,false,{allowRetry:false});return;}
+ if(!same(draftFeedback?.scope,scope))draftFeedback={scope};
+ syncControls();
+}
+function sendDraftAction(op) {
+ const scope=draftScope();
+ if(!scope){send({op},true);return;}
+ const previous=draftAction;
+ draftAction=scope;
+ if(!send({op},true)){
+  draftAction=previous;
+  syncControls();
+ }
+}
+function captureDraftError(problem,retry=false) {
+ if(!draftAction||!same(draftAction,draftScope()))return false;
+ draftFeedback={scope:draftAction,problem,retry};
+ if(!retry)draftAction=null;
+ return true;
+}
+const pendingDraftFault = () => state?.pending&&state.error&&state.status===`Не удалось применить: ${state.error}`;
+function reconcileDraftAction() {
+ if(!draftAction||!same(draftAction,draftScope()))return;
+ // A fault can leave the submitted configuration pending for Retry or Discard.
+ if(pendingDraftFault())captureDraftError(state.error,true);
+ else if(!state.pending){
+  if(!pageHasEdits()){
+   draftFeedback=null;
+   if(draftAction.kind==='layout')showPlacementLimit(false);
+  }
+  draftAction=null;
+ }
+}
+function syncDraftFeedback() {
+ const scope=draftScope();
+ if(draftAction&&!same(draftAction,scope))draftAction=null;
+ if(draftFeedback&&(!same(draftFeedback.scope,scope)||
+  (!draftAction&&!state.pending&&!draftFeedback.problem&&!pageHasEdits())))draftFeedback=null;
+ const feedback=draftFeedback, problem=feedback?.problem;
+ const layout=feedback?.scope.kind==='layout';
+ const missingReading=!layout&&problem===lcdMissingReading;
+ const overlayEnabled=missingReading&&lcdOverlayField()?.value==='true';
+ const readings=missingReading&&lcdReadingField(state.editor);
+ const missing=overlayEnabled&&!(readings&&parseLcdReadings(readings,genericValue(readings))?.length);
+ const addReading=missing&&state.editor.fields.some(field=>field.key==='add_source'&&field.choices?.some(choice=>choice.value));
+ let text='';
+ if(layout)text=problem
+  ? ui(problem,'Could not apply or discard the layout. Review the changes and try again.')
+  : ui('Раскладка не применена. Примените её или отмените изменения перед переходом.','Layout not applied. Apply it or discard the changes before leaving.');
+ else if(missingReading)text=missing
+  ? (addReading
+   ? ui('Выберите показатель или выключите панель температур, чтобы применить остальные настройки LCD.','Choose a reading or turn off the temperature panel to apply the other LCD settings.')
+   : ui('Нет доступных показаний. Выключите панель температур, чтобы применить остальные настройки LCD.','No readings are available. Turn off the temperature panel to apply the other LCD settings.'))
+  : ui('Проверьте изменения LCD и нажмите «Применить» ещё раз.','Review the LCD changes and select Apply again.');
+ else if(feedback)text=problem
+  ? ui(problem,outputErrors.get(problem)||'Could not apply or discard the LCD settings.')
+  : ui('Примените настройки LCD или отмените изменения перед переходом.','Apply the LCD settings or discard the changes before leaving.');
+ const message=$('#draft-feedback-message');
+ if(message.textContent!==text)message.textContent=text;
+ message.title=english?problem||'':'';
+ $('#draft-feedback').hidden=!feedback;
+ $('#draft-feedback-reading').hidden=!addReading;
+ $('#draft-feedback-overlay').hidden=!missing;
+ $('#draft-feedback-layout').hidden=!layout||!placementDirty();
+ $('#draft-feedback-retry').hidden=!feedback?.retry||!pendingDraftFault()||commandPending;
+ $('#draft-feedback-discard').hidden=!feedback||!(state?.pending||pageHasEdits());
+}
 function send(command, mutation=false) {
  if(closing)return false;
  if(view==='lcd'&&['apply_fields','set_field','asset'].includes(command.op)&&invalidLcdReadings())return false;
@@ -370,7 +448,7 @@ function send(command, mutation=false) {
  if(nativeCommand){const node={dataset:{[command.op==='native_field'?'nativeField':'nativeAction']:String(command.id)}};if(nativeControlDisabled(node))return false;const items=command.op==='native_field'?nativeFormForView().fields:nativeFormForView().actions;command.id=items.find(item=>String(item.id)===String(command.id)).id;}
  else if(mutation && busy() && !recoveryOperation(command.op)) return false;
  if((['open','save','save_profile_copy','export'].includes(command.op)&&(stagedDirty()||placementDirty()))
-  ||(state?.installedProfile&&['save','save_profile_copy'].includes(command.op)&&state.editor?.dirty)){showError(ui('Примените или отмените незавершённый ввод перед сохранением профиля.','Apply or discard unfinished input before saving the profile.'));return false;}
+  ||(state?.installedProfile&&['save','save_profile_copy'].includes(command.op)&&state.editor?.dirty)){showDraftBlock(ui('Примените или отмените незавершённый ввод перед сохранением профиля.','Apply or discard unfinished input before saving the profile.'));return false;}
  const stagedCommand=['apply_fields','set_field','asset','native_field','native_action'].includes(command.op);
  const discardNative=nativeCommand&&['408','1812','1819','1107','1141'].includes(String(command.id));
  if(stagedCommand&&!discardNative){if(nativeCommand){command.fields=currentNativeStages();command.editor_fields=state.pending?[]:currentGenericStages().filter(item=>state.editor.fields.find(field=>field.key===item.key)?.enabled!==false);}else command.fields=currentGenericStages();}
@@ -379,6 +457,7 @@ function send(command, mutation=false) {
  try {window.ipc.postMessage(JSON.stringify(command));if(mutation||command.op==='page')awaitingCommandAck=true;if(stagedCommand){const keys=discardNative?[...formStages].filter(([,record])=>record.page===view).map(([key])=>key):nativeCommand?[...(command.fields||[]).map(item=>stageKey('native',item.id)),...(command.editor_fields||[]).map(item=>stageKey('generic',item.key))]:(command.fields||[]).map(item=>stageKey('generic',item.key));submittedStages=keys.filter(key=>formStages.has(key)).map(key=>[key,formStages.get(key).value]);if(nativeCommand&&!discardNative){for(const [key] of submittedStages)if(formStages.get(key)?.secret)formStages.delete(key);document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{if(!formStages.has(stageKey('native',input.dataset.nativeField)))input.value='';});}}if(mutation){commandPending=true;nativeAwaitingAck=nativeCommand||stagedCommand;syncControls();}return true;}catch(e){awaitingCommandAck=false;commandPending=false;showError(e.message);syncControls();return false;}
 }
 function syncControls(keepRetryFocus) {
+ syncDraftFeedback();
  document.querySelectorAll('[data-mutation]').forEach(node=>{
   const disabled=controlDisabled(node) || (view==='lcd'&&node.dataset.field==='add_source'&&invalidLcdReadings());
   // Keep the row focusable across the command acknowledgement and list updates.
@@ -390,8 +469,8 @@ function syncControls(keepRetryFocus) {
  document.querySelectorAll('[data-local-discard]').forEach(node=>{node.hidden=!currentPageStaged();node.disabled=closing||commandPending;});
  $('#master-brightness').disabled=busy()||!draft;
  const footerApply=$('#footer-apply');
- footerApply.textContent=view==='lcd'?lcdApplyLabel():ui('Применить сцену','Apply scene');
- footerApply.title=view==='lcd'?lcdApplyLabel():ui('Обновляет активную сцену.','Updates the active scene.');
+ footerApply.textContent=view==='lcd'?ui('Применить','Apply'):ui('Применить сцену','Apply scene');
+ footerApply.title=view==='lcd'?ui('Применяет настройки выбранного LCD.','Applies settings to the selected LCD.'):ui('Обновляет активную сцену.','Updates the active scene.');
  footerApply.disabled=view==='lcd'?!canApplyLcd():busy()||placementDirty()||!applyNeeded();
  $('#play').disabled=busy();
  const light=!!(state?.groups?.pc||state?.groups?.door);$('#play').textContent=light?ui('Выключить свет','Turn lights off'):ui('Включить свет','Turn lights on');
@@ -467,7 +546,7 @@ function syncControls(keepRetryFocus) {
   if(status.textContent!==message)status.textContent=message;
  }
  if(state){const art=$('#player-art'),ctx=art.getContext('2d');art.setAttribute('aria-label',ui('Палитра применённой сцены','Applied scene palette'));state.scene.colors.forEach((c,i)=>{ctx.fillStyle=hex(c);ctx.fillRect(i*art.width/state.scene.colors.length,0,Math.ceil(art.width/state.scene.colors.length),art.height);});}
- if(state?.error)showRuntimeError(state.error,true);
+ if(state?.error&&!draftAction&&state.error!==draftFeedback?.problem)showRuntimeError(state.error,true);
 }
 function palette(scene) {return `<div class="palette-art" aria-label="${ui('Палитра сцены','Scene palette')}">${scene.colors.map(c=>`<span style="background:${hex(c)}"></span>`).join('')}</div>`;}
 function heading(title,description,actions='') {
@@ -883,7 +962,7 @@ function nativeProperties() {
  const empty=view==='temperatures'?'' : `<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`;
  return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}</div>
   <div class="parameter-panel">${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
-  <div class="native-property-actions">${view==='lcd'?'':action(applyLabel,'apply-document',true,'data-needs-change="document"')}${action(ui('Отменить изменения','Discard changes'),'revert-document')}${action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
+  <div class="native-property-actions">${view==='lcd'?'':action(applyLabel,'apply-document',true,'data-needs-change="document"')}${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
  </section>${state.nativeAux?.page===view?renderNativeForm(state.nativeAux):''}`;
 }
 function renderDocumentTarget(editor) {
@@ -1495,7 +1574,7 @@ function receiveCardFrame(message) {
 }
 function changeView(next, source) {
  if(!Object.hasOwn(pages,next)||!outputPageAvailable(next)||next===view||closing||pendingView)return;
- if(pageHasEdits()){showError(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));return;}
+ if(pageHasEdits()||draftAction){showDraftBlock(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));return;}
  const previous=view;
  const opener = previous==='settings' && settingsPages.includes(next) && source?.closest('.settings-links')
   ? '#main .settings-links '+focusKey(source)
@@ -1753,7 +1832,7 @@ window.prismestraReceive = message => {
     const language=$('#ui-language');
     if(language)language.value=state.preferredUiLanguage;
     showError(ui('Не удалось сохранить язык приложения.','Could not save the application language.'),true,{detail:message.message,allowRetry:false});
-   }else showRuntimeError(message.message,true);
+   }else if(!captureDraftError(message.message))showRuntimeError(message.message,true);
    syncControls();return;
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
@@ -1786,6 +1865,7 @@ window.prismestraReceive = message => {
     settingsOpener=pendingView.opener??null;
     pendingView=null;
    }
+   reconcileDraftAction();
    if(!draft){
     draft=clone(state.draftScene??state.scene);
     setDraftOrigin(state.draftScene?state.draftOrigin??null:{id:null,name:null,scene:state.scene});
@@ -1829,6 +1909,7 @@ window.prismestraReceive = message => {
     (message.state.scene&&!same(state.scene,message.state.scene)));
    if(message.state.deviceActivity&&retryScope()!==message.state.deviceActivity.retryScope)outputRetries.clear();
    Object.assign(state,message.state);
+   if(pendingDraftFault())captureDraftError(state.error,true);
    reconcileSceneLamp();
    reconcileAcceptedOutputScene();
    reconcileRetryActivity(message.state.deviceActivity);
@@ -2063,14 +2144,19 @@ document.addEventListener('click',event=>{
  case 'open-placement':openPlacement();break;
  case 'focus-placement':document.getElementById('placement-'+$('#placement-picker')?.value)?.focus();break;
  case 'transform-placement':if(!controlDisabled(b))transformPlacement(b.dataset.placementTransform);break;
- case 'apply-placement':showPlacementLimit(false);send({op:'apply_document'},true);break;
+ case 'apply-placement':if(placementDirty())sendDraftAction('apply_document');break;
+ case 'focus-lcd-reading':$('[data-field="add_source"]')?.focus();break;
+ case 'disable-lcd-overlay':if(view==='lcd'&&lcdOverlayField()?.value==='true')send({op:'set_field',key:'overlay',value:'false'},true);break;
  case 'insert-palette-color':case 'move-palette-earlier':case 'move-palette-later':return reorderPalette(b.dataset.action);
  case 'add-color':if(draft.colors.length<8)draft.colors.push(draft.colors.at(-1));render();requestPreview();break;
  case 'apply-document':send({op:'apply_fields'},true);break;
- case 'revert-document':showPlacementLimit(false);formStages.clear();submittedStages=[];if(state.editor?.dirty||state.pending||commandPending)send({op:'revert_document'},true);else render();break;
+ case 'revert-document':formStages.clear();submittedStages=[];if(state.editor?.dirty||state.pending||commandPending)sendDraftAction('revert_document');else {draftFeedback=null;render();}break;
  case 'discard-page-fields':discardPageFields();break;
  case 'discard-fields':discardPageFields();showError(ui('Незавершённый ввод отменён.','Unfinished input discarded.'));break;
- case 'retry-document':send({op:'retry_document'},true);break;
+ case 'retry-document':
+  if(b.id!=='draft-feedback-retry')send({op:'retry_document'},true);
+  else if(draftFeedback?.retry&&pendingDraftFault()&&!commandPending)sendDraftAction('retry_document');
+  break;
  case 'classic':send({op:'classic',page:view},true);break;
  case 'dismiss-error':error='';errorIsCommand=false;$('#native-error').hidden=true;if(state)state.error=null;break;
  case 'scene-file':return window.sceneFile?.open(draft,send,paintPixels);
@@ -2150,7 +2236,7 @@ document.addEventListener('change',event=>{
 $('#play').onclick=()=>{if(!state)return;const on=!(state.groups.pc||state.groups.door);send({op:'groups',pc:on,door:on},true);};
 function applyFooter() {
  if(view==='lcd'){
-  if(canApplyLcd())send({op:'apply_fields'},true);
+  if(canApplyLcd())sendDraftAction('apply_fields');
  }else applyEditorScene();
 }
 $('#footer-apply').onclick=applyFooter;

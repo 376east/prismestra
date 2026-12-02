@@ -152,9 +152,19 @@
 </dialog>
 <script src="argb-channel.js"></script>
 <footer class="player" aria-label="Воспроизведение сцены" data-en-aria-label="Scene playback">
+  <div id="draft-feedback" class="notice" hidden>
+    <p id="draft-feedback-message" role="status" aria-atomic="true"></p>
+    <div class="draft-feedback-actions">
+      <button id="draft-feedback-reading" class="button" data-action="focus-lcd-reading" data-mutation data-en="Choose a reading" hidden>Выбрать показатель</button>
+      <button id="draft-feedback-overlay" class="button" data-action="disable-lcd-overlay" data-mutation data-en="Turn off the panel" hidden>Выключить панель</button>
+      <button id="draft-feedback-layout" class="button primary" data-action="apply-placement" data-mutation data-needs-change="document" data-en="Apply layout" hidden>Применить раскладку</button>
+      <button id="draft-feedback-retry" class="button primary" data-action="retry-document" data-mutation data-en="Retry applying changes" hidden>Повторить применение</button>
+      <button id="draft-feedback-discard" class="button" data-action="revert-document" data-mutation data-en="Discard changes" hidden>Отменить изменения</button>
+    </div>
+  </div>
   <button class="player-scene" id="open-active" title="Открыть запущенную сцену" data-en-title="Open the active scene"><canvas id="player-art" width="104" height="72"></canvas><span><strong id="player-name"></strong><small id="player-status"></small></span></button>
   <div class="transport"><button class="button" id="play" data-en="Turn lights off">Выключить свет</button></div>
-  <label class="master-brightness"><span id="sun-icon"></span><input id="master-brightness" type="range" min="0" max="100" aria-label="Яркость сцены (черновик)" data-en-aria-label="Scene brightness (draft)"><output id="master-value"></output></label><button class="button primary" id="footer-apply" disabled title="Обновляет активную сцену. Настройки выходов применяются отдельно." data-en-title="Updates the active scene. Apply output settings on their own page." data-en="Apply scene">Применить сцену</button>
+  <label class="master-brightness"><span id="sun-icon"></span><input id="master-brightness" type="range" min="0" max="100" aria-label="Яркость сцены (черновик)" data-en-aria-label="Scene brightness (draft)"><output id="master-value"></output></label><button class="button primary" id="footer-apply" aria-describedby="draft-feedback-message" disabled title="Обновляет активную сцену. Настройки выходов применяются отдельно." data-en-title="Updates the active scene. Apply output settings on their own page." data-en="Apply scene">Применить сцену</button>
 </footer>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <div id="device-discovery-announcement" class="sr-only" role="status" aria-atomic="true"></div>

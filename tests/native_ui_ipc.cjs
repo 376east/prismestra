@@ -9,6 +9,7 @@ const main=find('#main');let mainMarkup='';Object.defineProperty(main,'innerHTML
 const document={querySelector:find,querySelectorAll:selector=>[...nodes.values()].filter(n=>selector==='[data-output-retry]'?n.dataset.outputRetry!==undefined:selector==='[data-local-discard]'?n.dataset.localDiscard!==undefined:selector==='[data-library-preview]'?n.dataset.libraryPreview!==undefined:selector==='[data-native-kind="secret"]'?n.dataset.nativeKind==='secret':selector==='[data-native-control]'?(n.dataset.nativeField!==undefined||n.dataset.nativeAction!==undefined):n.dataset.action),getElementById:id=>find('#'+id),createElement:()=>new Node(),body:new Node(),activeElement:null,addEventListener:(name,fn)=>events[name]=fn};
 const context=vm.createContext({document,window:{addEventListener:(name,fn)=>events[name]=fn,ipc:{postMessage:v=>commands.push(JSON.parse(v))}},requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:s=>s},structuredClone,setTimeout:()=>1,clearTimeout(){},console});
 vm.runInContext(source,context);
+const nativeClick=events.click;
 assert.equal(commands[0].op,'snapshot');
 const exportMarkup=vm.runInContext('projectActions.innerHTML',context);
 assert.match(exportMarkup,/<button[^>]*data-action="export"[^>]*aria-describedby="profile-export-scope">Экспорт профиля<\/button>/);
@@ -1880,6 +1881,53 @@ async function checkOutputStatusCopy() {
  evaluate('changeView("library")');
  assert.equal(evaluate('view'),'editor');
  assert.equal(evaluate('send({op:"save"},true)'),false);
+ const draftMessage=find('#draft-feedback-message');
+ assert.match(draftMessage.textContent,/Раскладка не применена/);
+ assert.equal(find('#draft-feedback-layout').hidden,false);
+ assert.equal(find('#draft-feedback-discard').hidden,false);
+ assert.equal(find('#draft-feedback-overlay').hidden,true);
+ const clickDraft=(action,id)=>events.click({target:{closest:()=>({id,dataset:{action},hasAttribute:()=>false})}});
+ const beforeApply=commands.length;
+ find('#footer-apply').onclick();
+ assert.equal(commands.length,beforeApply,'the scene footer never applies the layout');
+ clickDraft('apply-placement');
+ assert.deepEqual(commands.at(-1),{op:'apply_document'});
+ receiveDeviceState('snapshot',{...context.payload.state,pending:true});
+ assert.match(draftMessage.textContent,/Раскладка не применена/);
+ receiveDeviceState('status',{pending:false,error:null});
+ assert.match(draftMessage.textContent,/Раскладка не применена/);
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:false}});
+ assert.equal(draftMessage.textContent,'');
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:true}});
+ evaluate('changeView("library")');
+ clickDraft('apply-placement');
+ const fault={...draftState,canvasPlacement,pending:true,error:'Сбой подключения',status:'Не удалось применить: Сбой подключения',editor:{page:'devices',dirty:false}};
+ receiveDeviceState('snapshot',fault);
+ assert.match(draftMessage.textContent,/Сбой подключения/);
+ assert.equal(find('#draft-feedback-retry').hidden,false);
+ clickDraft('retry-document','draft-feedback-retry');
+ assert.deepEqual(commands.at(-1),{op:'retry_document'});
+ const beforeRetry=commands.length;
+ clickDraft('retry-document','draft-feedback-retry');
+ assert.equal(commands.length,beforeRetry);
+ receiveDeviceState('snapshot',{...fault,error:null,status:'Повторная проверка подключений…'});
+ assert.equal(find('#draft-feedback-retry').hidden,true);
+ assert.match(draftMessage.textContent,/Сбой подключения/);
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:false}});
+ assert.equal(draftMessage.textContent,'');
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:true}});
+ evaluate('changeView("library")');
+ clickDraft('apply-placement');
+ evaluate('window.prismestraReceive({kind:"error",message:"Ошибка применения раскладки"})');
+ assert.match(draftMessage.textContent,/Ошибка применения раскладки/);
+ assert.equal(find('#native-error').hidden,true);
+ clickDraft('revert-document');
+ assert.deepEqual(commands.at(-1),{op:'revert_document'});
+ assert.match(draftMessage.textContent,/Ошибка применения раскладки/);
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:false}});
+ assert.equal(draftMessage.textContent,'');
+ evaluate('changeView("library")');
+ assert.equal(evaluate('view'),'library');
 }
 console.log('PASS: scene placement uses the device draft and guards navigation and profile save until apply or revert');
 }
@@ -2138,7 +2186,7 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.match(mainMarkup,/Помпа &lt;Lab&gt;.*ram=Память &lt;Lab&gt;/s);
  const field=find('#field-0');
  const footer=find('#footer-apply');
- assert.equal(footer.textContent,isEnglish?'Apply LCD settings':'Применить настройки LCD');
+ assert.equal(footer.textContent,isEnglish?'Apply':'Применить');
  assert.equal(footer.disabled,true,'clean LCD settings keep footer apply disabled');
  const readings=Object.assign(new Node(),{dataset:{field:'sources'}});
  readings.value='ram=RAM';
@@ -2167,6 +2215,44 @@ function checkOutputPageLanguage(target,isEnglish) {
  receive('status',{detail:diagnostic});
  assert.equal(find('#native-runtime-detail').textContent,isEnglish?'LCD preview unavailable. Check the device connection.':diagnostic);
  if(isEnglish)assert.equal(find('#native-runtime-detail').title,diagnostic);
+
+ const clickDraft=action=>(isEnglish?events.click:nativeClick)({target:{closest:()=>({dataset:{action},hasAttribute:()=>true})}});
+ clickDraft('dismiss-error');
+ const overlay={key:'overlay',label:'Панель температур',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
+ const emptyPanel={...base,editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:true,fields:[
+  overlay,{key:'sources',label:'Показатели',value:'',choices:[]},
+ ],}};
+ receive('snapshot',emptyPanel);
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ receive('error','Выберите хотя бы один показатель для панели температур.');
+ const draftMessage=find('#draft-feedback-message');
+ assert.match(draftMessage.textContent,isEnglish?/turn off the temperature panel/i:/выключите панель температур/i);
+ assert.equal(find('#native-error').hidden,true);
+ assert.equal(find('#draft-feedback-overlay').hidden,false);
+ assert.equal(find('#draft-feedback-reading').hidden,true);
+ assert.doesNotMatch(mainMarkup,/data-action="retry-document"/);
+ receive('snapshot',{...emptyPanel,editor:{...emptyPanel.editor,fields:[...emptyPanel.editor.fields,
+  {key:'add_source',label:'Добавить показатель',value:'',choices:[{value:'ram',label:'RAM'}]},
+ ]}});
+ assert.equal(find('#draft-feedback-reading').hidden,false);
+ const beforeFocus=commands.length;
+ clickDraft('focus-lcd-reading');
+ assert.equal(document.activeElement,find('[data-field="add_source"]'));
+ assert.equal(commands.length,beforeFocus,'choosing a reading opens the existing field without mutating the draft');
+ receive('snapshot',emptyPanel);
+ clickDraft('disable-lcd-overlay');
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'overlay',value:'false',fields:[]});
+ const disabledPanel={...emptyPanel,editor:{...emptyPanel.editor,fields:[{...overlay,value:'false'},emptyPanel.editor.fields[1]]}};
+ receive('snapshot',disabledPanel);
+ assert.notEqual(draftMessage.textContent,'','editing the draft does not acknowledge the failed Apply');
+ assert.equal(find('#draft-feedback-overlay').hidden,true);
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ receive('snapshot',{...disabledPanel,pending:true});
+ assert.notEqual(draftMessage.textContent,'');
+ receive('snapshot',{...disabledPanel,editor:{...disabledPanel.editor,dirty:false}});
+ assert.equal(draftMessage.textContent,'');
 
  selectPage('ambient');
  const ambientEditor={page:'ambient',index:0,deviceId:screen.id,targets:[screen.label],dirty:false,
