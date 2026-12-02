@@ -353,6 +353,23 @@ impl Editor {
             ];
             fields.insert(2, role);
         }
+        if d.role == Role::Ambient && supports_ambient_assignment(&d.driver) {
+            let route = self
+                .document
+                .ambient
+                .routes
+                .iter()
+                .find(|r| r.device == d.id);
+            let mut source = self.screen_source_field("screen_source", route);
+            if route.is_none() {
+                source
+                    .choices
+                    .insert(0, ("Выберите источник…".into(), String::new()));
+            }
+            let mut enabled = fields.remove(1);
+            enabled.value = (d.enabled && route.is_some_and(|route| route.enabled)).to_string();
+            fields.splice(2..2, [source, enabled]);
+        }
         if d.role == crate::devices::Role::Canvas {
             fields.extend([
                 field(
@@ -754,6 +771,25 @@ impl Editor {
                 };
             }
             "name" => d.label = value.into(),
+            "screen_source"
+                if d.role == Role::Ambient && supports_ambient_assignment(&d.driver) =>
+            {
+                return self.set_device_screen_source(&d.id, value);
+            }
+            "enabled" if d.role == Role::Ambient && supports_ambient_assignment(&d.driver) => {
+                let enabled = boolean_value(value)?;
+                return match self
+                    .document
+                    .ambient
+                    .routes
+                    .iter()
+                    .position(|r| r.device == d.id)
+                {
+                    Some(index) => self.set_ambient_enabled(index, enabled),
+                    None if !enabled => Ok(()),
+                    None => Err("Выберите источник экранной подсветки перед включением.".into()),
+                };
+            }
             "enabled" => d.enabled = boolean_value(value)?,
             "rate" => d.rate_hz = parse(value)?,
             "group" => {
@@ -797,6 +833,65 @@ impl Editor {
         self.document = device_setup::replace(&self.document, &d.id.clone(), d, target, None)?;
         Ok(())
     }
+    fn screen_source_field(&self, key: &'static str, route: Option<&ambient::Route>) -> Field {
+        let value = match route {
+            Some(route) if route.scene_edges => SCENE_EDGES,
+            Some(route) => &route.source,
+            None => "",
+        };
+        let hint = if key == "source" {
+            "Края общей сцены идут от верхнего левого угла по часовой стрелке. Этот источник работает без захвата монитора."
+        } else {
+            "Выберите источник перед включением. Для захвата монитора нужна активная привязка экрана. Края общей сцены работают без захвата."
+        };
+        let mut source = field(key, "Источник", value, hint);
+        source.choices = self
+            .document
+            .ambient
+            .sources
+            .iter()
+            .map(|s| (s.key.clone(), s.key.clone()))
+            .collect();
+        source
+            .choices
+            .push(("Края общей сцены".into(), SCENE_EDGES.into()));
+        source
+    }
+
+    fn set_device_screen_source(&mut self, device: &str, value: &str) -> Result<(), String> {
+        if value.is_empty() {
+            return Err("Выберите источник экранной подсветки перед включением.".into());
+        }
+        let mut route_editor = Self {
+            document: self.document.clone(),
+            page: Page::Ambient,
+            index: 0,
+        };
+        if let Some(index) = self
+            .document
+            .ambient
+            .routes
+            .iter()
+            .position(|r| r.device == device)
+        {
+            route_editor.index = index;
+        } else {
+            let source = if value == SCENE_EDGES {
+                self.document
+                    .ambient
+                    .sources
+                    .first()
+                    .map(|source| source.key.as_str())
+            } else {
+                Some(value)
+            };
+            route_editor.add_ambient_route(device, source)?;
+        }
+        route_editor.set_ambient("source", value)?;
+        self.document = route_editor.document;
+        Ok(())
+    }
+
     fn ambient_fields(&self) -> Vec<Field> {
         let Some(r) = self.document.ambient.routes.get(self.index) else {
             return vec![];
@@ -810,26 +905,7 @@ impl Editor {
         else {
             return vec![];
         };
-        let mut source = field(
-            "source",
-            "Источник",
-            if r.scene_edges {
-                SCENE_EDGES
-            } else {
-                &r.source
-            },
-            "Края общей сцены идут от верхнего левого угла по часовой стрелке. Этот источник работает без захвата монитора.",
-        );
-        source.choices = self
-            .document
-            .ambient
-            .sources
-            .iter()
-            .map(|s| (s.key.clone(), s.key.clone()))
-            .collect();
-        source
-            .choices
-            .push(("Края общей сцены".into(), SCENE_EDGES.into()));
+        let source = self.screen_source_field("source", Some(r));
         let mut mode = field(
             "mode",
             "Режим",
@@ -1173,31 +1249,39 @@ impl Editor {
             _ => Err("Параметр недоступен".into()),
         }
     }
+    fn set_ambient_enabled(&mut self, index: usize, enabled: bool) -> Result<(), String> {
+        let route = self
+            .document
+            .ambient
+            .routes
+            .get_mut(index)
+            .ok_or("Выберите устройство")?;
+        let device = self
+            .document
+            .lighting
+            .setup
+            .devices
+            .iter_mut()
+            .find(|d| d.id == route.device)
+            .ok_or("Устройство не найдено")?;
+        // Preserve a loaded partial state when round-tripping its displayed value.
+        if enabled != (route.enabled && device.enabled) {
+            route.enabled = enabled;
+            device.enabled = enabled;
+        }
+        Ok(())
+    }
+
     fn set_ambient(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if key == "enabled" {
+            return self.set_ambient_enabled(self.index, boolean_value(value)?);
+        }
         let r = self
             .document
             .ambient
             .routes
             .get_mut(self.index)
             .ok_or("Выберите устройство")?;
-        if key == "enabled" {
-            let enabled = boolean_value(value)?;
-            let device = self
-                .document
-                .lighting
-                .setup
-                .devices
-                .iter_mut()
-                .find(|d| d.id == r.device)
-                .ok_or("Устройство не найдено")?;
-            // Preserve a loaded partial state when round-tripping its displayed
-            // value. An explicit toggle changes both desired gates atomically.
-            if enabled != (r.enabled && device.enabled) {
-                r.enabled = enabled;
-                device.enabled = enabled;
-            }
-            return Ok(());
-        }
         if key == "source" {
             if value == SCENE_EDGES {
                 r.scene_edges = true;
@@ -1630,6 +1714,69 @@ mod tests {
         assert_eq!(e.document.lighting.scene, before.lighting.scene);
         e.document.validate().unwrap();
     }
+    #[test]
+    fn skydimo_screen_source_and_enable_keep_the_active_serial_binding() {
+        let current = document();
+        let mut editor = Editor {
+            document: current.clone(),
+            page: Page::Devices,
+            index: 0,
+        };
+        editor.add_device_with_leds("SK0410", 3).unwrap();
+        let id = editor.document.lighting.setup.devices[editor.index]
+            .id
+            .clone();
+        editor.set("role", "ambient").unwrap();
+        let disabled = editor.document.clone();
+        assert!(editor.set("enabled", "true").is_err());
+        assert!(editor.set("screen_source", "unknown").is_err());
+        assert_eq!(editor.document, disabled);
+        let mut local = crate::app::lighting_outputs::Local {
+            version: 1,
+            devices: [(
+                id.clone(),
+                crate::devices::Binding::Serial {
+                    port: "COM4".into(),
+                    instance_id: r"USB\VID_1A86&PID_7523\fixture".into(),
+                    serial: "001122".into(),
+                },
+            )]
+            .into(),
+            monitors: Default::default(),
+            door_brightness: 100,
+        };
+        editor.set("screen_source", "main").unwrap();
+        editor.set("enabled", "true").unwrap();
+        let next = editor.merged(&current).unwrap();
+        assert!(local.validate(&next).is_err());
+        local
+            .monitors
+            .monitors
+            .push(crate::app::ambient_windows::Binding {
+                source: "main".into(),
+                device_name: r"\\.\DISPLAY1".into(),
+            });
+        let restored = Document::decode(&next.encode().unwrap()).unwrap();
+        local.validate(&restored).unwrap();
+        let route = restored
+            .ambient
+            .routes
+            .iter()
+            .find(|r| r.device == id)
+            .unwrap();
+        assert!(route.enabled && restored.lighting.setup.devices[editor.index].enabled);
+        assert_eq!(route.source, "main");
+
+        editor.document = disabled;
+        editor.document.ambient = Default::default();
+        local.monitors.monitors.clear();
+        editor.set("screen_source", SCENE_EDGES).unwrap();
+        editor.set("enabled", "true").unwrap();
+        let edges = editor.merged(&current).unwrap();
+        assert!(edges.ambient.routes[0].scene_edges);
+        local.validate(&edges).unwrap();
+    }
+
     #[test]
     fn ambient_creation_is_transactional_and_removal_preserves_shared_source() {
         let mut e = Editor {
