@@ -128,6 +128,18 @@ impl Startup {
                 || self.reported_phase != Some(self.coordinator.phase())
                 || self.reported_intent != Some(intent))
     }
+    fn refresh_argb_preview(
+        &mut self,
+        reports: &[crate::transport::openrgb::UnconfiguredArgb],
+        complete: bool,
+    ) {
+        // Other probes and interim or unreadable SDK inventories cannot prove
+        // that a controller from the previous complete inventory has gone.
+        if complete || self.unconfigured_argb.is_empty() {
+            reports.clone_into(&mut self.unconfigured_argb);
+        }
+    }
+
     fn unconfigured_argb_for(
         &self,
         path: Option<&Path>,
@@ -255,7 +267,6 @@ impl App {
         );
         self.first_run.discovery_issues.clear();
         self.first_run.discovery_diagnostics.clear();
-        self.first_run.unconfigured_argb.clear();
         self.first_run.unknown_openrgb_controller = false;
         self.set_first_run_status("searching", "Ищу поддерживаемые устройства…");
         Ok(())
@@ -663,9 +674,10 @@ impl App {
         }
         let endpoint = "127.0.0.1:17422".parse().unwrap();
         if let Some(inventory) = self.first_run.worker.poll_inventory() {
-            self.first_run
-                .unconfigured_argb
-                .clone_from(&inventory.unconfigured_argb);
+            self.first_run.refresh_argb_preview(
+                &inventory.unconfigured_argb,
+                inventory.openrgb_inventory_complete,
+            );
             let local = self
                 .native_lighting
                 .clone()
@@ -714,7 +726,6 @@ impl App {
         self.first_run
             .worker
             .start(endpoint, guard, local, progressive)?;
-        self.first_run.unconfigured_argb.clear();
         self.first_run.coordinator.record_search_started();
         self.set_first_run_status(
             "searching",
@@ -787,7 +798,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_profile_keeps_argb_preview_when_edits_cancel_discovery() {
+    fn argb_preview_survives_an_incomplete_rescan_and_same_profile_edits() {
         use crate::transport::openrgb::{UnconfiguredArgb, ZoneChannel};
 
         let (_fixture, profile, _, _) = crate::app::installed::tests::fresh_profile();
@@ -814,7 +825,16 @@ mod tests {
             startup
                 .coordinator
                 .retry_search(&document, &profile, 1, Instant::now());
-            startup.unconfigured_argb.push(controller.clone());
+            startup.refresh_argb_preview(std::slice::from_ref(&controller), true);
+            startup
+                .coordinator
+                .record_search_result(true, Instant::now());
+            startup.coordinator.record_search_started();
+            startup.refresh_argb_preview(&[], false);
+            assert_eq!(
+                startup.unconfigured_argb_for(Some(&profile), 1),
+                std::slice::from_ref(&controller)
+            );
 
             startup.cancel(reason);
 
@@ -828,6 +848,14 @@ mod tests {
             assert!(startup.unconfigured_argb_for(None, 1).is_empty());
             assert_eq!(std::fs::read(&profile).unwrap(), saved_profile);
 
+            startup.refresh_argb_preview(&[], true);
+            assert!(startup.unconfigured_argb_for(Some(&profile), 1).is_empty());
+
+            startup.refresh_argb_preview(std::slice::from_ref(&controller), false);
+            assert_eq!(
+                startup.unconfigured_argb_for(Some(&profile), 1),
+                std::slice::from_ref(&controller)
+            );
             startup.cancel(CancellationReason::Shutdown);
             assert!(startup.unconfigured_argb_for(Some(&profile), 1).is_empty());
         }

@@ -274,6 +274,7 @@ fn cancelled() -> String {
 pub(crate) struct Discovery {
     controllers: Vec<ControllerInfo>,
     pub(crate) unconfigured_argb: Vec<crate::transport::openrgb::UnconfiguredArgb>,
+    pub(crate) openrgb_inventory_complete: bool,
     lcd_paths: Vec<String>,
     ble_pixels: Vec<(u64, usize)>,
     issues: Vec<String>,
@@ -288,6 +289,7 @@ impl Discovery {
     fn merge(&mut self, other: Self) {
         self.controllers.extend(other.controllers);
         self.unconfigured_argb.extend(other.unconfigured_argb);
+        self.openrgb_inventory_complete |= other.openrgb_inventory_complete;
         self.lcd_paths.extend(other.lcd_paths);
         self.ble_pixels.extend(other.ble_pixels);
         self.issues.extend(other.issues);
@@ -305,6 +307,12 @@ impl From<Inventory> for Discovery {
                 .collect(),
             issues: inventory.issues,
             unconfigured_argb: inventory.unconfigured_argb,
+            openrgb_inventory_complete: !inventory.diagnostics.iter().any(|entry| {
+                matches!(
+                    entry.reason,
+                    DiscoveryReason::MetadataUnavailable | DiscoveryReason::InvalidGeometry
+                )
+            }),
             diagnostics: inventory.diagnostics,
             ..Default::default()
         }
@@ -443,6 +451,7 @@ fn settle_openrgb_inventory(
     // Let the first supported devices light while the backend can finish
     // enumerating its remaining controllers. Replace this snapshot on success.
     let mut first = Discovery::from(first);
+    first.openrgb_inventory_complete = false;
     publish_first(first.clone());
     while let Some(remaining) = read_at.checked_duration_since(Instant::now()) {
         if deadline.cancelled() {
@@ -1692,6 +1701,46 @@ mod tests {
         devices::Setup,
         transport::openrgb::{MatrixInfo, ZoneInfo},
     };
+
+    #[test]
+    fn only_a_readable_openrgb_snapshot_confirms_absence_from_the_argb_inventory() {
+        let target = Target::Device(
+            device_setup::preset("openrgb-controller")
+                .unwrap()
+                .device("rgb-search")
+                .unwrap(),
+        );
+        for (reason, complete) in [
+            (None, true),
+            (Some(DiscoveryReason::NoDirectOutput), true),
+            (Some(DiscoveryReason::MetadataUnavailable), false),
+            (Some(DiscoveryReason::InvalidGeometry), false),
+        ] {
+            let mut inventory = Inventory::empty(target.clone());
+            if let Some(reason) = reason {
+                inventory.diagnostics.push(DiscoveryDiagnostic::new(
+                    "Fixture".into(),
+                    reason,
+                    false,
+                ));
+            }
+            let result = scan_fixture(
+                false,
+                Ok(inventory.into()),
+                Ok(Discovery::default()),
+                Ok(Discovery::default()),
+            );
+            assert_eq!(result.openrgb_inventory_complete, complete);
+        }
+
+        let failed = scan_fixture(
+            false,
+            Err("Fixture SDK read failed".into()),
+            Ok(Discovery::default()),
+            Ok(Discovery::default()),
+        );
+        assert!(!failed.openrgb_inventory_complete);
+    }
 
     #[test]
     fn sdk_discovery_preserves_rejected_unknown_and_binds_healthy_controller() {
