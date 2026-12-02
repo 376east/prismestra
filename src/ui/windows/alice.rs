@@ -34,6 +34,7 @@ const TOKEN_FAILED: &str = "Не удалось получить доступ о
 const CATALOG_FAILED: &str = "Не удалось загрузить список ламп. Повторите попытку.";
 
 mod bindings;
+mod manual;
 pub(super) use bindings::{Binding, Bindings, ManualApply};
 
 #[derive(Deserialize)]
@@ -57,6 +58,11 @@ pub(super) enum Action {
         lamp: usize,
         on: bool,
     },
+    Batch {
+        ticket: String,
+        lamps: Vec<usize>,
+        change: manual::BatchChange,
+    },
     Cancel,
 }
 
@@ -72,6 +78,7 @@ pub(super) enum CallbackLanguage {
 enum Change {
     Brightness(u8),
     Power(bool),
+    Color(u32),
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -81,6 +88,8 @@ struct Lamp {
     room: String,
     id: String,
     label: String,
+    #[serde(skip)]
+    capabilities: manual::Capabilities,
 }
 
 impl Lamp {
@@ -196,21 +205,22 @@ impl Session {
             Action::Power { ticket, lamp, on } => {
                 self.apply_selection(&ticket, lamp, Change::Power(on))?
             }
+            Action::Batch {
+                ticket,
+                lamps,
+                change,
+            } => self.apply_batch(&ticket, &lamps, change.checked()?)?,
         }
         let lamps = self
             .grant
             .as_ref()
-            .map(|grant| {
-                grant
-                    .lamps
-                    .iter()
-                    .map(|lamp| &lamp.label)
-                    .collect::<Vec<_>>()
-            })
+            .map(|grant| grant.lamps.as_slice())
             .unwrap_or_default();
         Ok(json!({
             "busy": self.job.is_some(), "message": self.message, "saved": self.saved,
-            "ticket": self.grant.as_ref().map(|grant| &grant.ticket), "lamps": lamps,
+            "ticket": self.grant.as_ref().map(|grant| &grant.ticket),
+            "lamps": lamps.iter().map(|lamp| &lamp.label).collect::<Vec<_>>(),
+            "lampCapabilities": lamps.iter().map(|lamp| lamp.capabilities).collect::<Vec<_>>(),
             "needsLogin": self.needs_login || (!self.saved && self.grant.is_none())
         }))
     }
@@ -249,6 +259,7 @@ impl Session {
             .as_ref()
             .filter(|grant| grant.ticket == ticket)
             .and_then(|grant| grant.lamps.get(index))
+            .filter(|lamp| lamp.capabilities.brightness)
             .cloned()
             .ok_or("Сначала войдите и выберите лампу заново.")?;
         Ok(Binding::new(lamp, brightness, allow_power_on))
@@ -423,6 +434,7 @@ impl Session {
         let next_ticket = nonce()?;
         let success = match change {
             Change::Brightness(_) => "Яндекс подтвердил изменение яркости.",
+            Change::Color(_) => "Яндекс подтвердил изменение цвета.",
             Change::Power(true) => "Яндекс подтвердил включение лампы.",
             Change::Power(false) => "Яндекс подтвердил выключение лампы.",
         };
@@ -522,7 +534,7 @@ impl Session {
         match result {
             Ok(Some(grant)) => {
                 self.message = if grant.lamps.is_empty() {
-                    "Нет доступных ламп с регулировкой яркости."
+                    "Нет доступных ламп."
                 } else {
                     "Выберите лампу."
                 }
@@ -953,11 +965,11 @@ fn lamps(catalog: &Value) -> Result<Vec<Lamp>, String> {
         .unwrap_or_default();
     let mut listed = Vec::new();
     for device in devices {
-        if device["type"] != "devices.types.light"
-            || !device["capabilities"]
-                .as_array()
-                .is_some_and(|caps| caps.iter().any(brightness))
-        {
+        let Some(caps) = device["capabilities"].as_array() else {
+            continue;
+        };
+        let capabilities = manual::Capabilities::from_catalog(caps);
+        if device["type"] != "devices.types.light" || !capabilities.any() {
             continue;
         }
         let (Some(household), Some(room), Some(id), Some(name)) = (
@@ -1006,6 +1018,7 @@ fn lamps(catalog: &Value) -> Result<Vec<Lamp>, String> {
             room: room.into(),
             id: id.into(),
             label: format!("{home} · {room_name} · {name} · {suffix}"),
+            capabilities,
         });
     }
     let mut label_counts = std::collections::BTreeMap::new();
@@ -1032,9 +1045,23 @@ fn command(
     change: Change,
     allow_power_on: bool,
 ) -> Result<Value, String> {
+    command_for(lamp, data, catalog_caps, change, allow_power_on, false)
+}
+
+fn command_for(
+    lamp: &Lamp,
+    data: &Value,
+    catalog_caps: &[Value],
+    change: Change,
+    allow_power_on: bool,
+    batch: bool,
+) -> Result<Value, String> {
     if data["status"] != "ok"
         || data["id"] != lamp.id
         || data["room"] != lamp.room
+        || data
+            .get("household_id")
+            .is_some_and(|home| home != &lamp.household)
         || data["state"] != "online"
     {
         return Err("Выбранная лампа изменилась или недоступна.".into());
@@ -1042,15 +1069,18 @@ fn command(
     let caps = data["capabilities"]
         .as_array()
         .ok_or("Яндекс не вернул умения лампы.")?;
-    let on = caps
-        .iter()
-        .find(|cap| cap["type"] == ON)
-        .and_then(|cap| cap["state"]["value"].as_bool())
-        .ok_or("Яндекс не вернул состояние питания лампы.")?;
+    let mut power = caps.iter().filter(|cap| cap["type"] == ON);
+    let live_power = power.next();
+    if batch && power.next().is_some() {
+        return Err("Яндекс вернул несколько состояний питания лампы.".into());
+    }
+    let on = live_power.and_then(|cap| cap["state"]["value"].as_bool());
+    let missing_power = "Яндекс не вернул состояние питания лампы.";
     let value = match change {
         Change::Brightness(value) => value,
         Change::Power(requested) => {
-            if on == requested {
+            let on = on.ok_or(missing_power)?;
+            if on == requested && !batch {
                 return Err(if on {
                     "Лампа уже включена."
                 } else {
@@ -1061,7 +1091,20 @@ fn command(
             return Ok(json!({"devices":[{"id":lamp.id,"actions":[{"type":ON,
                 "state":{"instance":"on","value":requested}}]}]}));
         }
+        Change::Color(rgb) => {
+            if on == Some(false) {
+                return Err("Сначала включите выбранную лампу.".into());
+            }
+            if on.is_none()
+                && (live_power.is_some() || catalog_caps.iter().any(|cap| cap["type"] == ON))
+            {
+                return Err(missing_power.into());
+            }
+            let action = manual::color_action(caps, catalog_caps, rgb)?;
+            return Ok(json!({"devices":[{"id":lamp.id,"actions":[action]}]}));
+        }
     };
+    let on = on.ok_or(missing_power)?;
     if !on && !allow_power_on {
         return Err("Сначала включите выбранную лампу.".into());
     }
@@ -1083,6 +1126,7 @@ fn command(
             && (steps - steps.round()).abs() <= 1e-8
     };
     if !allows(&range["parameters"])
+        || catalog_caps.iter().filter(|cap| brightness(cap)).count() != 1
         || !catalog_caps
             .iter()
             .filter(|cap| brightness(cap))
@@ -1185,19 +1229,28 @@ fn apply_payload_with(
 fn confirms(result: &Value, id: &str, actions: &[Value]) -> bool {
     result["status"] == "ok"
         && result["devices"].as_array().is_some_and(|devices| {
-            matches!(devices.as_slice(), [device] if device["id"] == id
-            && device["capabilities"].as_array().is_some_and(|caps| {
-                caps.len() == actions.len() && actions.iter().all(|action| {
-                    caps.iter().filter(|cap| cap["type"] == action["type"]
-                        && cap["state"]["instance"] == action["state"]["instance"]
-                        && cap["state"]["action_result"]["status"] == "DONE").count() == 1
-                })
-            }))
+            matches!(devices.as_slice(), [device] if device["id"] == id && confirmed_actions(device, actions))
         })
 }
 
 #[cfg(test)]
 mod scene_apply_slice;
+
+fn confirmed_actions(device: &Value, actions: &[Value]) -> bool {
+    device["capabilities"].as_array().is_some_and(|caps| {
+        caps.len() == actions.len()
+            && actions.iter().all(|action| {
+                caps.iter()
+                    .filter(|cap| {
+                        cap["type"] == action["type"]
+                            && cap["state"]["instance"] == action["state"]["instance"]
+                            && cap["state"]["action_result"]["status"] == "DONE"
+                    })
+                    .count()
+                    == 1
+            })
+    })
+}
 
 #[cfg(test)]
 pub(super) use tests::fixture as lamp_fixture;
