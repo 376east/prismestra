@@ -255,6 +255,7 @@ impl App {
         );
         self.first_run.discovery_issues.clear();
         self.first_run.discovery_diagnostics.clear();
+        self.first_run.unconfigured_argb.clear();
         self.first_run.unknown_openrgb_controller = false;
         self.set_first_run_status("searching", "Ищу поддерживаемые устройства…");
         Ok(())
