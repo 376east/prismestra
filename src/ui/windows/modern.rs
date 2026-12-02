@@ -288,6 +288,8 @@ pub(super) struct Session {
     lcd_layout_preview: Option<scene_files::Layout>,
     preview: Option<crate::runtime::scene::Renderer>,
     editor_preview_visible: bool,
+    footer_preview: Option<(Scene, Value)>,
+    footer_canvas: crate::devices::Canvas,
     canvas: crate::devices::Canvas,
     detailed_canvas: crate::devices::Canvas,
     last_send: Instant,
@@ -347,6 +349,8 @@ impl Session {
             lcd_layout_preview: None,
             preview: None,
             editor_preview_visible: false,
+            footer_preview: None,
+            footer_canvas: preview_canvas(32, 24),
             canvas: preview_canvas(36, 18),
             detailed_canvas: preview_canvas(96, 48),
             last_send: Instant::now(),
@@ -596,9 +600,19 @@ fn scene_card(entry: &crate::ui::catalog::Entry) -> Value {
 }
 
 fn render_card_poster(scene: &Scene, canvas: &crate::devices::Canvas, scale: f32) -> Option<Value> {
-    let audio_demo = scene.effect.uses_audio();
+    render_scene_poster(scene, canvas, scale, |renderer| {
+        feed_card_demo_audio(renderer, 0, CARD_LEGACY_FPS);
+    })
+}
+
+fn render_scene_poster(
+    scene: &Scene,
+    canvas: &crate::devices::Canvas,
+    scale: f32,
+    prepare: impl FnOnce(&mut crate::runtime::scene::Renderer),
+) -> Option<Value> {
     let mut thumbnail_scene = scene.clone();
-    let steps = if audio_demo {
+    let steps = if scene.effect.uses_audio() {
         1
     } else if thumbnail_scene.effect.uses_normalized_canvas() {
         // Sample a representative phase with one render, including brief effects like Lightning.
@@ -615,7 +629,7 @@ fn render_card_poster(scene: &Scene, canvas: &crate::devices::Canvas, scale: f32
         8
     };
     let mut renderer = crate::runtime::scene::Renderer::new(thumbnail_scene).ok()?;
-    feed_card_demo_audio(&mut renderer, 0, CARD_LEGACY_FPS);
+    prepare(&mut renderer);
     if steps > 1 {
         // Noise and rainbow advance their clocks independently of the canvas.
         // Warm up on one point, then render the representative frame at full detail.
@@ -631,6 +645,57 @@ fn render_card_poster(scene: &Scene, canvas: &crate::devices::Canvas, scale: f32
         .collect::<Vec<_>>();
     Some(json!({"width":canvas.width,"height":canvas.height,"colors":colors}))
 }
+fn sync_preview_inputs(app: &App, renderer: &mut crate::runtime::scene::Renderer) {
+    let effect = renderer.scene().effect;
+    if effect.uses_audio() {
+        renderer.set_audio(app.runtime.read(|runtime| runtime.audio_input()));
+    }
+    if effect.uses_reactive() {
+        renderer.set_reactive(
+            app.runtime.read(|runtime| runtime.reactive_input()),
+            crate::clock::monotonic_us(),
+        );
+    }
+    if effect.uses_context() {
+        let input = app.runtime.read(|runtime| {
+            runtime.scene_context(effect, crate::clock::monotonic_us(), super::wall())
+        });
+        renderer.set_context(input);
+    }
+}
+
+impl Session {
+    fn set_footer_preview(&mut self, app: &App, value: &mut Value, snapshot: bool) {
+        let scene = &app.runtime.project().scene;
+        let scene_changed = self
+            .footer_preview
+            .as_ref()
+            .is_none_or(|(shown, _)| shown != scene);
+        let effect = scene.effect;
+        let refresh_inputs = effect.uses_audio() || effect.uses_reactive() || effect.uses_context();
+        let mut frame_changed = false;
+        if scene_changed
+            || refresh_inputs && self.last_native_send.elapsed() >= Duration::from_millis(250)
+        {
+            let frame = render_scene_poster(scene, &self.footer_canvas, 1.0, |renderer| {
+                sync_preview_inputs(app, renderer);
+            })
+            .unwrap_or(Value::Null);
+            frame_changed = scene_changed
+                || self
+                    .footer_preview
+                    .as_ref()
+                    .is_some_and(|(_, shown)| *shown != frame);
+            self.footer_preview = Some((scene.clone(), frame));
+        }
+        if (snapshot || frame_changed)
+            && let Some((_, frame)) = &self.footer_preview
+        {
+            value["state"]["footerPreview"] = frame.clone();
+        }
+    }
+}
+
 fn assets(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
         "/" | "/index.html" => ("text/html; charset=utf-8", include_bytes!("web/index.html")),
@@ -1316,6 +1381,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
     value["state"]["activeSceneId"] = json!(current_active_scene_id(app, session));
     value["state"]["cardPreviewIntervalMs"] = json!(CARD_FRAME_INTERVAL.as_millis());
     value["state"]["cardPosterVersion"] = json!(1);
+    session.set_footer_preview(app, &mut value, true);
     value["state"]["preferredUiLanguage"] = json!(locale::Language::load(&app.state_dir));
     value["state"]["startupDiscoveryRetry"] = json!(app.can_retry_startup_discovery());
     value["state"]["startupEmptySearchResult"] = json!(app.startup_empty_search_result());
@@ -2420,22 +2486,7 @@ pub(super) fn maintain(state: &State) {
         {
             let mut pixels = Vec::new();
             let mut canvas = &session.canvas;
-            if renderer.scene().effect.uses_audio() {
-                renderer.set_audio(app.runtime.read(|runtime| runtime.audio_input()));
-            }
-            if renderer.scene().effect.uses_reactive() {
-                renderer.set_reactive(
-                    app.runtime.read(|runtime| runtime.reactive_input()),
-                    crate::clock::monotonic_us(),
-                );
-            }
-            if renderer.scene().effect.uses_context() {
-                let effect = renderer.scene().effect;
-                let input = app.runtime.read(|runtime| {
-                    runtime.scene_context(effect, crate::clock::monotonic_us(), super::wall())
-                });
-                renderer.set_context(input);
-            }
+            sync_preview_inputs(app, renderer);
             if renderer.scene().effect.uses_normalized_canvas() {
                 canvas = &session.detailed_canvas;
             }
@@ -2462,6 +2513,7 @@ pub(super) fn maintain(state: &State) {
             Value::Null
         };
         value["state"]["captureAuthorized"] = json!(app.runtime.read(Runtime::capture_authorized));
+        session.set_footer_preview(app, &mut value, false);
         if session.last_native_send.elapsed() >= Duration::from_millis(250) {
             session.last_native_send = Instant::now();
             value["state"]["deviceCandidates"] = json!(device_candidates(app));
@@ -2521,6 +2573,35 @@ pub(super) fn return_to_editor(state: &State) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn footer_preview_renders_applied_effect_and_brightness_on_a_small_canvas() {
+        let canvas = preview_canvas(32, 24);
+        let mut scene = crate::ui::catalog::plum_dawn().scene;
+        scene.effect = crate::lighting::scene::Effect::RainbowWave;
+        let rainbow = render_scene_poster(&scene, &canvas, 1.0, |_| {}).unwrap();
+        let pixels = rainbow["colors"].as_array().unwrap();
+        assert_eq!(pixels.len(), 32 * 24);
+        assert!(pixels.iter().any(|pixel| {
+            !scene
+                .colors
+                .iter()
+                .any(|color| Some(u64::from(*color)) == pixel.as_u64())
+        }));
+        scene.effect = crate::lighting::scene::Effect::Breathing;
+        let breathing = render_scene_poster(&scene, &canvas, 1.0, |_| {}).unwrap();
+        assert_ne!(rainbow, breathing);
+        scene.brightness = 0;
+        let dark = render_scene_poster(&scene, &canvas, 1.0, |_| {}).unwrap();
+        assert_ne!(breathing, dark);
+        assert!(
+            dark["colors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|pixel| pixel.as_u64() == Some(0))
+        );
+    }
+
     #[test]
     fn manual_fusion_can_be_removed_after_rejection_and_enabled_after_binding_apply() {
         use crate::app::lighting_bindings::{Draft, Workspace};
