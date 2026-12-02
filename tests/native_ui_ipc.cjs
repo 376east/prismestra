@@ -484,6 +484,36 @@ console.log('PASS: the common Apply saves a connection before requesting its exi
 }
 console.log('PASS: the common Apply uses the active document or native form rather than an unrelated scene draft');
 
+{
+ const device={id:'sky',label:'SkyDimo',role:'ambient',enabled:false,leds:3};
+ const source={key:'screen_source',label:'Источник',value:'',choices:[
+  {value:'',label:'Выберите источник…'},{value:'@scene_edges',label:'Края общей сцены'},
+ ]};
+ const enabled={key:'enabled',label:'Включено',value:'false',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
+ const snapshot=(selected,active,dirty)=>{
+  context.payload={kind:'snapshot',state:{...initial,devices:[device],draftDevices:[device],
+   editor:{page:'devices',index:0,deviceId:device.id,targets:[device.label],dirty,fields:[{...source,value:selected},{...enabled,value:active}]}}};
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ const select=(key,value)=>events.change({target:Object.assign(new Node(),{tagName:'SELECT',dataset:{field:key},value})});
+ vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
+ snapshot('','false',true);
+ assert.match(mainMarkup,/data-field="screen_source".*Выберите источник….*data-field="enabled".*value="true"\s+disabled/s);
+ select('screen_source','@scene_edges');
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'screen_source',value:'@scene_edges',fields:[]});
+ snapshot('@scene_edges','false',true);
+ assert.doesNotMatch(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
+ select('enabled','true');
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'enabled',value:'true',fields:[]});
+ snapshot('@scene_edges','true',true);
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ vm.runInContext('window.prismestraReceive({kind:"error",message:"Enabled ambient route has no local monitor binding"})',context);
+ assert.match(find('#native-error').innerHTML,/нет активной привязки монитора/);
+ vm.runInContext('view="connections"',context);
+}
+console.log('PASS: choose a screen source and enable SkyDimo from the same device draft');
+
 // First-time portable setup uses the existing native action bridge.
 const portableAction={id:1822,label:'Настроить локальный OpenRGB…',enabled:true};
 context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm:{page:'connections',fields:[],actions:[portableAction],notes:[]}}};
