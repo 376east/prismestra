@@ -1023,6 +1023,25 @@ impl Runtime {
                 .eq(new.devices.iter().filter(|device| device.role != Role::Lcd))
     }
 
+    fn adds_lcd_temperature_sources(&self, document: &Document) -> bool {
+        document
+            .temperatures
+            .sources
+            .strip_prefix(self.document.temperatures.sources.as_slice())
+            .is_some_and(|added| {
+                added.iter().all(|source| {
+                    matches!(&source.value, super::sensors::Value::Sensor { .. })
+                        && document.lcd.iter().any(|entry| {
+                            entry
+                                .config
+                                .sources
+                                .iter()
+                                .any(|used| used.key == source.key)
+                        })
+                })
+            })
+    }
+
     fn can_live_edit_canvas_placement(&self, document: &Document) -> bool {
         let old = &self.document.lighting.setup.canvas;
         let new = &document.lighting.setup.canvas;
@@ -1120,6 +1139,15 @@ impl Runtime {
             layout.lighting.setup = document.lighting.setup.clone();
             layout.lighting.groups = document.lighting.groups.clone();
             layout.lcd.clone_from(&document.lcd);
+            if document_only
+                && self.document.temperatures != document.temperatures
+                && self.can_live_edit_lcd(document)
+                && self.document.lighting.groups == document.lighting.groups
+                && self.adds_lcd_temperature_sources(document)
+            {
+                // Registry ingress still reconciles against the committed scope.
+                layout.temperatures.clone_from(&document.temperatures);
+            }
             if layout != *document
                 || document
                     .ambient
@@ -1565,6 +1593,7 @@ impl Runtime {
             if self.document.temperatures.sources != proposal.temperatures.sources {
                 self.samples = Arc::from([]);
                 self.sample_freshness.clear();
+                self.sensor_stamps.clear();
             }
             let inputs = Self::temperature_inputs(&proposal);
             self.sensor_specs.retain(|input, _| inputs.contains(input));

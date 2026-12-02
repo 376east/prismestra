@@ -4,7 +4,6 @@
   const key = 'prismestra.dark-study.appearance.v1';
   const presets = {
     graphite: {base: '#0d0e10', accent: '#c8d6e5'},
-    ink: {base: '#101722', accent: '#b9c5e3'},
     light: {base: '#eeefed', accent: '#454f61'}
   };
   const defaults = {version: 1, ...presets.graphite};
@@ -54,8 +53,14 @@
         if (backgrounds.every(background => contrast(background, candidate) >= 4.5)) { tokens['--ui-muted'] = candidate; break; }
       }
     }
-    tokens['--ui-control'] = backgrounds.every(background => contrast(background, value.accent) >= 3) ? value.accent : tokens['--ui-text'];
-    tokens['--ui-on-control'] = foreground(tokens['--ui-control']);
+    let accent = value.accent;
+    for (let step = 1; step <= 40 && backgrounds.some(background => contrast(background, accent) < 3); step++) {
+      accent = mix(value.accent, tokens['--ui-text'], step / 40);
+    }
+    if (accent !== value.accent) tokens['--ui-on-accent'] = foreground(accent);
+    tokens['--ui-accent'] = accent;
+    tokens['--ui-control'] = accent;
+    tokens['--ui-on-control'] = tokens['--ui-on-accent'];
     return tokens;
   }
   let appearance = {...defaults};
@@ -65,7 +70,9 @@
     if (saved !== null) {
       const parsed = JSON.parse(saved);
       if (!valid(parsed)) throw Error('Invalid appearance');
-      appearance = parsed;
+      appearance = parsed.base.toLowerCase() === '#101722'
+        ? {...defaults, accent: parsed.accent.toLowerCase() === '#b9c5e3' ? defaults.accent : parsed.accent}
+        : parsed;
     }
   } catch { notice = appearanceText('Настройки недоступны. Используется графитовая тема.', 'Appearance settings are unavailable. Using the default theme.'); }
   function apply() {
@@ -86,8 +93,7 @@
   panel.innerHTML = `
     <div class="prism-appearance-heading"><h2 id="prism-appearance-title">${appearanceText('Внешний вид', 'Appearance')}</h2><button type="button" class="prism-appearance-close" aria-label="${appearanceText('Закрыть настройку внешнего вида', 'Close appearance settings')}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
     <div class="prism-appearance-presets" aria-label="${appearanceText('Готовые темы', 'Preset themes')}">
-      <button type="button" data-prism-preset="graphite">${appearanceText('Тёмный', 'Dark')}</button>
-      <button type="button" data-prism-preset="ink">${appearanceText('Чернила', 'Ink')}</button>
+      <button type="button" data-prism-preset="graphite">${appearanceText('Тёмная', 'Dark')}</button>
       <button type="button" data-prism-preset="light">${appearanceText('Светлая', 'Light')}</button>
     </div>
     <label class="prism-appearance-color"><span>${appearanceText('Фон', 'Background')}</span><output id="prism-appearance-base-value"></output><input type="color" id="prism-appearance-base" aria-label="${appearanceText('Цвет фона', 'Background color')}"></label>

@@ -17,6 +17,15 @@ pub(super) enum ScanStatus {
 }
 
 impl ScanStatus {
+    pub(super) fn code(&self) -> &'static str {
+        match self {
+            Self::Idle | Self::Cancelled => "idle",
+            Self::Pending | Self::Cancelling => "scanning",
+            Self::Ready(_) | Self::Fixture => "ready",
+            Self::Failed(_) => "failed",
+        }
+    }
+
     fn caption(&self, language: Language, available: bool) -> String {
         match self {
             Self::Idle if available => language.text(
@@ -258,6 +267,17 @@ impl App {
         }
         true
     }
+    pub(in crate::ui::windows) fn begin_sensor_discovery(&mut self) -> Result<(), String> {
+        let factory = self.sources.scan_factory.clone().ok_or(self.language.text(
+            "Поиск недоступен в режиме предпросмотра.",
+            "Discovery is unavailable in preview.",
+        ))?;
+        self.sources.scan.start(factory)?;
+        self.sources.inventory = None;
+        self.sources.scan_status = ScanStatus::Pending;
+        Ok(())
+    }
+
     pub(super) fn source_discovery_command(
         &mut self,
         id: i32,
@@ -270,13 +290,7 @@ impl App {
         match id {
             LIST if notice == LBN_SELCHANGE as u16 => self.refresh_source_discovery_details(),
             SCAN if notice == BN_CLICKED as u16 => {
-                let factory = self.sources.scan_factory.clone().ok_or(language.text(
-                    "Поиск недоступен в режиме предпросмотра. Добавьте датчик вручную.",
-                    "Discovery is unavailable in preview. Add a sensor manually.",
-                ))?;
-                self.sources.scan.start(factory)?;
-                self.sources.inventory = None;
-                self.sources.scan_status = ScanStatus::Pending;
+                self.begin_sensor_discovery()?;
                 self.refresh_sources();
             }
             CANCEL if notice == BN_CLICKED as u16 => {

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod argb_channels;
+mod lcd_temperature;
 mod output_preview;
 mod placement;
 mod retry_output;
@@ -190,6 +191,21 @@ enum Command {
         id: String,
         request: u32,
         ticket: String,
+    },
+    LcdFindSensors {
+        device: String,
+    },
+    LcdBindSensor {
+        device: String,
+        sensor: String,
+        #[serde(default)]
+        fields: Vec<EditValue>,
+    },
+    LcdAddTemperature {
+        device: String,
+        key: String,
+        #[serde(default)]
+        fields: Vec<EditValue>,
     },
     SetField {
         key: String,
@@ -1233,6 +1249,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
             "page": page_name(editor.page),
             "index": editor.index,
             "deviceId": editor.selected_connection_device(),
+            "deviceBinding": app.editor_device_binding(editor),
             "targets": super::super::editor::Editor::targets(&editor.document, editor.page),
             "fields": fields,
             "dirty": app.editor_dirty
@@ -1260,6 +1277,9 @@ fn snapshot(state: &State) -> Result<Value, String> {
         .chain(session.built_in_cards.iter().cloned())
         .collect::<Vec<_>>();
     let mut value = json!({"kind":"snapshot","state":{"scene":app.runtime.project().scene,"draftScene":session.draft.as_ref().map(|draft| &draft.scene),"draftOrigin":session.draft.as_ref().and_then(|draft| draft.origin.as_ref()),"library":library,"devices":app.runtime.document().lighting.setup.devices,"deviceCandidates":device_candidates(app),"deviceActivity":device_activity(app),"groups":{"pc":app.runtime.group_on(Target::Pc),"door":app.runtime.group_on(Target::Door)},"native":app.native_lighting.is_some(),"pending":busy(app),"dirty":app.dirty,"status":app.status,"detail":app.detail,"error":app.runtime.configuration_error().or_else(||app.runtime.error()),"profilePath":app.path.as_ref().map(|p|p.to_string_lossy()),"editor":editor,"nativeForm":native_forms::snapshot(app, state.language),"nativeAux":native_forms::aux_snapshot(app, state.language),"draftDevices":app.editor.as_ref().filter(|e|e.page==Page::Devices).map(|e|&e.document.lighting.setup.devices)}});
+    if app.page == Page::Lcd {
+        value["state"]["lcdTemperature"] = lcd_temperature::snapshot(app);
+    }
     value["state"]["installedProfile"] = json!(app.installed_profile_root.is_some());
     value["state"]["signInStartup"] = sign_in_startup::snapshot(state, app);
     value["state"]["activeSceneId"] = json!(active_scene_id(
@@ -1317,12 +1337,36 @@ fn stage_fields(app: &mut App, fields: &[EditValue]) -> Result<(), String> {
         return Err("Дождитесь применения параметров".into());
     }
     let current = app.editor.as_ref().ok_or("Нет параметров")?;
-    app.editor = Some(edited_fields(current, fields)?);
+    app.editor = Some(binding_checked_fields(
+        current,
+        fields,
+        app.runtime.document(),
+        app.native_lighting.as_ref(),
+        app.language,
+    )?);
     app.editor_dirty = true;
     app.dirty = true;
     app.refresh_editor(false);
     Ok(())
 }
+fn binding_checked_fields(
+    current: &super::super::editor::Editor,
+    fields: &[EditValue],
+    applied: &Document,
+    local: Option<&crate::app::lighting_outputs::Local>,
+    language: Language,
+) -> Result<super::super::editor::Editor, String> {
+    let next = edited_fields(current, fields)?;
+    if fields
+        .iter()
+        .any(|field| field.key == "enabled" && field.value == "true")
+        && let Some(binding) = connections::editor_device_binding(&next, applied, local)
+    {
+        binding.guard_enable(language)?;
+    }
+    Ok(next)
+}
+
 fn edited_fields(
     current: &super::super::editor::Editor,
     fields: &[EditValue],
@@ -1751,7 +1795,9 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     "prismestra-local-input.json",
                 )
             };
-            if let Some(path) = super::file_dialog_named(hwnd, true, filter, extension, name)? {
+            if let Some(path) =
+                super::file_dialog_named(hwnd, state.language, true, filter, extension, name)?
+            {
                 if game {
                     let valid_name = path
                         .file_name()
@@ -2033,6 +2079,21 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                         CanvasTransform::QuarterTurns(quarter_turns),
                     )
                 })?,
+                Command::LcdFindSensors { device } => lcd_temperature::find(a, &device)?,
+                Command::LcdBindSensor {
+                    device,
+                    sensor,
+                    fields,
+                } => {
+                    lcd_temperature::bind(a, &device, &sensor, &fields)?;
+                }
+                Command::LcdAddTemperature {
+                    device,
+                    key,
+                    fields,
+                } => {
+                    lcd_temperature::add(a, &device, &key, &fields)?;
+                }
                 Command::SetField {
                     key,
                     value,
@@ -2311,6 +2372,9 @@ pub(super) fn maintain(state: &State) {
                 value["state"]["argbDevice"] = json!(argb_channels::available(app));
                 value["state"]["unconfiguredArgb"] = json!(app.startup_unconfigured_argb());
             }
+            if app.page == Page::Lcd {
+                value["state"]["lcdTemperature"] = lcd_temperature::snapshot(app);
+            }
             value["state"]["mapConnection"] = map_connection(app);
             if let Some(form) = native_forms::snapshot(app, state.language) {
                 value["state"]["nativeForm"] = form;
@@ -2354,6 +2418,104 @@ pub(super) fn return_to_editor(state: &State) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manual_fusion_can_be_removed_after_rejection_and_enabled_after_binding_apply() {
+        use crate::app::lighting_bindings::{Draft, Workspace};
+        use crate::ui::editor::Editor;
+
+        let (_fixture, path, _, _) = crate::app::installed::tests::fresh_profile();
+        let saved = Document::load(&path).unwrap();
+        let mut editor = Editor {
+            document: saved.clone(),
+            page: Page::Devices,
+            index: 0,
+        };
+        let path = path.with_file_name("fusion-binding-fixture.json");
+        let empty = Workspace::open(&path, &saved).unwrap();
+        editor.add_device("fusion2-27-27").unwrap();
+        let id = editor.selected_device_id().unwrap().to_owned();
+        assert_eq!(
+            json!(connections::editor_device_binding(
+                &editor,
+                &saved,
+                Some(&empty.local)
+            )),
+            "draftOnly"
+        );
+        let enable = [EditValue {
+            key: "enabled".into(),
+            value: "true".into(),
+        }];
+        assert!(
+            binding_checked_fields(&editor, &enable, &saved, Some(&empty.local), Language::Ru)
+                .err()
+                .unwrap()
+                .contains("добавление выключенного")
+        );
+        editor.select_device(&id).unwrap();
+        assert!(!editor.document.lighting.setup.devices[editor.index].enabled);
+        let added = editor.merged(&saved).unwrap();
+        empty.local.validate(&added).unwrap();
+        editor.remove_device().unwrap();
+        assert!(editor.select_device(&id).is_err());
+        assert_eq!(editor.merged(&saved).unwrap(), saved);
+
+        let mut editor = Editor {
+            document: added.clone(),
+            page: Page::Devices,
+            index: 0,
+        };
+        editor.select_device(&id).unwrap();
+        let mut workspace = Workspace::open(&path, &added).unwrap();
+        let device = &added.lighting.setup.devices[editor.index];
+        assert_eq!(
+            json!(connections::editor_device_binding(
+                &editor,
+                &added,
+                Some(&empty.local)
+            )),
+            "unbound"
+        );
+        assert!(
+            binding_checked_fields(&editor, &enable, &added, Some(&empty.local), Language::En)
+                .err()
+                .unwrap()
+                .contains("apply its binding")
+        );
+        workspace
+            .assign(
+                &added,
+                device,
+                &Draft {
+                    endpoint:
+                        r"\\?\hid#vid_048d&pid_5702#fixture#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+                            .into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        workspace.save(&added).unwrap();
+        assert!(
+            binding_checked_fields(&editor, &enable, &added, Some(&empty.local), Language::En)
+                .is_err()
+        );
+        let applied = Workspace::open(&path, &added).unwrap();
+        assert_eq!(
+            json!(connections::editor_device_binding(
+                &editor,
+                &added,
+                Some(&applied.local)
+            )),
+            "bound"
+        );
+        let enabled =
+            binding_checked_fields(&editor, &enable, &added, Some(&applied.local), Language::En)
+                .unwrap();
+        let enabled = enabled.merged(&added).unwrap();
+        assert!(enabled.lighting.setup.devices[editor.index].enabled);
+        applied.local.validate(&enabled).unwrap();
+    }
+
     #[test]
     fn active_library_identity_prefers_the_applied_entry_among_identical_scenes() {
         let path = std::env::temp_dir().join(format!(

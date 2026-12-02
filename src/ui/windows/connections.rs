@@ -78,6 +78,61 @@ pub(super) fn editor_device_removal_bindings(
     Ok(Some(candidate))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum EditorDeviceBinding {
+    DraftOnly,
+    Unbound,
+    Bound,
+}
+
+impl EditorDeviceBinding {
+    pub(super) fn guard_enable(self, language: Language) -> Result<(), String> {
+        let message = match self {
+            Self::DraftOnly => language.text(
+                "Сначала примените добавление выключенного устройства. Затем найдите и привяжите его в «Подключениях».",
+                "Apply the new device while it is off. Then find and bind it in Connections.",
+            ),
+            Self::Unbound => language.text(
+                "Сначала найдите устройство в «Подключениях» и примените его привязку.",
+                "Find the device in Connections and apply its binding before enabling it.",
+            ),
+            Self::Bound => return Ok(()),
+        };
+        Err(message.into())
+    }
+}
+
+pub(super) fn editor_device_binding(
+    editor: &crate::ui::editor::Editor,
+    applied: &Document,
+    local: Option<&Local>,
+) -> Option<EditorDeviceBinding> {
+    let local = local?;
+    let id = editor.selected_device_id()?;
+    let device = editor.document.lighting.setup.devices.get(editor.index)?;
+    if !applied
+        .lighting
+        .setup
+        .devices
+        .iter()
+        .any(|device| device.id == id)
+    {
+        return Some(EditorDeviceBinding::DraftOnly);
+    }
+    Some(
+        if local
+            .devices
+            .get(id)
+            .is_some_and(|binding| binding.validate(device).is_ok())
+        {
+            EditorDeviceBinding::Bound
+        } else {
+            EditorDeviceBinding::Unbound
+        },
+    )
+}
+
 struct Previous {
     document: Document,
     applied_document: Document,
@@ -137,27 +192,47 @@ struct LayoutReview {
 }
 
 impl LayoutReview {
-    fn message(&self) -> String {
+    fn message(&self, language: Language) -> String {
         let mut rows = Vec::new();
         if !self.changes.is_empty() {
-            rows.push("These device maps will be replaced:".to_owned());
+            rows.push(
+                language
+                    .text(
+                        "Раскладка этих устройств изменится:",
+                        "These device maps will be replaced:",
+                    )
+                    .to_owned(),
+            );
             rows.extend(self.changes.iter().map(|change| {
                 if change.configured == change.detected {
                     format!(
-                        "{}: LED positions will change ({} LEDs)",
-                        change.label, change.configured
+                        "{}: {} ({} {})",
+                        change.label,
+                        language.text(
+                            "изменится положение светодиодов",
+                            "LED positions will change"
+                        ),
+                        change.configured,
+                        language.text("светодиодов", "LEDs")
                     )
                 } else {
                     format!(
-                        "{}: {} → {} LEDs",
-                        change.label, change.configured, change.detected
+                        "{}: {} → {} {}",
+                        change.label,
+                        change.configured,
+                        change.detected,
+                        language.text("светодиодов", "LEDs")
                     )
                 }
             }));
         }
         if !self.openrgb_topologies.is_empty() {
             rows.push(
-                "OpenRGB reported a different LED layout or output mode for these devices."
+                language
+                    .text(
+                        "OpenRGB сообщил другую раскладку или режим вывода этих устройств.",
+                        "OpenRGB reported a different LED layout or output mode for these devices.",
+                    )
                     .to_owned(),
             );
             rows.extend(
@@ -168,11 +243,22 @@ impl LayoutReview {
         }
         if !self.disabled.is_empty() {
             rows.push(format!(
-                "These devices will be turned off because their binding was removed: {}.",
+                "{}: {}.",
+                language.text(
+                    "Эти устройства выключатся, потому что их привязки удалены",
+                    "These devices will be turned off because their binding was removed"
+                ),
                 self.disabled.join(", ")
             ));
         }
-        rows.push("\nApply these changes to this session?".into());
+        rows.push(
+            language
+                .text(
+                    "\nПрименить эти изменения в текущем сеансе?",
+                    "\nApply these changes to this session?",
+                )
+                .into(),
+        );
         rows.join("\n")
     }
 }
@@ -311,6 +397,7 @@ fn review_layout(
 }
 
 pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), String> {
+    let language = state.language;
     let (review, stop_epoch, revision) = {
         let mut slot = state.app.try_borrow_mut().map_err(|_| "Editor is busy")?;
         let app = slot.as_mut().ok_or("Editor is unavailable")?;
@@ -335,13 +422,22 @@ pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), 
     let answer = unsafe {
         MessageBoxW(
             hwnd,
-            wide(&review.message()).as_ptr(),
-            wide("Review connection changes").as_ptr(),
+            wide(&review.message(language)).as_ptr(),
+            wide(language.text(
+                "Проверка изменений подключений",
+                "Review connection changes",
+            ))
+            .as_ptr(),
             MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
         )
     };
     if answer == 0 {
-        return Err("Couldn’t open the layout confirmation. Apply again to retry.".into());
+        return Err(language
+            .text(
+                "Не удалось открыть подтверждение раскладки. Нажмите «Применить» ещё раз.",
+                "Couldn’t open the layout confirmation. Apply again to retry.",
+            )
+            .into());
     }
     if answer != IDYES {
         return Ok(());
@@ -1069,6 +1165,16 @@ impl App {
                     "Нет доступного выхода ARGB. Для привязки нужен выход с настроенными LED.",
                     "No ARGB output is available. A binding requires an output with configured LEDs.",
                 ).to_owned()
+            } else if count == 0 {
+                let message = language.text(
+                    "Подходящие подключения не найдены.",
+                    "No matching connections found.",
+                );
+                if issues.is_empty() {
+                    message.into()
+                } else {
+                    format!("{message} {issues}")
+                }
             } else {
                 let channels = if inventory.unconfigured_argb.is_empty() {
                     ""
@@ -2421,8 +2527,22 @@ mod activation_tests {
         assert!(editor.saved_connections_need_apply(&document, &local, &local));
         let (_, cancelled) = proposed_layout(&editor, 42, &document, &local, None).unwrap();
         let cancelled = cancelled.unwrap();
-        assert!(cancelled.message().contains("Desk strip: 120 → 153 LEDs"));
-        assert!(!cancelled.message().contains(&neighbor.label));
+        assert!(
+            cancelled
+                .message(Language::En)
+                .contains("Desk strip: 120 → 153 LEDs")
+        );
+        assert!(
+            cancelled
+                .message(Language::Ru)
+                .contains("Desk strip: 120 → 153 светодиодов")
+        );
+        assert!(
+            cancelled
+                .message(Language::Ru)
+                .contains("Применить эти изменения")
+        );
+        assert!(!cancelled.message(Language::En).contains(&neighbor.label));
         drop(cancelled);
         assert_eq!(document.lighting.setup.devices[0].leds, 120);
         assert_eq!(document.lighting.setup.canvas.points[0].y, 1);
@@ -2543,8 +2663,16 @@ mod activation_tests {
                 .collect::<Vec<_>>(),
             ["sdk", "wled"]
         );
-        assert!(review.message().contains("SDK keys: 1 → 3 LEDs"));
-        assert!(review.message().contains("WLED strip: 1 → 4 LEDs"));
+        assert!(
+            review
+                .message(Language::En)
+                .contains("SDK keys: 1 → 3 LEDs")
+        );
+        assert!(
+            review
+                .message(Language::En)
+                .contains("WLED strip: 1 → 4 LEDs")
+        );
         local.validate(&proposed).unwrap();
 
         let mut edited_local = local.clone();
@@ -2665,10 +2793,10 @@ mod activation_tests {
         );
         assert!(
             approved
-                .message()
+                .message(Language::En)
                 .contains("OpenRGB reported a different LED layout")
         );
-        assert!(approved.message().contains("SDK keys"));
+        assert!(approved.message(Language::En).contains("SDK keys"));
         assert!(review(&previous, Some(&approved)).unwrap().is_none());
         assert!(review(&next, None).unwrap().is_none());
 

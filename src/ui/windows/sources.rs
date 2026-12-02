@@ -8,6 +8,7 @@ use crate::app::{
 use std::sync::{Arc, Mutex};
 mod bindings;
 mod discovery;
+mod lcd_setup;
 pub(super) const MODULE_SELECT: i32 = bindings::MODULE;
 pub(super) fn module_dialog(hwnd: HWND, state: &State) -> Result<(), String> {
     bindings::module_dialog(hwnd, state)
@@ -137,6 +138,7 @@ pub(super) struct Editor {
     resolver: Option<Box<dyn crate::app::sensor_sessions::Resolver>>,
     pub(super) native_allowed: bool,
     lighting_active: Option<bindings::Active>,
+    lcd_setup: lcd_setup::Setup,
 }
 impl Editor {
     pub(super) fn load(path: PathBuf) -> Self {
@@ -173,6 +175,7 @@ impl Editor {
             resolver: None,
             native_allowed: false,
             lighting_active: None,
+            lcd_setup: lcd_setup::Setup::default(),
         }
     }
     fn save(&mut self, next: Catalog, language: Language) -> Result<(), String> {
@@ -379,12 +382,7 @@ impl App {
     pub(in crate::ui::windows) fn source_scope_inputs(
         &self,
     ) -> Result<(Scope, Vec<String>), String> {
-        let name = self
-            .path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or("unsaved-lighting".into());
-        let scope = Scope::lighting(&name, self.runtime.document())?;
+        let scope = self.source_scope_for(self.runtime.document())?;
         let inputs = self
             .runtime
             .document()
@@ -395,13 +393,18 @@ impl App {
                 crate::app::sensors::Value::Sensor { input } => Some(input.clone()),
                 _ => None,
             })
-            .collect::<Vec<_>>();
-        let inputs = inputs
-            .into_iter()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
         Ok((scope, inputs))
+    }
+    fn source_scope_for(&self, document: &Document) -> Result<Scope, String> {
+        let name = self
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or("unsaved-lighting".into());
+        Scope::lighting(&name, document)
     }
     fn read_source_draft(&self) -> Draft {
         Draft {
