@@ -99,6 +99,8 @@ enum Command {
         fields: Vec<NativeValue>,
         #[serde(default)]
         editor_fields: Vec<EditValue>,
+        #[serde(default)]
+        request: Option<u32>,
     },
     CloseReady {
         id: u32,
@@ -1558,6 +1560,7 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             id,
             fields,
             editor_fields,
+            request,
         } => {
             {
                 let mut slot = state.app.try_borrow_mut().map_err(|_| "Редактор занят")?;
@@ -1566,6 +1569,12 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                 stage_native(app, &fields)?;
             }
             native_forms::action(state, id)?;
+            if let Some(request) = request.filter(|_| id == connections::SAVE_BINDING) {
+                let mut saved = snapshot(state)?;
+                saved["connectionBindingSaved"] = json!(request);
+                send(state, &saved)?;
+                return Ok(false);
+            }
         }
         Command::ReadSignInStartup => return Ok(sign_in_startup::request(state, None)),
         Command::SetSignInStartup { enabled } => {
@@ -2148,6 +2157,14 @@ pub(super) fn maintain(state: &State) {
         let request = scene_activation_request(command.as_ref().ok(), &message);
         let retries_discovery = matches!(&command, Ok(Command::RetryStartupDiscovery));
         let changes_language = matches!(&command, Ok(Command::SetUiLanguage { .. }));
+        let binding_save_request = match &command {
+            Ok(Command::NativeAction {
+                id: connections::SAVE_BINDING,
+                request,
+                ..
+            }) => *request,
+            _ => None,
+        };
         let result = command
             .map_err(|e| format!("Некорректная команда интерфейса: {e}"))
             .and_then(|c| execute(state, c));
@@ -2157,6 +2174,8 @@ pub(super) fn maintain(state: &State) {
                 snapshot_needed = true;
                 let reply = if let Some(request) = request {
                     json!({"kind":"scene_activation","request":request,"status":"failed","message":message})
+                } else if let Some(request) = binding_save_request {
+                    json!({"kind":"connection_binding_save_failed","request":request,"message":message})
                 } else if changes_language {
                     json!({"kind":"error","code":"uiLanguage","message":message})
                 } else if retries_discovery {

@@ -220,6 +220,30 @@ fn layout_changes(current: &Document, proposed: &Document) -> Vec<LayoutChange> 
 const STALE_LAYOUT_REVIEW: &str =
     "The connections changed. Apply again to review the current proposal.";
 
+enum LayoutObservation<'a> {
+    OpenRgb(&'a crate::transport::openrgb::ControllerInfo),
+    Wled(&'a crate::transport::wled_info::Info),
+    Surplife(usize),
+}
+
+impl LayoutObservation<'_> {
+    fn leds(&self) -> usize {
+        match self {
+            Self::OpenRgb(controller) => controller.leds,
+            Self::Wled(info) => info.led_count,
+            Self::Surplife(count) => *count,
+        }
+    }
+    fn adopt(&self, document: &Document, id: &str) -> Result<Document, String> {
+        use crate::app::device_setup;
+        match self {
+            Self::OpenRgb(controller) => device_setup::adopt_openrgb(document, id, controller),
+            Self::Wled(info) => device_setup::adopt_wled(document, id, info),
+            Self::Surplife(count) => device_setup::adopt_surplife(document, id, *count),
+        }
+    }
+}
+
 fn review_layout(
     connections: &Editor,
     context: u64,
@@ -229,8 +253,6 @@ fn review_layout(
     disabled: Vec<String>,
     approved: Option<&LayoutReview>,
 ) -> Result<Option<Box<LayoutReview>>, String> {
-    use crate::{app::device_setup, devices::openrgb};
-
     // Keep matching observations in the review even when their maps already match.
     let mut observed_counts = BTreeMap::new();
     let mut openrgb_topologies = Vec::new();
@@ -254,41 +276,10 @@ fn review_layout(
                 proposed: topology.clone(),
             });
         }
-        let (document, count) = if let Binding::OpenRgb {
-            identity, topology, ..
-        } = binding
-            && let Some(controller) = connections.controllers.get(id)
-            && openrgb::identity(controller) == *identity
-            && openrgb::topology(controller) == *topology
-        {
-            (
-                device_setup::adopt_openrgb(proposed, id, controller)?,
-                controller.leds,
-            )
-        } else if let Binding::WledDdp {
-            controller: Some(controller),
-            ..
-        } = binding
-            && let Some(info) = connections.wled_controllers.get(id)
-            && info.stable_id() == controller.identity
-        {
-            (
-                device_setup::adopt_wled(proposed, id, info)?,
-                info.led_count,
-            )
-        } else if let Binding::Ble { address } = binding
-            && let Some((known, count)) = connections.surplife_points.get(id)
-            && known == address
-            && proposed.lighting.setup.devices.iter().any(|device| {
-                device.id == *id && device.driver == crate::devices::Driver::SurplifeE1Pixels
-            })
-        {
-            (device_setup::adopt_surplife(proposed, id, *count)?, *count)
-        } else {
-            continue;
-        };
-        *proposed = document;
-        observed_counts.insert(id.clone(), count);
+        if let Some(observation) = connections.layout_observation(proposed, id, binding) {
+            *proposed = observation.adopt(proposed, id)?;
+            observed_counts.insert(id.clone(), observation.leds());
+        }
     }
 
     let changes = layout_changes(current, proposed);
@@ -495,6 +486,69 @@ impl Editor {
     }
     fn dirty(&self) -> bool {
         self.edited || self.workspace.as_ref().is_some_and(|w| w.dirty)
+    }
+
+    fn layout_observation(
+        &self,
+        document: &Document,
+        id: &str,
+        binding: &Binding,
+    ) -> Option<LayoutObservation<'_>> {
+        use crate::devices::{Driver, openrgb};
+        match binding {
+            Binding::OpenRgb {
+                identity, topology, ..
+            } => self
+                .controllers
+                .get(id)
+                .filter(|controller| {
+                    openrgb::identity(controller) == *identity
+                        && openrgb::topology(controller) == *topology
+                })
+                .map(LayoutObservation::OpenRgb),
+            Binding::WledDdp {
+                controller: Some(controller),
+                ..
+            } => self
+                .wled_controllers
+                .get(id)
+                .filter(|info| info.stable_id() == controller.identity)
+                .map(LayoutObservation::Wled),
+            Binding::Ble { address }
+                if document
+                    .lighting
+                    .setup
+                    .devices
+                    .iter()
+                    .any(|device| device.id == id && device.driver == Driver::SurplifeE1Pixels) =>
+            {
+                self.surplife_points
+                    .get(id)
+                    .filter(|(known, _)| known == address)
+                    .map(|(_, count)| LayoutObservation::Surplife(*count))
+            }
+            _ => None,
+        }
+    }
+
+    fn saved_connections_need_apply(
+        &self,
+        document: &Document,
+        candidate: &Local,
+        applied: &Local,
+    ) -> bool {
+        let mut candidate = candidate.clone();
+        let mut applied = applied.clone();
+        candidate.retain_document_targets(document);
+        applied.retain_document_targets(document);
+        candidate != applied
+            || document.lighting.setup.devices.iter().any(|device| {
+                candidate
+                    .devices
+                    .get(&device.id)
+                    .and_then(|binding| self.layout_observation(document, &device.id, binding))
+                    .is_some_and(|observation| observation.leds() != device.leds)
+            })
     }
 }
 impl App {
@@ -751,6 +805,24 @@ impl App {
         } else {
             Ok(())
         }
+    }
+    pub(super) fn connections_need_apply(&self) -> bool {
+        if self.connections.pending.is_some() {
+            return self.output_runtime().configuration_error().is_some();
+        }
+        self.connections
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| {
+                let Some(applied) = self.native_lighting.as_ref() else {
+                    return true;
+                };
+                self.connections.saved_connections_need_apply(
+                    self.runtime.document(),
+                    &workspace.local,
+                    applied,
+                )
+            })
     }
     pub(super) fn guard_connections_exit(&self) -> Result<(), String> {
         if self.page == Page::Connections && self.connections.pending.is_some() {
@@ -2335,6 +2407,7 @@ mod activation_tests {
         };
         let mut editor = Editor::new(PathBuf::from("unused.json"), None);
         editor.surplife_points = [("strip".into(), (1, 120)), ("neighbor".into(), (2, 153))].into();
+        assert!(!editor.saved_connections_need_apply(&document, &local, &local));
         assert!(
             proposed_layout(&editor, 42, &document, &local, None)
                 .unwrap()
@@ -2342,7 +2415,10 @@ mod activation_tests {
                 .is_none()
         );
 
+        editor.surplife_points.insert("strip".into(), (7, 153));
+        assert!(!editor.saved_connections_need_apply(&document, &local, &local));
         editor.surplife_points.insert("strip".into(), (1, 153));
+        assert!(editor.saved_connections_need_apply(&document, &local, &local));
         let (_, cancelled) = proposed_layout(&editor, 42, &document, &local, None).unwrap();
         let cancelled = cancelled.unwrap();
         assert!(cancelled.message().contains("Desk strip: 120 → 153 LEDs"));
@@ -2366,6 +2442,7 @@ mod activation_tests {
             proposed_layout(&editor, 42, &document, &local, Some(&approved)).unwrap();
         assert!(review.is_none());
         assert_eq!(applied.lighting.setup.devices[0].leds, 153);
+        assert!(!editor.saved_connections_need_apply(&applied, &local, &local));
         assert_eq!(applied.lighting.setup.devices[1], neighbor);
         assert!(
             applied

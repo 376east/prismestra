@@ -203,6 +203,13 @@ pub(super) fn snapshot(app: &App, language: Language) -> Option<Value> {
     if let Some(notice) = app.portable_helper_notice() {
         form["notice"] = json!(notice);
     }
+    if app.page == Page::Connections {
+        form["dirty"] = json!(app.guard_connections_close().is_err());
+        form["needsApply"] = json!(app.connections_need_apply());
+    }
+    if app.page == Page::Sources {
+        form["dirty"] = json!(app.guard_sources_exit().is_err());
+    }
     if app.page == Page::Schedule {
         let dirty = schedule_dirty(app);
         form["dirty"] = json!(dirty);

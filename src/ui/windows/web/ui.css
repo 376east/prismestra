@@ -101,6 +101,9 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 #native-error>p{order:0;flex:1 1 calc(100% - 48px);min-width:0;margin:0;overflow-wrap:anywhere}
 #native-error>button{order:2;float:none;margin:0;max-width:100%;white-space:normal;overflow-wrap:anywhere}
 #native-error>[data-action="dismiss-error"]{order:1;flex:none;align-self:flex-start}
+#draft-feedback{position:absolute;inset:auto 12px calc(100% + 8px) auto;width:min(460px,calc(100vw - 24px));max-height:calc(100dvh - 132px);overflow:auto;margin:0;padding:12px 16px;box-shadow:0 6px 24px #0006}
+.draft-feedback-actions{display:flex;flex-wrap:wrap;gap:8px}
+.draft-feedback-actions .button{margin:8px 0 0}
 /* Long native action rows wrap inside the available card width. */
 .native-properties,.native-form,.native-field,.native-field-file,.native-property-actions{min-width:0;max-width:100%}
 .native-property-actions{flex-wrap:wrap;align-items:flex-start}

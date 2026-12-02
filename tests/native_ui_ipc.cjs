@@ -7,8 +7,9 @@ class Node {constructor(){this.tagName='INPUT';this.validity={valid:true};this.d
 const find=s=>{if(!nodes.has(s))nodes.set(s,new Node());return nodes.get(s);};
 const main=find('#main');let mainMarkup='';Object.defineProperty(main,'innerHTML',{get:()=>mainMarkup,set:markup=>{mainMarkup=markup;for(const match of markup.matchAll(/<input id="(field-\d+)" data-field="([^"]*)" value="([^"]*)"/g)){const field=new Node();field.id=match[1];field.dataset.field=match[2];field.value=match[3];nodes.set('#'+match[1],field);}for(const match of markup.matchAll(/<input id="(native-field-\d+)" data-native-field="([^"]*)" data-native-kind="([^"]*)"[^>]*type="([^"]*)"[^>]*value="([^"]*)"/g)){const field=new Node();field.id=match[1];field.dataset.nativeField=match[2];field.dataset.nativeKind=match[3];field.type=match[4];field.value=match[5];nodes.set('#'+match[1],field);}if(markup.includes('data-local-discard')){const button=new Node();button.dataset.action='discard-page-fields';button.dataset.localDiscard='';nodes.set('local-discard',button);}for(const match of markup.matchAll(/<canvas data-library-preview="([^"]*)"/g)){const canvas=new Node();canvas.dataset.libraryPreview=match[1];nodes.set('library-canvas-'+match[1],canvas);}}});
 const document={querySelector:find,querySelectorAll:selector=>[...nodes.values()].filter(n=>selector==='[data-output-retry]'?n.dataset.outputRetry!==undefined:selector==='[data-local-discard]'?n.dataset.localDiscard!==undefined:selector==='[data-library-preview]'?n.dataset.libraryPreview!==undefined:selector==='[data-native-kind="secret"]'?n.dataset.nativeKind==='secret':selector==='[data-native-control]'?(n.dataset.nativeField!==undefined||n.dataset.nativeAction!==undefined):n.dataset.action),getElementById:id=>find('#'+id),createElement:()=>new Node(),body:new Node(),activeElement:null,addEventListener:(name,fn)=>events[name]=fn};
-const context=vm.createContext({document,window:{addEventListener:(name,fn)=>events[name]=fn,ipc:{postMessage:v=>commands.push(JSON.parse(v))}},requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:s=>s},structuredClone,setTimeout:()=>1,clearTimeout(){},console});
+const context=vm.createContext({document,window:{addEventListener:(name,fn)=>events[name]=fn,ipc:{postMessage:v=>commands.push(JSON.parse(v))}},requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:s=>s},structuredClone,TextEncoder,performance,setTimeout:()=>1,clearTimeout(){},console});
 vm.runInContext(source,context);
+const nativeClick=events.click;
 assert.equal(commands[0].op,'snapshot');
 const exportMarkup=vm.runInContext('projectActions.innerHTML',context);
 assert.match(exportMarkup,/<button[^>]*data-action="export"[^>]*aria-describedby="profile-export-scope">Экспорт профиля<\/button>/);
@@ -176,7 +177,7 @@ const invalidPort=find('#field-0');invalidPort.value='not-a-number';invalidPort.
 const beforeStaging=commands.length;events.input({target:invalidPort});events.input({target:stagedName});events.change({target:invalidPort});assert.equal(commands.length,beforeStaging,'text input and blur never post RPC');assert.equal(vm.runInContext('currentGenericStages().length',context),2);
 const target=new Node();target.dataset.target='';target.value='1';events.change({target});assert.equal(target.value,'0','target switch restores selected target while local text is dirty');assert.equal(commands.length,beforeStaging);
 events.pointerdown({});const originalMarkup=find('#main').innerHTML;context.metadata={kind:'status',state:{nativeAux:{...structuredClone(editorState.nativeAux),notes:['Background update']}}};vm.runInContext('window.prismestraReceive(metadata)',context);assert.equal(find('#main').innerHTML,originalMarkup,'background full render deferred during pointer gesture');assert.equal(vm.runInContext('renderQueued',context),true);
-events.pointerup({});const applyButton={dataset:{action:'apply-document'},disabled:false,hasAttribute:()=>true};events.click({target:{closest:()=>applyButton}});assert.equal(commands.length,beforeStaging+1,'first click sends exactly one batch');assert.equal(commands.at(-1).op,'apply_fields');assert.deepEqual(commands.at(-1).fields,[{key:'port',value:'not-a-number'},{key:'name',value:'Unfocused text'}]);while(rafQueue.length)rafQueue.shift()();
+events.pointerup({});find('#footer-apply').onclick();assert.equal(commands.length,beforeStaging+1,'first click sends exactly one batch');assert.equal(commands.at(-1).op,'apply_fields');assert.deepEqual(commands.at(-1).fields,[{key:'port',value:'not-a-number'},{key:'name',value:'Unfocused text'}]);while(rafQueue.length)rafQueue.shift()();
 vm.runInContext('window.prismestraReceive({kind:"error",message:"Invalid port"});window.prismestraReceive(payload)',context);assert.equal(find('#field-0').value,'not-a-number','invalid text retained after backend validation error');assert.equal(find('#field-1').value,'Unfocused text','nonfocused stage retained across snapshot');assert.ok(find('#native-error').innerHTML.includes('Отменить незавершённый ввод'));
 // Choices include the outstanding generic text atomically, then acknowledge only submitted stages.
 const mode=new Node();mode.tagName='SELECT';mode.dataset.field='mode';mode.value='b';events.change({target:mode});assert.equal(commands.at(-1).op,'set_field');assert.equal(commands.at(-1).fields[0].value,'not-a-number');vm.runInContext('window.prismestraReceive({kind:"error",message:"Still invalid"})',context);
@@ -309,6 +310,179 @@ console.log('PASS: first click saves staged connection text only when the host c
  assert.equal(vm.runInContext('state.devices[1].leds',context),12);
  console.log('PASS: Connections Apply requests one native action at a time and can retry after a cancelled layout review');
 }
+
+{
+ const field={id:1806,label:'WLED endpoint',kind:'text',enabled:true,value:'',choices:[]};
+ const save={id:1811,label:'Save binding',enabled:false,accepts_staged_text:true};
+ const activate={id:1818,label:'Apply bindings',enabled:true};
+ const form={page:'connections',dirty:false,needsApply:false,fields:[field],actions:[save,activate],notes:[]};
+ const snapshot=(nativeForm,connectionBindingSaved)=>{
+  context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm}};
+  if(connectionBindingSaved!==undefined)context.payload.connectionBindingSaved=connectionBindingSaved;
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ const footer=find('#footer-apply');
+ vm.runInContext('formStages.clear();view="connections";pendingView=null',context);
+ snapshot(form);
+ assert.equal(footer.disabled,true,'a clean binding does not light the footer');
+ const input=find('#native-field-0');
+ input.value='192.0.2.27:4048';
+ events.input({target:input});
+ assert.equal(footer.disabled,false);
+ const start=commands.length;
+ footer.onclick();
+ footer.onclick();
+ const {request}=commands.at(-1);
+ const staged={op:'native_action',id:1811,request,fields:[{id:1806,value:input.value}],editor_fields:[]};
+ assert.deepEqual(commands.slice(start),[staged]);
+ snapshot(form);
+ snapshot({...form,needsApply:true},request+1);
+ vm.runInContext('window.prismestraReceive({kind:"error",message:"Unrelated editor notification"})',context);
+ assert.deepEqual(commands.slice(start),[staged]);
+ assert.equal(find('#native-field-0').value,input.value,'background snapshots keep staged text');
+ assert.equal(footer.disabled,true,'only a matching result releases the save command');
+ context.payload={kind:'connection_binding_save_failed',request,message:'Binding cannot be saved'};
+ vm.runInContext('window.prismestraReceive(payload)',context);
+ assert.deepEqual(commands.slice(start),[staged]);
+ assert.equal(find('#native-field-0').value,input.value,'save errors leave the input available');
+ assert.equal(footer.disabled,false,'failed binding saves can be retried');
+ footer.onclick();
+ const retry=commands.at(-1);
+ assert.deepEqual(retry,{...staged,request:request+1});
+ snapshot(form);
+ snapshot({...form,needsApply:true,fields:[{...field,value:input.value}]},retry.request);
+ assert.deepEqual(commands.slice(start),[staged,retry,{op:'native_action',id:1818,fields:[],editor_fields:[]}]);
+ snapshot(form);
+ assert.equal(footer.disabled,true);
+ const sameAddress={...form,dirty:true,actions:[{...save,enabled:true},{...activate,enabled:false}]};
+ snapshot(sameAddress);
+ const beforeDiscovery=commands.length;
+ footer.onclick();
+ const discoverySave=commands.at(-1);
+ assert.deepEqual(commands.slice(beforeDiscovery),[{op:'native_action',id:1811,request:retry.request+1,fields:[],editor_fields:[]}]);
+ snapshot({...form,needsApply:true},discoverySave.request);
+ assert.deepEqual(commands.at(-1),{op:'native_action',id:1818,fields:[],editor_fields:[]});
+ snapshot(form);
+ assert.equal(footer.disabled,true,'after the detected map is applied the same binding stays clean');
+
+ const originalTimers={setTimeout:context.setTimeout,clearTimeout:context.clearTimeout,performance:context.performance};
+ const timeoutMs=vm.runInContext('connectionSaveTimeoutMs',context);
+ const deadlines=new Map(),cancelled=new Set();
+ let clock=0;
+ context.performance={now:()=>clock};
+ context.setTimeout=(callback,delay)=>{
+  if(delay!==timeoutMs)return originalTimers.setTimeout(callback,delay);
+  const id=deadlines.size+2;
+  deadlines.set(id,callback);
+  return id;
+ };
+ context.clearTimeout=id=>{if(deadlines.has(id))cancelled.add(id);};
+ const edit=value=>{
+  const input=find('#native-field-0');
+  input.value=value;
+  events.input({target:input});
+ };
+ try {
+  const oversized='я'.repeat(33_000);
+  edit(oversized);
+  const beforeOversize=commands.length;
+  footer.onclick();
+  assert.equal(commands.length,beforeOversize,'the UTF-8 limit is checked before posting');
+  assert.equal(footer.disabled,false);
+  assert.equal(find('#native-field-0').value,oversized);
+  assert.equal(deadlines.size,0);
+  assert.match(find('#native-error').innerHTML,/Слишком много данных/);
+  assert.doesNotMatch(find('#native-error').innerHTML,/retry-document/);
+
+  const next=vm.runInContext('connectionSaveSequence+1',context);
+  const envelope={...staged,request:next,fields:[{id:1806,value:''}]};
+  const boundary='x'.repeat(65_536-Buffer.byteLength(JSON.stringify(envelope)));
+  edit(boundary);
+  footer.onclick();
+  assert.equal(Buffer.byteLength(JSON.stringify(commands.at(-1))),65_536,'accept the exact transport limit');
+  const expired=commands.at(-1);
+  const firstTimer=deadlines.get(2);
+  assert.equal(footer.disabled,true);
+  clock+=timeoutMs;
+  firstTimer();
+  assert.equal(footer.disabled,false);
+  assert.equal(find('#native-field-0').value,boundary);
+  assert.match(find('#native-error').innerHTML,/Сохранение привязки не подтверждено/);
+  assert.doesNotMatch(find('#native-error').innerHTML,/retry-document/);
+  const savedForm={...form,needsApply:true,fields:[{...field,value:boundary}]};
+  snapshot(savedForm,expired.request);
+  assert.equal(find('#native-field-0').value,boundary);
+  assert.deepEqual(commands.slice(beforeOversize),[expired]);
+
+  edit('192.0.2.28:4048');
+  footer.onclick();
+  const current=commands.at(-1);
+  firstTimer();
+  snapshot(savedForm,expired.request);
+  assert.equal(footer.disabled,true,'an old timer and receipt cannot interrupt the current request');
+  assert.equal(find('#native-field-0').value,'192.0.2.28:4048');
+  clock+=timeoutMs;
+  snapshot(savedForm,current.request);
+  assert.equal(footer.disabled,false,'an ACK at the deadline expires even if the timer has not run');
+  assert.deepEqual(commands.slice(beforeOversize),[expired,current]);
+
+  footer.onclick();
+  const accepted=commands.at(-1);
+  snapshot({...savedForm,fields:[{...field,value:'192.0.2.28:4048'}]},accepted.request);
+  assert.equal(cancelled.has(4),true,'a timely ACK cancels its own deadline');
+  deadlines.get(4)();
+  assert.deepEqual(commands.slice(beforeOversize),[expired,current,accepted,{op:'native_action',id:1818,fields:[],editor_fields:[]}]);
+  snapshot(form);
+ } finally {
+  Object.assign(context,originalTimers);
+ }
+}
+console.log('PASS: the common Apply saves a connection before requesting its existing activation workflow');
+
+{
+ const footer=find('#footer-apply');
+ const snapshot=extra=>{
+  context.payload={kind:'snapshot',state:{...structuredClone(initial),...extra}};
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ const startAt=page=>vm.runInContext(`formStages.clear();pendingView=null;view="${page}"`,context);
+ const device={id:'fixture',label:'Fixture',enabled:true,leds:8,role:'ambient'};
+ for(const page of ['devices','ambient','temperatures']){
+  startAt(page);
+  const editor={page,index:0,deviceId:device.id,targets:[device.label],fields:[],dirty:false};
+  snapshot({editor,devices:[device]});
+  assert.equal(footer.disabled,true,`${page} does not apply the scene draft`);
+  snapshot({editor:{...editor,dirty:true},devices:[device]});
+  assert.equal(footer.textContent,'Применить');
+  assert.equal(footer.disabled,false);
+  const before=commands.length;
+  footer.onclick();
+  assert.deepEqual(commands.slice(before),[{op:'apply_fields',fields:[]}]);
+  snapshot({editor,devices:[device]});
+  assert.equal(footer.disabled,true);
+ }
+ for(const [page,id] of [['schedule',407],['sources',1104]]){
+  startAt(page);
+  const fields=[{id:page==='schedule'?403:1102,label:'Value',kind:'text',value:'old',enabled:true,choices:[]}];
+  const nativeForm={page,dirty:false,fields,actions:[{id,enabled:true,label:'Save'}],notes:[]};
+  snapshot({nativeForm});
+  assert.equal(footer.disabled,true);
+  const input=find('#native-field-0');
+  input.value='new';
+  events.input({target:input});
+  assert.equal(footer.disabled,false);
+  const before=commands.length;
+  footer.onclick();
+  assert.deepEqual(commands.slice(before),[{op:'native_action',id,fields:[{id:fields[0].id,value:'new'}],editor_fields:[]}]);
+  snapshot({nativeForm:{...nativeForm,fields:[{...fields[0],value:'new'}]}});
+  assert.equal(footer.disabled,true);
+  snapshot({nativeForm:{...nativeForm,dirty:true}});
+  assert.equal(footer.disabled,false,'native selections can also mark the form dirty');
+ }
+ startAt('connections');
+ snapshot({});
+}
+console.log('PASS: the common Apply uses the active document or native form rather than an unrelated scene draft');
 
 // First-time portable setup uses the existing native action bridge.
 const portableAction={id:1822,label:'Настроить локальный OpenRGB…',enabled:true};
@@ -1668,7 +1842,7 @@ receiveDeviceState('snapshot',navFixture([navLcd],{editor:lcdBackground}));
 const backgroundInput=find('#field-0');
 backgroundInput.value='';
 events.input({target:backgroundInput});
-events.click({target:{closest:()=>({dataset:{action:'apply-document'},disabled:false,hasAttribute:()=>true})}});
+find('#footer-apply').onclick();
 assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[{key:'media',value:''}]});
 console.log('PASS: clearing the LCD background sends an explicit empty field in Apply');
 
@@ -1880,6 +2054,56 @@ async function checkOutputStatusCopy() {
  evaluate('changeView("library")');
  assert.equal(evaluate('view'),'editor');
  assert.equal(evaluate('send({op:"save"},true)'),false);
+ evaluate('draft.brightness=(state.scene.brightness+1)%100;syncControls()');
+ const draftMessage=find('#draft-feedback-message');
+ assert.match(draftMessage.textContent,/Раскладка не применена/);
+ assert.equal(find('#footer-apply').disabled,false);
+ assert.equal(find('#footer-apply').title,'Применить раскладку RGB');
+ assert.equal(find('#draft-feedback-discard').hidden,false);
+ assert.equal(find('#draft-feedback-overlay').hidden,true);
+ const clickDraft=(action,id)=>events.click({target:{closest:()=>({id,dataset:{action},hasAttribute:()=>false})}});
+ const beforeApply=commands.length;
+ find('#footer-apply').onclick();
+ assert.equal(commands.length,beforeApply+1,'the footer applies the layout without also applying the scene');
+ assert.deepEqual(commands.at(-1),{op:'apply_document'});
+ receiveDeviceState('snapshot',{...context.payload.state,pending:true});
+ assert.match(draftMessage.textContent,/Раскладка не применена/);
+ receiveDeviceState('status',{pending:false,error:null});
+ assert.match(draftMessage.textContent,/Раскладка не применена/);
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:false}});
+ assert.equal(draftMessage.textContent,'');
+ assert.equal(find('#footer-apply').title,'Применить сцену','the scene draft stays available after confirming the layout');
+ assert.equal(find('#footer-apply').disabled,false);
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:true}});
+ evaluate('changeView("library")');
+ find('#footer-apply').onclick();
+ const fault={...draftState,canvasPlacement,pending:true,error:'Сбой подключения',status:'Не удалось применить: Сбой подключения',editor:{page:'devices',dirty:false}};
+ receiveDeviceState('snapshot',fault);
+ assert.match(draftMessage.textContent,/Сбой подключения/);
+ assert.equal(find('#draft-feedback-retry').hidden,false);
+ clickDraft('retry-document','draft-feedback-retry');
+ assert.deepEqual(commands.at(-1),{op:'retry_document'});
+ const beforeRetry=commands.length;
+ clickDraft('retry-document','draft-feedback-retry');
+ assert.equal(commands.length,beforeRetry);
+ receiveDeviceState('snapshot',{...fault,error:null,status:'Повторная проверка подключений…'});
+ assert.equal(find('#draft-feedback-retry').hidden,true);
+ assert.match(draftMessage.textContent,/Сбой подключения/);
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:false}});
+ assert.equal(draftMessage.textContent,'');
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:true}});
+ evaluate('changeView("library")');
+ find('#footer-apply').onclick();
+ evaluate('window.prismestraReceive({kind:"error",message:"Ошибка применения раскладки"})');
+ assert.match(draftMessage.textContent,/Ошибка применения раскладки/);
+ assert.equal(find('#native-error').hidden,true);
+ clickDraft('revert-document');
+ assert.deepEqual(commands.at(-1),{op:'revert_document'});
+ assert.match(draftMessage.textContent,/Ошибка применения раскладки/);
+ receiveDeviceState('snapshot',{...draftState,canvasPlacement,editor:{page:'devices',dirty:false}});
+ assert.equal(draftMessage.textContent,'');
+ evaluate('changeView("library")');
+ assert.equal(evaluate('view'),'library');
 }
 console.log('PASS: scene placement uses the device draft and guards navigation and profile save until apply or revert');
 }
@@ -1916,7 +2140,7 @@ function checkEnglishApplicationLanguage() {
   document,window:{addEventListener:(name,fn)=>events[name]=fn,
    ipc:{postMessage:value=>commands.push(JSON.parse(value))},location:{protocol:'http:',search:'?lang=ru'},prismestraLanguage:'en'},
   requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:value=>value},URLSearchParams,
-  structuredClone,setTimeout:()=>1,clearTimeout(){},console
+  structuredClone,TextEncoder,performance,setTimeout:()=>1,clearTimeout(){},console
  });
  vm.runInContext(source,preview);
  const receive=(kind,state)=> {
@@ -1987,14 +2211,16 @@ function checkEnglishApplicationLanguage() {
  const beforeLanguage=commands.length;
  events.change({target:select});
  events.change({target:select});
+ assert.equal(commands.length,beforeLanguage,'changing a preference only stages it');
+ assert.equal(find('#footer-apply').disabled,false);
+ find('#footer-apply').onclick();
  assert.deepEqual(commands.slice(beforeLanguage),[{op:'set_ui_language',language:'ru'}]);
  preview.payload={kind:'error',code:'uiLanguage',message:'Write failed'};
  vm.runInContext('window.prismestraReceive(payload)',preview);
- assert.equal(select.value,'en');
+ assert.equal(select.value,'ru','a failed write keeps the pending preference');
  assert.match(find('#native-error').innerHTML,/Could not save the application language/);
  assert.doesNotMatch(find('#native-error').innerHTML,/retry-document/);
- select.value='ru';
- events.change({target:select});
+ find('#footer-apply').onclick();
  receive('snapshot',{...initial,preferredUiLanguage:'ru'});
  assert.match(mainMarkup,/value="ru" lang="ru" selected/);
  assert.match(mainMarkup,/Exit Prismestra completely/);
@@ -2009,9 +2235,12 @@ function checkEnglishApplicationLanguage() {
  const startup=find('#sign-in-startup');
  startup.id='sign-in-startup';
  startup.checked=true;
+ const beforeStartupEdit=commands.length;
  events.change({target:startup});
+ assert.equal(commands.length,beforeStartupEdit);
+ find('#footer-apply').onclick();
  assert.deepEqual(commands.at(-1),{op:'set_sign_in_startup',enabled:true});
- assert.equal(startup.checked,false,'keep the confirmed Windows setting while waiting');
+ assert.equal(startup.checked,true,'keep the staged preference while waiting');
  assert.equal(startup.disabled,true);
  const beforePending=commands.length;
  receive('snapshot',{...installedSettings,signInStartup:{enabled:false,pending:true,error:null}});
@@ -2019,14 +2248,29 @@ function checkEnglishApplicationLanguage() {
  assert.equal(commands.length,beforePending);
  receive('snapshot',{...installedSettings,signInStartup:{enabled:false,pending:false,error:'Approval <cancelled>'}});
  assert.match(mainMarkup,/Approval &lt;cancelled&gt;/);
- assert.doesNotMatch(mainMarkup,/id="sign-in-startup"[^>]*checked/);
- startup.checked=true;events.change({target:startup});
+ assert.match(mainMarkup,/id="sign-in-startup"[^>]*checked/);
+ assert.equal(find('#footer-apply').disabled,false);
+ find('#footer-apply').onclick();
  receive('snapshot',{...installedSettings,signInStartup:{enabled:true,pending:false,error:null}});
  assert.match(mainMarkup,/id="sign-in-startup"[^>]*checked/);
  startup.checked=false;events.change({target:startup});
+ find('#footer-apply').onclick();
  assert.deepEqual(commands.at(-1),{op:'set_sign_in_startup',enabled:false});
  receive('snapshot',{...installedSettings,signInStartup:{enabled:false,pending:false,error:null}});
  assert.doesNotMatch(mainMarkup,/id="sign-in-startup"[^>]*checked/);
+ const readyPreferences={...installedSettings,preferredUiLanguage:'ru',signInStartup:{enabled:false,pending:false,error:null}};
+ receive('snapshot',readyPreferences);
+ select.value='en';events.change({target:select});
+ startup.checked=true;events.change({target:startup});
+ const beforePreferences=commands.length;
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.slice(beforePreferences),[{op:'set_sign_in_startup',enabled:true}]);
+ receive('snapshot',{...readyPreferences,signInStartup:{enabled:false,pending:true,error:null}});
+ assert.equal(find('#footer-apply').disabled,true);
+ receive('snapshot',{...readyPreferences,signInStartup:{enabled:true,pending:false,error:null}});
+ assert.deepEqual(commands.slice(beforePreferences),[{op:'set_sign_in_startup',enabled:true},{op:'set_ui_language',language:'en'}]);
+ receive('snapshot',{...readyPreferences,preferredUiLanguage:'en',signInStartup:{enabled:true,pending:false,error:null}});
+ assert.equal(find('#footer-apply').disabled,true);
  const sample={id:'builtin:blue-hour',builtIn:true,name:'Синий час',scene:initial.scene};
  vm.runInContext('view="library"',preview);
  receive('snapshot',{...initial,library:[sample,{...sample,id:'my-scene',builtIn:false,name:'Моя сцена'}]});
@@ -2048,22 +2292,24 @@ function checkEnglishApplicationLanguage() {
  const project=vm.runInContext('projectActions.innerHTML',preview);
  assert.match(project,/data-action="save"[^>]*>Save active profile/);
  assert.match(project,/data-action="save-profile-copy"[^>]*>Save a copy…/);
- assert.match(mainMarkup,/data-action="apply-document"[^>]*>Apply device settings/);
+ assert.doesNotMatch(mainMarkup,/data-action="apply-document"/);
  const clicked=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>true})}});
  const beforeProfile=commands.length;
  clicked('save');
  clicked('save-profile-copy');
  assert.equal(commands.length,beforeProfile,'unapplied output edits block both profile writes');
- clicked('apply-document');
+ find('#footer-apply').onclick();
  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
  receive('snapshot',{...installed,editor:{page:'devices',index:0,targets:[],fields:[],dirty:false}});
  clicked('save');
  assert.equal(commands.at(-1).op,'save');
  receive('snapshot',installed);
+ vm.runInContext('view="library";render()',preview);
  const beforeCopy=commands.length;
  clicked('save-profile-copy');
  assert.deepEqual(commands.slice(beforeCopy),[{op:'save_profile_copy'}],'copy must not flush the draft into installed data');
  receive('snapshot',installed);
+ vm.runInContext('draft.brightness=(state.scene.brightness+1)%100;syncControls()',preview);
  find('#footer-apply').onclick();
  assert.equal(commands.at(-1).op,'apply_scene');
  receive('snapshot',initial);
@@ -2138,7 +2384,7 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.match(mainMarkup,/Помпа &lt;Lab&gt;.*ram=Память &lt;Lab&gt;/s);
  const field=find('#field-0');
  const footer=find('#footer-apply');
- assert.equal(footer.textContent,isEnglish?'Apply LCD settings':'Применить настройки LCD');
+ assert.equal(footer.textContent,isEnglish?'Apply':'Применить');
  assert.equal(footer.disabled,true,'clean LCD settings keep footer apply disabled');
  const readings=Object.assign(new Node(),{dataset:{field:'sources'}});
  readings.value='ram=RAM';
@@ -2167,6 +2413,44 @@ function checkOutputPageLanguage(target,isEnglish) {
  receive('status',{detail:diagnostic});
  assert.equal(find('#native-runtime-detail').textContent,isEnglish?'LCD preview unavailable. Check the device connection.':diagnostic);
  if(isEnglish)assert.equal(find('#native-runtime-detail').title,diagnostic);
+
+ const clickDraft=action=>(isEnglish?events.click:nativeClick)({target:{closest:()=>({dataset:{action},hasAttribute:()=>true})}});
+ clickDraft('dismiss-error');
+ const overlay={key:'overlay',label:'Панель температур',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
+ const emptyPanel={...base,editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty:true,fields:[
+  overlay,{key:'sources',label:'Показатели',value:'',choices:[]},
+ ],}};
+ receive('snapshot',emptyPanel);
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ receive('error','Выберите хотя бы один показатель для панели температур.');
+ const draftMessage=find('#draft-feedback-message');
+ assert.match(draftMessage.textContent,isEnglish?/turn off the temperature panel/i:/выключите панель температур/i);
+ assert.equal(find('#native-error').hidden,true);
+ assert.equal(find('#draft-feedback-overlay').hidden,false);
+ assert.equal(find('#draft-feedback-reading').hidden,true);
+ assert.doesNotMatch(mainMarkup,/data-action="retry-document"/);
+ receive('snapshot',{...emptyPanel,editor:{...emptyPanel.editor,fields:[...emptyPanel.editor.fields,
+  {key:'add_source',label:'Добавить показатель',value:'',choices:[{value:'ram',label:'RAM'}]},
+ ]}});
+ assert.equal(find('#draft-feedback-reading').hidden,false);
+ const beforeFocus=commands.length;
+ clickDraft('focus-lcd-reading');
+ assert.equal(document.activeElement,find('[data-field="add_source"]'));
+ assert.equal(commands.length,beforeFocus,'choosing a reading opens the existing field without mutating the draft');
+ receive('snapshot',emptyPanel);
+ clickDraft('disable-lcd-overlay');
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'overlay',value:'false',fields:[]});
+ const disabledPanel={...emptyPanel,editor:{...emptyPanel.editor,fields:[{...overlay,value:'false'},emptyPanel.editor.fields[1]]}};
+ receive('snapshot',disabledPanel);
+ assert.notEqual(draftMessage.textContent,'','editing the draft does not acknowledge the failed Apply');
+ assert.equal(find('#draft-feedback-overlay').hidden,true);
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ receive('snapshot',{...disabledPanel,pending:true});
+ assert.notEqual(draftMessage.textContent,'');
+ receive('snapshot',{...disabledPanel,editor:{...disabledPanel.editor,dirty:false}});
+ assert.equal(draftMessage.textContent,'');
 
  selectPage('ambient');
  const ambientEditor={page:'ambient',index:0,deviceId:screen.id,targets:[screen.label],dirty:false,
@@ -2222,7 +2506,7 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.match(mainMarkup,/data-preview="scene-2"[^>]+Моя сцена/);
  vm.runInContext('loadEntry(state.library[1]);view="editor";render()',target);
  assert.ok(mainMarkup.includes('<h1>'+translate(['Soft light','Мягкий свет'])+'</h1>'));
- assert.match(mainMarkup,isEnglish?/Apply scene updates the current lighting scene\. Save to library keeps this draft for later\./:/«Применить сцену» меняет текущую подсветку\. «Сохранить в библиотеку» сохраняет черновик/);
+ assert.match(mainMarkup,isEnglish?/Apply updates the current lighting scene\. Save to library keeps this draft for later\./:/«Применить» меняет текущую подсветку\. «Сохранить в библиотеку» сохраняет черновик/);
  assert.match(mainMarkup,isEnglish?/aria-label="Scene draft preview"/:/aria-label="Предпросмотр черновика сцены"/);
  assert.equal(vm.runInContext('draftOrigin.name',target),'Мягкий свет');
  console.log(`PASS: ${isEnglish?'English':'Russian'} LCD and screen lighting presentation, unchanged IPC values and seeded scene labels`);
