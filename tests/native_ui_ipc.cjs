@@ -10,6 +10,7 @@ const document={querySelector:find,querySelectorAll:selector=>[...nodes.values()
 const context=vm.createContext({document,window:{addEventListener:(name,fn)=>events[name]=fn,ipc:{postMessage:v=>commands.push(JSON.parse(v))}},requestAnimationFrame:fn=>rafQueue.push(fn),CSS:{escape:s=>s},structuredClone,TextEncoder,performance,setTimeout:()=>1,clearTimeout(){},console});
 vm.runInContext(source,context);
 const nativeClick=events.click;
+const nativeChange=events.change;
 assert.equal(commands[0].op,'snapshot');
 const exportMarkup=vm.runInContext('projectActions.innerHTML',context);
 assert.match(exportMarkup,/<button[^>]*data-action="export"[^>]*aria-describedby="profile-export-scope">Экспорт профиля<\/button>/);
@@ -2521,6 +2522,83 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.notEqual(draftMessage.textContent,'');
  receive('snapshot',{...disabledPanel,editor:{...disabledPanel.editor,dirty:false}});
  assert.equal(draftMessage.textContent,'');
+
+ const ready={device:lcd.id,availability:'ready',choices:[{key:'gpu',celsius:45.5}]};
+ const live={...emptyPanel,lcdTemperature:ready};
+ receive('snapshot',{...live,lcdTemperature:{...ready,device:'other-lcd'}});
+ assert.doesNotMatch(mainMarkup,/id="lcd-fresh-reading"/);
+ receive('snapshot',live);
+ assert.match(mainMarkup,isEnglish?/gpu · 45\.5 °C/:/gpu · 45,5 °C/);
+ const fresh=find('#lcd-fresh-reading');
+ fresh.id='lcd-fresh-reading';
+ fresh.options=[{value:''},{value:'gpu',textContent:'stale display text'}];
+ receive('status',{lcdTemperature:{...ready,choices:[{key:'gpu',celsius:46.5}]}});
+ assert.equal(fresh.options[1].textContent,isEnglish?'gpu · 46.5 °C':'gpu · 46,5 °C');
+ const changeReading=isEnglish?events.change:nativeChange;
+ const beforeReading=commands.length;
+ fresh.value='expired';
+ changeReading({target:fresh});
+ assert.equal(commands.length,beforeReading);
+ fresh.value='gpu';
+ changeReading({target:fresh});
+ assert.deepEqual(commands.at(-1),{op:'lcd_add_temperature',device:lcd.id,key:'gpu',fields:[]});
+ assert.equal(commands.length,beforeReading+1,'choosing a reading stages the change without applying it');
+ receive('snapshot',{...live,lcdTemperature:{...ready,availability:'allAdded',choices:[]},
+  editor:{...live.editor,fields:[overlay,{...live.editor.fields[1],value:'gpu|GPU'}]}});
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ receive('snapshot',{...emptyPanel,lcdTemperature:{...ready,availability:'noReadings',choices:[]}});
+ assert.match(mainMarkup,isEnglish?/No fresh readings/:/Свежих показаний нет/);
+
+ const firstUse={...disabledPanel,editor:{...disabledPanel.editor,dirty:false},lcdTemperature:{
+  device:lcd.id,availability:'noSources',choices:[],assigned:[],sensors:[],scanState:'idle',
+  scanAvailable:true,bindingPending:false,readingState:'idle',
+ }};
+ const sensorState=changes=>({...firstUse.lcdTemperature,...changes});
+ receive('snapshot',firstUse);
+ assert.match(mainMarkup,isEnglish?/Find sensors/:/Найти датчики/);
+ clickDraft('lcd-find-sensors');
+ assert.deepEqual(commands.at(-1),{op:'lcd_find_sensors',device:lcd.id});
+ receive('snapshot',{...firstUse,lcdTemperature:sensorState({scanState:'scanning'})});
+ assert.match(mainMarkup,isEnglish?/Searching for sensors/:/Ищем датчики/);
+ assert.doesNotMatch(mainMarkup,/data-action="lcd-find-sensors"/);
+ const supported={id:'known',label:'GPU <Lab>',selectable:true};
+ const unsupported={id:'ignored',label:'Unsupported probe',selectable:false};
+ receive('status',{lcdTemperature:sensorState({scanState:'ready'})});
+ assert.match(mainMarkup,isEnglish?/No supported sensors found/:/Подходящие датчики не найдены/);
+ receive('status',{lcdTemperature:sensorState({scanState:'ready',sensors:[unsupported]})});
+ assert.match(mainMarkup,isEnglish?/Set up the discovered sensors in Sensors/:/нужна настройка в разделе «Датчики»/);
+ receive('status',{lcdTemperature:sensorState({scanState:'failed'})});
+ assert.match(mainMarkup,isEnglish?/Discovery failed/:/Поиск не завершился/);
+ const found=sensorState({scanState:'ready',sensors:[supported,unsupported]});
+ receive('status',{lcdTemperature:found});
+ assert.match(mainMarkup,/GPU &lt;Lab&gt;/);
+ assert.doesNotMatch(mainMarkup,/Unsupported probe/);
+ const picked=Object.assign(find('#lcd-found-sensor'),{id:'lcd-found-sensor',value:'ignored'});
+ const beforeBind=commands.length;
+ changeReading({target:picked});
+ assert.equal(commands.length,beforeBind);
+ picked.value='known';
+ changeReading({target:picked});
+ assert.deepEqual(commands.at(-1),{op:'lcd_bind_sensor',device:lcd.id,sensor:'known',fields:[]});
+ assert.equal(commands.length,beforeBind+1);
+ const stagedReadings={key:'sources_json',label:'Показатели',value:JSON.stringify([{key:'gpu',label:'GPU'}]),choices:[]};
+ const staged={...firstUse,editor:{...firstUse.editor,dirty:true,fields:[overlay,stagedReadings]},
+  lcdTemperature:{...found,availability:'allAdded',bindingPending:true,assigned:[{key:'gpu',celsius:null}]}};
+ receive('snapshot',staged);
+ assert.match(mainMarkup,isEnglish?/Select Apply to start reading/:/«Применить», чтобы начать чтение/);
+ assert.doesNotMatch(mainMarkup,/id="lcd-found-sensor"/);
+ vm.runInContext('applyFooter()',target);
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ const started={...staged,editor:{...staged.editor,dirty:false},
+  lcdTemperature:{...staged.lcdTemperature,bindingPending:false,readingState:'starting'}};
+ receive('snapshot',started);
+ assert.match(mainMarkup,isEnglish?/Waiting for the first sensor reading/:/Ожидаем первое показание датчика/);
+ assert.match(mainMarkup,isEnglish?/No fresh reading/:/Нет свежего показания/);
+ receive('status',{lcdTemperature:{...started.lcdTemperature,readingState:'unavailable'}});
+ assert.match(mainMarkup,isEnglish?/No reading received/:/Показание не получено/);
+ receive('status',{lcdTemperature:{...started.lcdTemperature,readingState:'idle',assigned:[{key:'gpu',celsius:46.5}]}});
+ assert.match(mainMarkup,isEnglish?/46\.5 °C/:/46,5 °C/);
 
  selectPage('ambient');
  const ambientEditor={page:'ambient',index:0,deviceId:screen.id,targets:[screen.label],dirty:false,

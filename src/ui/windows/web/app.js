@@ -475,7 +475,7 @@ function syncDraftFeedback() {
  const overlayEnabled=missingReading&&lcdOverlayField()?.value==='true';
  const readings=missingReading&&lcdReadingField(state.editor);
  const missing=overlayEnabled&&!(readings&&parseLcdReadings(readings,genericValue(readings))?.length);
- const addReading=missing&&state.editor.fields.some(field=>field.key==='add_source'&&field.choices?.some(choice=>choice.value));
+ const addReading=missing&&lcdReadingRecovery();
  let text='';
  if(layout)text=problem
   ? ui(problem,'Could not apply or discard the layout. Review the changes and try again.')
@@ -499,15 +499,16 @@ function syncDraftFeedback() {
 }
 function send(command, mutation=false) {
  if(closing)return false;
- if(view==='lcd'&&['apply_fields','set_field','asset'].includes(command.op)&&invalidLcdReadings())return false;
- if(outputPage(view)&&['apply_fields','set_field','asset'].includes(command.op)&&
+ const outputCommand=['apply_fields','set_field','asset','lcd_add_temperature','lcd_bind_sensor'].includes(command.op);
+ if(view==='lcd'&&outputCommand&&invalidLcdReadings())return false;
+ if(outputPage(view)&&outputCommand&&
   (detachedOutputEdits() || fieldTarget(renderedOutputEditor)!==fieldTarget(state?.editor)))return false;
  const nativeCommand=['native_field','native_action'].includes(command.op);
  if(nativeCommand){const node={dataset:{[command.op==='native_field'?'nativeField':'nativeAction']:String(command.id)}};if(nativeControlDisabled(node))return false;const items=command.op==='native_field'?nativeFormForView().fields:nativeFormForView().actions;command.id=items.find(item=>String(item.id)===String(command.id)).id;}
  else if(mutation && busy() && !recoveryOperation(command.op)) return false;
  if((['open','save','save_profile_copy','export'].includes(command.op)&&(stagedDirty()||placementDirty()))
   ||(state?.installedProfile&&['save','save_profile_copy'].includes(command.op)&&state.editor?.dirty)){showDraftBlock(ui('Примените или отмените незавершённый ввод перед сохранением профиля.','Apply or discard unfinished input before saving the profile.'));return false;}
- const stagedCommand=['apply_fields','set_field','asset','native_field','native_action'].includes(command.op);
+ const stagedCommand=outputCommand||nativeCommand;
  const discardNative=nativeCommand&&['408','1812','1819','1107','1141'].includes(String(command.id));
  if(stagedCommand&&!discardNative){if(nativeCommand){command.fields=currentNativeStages();command.editor_fields=state.pending?[]:currentGenericStages().filter(item=>state.editor.fields.find(field=>field.key===item.key)?.enabled!==false);}else command.fields=currentGenericStages();}
  if(['apply_scene','open','save','export'].includes(command.op))flushPreview(true);
@@ -543,6 +544,21 @@ function expireConnectionSave(request) {
 }
 function syncControls(keepRetryFocus) {
  syncDraftFeedback();
+ const temperature=view==='lcd'?lcdTemperatureFor(state?.editor):null;
+ const freshReading=$('#lcd-fresh-reading');
+ if(freshReading?.options){
+  const choices=temperature?.choices??[];
+  for(const [index,choice] of choices.entries()){
+   const option=freshReading.options[index+1];
+   if(option?.value!==choice.key)continue;
+   const label=lcdTemperatureLabel(choice);
+   if(option.textContent!==label)option.textContent=label;
+  }
+ }
+ document.querySelectorAll('[data-lcd-temperature]').forEach(node=>{
+  const label=lcdAssignedTemperature(temperature,node.dataset.lcdTemperature);
+  if(node.textContent!==label)node.textContent=label;
+ });
  document.querySelectorAll('[data-mutation]').forEach(node=>{
   const disabled=controlDisabled(node) || (view==='lcd'&&node.dataset.field==='add_source'&&invalidLcdReadings());
   // Keep the row focusable across the command acknowledgement and list updates.
@@ -1146,27 +1162,95 @@ function renderLcdFields(editor) {
  const add=byKey.get('add_source')?.field;
  const background=['enabled','media','rotation'].map(renderField).join('');
  const enabled=overlay.value==='true';
+ const temperature=lcdTemperatureFor(editor);
  const readings=enabled&&sources?renderLcdReadings(sources):'';
  const choice=add?.choices.some(choice=>choice.value)
   ? renderField('add_source')
-  : add?`<p class="parameter-note">${esc(add.choices[0]?.label||ui('Нет доступных источников.','No sources available.'))}</p>`
+  : temperature?.scanAvailable?''
+   : add?`<p class="parameter-note">${esc(add.choices[0]?.label||ui('Нет доступных источников.','No sources available.'))}</p>`
    :`<p class="parameter-note">${ui('Сначала добавьте источник в разделе «Температуры».','Add a temperature source in Temperatures first.')}</p>`;
  const settings=['gauge_style','card_position','font','interval'].map(renderField).join('');
  return `<section class="lcd-section"><h2>${ui('Вывод и фон','Output and background')}</h2><div class="native-form">${background}</div></section>
   <section class="lcd-section"><h2>${ui('Показания температуры','Temperature readings')}</h2><div class="native-form">${renderField('overlay')}
   ${enabled?`<div class="lcd-reading-controls">${readings}${choice}</div>${settings}`
-  :`<p class="parameter-note">${ui('Включите панель, чтобы добавить показания и настроить их оформление.','Enable the panel to add readings and customize their appearance.')}</p>`}</div></section>`;
+  :`${renderLcdSensorSearch(temperature)}<p class="parameter-note">${temperature?.scanAvailable
+   ?ui('Включите панель, чтобы настроить оформление показаний.','Enable the panel to customize the appearance of readings.')
+   :ui('Включите панель, чтобы добавить показания и настроить их оформление.','Enable the panel to add readings and customize their appearance.')}</p>`}</div></section>`;
 }
 function renderLcdReadings(field) {
  const entries=parseLcdReadings(field,genericValue(field));
  if(!entries)return `<p class="parameter-note">${ui('Не удалось прочитать список сохранённых показаний.','The saved readings could not be displayed.')}</p>`;
  const legacy=field.key!=='sources_json';
- const rows=entries.map(({key,label},i)=>`<label class="native-field" for="lcd-label-${i}">${ui('Подпись','Label')} · ${esc(key)}
+ const temperature=lcdTemperatureFor(state?.editor);
+ const rows=entries.map(({key,label},i)=>`<label class="native-field" for="lcd-label-${i}">${ui('Подпись','Label')} · ${esc(key)}${temperature?.assigned?` <small data-lcd-temperature="${esc(key)}">${esc(lcdAssignedTemperature(temperature,key))}</small>`:''}
    <input id="lcd-label-${i}" data-lcd-label="${esc(key)}" maxlength="128" ${legacy?'pattern="[^;]*" aria-describedby="lcd-label-help"':''} required value="${esc(label)}" data-mutation ${disabled()}>
   </label>`).join('');
  return `<div class="lcd-readings"><h3>${ui('Показания и подписи','Readings and labels')}</h3>${rows?
   rows+(legacy?`<small id="lcd-label-help">${ui('Введите непустую подпись без точки с запятой.','Enter a label without semicolons.')}</small>`:''):
-  `<p class="muted">${ui('Показаний пока нет. Выберите источник ниже.','No readings yet. Choose a source below.')}</p>`}</div>`;
+  `<p class="muted">${ui('Показаний пока нет.','No readings yet.')}</p>`}${renderFreshLcdReadings(temperature)}${renderLcdSensorSearch(temperature)}</div>`;
+}
+function lcdTemperatureFor(editor) {
+ return editor?.deviceId&&state?.lcdTemperature?.device===editor.deviceId?state.lcdTemperature:null;
+}
+function lcdTemperatureShape(temperature) {
+ return temperature&&[temperature.device,temperature.availability,temperature.choices.map(({key})=>key),
+  temperature.sensors,temperature.scanState,temperature.scanAvailable,temperature.bindingPending,temperature.readingState];
+}
+function formattedCelsius(celsius) {
+ const format=new Intl.NumberFormat(english?'en':'ru',{maximumFractionDigits:1});
+ return `${format.format(celsius)} °C`;
+}
+function lcdTemperatureLabel({key,celsius}) {return `${key} · ${formattedCelsius(celsius)}`;}
+function lcdAssignedTemperature(temperature,key) {
+ const assigned=temperature?.assigned?.find(entry=>entry.key===key);
+ if(!assigned)return '';
+ return assigned.celsius===null?ui('Нет свежего показания','No fresh reading'):formattedCelsius(assigned.celsius);
+}
+function lcdReadingRecovery() {
+ const temperature=lcdTemperatureFor(state?.editor);
+ if(temperature?.availability==='ready')return '#lcd-fresh-reading';
+ if(temperature?.availability!=='full'&&!temperature?.bindingPending&&temperature?.scanState!=='scanning'){
+  if(temperature?.sensors?.some(item=>item.selectable))return '#lcd-found-sensor';
+  if(temperature?.scanAvailable)return '[data-action="lcd-find-sensors"]';
+ }
+ return state?.editor?.fields.some(field=>field.key==='add_source'&&field.choices?.some(choice=>choice.value))?'[data-field="add_source"]':null;
+}
+function renderFreshLcdReadings(temperature) {
+ if(!temperature)return '';
+ if(temperature.availability==='ready'&&temperature.choices.length){
+  return `<label class="native-field" for="lcd-fresh-reading">${ui('Добавить свежее показание','Add a fresh reading')}
+   <select id="lcd-fresh-reading" class="native-target" data-mutation ${disabled()}>
+    <option value="" disabled selected>${ui('Выберите датчик…','Choose a sensor…')}</option>
+    ${temperature.choices.map(choice=>`<option value="${esc(choice.key)}">${esc(lcdTemperatureLabel(choice))}</option>`).join('')}
+   </select></label>`;
+ }
+ const reason={
+  noSources:temperature.scanAvailable?'':ui('Датчики ещё не настроены. Можно добавить источник в разделе «Температуры».','No sensors are configured. Add a source in Temperatures.'),
+  noReadings:ui('Свежих показаний нет. Проверьте подключения датчиков.','No fresh readings. Check the sensor connections.'),
+  allAdded:ui('Все доступные свежие показания уже добавлены.','All available fresh readings are already added.'),
+  full:ui('Достигнут предел показаний LCD. Удалите ненужное показание.','The LCD has reached its reading limit. Remove an unused reading.'),
+ }[temperature.availability];
+ return reason?`<p class="parameter-note" role="status">${reason}</p>`:'';
+}
+function renderLcdSensorSearch(temperature) {
+ if(!temperature)return '';
+ const {sensors=[],scanState,scanAvailable,bindingPending,readingState}=temperature;
+ const status=bindingPending?ui('Датчик добавлен в черновик. Нажмите «Применить», чтобы начать чтение.','Sensor added to the draft. Select Apply to start reading.'):
+  readingState==='starting'?ui('Ожидаем первое показание датчика…','Waiting for the first sensor reading…'):
+  readingState==='unavailable'?ui('Показание не получено. Проверьте подключение датчика.','No reading received. Check the sensor connection.'):
+  scanState==='scanning'?ui('Ищем датчики…','Searching for sensors…'):
+  scanState==='failed'?ui('Поиск не завершился. Проверьте подключение и повторите поиск.','Discovery failed. Check the connection and search again.'):
+  scanState==='ready'&&sensors.length&&!sensors.some(item=>item.selectable)?ui('Найденным датчикам нужна настройка в разделе «Датчики».','Set up the discovered sensors in Sensors.'):
+  scanState==='ready'&&!sensors.some(item=>item.selectable)?ui('Подходящие датчики не найдены. Проверьте подключение и повторите поиск.','No supported sensors found. Check the connection and search again.'):'';
+ const notice=status?`<p class="parameter-note" role="status">${status}</p>`:'';
+ if(temperature.availability==='full'||bindingPending)return notice;
+ const search=scanAvailable&&scanState!=='scanning'?`<div><button type="button" class="ghost" data-action="lcd-find-sensors" data-mutation ${disabled()}>${ui('Найти датчики','Find sensors')}</button></div>`:'';
+ const pick=sensors.some(item=>item.selectable)&&scanState!=='scanning'?`<label class="native-field" for="lcd-found-sensor">${ui('Подключить найденный датчик','Connect a discovered sensor')}
+  <select id="lcd-found-sensor" class="native-target" data-mutation ${disabled()}>
+   <option value="" disabled selected>${ui('Выберите датчик…','Choose a sensor…')}</option>
+   ${sensors.filter(item=>item.selectable).map(item=>`<option value="${esc(item.id)}">${esc(item.label)}</option>`).join('')}
+  </select></label>`:'';
+ return `${search}${notice}${pick}`;
 }
 function temperatureNotice(fallback='') {
  const status=state.temperatureStatus;
@@ -2028,6 +2112,8 @@ window.prismestraReceive = message => {
    const nativeFormChanged=(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
    const temperatureChanged=['temperatures','sources'].includes(view)&&Object.hasOwn(message.state,'temperatureStatus')
     && !same(state.temperatureStatus,message.state.temperatureStatus);
+   const lcdTemperatureChanged=view==='lcd'&&Object.hasOwn(message.state,'lcdTemperature')&&
+    !same(lcdTemperatureShape(state.lcdTemperature),lcdTemperatureShape(message.state.lcdTemperature));
    const activeChanged=view==='library'&&(
     (Object.hasOwn(message.state,'activeSceneId')&&state.activeSceneId!==message.state.activeSceneId)||
     (message.state.scene&&!same(state.scene,message.state.scene)));
@@ -2041,7 +2127,7 @@ window.prismestraReceive = message => {
    followActiveScene();
    if(!state.pending&&!nativeAwaitingAck&&!savedSceneRequest)commandPending=false;
    if(editorPreviewVisible&&message.state.preview)frame=message.state.preview;
-   if(nativeFormChanged||foundChanged||searchChanged||firstSetupPendingChanged||temperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
+   if(nativeFormChanged||foundChanged||searchChanged||firstSetupPendingChanged||temperatureChanged||lcdTemperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
   }
  }catch(e){
   awaitingCommandAck=false;closing=false;commandPending=false;
@@ -2267,7 +2353,13 @@ document.addEventListener('click',event=>{
  case 'open-placement':openPlacement();break;
  case 'focus-placement':document.getElementById('placement-'+$('#placement-picker')?.value)?.focus();break;
  case 'transform-placement':if(!controlDisabled(b))transformPlacement(b.dataset.placementTransform);break;
- case 'focus-lcd-reading':$('[data-field="add_source"]')?.focus();break;
+ case 'focus-lcd-reading':{const selector=lcdReadingRecovery();if(selector)$(selector)?.focus();break;}
+ case 'lcd-find-sensors':{
+  const temperature=view==='lcd'&&lcdTemperatureFor(renderedOutputEditor);
+  if(!controlDisabled(b)&&temperature?.scanAvailable&&temperature.scanState!=='scanning'&&!temperature.bindingPending&&temperature.availability!=='full')
+   send({op:'lcd_find_sensors',device:temperature.device},true);
+  break;
+ }
  case 'disable-lcd-overlay':if(view==='lcd'&&lcdOverlayField()?.value==='true')send({op:'set_field',key:'overlay',value:'false'},true);break;
  case 'insert-palette-color':case 'move-palette-earlier':case 'move-palette-later':return reorderPalette(b.dataset.action);
  case 'add-color':if(draft.colors.length<8)draft.colors.push(draft.colors.at(-1));render();requestPreview();break;
@@ -2323,6 +2415,23 @@ document.addEventListener('change',event=>{
  if(input.id==='library-effect'){libraryEffect=input.value;libraryLimit=libraryPageSize;render();return;}
  if(input.dataset.nativeField!==undefined){if(['text','secret'].includes(input.dataset.nativeKind)){stageText(input);return;}if(nativeControlDisabled(input))return;send({op:'native_field',id:input.dataset.nativeField,value:input.dataset.nativeKind==='checkbox'?String(input.checked):input.value},true);return;}
  if(busy())return;
+ if(input.id==='lcd-fresh-reading'){
+  const selected=input.value;
+  input.value='';
+  const temperature=view==='lcd'&&lcdTemperatureFor(renderedOutputEditor);
+  if(temperature?.availability==='ready'&&temperature.choices.some(item=>item.key===selected))
+   send({op:'lcd_add_temperature',device:temperature.device,key:selected},true);
+  return;
+ }
+ if(input.id==='lcd-found-sensor'){
+  const selected=input.value;
+  input.value='';
+  const temperature=view==='lcd'&&lcdTemperatureFor(renderedOutputEditor);
+  if(temperature&&temperature.availability!=='full'&&!temperature.bindingPending&&temperature.scanState!=='scanning'&&
+   temperature.sensors?.some(item=>item.id===selected&&item.selectable))
+   send({op:'lcd_bind_sensor',device:temperature.device,sensor:selected},true);
+  return;
+ }
  if(input.id==='scene-effect'&&view==='editor'){
   if(!Object.hasOwn(effects,input.value)||draft.effect===input.value)return;
   draft.effect=input.value;
