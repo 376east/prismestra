@@ -5277,28 +5277,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classic_feedback_uses_the_selected_language() {
-        for (ru, en) in [
-            ("Профиль сохранён.", "Profile saved."),
-            (
-                "Проверка и применение параметров…",
-                "Checking and applying settings…",
-            ),
-            (
-                "Изменения параметров отменены.",
-                "Settings changes discarded.",
-            ),
-        ] {
-            assert_eq!(classic_status_text(ru, Language::En), en);
-            assert_eq!(classic_status_text(ru, Language::Ru), ru);
-        }
-        assert_eq!(
-            classic_status_text("Profile copy saved.", Language::Ru),
-            "Копия профиля сохранена."
-        );
-    }
-
-    #[test]
     fn installed_startup_preserves_diagnostics_and_leaves_the_dialog_to_the_executable() {
         let dir = std::env::temp_dir().join(format!(
             "prismestra-startup-error-{}-{}",

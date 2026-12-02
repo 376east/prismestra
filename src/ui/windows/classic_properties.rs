@@ -240,3 +240,26 @@ fn classic_property_translation_preserves_values_and_profile_names() {
     assert_eq!(russian.label, field.label);
     assert_eq!(russian.choices, field.choices);
 }
+
+#[test]
+fn classic_feedback_uses_the_selected_language() {
+    use super::classic_status_text;
+    for (ru, en) in [
+        ("Профиль сохранён.", "Profile saved."),
+        (
+            "Проверка и применение параметров…",
+            "Checking and applying settings…",
+        ),
+        (
+            "Изменения параметров отменены.",
+            "Settings changes discarded.",
+        ),
+    ] {
+        assert_eq!(classic_status_text(ru, Language::En), en);
+        assert_eq!(classic_status_text(ru, Language::Ru), ru);
+    }
+    assert_eq!(
+        classic_status_text("Profile copy saved.", Language::Ru),
+        "Копия профиля сохранена."
+    );
+}
