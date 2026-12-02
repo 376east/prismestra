@@ -136,7 +136,7 @@
   </div>
   <div class="dialog-actions"><button type="button" class="button" id="alice-unbind" data-action="alice-unbind" hidden data-en="Remove lamp from scene">Убрать лампу из сцены</button><button type="button" class="button" data-action="alice-close" data-en="Close">Закрыть</button></div>
 </dialog>
-<dialog id="argb-dialog" aria-labelledby="argb-title" aria-describedby="argb-label">
+<dialog id="argb-dialog" aria-labelledby="argb-title" aria-describedby="argb-label argb-read-only">
   <h2 id="argb-title" data-en="ARGB channels">Каналы ARGB</h2>
   <p id="argb-label"></p>
   <form id="argb-form">
@@ -160,6 +160,7 @@
     <p id="argb-status" role="status" aria-atomic="true"></p>
     <div class="dialog-actions">
       <button id="argb-close" type="button" class="button" autofocus data-en="Close">Закрыть</button>
+      <button id="argb-connections" type="button" class="button" hidden data-en="Open Connections">Открыть «Подключения»</button>
       <button id="argb-save" type="submit" class="button primary" hidden data-en="Save">Сохранить</button>
     </div>
   </form>
