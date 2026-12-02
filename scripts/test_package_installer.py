@@ -377,7 +377,7 @@ class InstallerPackaging(unittest.TestCase):
             upgrade = [line for line in tasks.splitlines() if f'Name: "{name}";' in line and "Check: IsStartupUpdate" in line]
             self.assertEqual(len(upgrade), 1)
             self.assertIn("Flags: unchecked checkedonce;", upgrade[0])
-        self.assertRegex(tasks, r'Name: "autostart";[^\n]+Flags: unchecked; Check: IsFreshStartupInstall')
+        self.assertRegex(tasks, r'Name: "autostart"; Description: "\{cm:StartAtSignIn\}"; Check: IsFreshStartupInstall')
         prepare = source.split("function PrepareToInstall(", 1)[1]
         conflict = "WizardIsTaskSelected('autostart') and WizardIsTaskSelected('disableautostart')"
         self.assertLess(prepare.index(conflict), prepare.index("GuardInstall('Check')"))
@@ -385,7 +385,8 @@ class InstallerPackaging(unittest.TestCase):
     def test_desktop_shortcut_is_optional_and_starts_the_installed_session(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
         tasks = source.split("[Tasks]", 1)[1].split("[Files]", 1)[0]
-        self.assertRegex(tasks, r'Name: "desktopicon";[^\n]*Flags: unchecked')
+        self.assertRegex(tasks, r'Name: "desktopicon"; Description: "\{cm:CreateDesktopIcon\}"; Check: IsFreshStartupInstall')
+        self.assertRegex(tasks, r'Name: "desktopicon";[^\n]*Flags: unchecked; Check: IsStartupUpdate')
         icons = source.split("[Icons]", 1)[1].split("[UninstallDelete]", 1)[0]
         self.assertRegex(icons, r'Name: "\{autoprograms\}[^\n]*Parameters: "--installed"')
         self.assertRegex(icons, r'Name: "\{autodesktop\}[^\n]*Parameters: "--installed";[^\n]*Tasks: desktopicon')

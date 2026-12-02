@@ -28,21 +28,46 @@ SolidCompression=yes
 DiskSpanning=no
 WizardStyle=modern
 SetupLogging=yes
+LanguageDetectionMethod=uilanguage
+ShowLanguageDialog=no
+UsePreviousLanguage=no
+#ifndef LifecycleTest
+DisableReadyPage=yes
+#endif
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+
+[CustomMessages]
+en.StartAtSignIn=Start Prismestra when I sign in
+ru.StartAtSignIn=Запускать Prismestra при входе в Windows
+en.EnableSignInStartup=Turn on sign-in startup for this account
+ru.EnableSignInStartup=Включить автозапуск для этой учётной записи
+en.DisableSignInStartup=Turn off sign-in startup for this account
+ru.DisableSignInStartup=Выключить автозапуск для этой учётной записи
+en.KeepStartupIfUnchanged=Leave both startup options clear to keep the current setting
+ru.KeepStartupIfUnchanged=Оставьте оба пункта пустыми, чтобы сохранить настройку автозапуска
+en.InstallPawnIO=Enable supported RAM and motherboard lighting (installs PawnIO)
+ru.InstallPawnIO=Включить подсветку поддерживаемых модулей памяти и плат (установить PawnIO)
+en.LaunchAfterSetup=Open Prismestra after installation
+ru.LaunchAfterSetup=Открыть Prismestra после установки
 
 [Tasks]
 #ifdef LifecycleTest
-Name: "autostart"; Description: "Start Prismestra when I sign in"
+Name: "autostart"; Description: "{cm:StartAtSignIn}"
 #else
-Name: "autostart"; Description: "Start Prismestra when I sign in"; Flags: unchecked; Check: IsFreshStartupInstall
-Name: "autostart"; Description: "Turn on sign-in startup for this account"; GroupDescription: "Leave both startup options clear to keep the current setting"; Flags: unchecked checkedonce; Check: IsStartupUpdate
-Name: "disableautostart"; Description: "Turn off sign-in startup for this account"; GroupDescription: "Leave both startup options clear to keep the current setting"; Flags: unchecked checkedonce; Check: IsStartupUpdate
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "{cm:StartAtSignIn}"; Check: IsFreshStartupInstall
+Name: "autostart"; Description: "{cm:EnableSignInStartup}"; GroupDescription: "{cm:KeepStartupIfUnchanged}"; Flags: unchecked checkedonce; Check: IsStartupUpdate
+Name: "disableautostart"; Description: "{cm:DisableSignInStartup}"; GroupDescription: "{cm:KeepStartupIfUnchanged}"; Flags: unchecked checkedonce; Check: IsStartupUpdate
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Check: IsFreshStartupInstall
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked; Check: IsStartupUpdate
 #endif
 #ifdef LifecycleTest
-Name: "launch"; Description: "Open Prismestra after installation"
+Name: "launch"; Description: "{cm:LaunchAfterSetup}"
 #endif
 #ifdef IncludePawnIO
-Name: "pawnio"; Description: "Enable supported RAM and motherboard lighting (installs PawnIO)"; Flags: unchecked; Check: OfferPawnIO
+Name: "pawnio"; Description: "{cm:InstallPawnIO}"; Flags: unchecked; Check: OfferPawnIO
 #endif
 
 [Files]
@@ -272,31 +297,6 @@ begin
     'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
     'pv', Version) and SupportedWebViewVersion(Version);
   if not Result then Result := OriginalUserWebViewReady;
-end;
-
-procedure AppendReadySection(var Memo: String; const Section, NewLine: String);
-begin
-  if Section = '' then Exit;
-  if Memo <> '' then Memo := Memo + NewLine + NewLine;
-  Memo := Memo + Section;
-end;
-
-function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
-  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
-begin
-  Result := '';
-  AppendReadySection(Result, MemoUserInfoInfo, NewLine);
-  AppendReadySection(Result, MemoDirInfo, NewLine);
-  AppendReadySection(Result, MemoTypeInfo, NewLine);
-  AppendReadySection(Result, MemoComponentsInfo, NewLine);
-  AppendReadySection(Result, MemoGroupInfo, NewLine);
-  AppendReadySection(Result, MemoTasksInfo, NewLine);
-  AppendReadySection(Result, 'Microsoft WebView2 Runtime:' + NewLine + Space +
-#ifdef DownloadWebView
-    'If needed, Setup downloads WebView2 from Microsoft.', NewLine);
-#else
-    'Setup installs the bundled runtime offline if it is needed.', NewLine);
-#endif
 end;
 
 function PawnIOPresent: Boolean;
@@ -698,6 +698,8 @@ procedure CurPageChanged(CurPageID: Integer);
 var
   Message: String;
 begin
+  if CurPageID = wpSelectTasks then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
   if CurPageID <> wpFinished then Exit;
   if not UpdateFinalized then begin
     WizardForm.FinishedLabel.Caption := UnfinishedUpdateMessage;
