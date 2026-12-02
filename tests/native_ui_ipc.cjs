@@ -2310,6 +2310,51 @@ console.log('PASS: LCD source choice preserves staged labels and refreshes the e
 }
 console.log('PASS: structured LCD labels preserve punctuation and use only the advertised IPC field');
 
+{
+ const readings=[{key:'gpu',label:'GPU'},{key:'cpu',label:'CPU'}];
+ const overlay={key:'overlay',label:'Панель температур',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
+ const sources={key:'sources_json',label:'Показания',value:JSON.stringify(readings),choices:[]};
+ const choice={key:'add_source',label:'Добавить показатель',value:'',choices:[{value:'',label:'Выберите источник…'},{value:'ram',label:'RAM'}]};
+ let inputs=[];
+ const selectAll=document.querySelectorAll;
+ document.querySelectorAll=selector=>selector==='[data-lcd-label]'?inputs:selectAll(selector);
+ const snapshot=(entries,dirty)=>{
+  inputs=entries.map(({key,label})=>Object.assign(new Node(),{dataset:{lcdLabel:key},value:label}));
+  receiveDeviceState('snapshot',navFixture([navLcd],{editor:{...lcdBackground,dirty,fields:[overlay,{...sources,value:JSON.stringify(entries)},choice]}}));
+ };
+ const select=(key,value)=>events.change({target:Object.assign(new Node(),{tagName:'SELECT',dataset:{lcdReplace:key},value})});
+ const remove=key=>events.click({target:{closest:()=>({dataset:{lcdRemove:key},hasAttribute:()=>true})}});
+ try {
+  vm.runInContext('formStages.clear();view="lcd";pendingView=null',context);
+  snapshot(readings,false);
+  const beforeChanges=commands.length;
+  assert.match(mainMarkup,/data-lcd-replace="cpu"/);
+  inputs[1].value='Память; лаборатория';
+  events.input({target:inputs[1]});
+  select('cpu','ram');
+  const replaced=[readings[0],{key:'ram',label:'Память; лаборатория'}];
+  assert.deepEqual(commands.at(-1),{op:'set_field',key:'sources_json',value:JSON.stringify(replaced),fields:[]});
+  snapshot(replaced,true);
+  assert.match(find('#draft-feedback-message').textContent,/Показания в черновике: GPU, Память; лаборатория/);
+  assert.equal(vm.runInContext('currentGenericStages().length',context),0,'the replacement acknowledges the staged label only once');
+  inputs[0].value='';
+  events.input({target:inputs[0]});
+  remove('gpu');
+  assert.deepEqual(commands.at(-1),{op:'set_field',key:'sources_json',value:JSON.stringify([replaced[1]]),fields:[]});
+  snapshot([replaced[1]],true);
+  remove('ram');
+  assert.deepEqual(commands.at(-1),{op:'set_field',key:'sources_json',value:'[]',fields:[]});
+  snapshot([],true);
+  assert.match(find('#draft-feedback-message').textContent,/Выберите показатель или выключите панель/);
+  assert.equal(find('#draft-feedback-reading').hidden,false);
+  assert.equal(find('#draft-feedback-overlay').hidden,false);
+  assert.ok(commands.slice(beforeChanges).every(command=>command.op==='set_field'),'row edits never apply the LCD or scene');
+ } finally {
+  document.querySelectorAll=selectAll;
+ }
+}
+console.log('PASS: LCD replaces and removes readings through the draft and explains an empty panel before Apply');
+
 async function checkOutputStatusCopy() {
  const [selected,neighbor]=['private-output-id','private-neighbor-id'].map(id=>({
   id,label:'Private room',role:'canvas',driver:{type:'open_rgb',endpoint:'192.0.2.42:6742'},
