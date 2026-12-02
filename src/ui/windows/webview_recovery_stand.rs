@@ -443,6 +443,23 @@ pub(super) fn exercise_profile_import(state: &State) -> Result<(), String> {
     let bindings = state_dir.join("lighting-local.json");
     let binding_bytes = serde_json::to_vec(&local).map_err(|error| error.to_string())?;
     std::fs::write(&bindings, &binding_bytes).map_err(|error| error.to_string())?;
+    let draft_path = state_dir.join("import-connections-draft.json");
+    let mut draft = local.clone();
+    draft.devices.insert(
+        "old-profile-only".into(),
+        crate::devices::Binding::OpenRgb {
+            endpoint: "127.0.0.1:6742".parse().unwrap(),
+            identity: "c".repeat(64),
+            topology: "d".repeat(64),
+        },
+    );
+    std::fs::write(&draft_path, serde_json::to_vec(&draft).unwrap())
+        .map_err(|error| error.to_string())?;
+    {
+        let mut slot = state.app.borrow_mut();
+        slot.as_mut().unwrap().connections =
+            connections::Editor::new(draft_path.clone(), None).activation(true, true);
+    }
     let assets = crate::app::assets::Store::new(state_dir.join("assets"))?;
     let hwnd = state.editor_window.get();
     let active_rgb = || {
@@ -578,10 +595,49 @@ pub(super) fn exercise_profile_import(state: &State) -> Result<(), String> {
             .map_err(diagnostics)?;
             click_import_control(view, "[data-native-action=\"1818\"]")?;
         } else {
-            unsafe {
-                SendMessageW(hwnd, WM_COMMAND, NAV_CONNECTIONS as usize, 0);
-                SendMessageW(hwnd, WM_COMMAND, connections::APPLY_OUTPUTS as usize, 0);
+            unsafe { SendMessageW(hwnd, WM_COMMAND, NAV_CONNECTIONS as usize, 0) };
+            if extension == "json" {
+                let before_save =
+                    active_rgb().ok_or("Missing incumbent RGB before Save binding")?;
+                {
+                    let mut slot = state.app.borrow_mut();
+                    let app = slot.as_mut().unwrap();
+                    app.select_connection_device(RGB)?;
+                    native_forms::apply_text_fields(
+                        app,
+                        &[(connections::ENDPOINT, "127.0.0.1:6743".into())],
+                    )?;
+                    app.connections_command(connections::SAVE_BINDING, BN_CLICKED as u16)?;
+                    assert!(!app.connection_switching());
+                    assert_eq!(app.output_runtime().output_revision(), revision);
+                }
+                let read = crate::app::lighting_outputs::Local::read_draft(&draft_path, &imported)?;
+                assert_eq!(
+                    read.devices.get("old-profile-only"),
+                    draft.devices.get("old-profile-only")
+                );
+                assert!(matches!(
+                    read.devices.get(RGB),
+                    Some(crate::devices::Binding::OpenRgb { endpoint, .. }) if endpoint.port() == 6743
+                ));
+                wait(state, "incumbent RGB continued after Save binding", || {
+                    active_rgb()
+                        .is_some_and(|(_, status, _)| status.submitted > before_save.1.submitted)
+                })
+                .map_err(diagnostics)?;
+                let still_active =
+                    active_rgb().ok_or("Incumbent RGB disappeared after Save binding")?;
+                assert_same_rgb(&before, &still_active);
+                saved_files_intact();
+                println!(
+                    "Profile import {case} Save binding PASS: incumbent generation {} continued through {} submissions",
+                    still_active.1.generation, still_active.1.submitted
+                );
             }
+            let mut slot = state.app.borrow_mut();
+            let app = slot.as_mut().unwrap();
+            app.connections_command(connections::APPLY_OUTPUTS, BN_CLICKED as u16)
+                .map_err(|error| format!("{case} explicit Apply failed: {error}"))?;
         }
         wait(
             state,
@@ -611,6 +667,11 @@ pub(super) fn exercise_profile_import(state: &State) -> Result<(), String> {
         assert_same_rgb(&committed, &after);
         assert_eq!(after.0, before.0, "{case} replaced the output runtime");
         saved_files_intact();
+        let on_disk = crate::app::lighting_outputs::Local::read_draft(&draft_path, &imported)?;
+        assert_eq!(
+            on_disk.devices.get("old-profile-only"),
+            draft.devices.get("old-profile-only")
+        );
         println!(
             "Profile import {case} PASS: preview kept generation {} and RGB submissions {} -> {}; Apply revision {} -> {} with RGB submissions {} -> {}",
             before.1.generation,

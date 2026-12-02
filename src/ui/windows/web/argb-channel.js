@@ -25,6 +25,7 @@ window.argbChannel = (() => {
     {id:'strip-60', label:['Лента · 60 LED','Strip · 60 LEDs'], shape:'strip', leds:60},
   ];
   let context = null, pending = null, channels = [], request = 0, saved = false, revision = null;
+  let refreshRequired = false;
   let exactCount = '';
 
   const current = () => channels.find(item => item.id === channel.value);
@@ -59,16 +60,18 @@ window.argbChannel = (() => {
     const limits = bounds(item);
     const canPreview = validCount(limits);
     const writable = !!revision && item?.canSave === true;
-    channel.disabled = !!pending || saved || !channels.length;
+    channel.disabled = !!pending || saved || refreshRequired || !channels.length;
     options.hidden = !limits;
-    template.disabled = !!pending || saved || !limits;
+    template.disabled = !!pending || saved || refreshRequired || !limits;
     count.disabled = !limits;
-    count.readOnly = !!pending || saved;
+    count.readOnly = !!pending || saved || refreshRequired;
     count.setAttribute('aria-invalid', String(!!limits && !!count.value && !canPreview));
     close.setAttribute('aria-disabled', String(pending?.operation === 'save'));
-    save.hidden = !writable;
-    save.setAttribute('aria-disabled', String(!!pending || saved || !canPreview));
-    element('read-only').hidden = !limits || writable;
+    save.hidden = !writable && !refreshRequired;
+    save.textContent = refreshRequired ? ui('Обновить каналы','Refresh channels') : ui('Сохранить','Save');
+    save.formNoValidate = refreshRequired;
+    save.setAttribute('aria-disabled', String(!!pending || saved || (!refreshRequired && !canPreview)));
+    element('read-only').hidden = !limits || writable || refreshRequired;
     preview.hidden = !canPreview;
     if (canPreview) drawPreview(count.valueAsNumber);
   }
@@ -109,6 +112,7 @@ window.argbChannel = (() => {
     render();
     if (!context.api[operation]({device:context.device,request:id,...data})) {
       pending = null;
+      if (operation === 'list') refreshRequired = true;
       status.textContent = ui('Не удалось отправить запрос. Повторите попытку.','Could not send the request. Try again.');
       render();
     }
@@ -120,7 +124,9 @@ window.argbChannel = (() => {
     if (operation === 'list' && message.kind !== 'argb_channels') return;
     if (operation === 'save' && (message.kind !== 'argb_channel_saved' || pending.revision !== message.revision)) return;
     if (operation === 'list' && message.status === 'ready') {
+      const selected = refreshRequired ? channel.value : '';
       pending = null;
+      refreshRequired = false;
       channels = message.channels;
       revision = message.writable === true && typeof message.revision === 'string' && message.revision
         && typeof context.api.save === 'function' ? message.revision : null;
@@ -134,10 +140,15 @@ window.argbChannel = (() => {
         option.textContent = item.label;
         return option;
       }));
-      channel.value = '';
+      channel.value = channels.some(item => item.id === selected) ? selected : '';
       selectChannel();
-      if (!channels.length) status.textContent = ui('Контроллер не сообщил доступных каналов.','The controller reported no available channels.');
-      else if (document.activeElement === close) channel.focus({preventScroll:true});
+      if (!channels.length) {
+        status.textContent = ui('Контроллер не сообщил доступных каналов.','The controller reported no available channels.');
+        if (document.activeElement === save) close.focus({preventScroll:true});
+      } else if (document.activeElement === save || document.activeElement === close) {
+        const item = current();
+        (revision && item?.canSave === true && bounds(item) ? count : channel).focus({preventScroll:true});
+      }
     } else if (operation === 'save' && message.status === 'saved') {
       if (message.zone !== pending.zone || message.leds !== pending.leds ||
           !/^[0-9a-f]{64}$/.test(message.topology ?? '')) return;
@@ -150,8 +161,11 @@ window.argbChannel = (() => {
       if (document.activeElement === save) close.focus({preventScroll:true});
     } else if (message.status === 'failed') {
       pending = null;
-      if (operation === 'save' && message.refresh === true) revision = null;
-      status.textContent = ui(message.message || 'Не удалось настроить канал.','Could not configure the channel.');
+      refreshRequired = operation === 'list' || message.refresh === true;
+      if (refreshRequired) revision = null;
+      status.textContent = operation === 'list'
+        ? ui(message.message || 'Не удалось загрузить каналы.','Could not load channels.')
+        : ui(message.message || 'Сохранение не подтверждено.','Could not confirm the save.');
       status.title = english ? message.message || '' : '';
       render();
     }
@@ -162,7 +176,9 @@ window.argbChannel = (() => {
     channels = [];
     saved = false;
     revision = null;
+    refreshRequired = false;
     channel.replaceChildren();
+    channel.value = '';
     count.value = '';
     element('label').textContent = label;
     dialog.showModal();
@@ -199,8 +215,13 @@ window.argbChannel = (() => {
   };
   form.onsubmit = event => {
     event.preventDefault();
+    if (pending || saved) return;
+    if (refreshRequired) {
+      start('list');
+      return;
+    }
     const item = current();
-    if (!revision || item?.canSave !== true || pending || saved || !validCount(bounds(item))) return;
+    if (!revision || item?.canSave !== true || !validCount(bounds(item))) return;
     const zone = Number(item.id);
     if (!Number.isSafeInteger(zone) || zone<0 || String(zone)!==item.id) return;
     start('save', {revision,zone,leds:count.valueAsNumber});
