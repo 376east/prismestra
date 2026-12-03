@@ -231,6 +231,38 @@ const discard={dataset:{action:'discard-fields'},disabled:false,hasAttribute:()=
 const aux={page:'devices',fields:[{id:411,label:'Name',kind:'text',value:'',choices:[],enabled:true},{id:412,label:'Driver',kind:'select',value:'missing',choices:[{label:'First driver',value:'first'}],enabled:true}],actions:[{id:410,label:'Add device',enabled:true}],notes:['No configured devices']};context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeAux:aux,editor:{page:'devices',index:0,targets:[],fields:[],dirty:false}}};vm.runInContext('window.prismestraReceive(payload)',context);assert.ok(find('#main').innerHTML.includes('Add device'));assert.ok(!find('#main').innerHTML.includes('Расширенные настройки'));assert.ok(find('#main').innerHTML.includes('<option value="" disabled selected>Выберите…</option>'));
 const auxName=find('#native-field-0');auxName.value='New device';events.input({target:auxName});const add={dataset:{nativeAction:'410'},disabled:false,hasAttribute:()=>false};events.click({target:{closest:()=>add}});assert.equal(commands.at(-1).op,'native_action');assert.equal(commands.at(-1).id,410);assert.deepEqual(commands.at(-1).fields,[{id:411,value:'New device'}]);vm.runInContext('window.prismestraReceive(payload)',context);
 // Metadata recovery skips invalid and disabled text payloads and clears only after acknowledgment.
+{
+ const form={page:'sources',dirty:true,fields:[
+  {id:1120,label:'Sensor identifier',kind:'text',value:'GPU',choices:[],enabled:true},
+ ],actions:[{id:1107,label:'Discard changes',enabled:true}],notes:['40 °C']};
+ const snapshot=nativeForm=>{
+  context.payload={kind:'snapshot',state:{...initial,nativeForm}};
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ vm.runInContext('formStages.clear();view="sources";pendingView=null;draft.brightness=32',context);
+ snapshot(form);
+ const input=find('#native-field-0');
+ input.value='GPU temp';
+ events.input({target:input});
+ vm.runInContext('changeView("devices")',context);
+ assert.equal(find('#source-leave').open,true);
+ assert.equal(document.activeElement,find('#source-leave-stay'));
+ find('#source-leave-discard').onclick();
+ assert.deepEqual(commands.at(-1),{op:'native_action',id:1107});
+ snapshot(form);
+ assert.equal(find('#native-field-0').value,'GPU temp','an old dirty snapshot must preserve the staged input');
+ assert.equal(vm.runInContext('view',context),'sources');
+ vm.runInContext('window.prismestraReceive({kind:"error",message:"Temporary source reset failure"});changeView("devices")',context);
+ assert.equal(find('#native-field-0').value,'GPU temp','a rejected reset must preserve the staged input');
+ find('#source-leave-discard').onclick();
+ snapshot({...form,dirty:false});
+ assert.deepEqual(commands.at(-1),{op:'page',page:'devices'});
+ assert.equal(vm.runInContext('currentPageStaged()',context),false);
+ assert.equal(vm.runInContext('draft.brightness',context),32);
+ vm.runInContext('pendingView=null',context);
+}
+console.log('PASS: source discard follows a confirmed clean form, preserves text on failure and keeps the scene draft');
+
 const recoveryForm={page:'schedule',dirty:true,fields:[{id:401,label:'Time',kind:'text',value:'10:00',choices:[],enabled:true}],actions:[{id:408,label:'Reset schedule',enabled:true}],notes:[]};context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm:recoveryForm}};vm.runInContext('view="schedule";window.prismestraReceive(payload)',context);const time=find('#native-field-0');time.value='bad-time';events.input({target:time});const beforeScheduleNavigation=commands.length;vm.runInContext('changeView("sources")',context);assert.equal(vm.runInContext('view',context),'schedule');assert.equal(commands.length,beforeScheduleNavigation);
 vm.runInContext('send({op:"native_action",id:408},true)',context);assert.equal(commands.at(-1).fields,undefined);assert.equal(commands.at(-1).editor_fields,undefined);assert.equal(vm.runInContext('stagedDirty()',context),true,'reset waits for ack before discarding local stage');vm.runInContext('window.prismestraReceive(payload)',context);assert.equal(vm.runInContext('stagedDirty()',context),false);
 const retryForm={...structuredClone(recoveryForm),fields:[{...recoveryForm.fields[0],enabled:true}],actions:[{id:409,label:'Retry',enabled:true}]};context.payload={kind:'snapshot',state:{...structuredClone(initial),pending:true,nativeForm:retryForm}};vm.runInContext('window.prismestraReceive(payload)',context);find('#native-field-0').value='invalid';events.input({target:find('#native-field-0')});context.metadata={kind:'status',state:{nativeForm:{...retryForm,fields:[{...retryForm.fields[0],enabled:false}]}}};vm.runInContext('window.prismestraReceive(metadata);send({op:"native_action",id:409},true)',context);assert.deepEqual(commands.at(-1).fields,[],'disabled fault fields cannot block retry');assert.equal(vm.runInContext('stagedDirty()',context),true,'unsent disabled text is retained');vm.runInContext('window.prismestraReceive(payload)',context);
@@ -3838,6 +3870,23 @@ function checkOutputPageLanguage(target,isEnglish) {
  receive('status',{nativeForm:{...providerForm,actions:[{...providerForm.actions[0],enabled:false}],notes:['Provider failure <probe>','Provider error details']}});
  assert.match(mainMarkup,/role="status">Provider failure &lt;probe&gt;<\/p>[\s\S]*class="native-form"/);
  assert.match(mainMarkup,isEnglish?/No search results. Select Find sensors when available/:/Нет результатов поиска/);
+
+ const sensorForm={...providerForm,actions:[],fields:[
+  {...providerForm.fields[0],value:'0',choices:[{value:'0',label:'Датчики'}]},
+  {...providerForm.fields[1],value:'0',choices:[{value:'0',label:'gpu · v1'}]},
+  {id:1102,label:'Имя датчика',kind:'text',value:'gpu',enabled:true,choices:[]},
+  {id:1120,label:'Идентификатор',kind:'text',value:'GPU',enabled:true,choices:[]},
+ ],notes:['40 °C','Provider details']};
+ receive('snapshot',{...base,nativeForm:sensorForm});
+ assert.match(mainMarkup,/data-native-field="1102"[^>]+value="gpu" readonly aria-describedby="sensor-name-help"/);
+ const sensorMarkup=mainMarkup;
+ receive('status',{nativeForm:{...sensorForm,notes:['42 °C','Provider details']}});
+ assert.equal(find('#source-reading-status').textContent,'42 °C');
+ assert.equal(mainMarkup,sensorMarkup,'reading-only updates do not replace the source form');
+ const newSensor={...sensorForm,fields:sensorForm.fields.map(field=>
+  [1101,1102].includes(field.id)?{...field,value:''}:field)};
+ receive('status',{nativeForm:newSensor});
+ assert.doesNotMatch(mainMarkup,/data-native-field="1102"[^>]+readonly/,'the new sensor name remains editable');
 
  const seeded=[['current','Моя сцена','noise_map'],['noise','Мягкий свет','noise_map'],
   ['rainbow','Радуга','rainbow_wave'],['breathing','Дыхание','breathing']];

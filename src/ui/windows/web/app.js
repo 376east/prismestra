@@ -195,6 +195,7 @@ let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturnId = null;
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
 let activeBrightnessDraft = null, activeBrightnessReceipt = null;
 let activeSceneSnapshotWait = null;
+let sourceNameRejected=false, sourceLeave=null, sourceReset=null;
 let consumedSceneUndo = null, sceneUndoNotice = null;
 let acceptedOutputScene = null;
 let deviceInspection = null, deviceRemovalAnnouncement = null;
@@ -379,6 +380,7 @@ function stageText(input) {
  if(!input||closing)return false;
  let key,record,baseline;
  if(input.dataset?.nativeField!==undefined&&['text','secret'].includes(input.dataset.nativeKind)){
+  if(input.readOnly)return true;
   const field=nativeFormForView()?.fields.find(field=>String(field.id)===input.dataset.nativeField);if(!field)return false;
   key=stageKey('native',field.id);baseline=field.kind==='secret'?'':String(field.value??'');record={kind:'native',page:view,id:field.id,value:input.value,secret:field.kind==='secret'};
  }else if(input.dataset?.lcdLabel!==undefined&&view==='lcd'){
@@ -408,6 +410,7 @@ function selectTarget(command,input=null) {if(stagedDirty()){if(input)input.valu
 function deferRender() {if(pointerGesture||keyGesture||composing){renderQueued=true;return true;}return false;}
 function releaseGesture() {requestAnimationFrame(()=>{if(renderQueued&&!pointerGesture&&!keyGesture&&!composing){renderQueued=false;render();}});}
 function nativeControlDisabled(node) {
+ if(view==='sources'&&sourceReset)return true;
  const form=nativeFormForView();
  const items=node.dataset.nativeAction!==undefined?form?.actions:form?.fields;
  const id=node.dataset.nativeAction??node.dataset.nativeField;
@@ -427,7 +430,7 @@ function footerCommand() {
   if(bindingDraft)return busy()?null:nativeAction(saveConnectionBinding);
   return form.needsApply!==false?nativeAction(applySavedConnections):null;
  }
- if(busy()||draftAction)return null;
+ if(busy()||draftAction||sourceReset)return null;
  if(view==='schedule'||view==='sources'){
   if(form?.page!==view||!(form.dirty||currentNativeStages().length))return null;
   return nativeAction(view==='schedule'?applySchedule:saveSensor);
@@ -492,6 +495,13 @@ function showError(message,fromCommand=false,{detail='',retrySearch=false,allowR
  box.innerHTML=`<button class="icon-button" data-action="dismiss-error" aria-label="${ui('Закрыть сообщение','Dismiss message')}">×</button><p>${esc(error)}</p>${stagedDirty()?`<button class="button" data-action="discard-fields">${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`:''}${recovery}${details}`;
 }
 function showRuntimeError(message,fromCommand=false) {
+ if(view==='sources'&&['Имя существующего датчика не меняется. Для нового имени создайте новый датчик.',
+  'Create a new sensor to use a different name.'].includes(message)){
+  sourceNameRejected=true;
+  syncSourceFeedback();
+  $('[data-native-field="1102"]')?.focus({preventScroll:true});
+  return;
+ }
  if(message==='Enabled ambient route has no local monitor binding'){
   showError(ui('У источника нет активной привязки монитора. Примените параметры с выключенной подсветкой. Затем откройте «Подключения», выберите источник экрана, найдите монитор и нажмите «Применить».',
    'This source has no active monitor binding. Apply these settings with the output turned off. Then open Connections, select the screen source, find the monitor, and select Apply.'),fromCommand,{allowRetry:false});return;
@@ -597,6 +607,15 @@ function syncDraftFeedback() {
   const more=entries.length>2?ui(` и ещё ${entries.length-2}`,` and ${entries.length-2} more`):'';
   text=ui(`Показания в черновике: ${labels}${more}. Нажмите «Применить».`,`Draft readings: ${labels}${more}. Select Apply.`);
  }
+ const sourceEdits=view==='sources'&&sourceHasEdits();
+ if(view==='sources'){
+  if(sourceReset)text=ui('Отменяем правки источника…','Discarding source changes…');
+  else if(sourceNameRejected)text=sourceNameRule();
+  else if(sourceEdits)text=ui('Правки источника не сохранены.','Source changes are unsaved.');
+ }
+ const discardSource=$('#discard-source-changes');
+ setBooleanIfChanged(discardSource,'hidden',!sourceEdits);
+ setBooleanIfChanged(discardSource,'disabled',busy()||!!sourceReset);
  const message=$('#draft-feedback-message');
  setTextIfChanged(message,text);
  setAttributeIfChanged(message,'title',english?problem||'':'');
@@ -668,6 +687,7 @@ function expireConnectionSave(request) {
  syncControls();
 }
 function syncControls(keepRetryFocus) {
+ if(view==='sources'){syncSourceReading();syncSourceFeedback();}
  if(activeBrightnessDraft&&!sceneActivation?.activeBrightness&&!activeBrightnessMatches(activeBrightnessDraft))activeBrightnessDraft=null;
  syncDraftFeedback();
  const profileStatus=$('#profile-operation-status');
@@ -1688,14 +1708,40 @@ function renderLcdSensorSearch(temperature) {
   </select></label>`:'';
  return `${search}${notice}${pick}`;
 }
-function temperatureNotice(fallback='') {
+function temperatureNoticeText(fallback='') {
  const status=state.temperatureStatus;
- const text=status?.message??({
+ return status?.message??({
   searching:ui('Ищем датчики…','Searching for sensors…'),
   stale:ui('Свежих показаний нет. Проверьте подключение датчика.','No fresh readings. Check the sensor connection.'),
   error:ui('Провайдер температур недоступен. Проверьте подключение или повторите поиск.','The temperature provider is unavailable. Check the connection or try searching again.'),
  })[status?.kind]??fallback;
+}
+function temperatureNotice(fallback='') {
+ const text=temperatureNoticeText(fallback);
  return text?`<p class="parameter-note" role="status">${esc(text)}</p>`:'';
+}
+function sourceSearchActive(form,status) {
+ return status?.kind==='searching'||(!status&&form.actions.some(action=>Number(action.id)===1141&&action.enabled));
+}
+function sourceReadingText(form) {
+ return temperatureNoticeText(form.notes[0]||
+  (sourceSearchActive(form,state.temperatureStatus)?ui('Ищем датчики…','Searching for sensors…'):''));
+}
+const sourceNameRule=()=>ui('Имя существующего датчика изменить нельзя. Создайте новый датчик.',
+ 'An existing sensor’s name can’t be changed. Create a new sensor.');
+function syncSourceFeedback() {
+ const field=$('[data-native-field="1102"]'),hint=$('#sensor-name-help');
+ if(!field||!hint)return;
+ setBooleanIfChanged(hint,'hidden',!(field.readOnly||sourceNameRejected));
+ if(sourceNameRejected)setAttributeIfChanged(field,'aria-invalid','true');
+ else if(field.hasAttribute('aria-invalid'))field.removeAttribute('aria-invalid');
+}
+function syncSourceReading() {
+ const node=$('#source-reading-status'),form=state?.nativeForm;
+ if(form?.page!=='sources'||!node)return;
+ const text=sourceReadingText(form);
+ setTextIfChanged(node,text);
+ setBooleanIfChanged(node,'hidden',!text);
 }
 const englishSourceFields={
  1100:'Sensor section',1101:'Sensor or search result',1102:'Sensor name',1103:'Family',
@@ -2050,12 +2096,12 @@ function renderNativeForm(form=nativeFormForView()) {
  const notice=form.notice?`<p class="parameter-note" role="status">${esc(form.notice)}</p>`:'';
  const sources=form.page==='sources';
  const sourceMode=sources?String(form.fields.find(field=>Number(field.id)===1100)?.value):null;
- const searching=sources&&(state.temperatureStatus?.kind==='searching'||
-  (!state.temperatureStatus&&form.actions.some(action=>Number(action.id)===1141&&action.enabled)));
- const [sourceNote]=sources?form.notes:[];
- const notes=form.notes.slice(sourceNote?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
- const sourceStatus=sources?temperatureNotice(sourceNote||
-  (searching?ui('Ищем датчики…','Searching for sensors…'):'')):'';
+ const searching=sources&&sourceSearchActive(form,state.temperatureStatus);
+ const sensorChoice=sources&&sourceMode==='0'?form.fields.find(field=>Number(field.id)===1101):null;
+ const existingSensor=sensorChoice?.choices.some(choice=>String(choice.value)===sensorChoice.value);
+ const notes=form.notes.slice(sources?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
+ const reading=sources?sourceReadingText(form):'';
+ const sourceStatus=sources?`<p id="source-reading-status" class="parameter-note" role="status"${reading?'':' hidden'}>${esc(reading)}</p>`:'';
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note">${ui('Кнопка «Применить» сохранит привязку и предложит переключить подключения, если это доступно.','Apply saves the binding and offers to switch connections when available.')}</p>`
   : '';
@@ -2066,6 +2112,8 @@ function renderNativeForm(form=nativeFormForView()) {
  const journal=journalDevice(connectionDevice?.id)?recoveryJournalButton(connectionDevice.id):'';
  return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
   const help=field.id===connectionEndpointField?bleHelp:'';
+  const sensorName=sources&&Number(field.id)===1102&&field.kind==='text';
+  const fixedSensorName=existingSensor&&sensorName;
   const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''} ${help?'aria-describedby="ble-connection-help"':''}`;
   const label=english&&form.page==='sources'?englishSourceFields[field.id]??field.label:field.label;
   if(sources&&field.kind==='select'&&!field.choices.some(choice=>
@@ -2079,11 +2127,11 @@ function renderNativeForm(form=nativeFormForView()) {
     ? ({1100:['Sensors','Bindings','Discovery'],1108:['Lighting and LCD']}[field.id]?.[choice.value]??choice.label)
     : choice.label;
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
-  }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
-  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}</div>`;
+  }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}"${fixedSensorName?' readonly':''}${sensorName?' aria-describedby="sensor-name-help"':''}>`;
+  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}${sensorName?`<small id="sensor-name-help"${fixedSensorName||sourceNameRejected?'':' hidden'}>${sourceNameRule()}</small>`:''}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${journal}${form.actions.filter(item=>
-  !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
-    (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
+  !((form.page==='schedule'&&item.id===applySchedule)||(sources&&[saveSensor,1107].includes(item.id))||
+    (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}${sources?'':`<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`}</div>${notes}</div></section>`;
 }
 let signInSettingsVisible=false;
 function renderSignInStartup() {
@@ -2554,9 +2602,55 @@ function restoreLibraryFocus(id) {
  else if($('#search'))restoreFocus('#search',null,true);
  else focusHeading(true);
 }
+function sourceHasEdits() {
+ return currentPageStaged()||(state?.nativeForm?.page==='sources'&&state.nativeForm.dirty);
+}
+function askToLeaveSources(next,opener) {
+ sourceLeave={next,opener:focusKey(opener)};
+ $('#source-leave-message').textContent=sourceNameRejected?sourceNameRule():
+  ui('Правки источника не сохранены.','Source changes are unsaved.');
+ $('#source-leave').showModal();
+ $('#source-leave-stay').focus();
+}
+function closeSourceLeave() {
+ const leave=sourceLeave;
+ sourceLeave=null;
+ $('#source-leave').close();
+ return leave;
+}
+function stayInSources() {
+ const leave=closeSourceLeave();
+ restoreFocus(leave?.opener);
+}
+function discardSourceEdits(next=null) {
+ if(view!=='sources'||sourceReset||busy())return;
+ if(state.nativeForm?.dirty){
+  if(send({op:'native_action',id:1107},true)){
+   // Keep the staged text until the host publishes a clean source form.
+   submittedStages=[];
+   sourceReset={next};
+   syncControls();
+  }
+  return;
+ }
+ sourceNameRejected=false;
+ discardPageFields();
+ if(next)changeView(next);
+}
+function finishSourceReset() {
+ if(!sourceReset||view!=='sources'||state.pending||state.nativeForm?.page!=='sources'||state.nativeForm.dirty!==false)return false;
+ const {next}=sourceReset;
+ sourceReset=null;
+ discardSourceEdits(next);
+ return true;
+}
 function changeView(next, source, libraryEntryId=null) {
  if(!Object.hasOwn(pages,next)||!outputPageAvailable(next)||next===view||closing||pendingView)return;
- if(pageHasEdits()||draftAction){showDraftBlock(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));return;}
+ if(view==='sources'){
+  if(sourceReset||sourceLeave)return;
+  if(sourceHasEdits()){askToLeaveSources(next,source);return;}
+  sourceNameRejected=false;
+ }else if(pageHasEdits()||draftAction){showDraftBlock(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));return;}
  const previous=view;
  const returningToEntry=previous==='editor'&&next==='library'&&libraryReturnId!==null;
  if(previous==='library'&&next==='editor')libraryReturnId=libraryEntryId;
@@ -2970,6 +3064,7 @@ window.prismestraReceive = message => {
    if(pendingProfileFile?.request===null)pendingProfileFile=null;
    if(connectionSave!==null){closing=false;showRuntimeError(message.message,true);syncControls();return;}
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
+   sourceReset=null;
    settingsInFlight=null;
    if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading(true);}
    if(message.code==='startupDiscoveryRetry'){
@@ -3048,6 +3143,7 @@ window.prismestraReceive = message => {
    }
    checkDraftOrigin();
    followActiveScene();
+   if(finishSourceReset())return;
    render();if(!busy())flushPreview();
   } else if(message.kind==='status'&&state) {
    const searchChanged=(view==='library'||view==='devices')&&Object.hasOwn(message.state,'startupDiscoveryRetry')
@@ -3062,9 +3158,14 @@ window.prismestraReceive = message => {
     (Object.hasOwn(message.state,'argbDevice')&&state.argbDevice!==message.state.argbDevice)
    );
    const journalChanged=Object.hasOwn(message.state,'recoveryJournal')&&state.recoveryJournal!==message.state.recoveryJournal;
-   const nativeFormChanged=journalChanged||(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
-   const temperatureChanged=['temperatures','sources'].includes(view)&&Object.hasOwn(message.state,'temperatureStatus')
+   const nextNativeForm=message.state.nativeForm;
+   const sourceReadingOnly=view==='sources'&&state.nativeForm?.page==='sources'&&nextNativeForm?.page==='sources'
+    &&same({...state.nativeForm,notes:state.nativeForm.notes.slice(1)},{...nextNativeForm,notes:nextNativeForm.notes.slice(1)});
+   const nativeFormChanged=journalChanged||(Object.hasOwn(message.state,'nativeForm')&&!sourceReadingOnly&&!same(state.nativeForm,nextNativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
+   const temperatureChanged=view==='temperatures'&&Object.hasOwn(message.state,'temperatureStatus')
     && !same(state.temperatureStatus,message.state.temperatureStatus);
+   const sourceSearchChanged=view==='sources'&&state.nativeForm?.page==='sources'&&Object.hasOwn(message.state,'temperatureStatus')
+    &&sourceSearchActive(state.nativeForm,state.temperatureStatus)!==sourceSearchActive(nextNativeForm??state.nativeForm,message.state.temperatureStatus);
    const lcdTemperatureChanged=view==='lcd'&&Object.hasOwn(message.state,'lcdTemperature')&&
     !same(lcdTemperatureShape(state.lcdTemperature),lcdTemperatureShape(message.state.lcdTemperature));
    const appliedSceneChanged=message.state.scene&&!same(state.scene,message.state.scene);
@@ -3085,7 +3186,7 @@ window.prismestraReceive = message => {
    followActiveScene();
    if(!state.pending&&!nativeAwaitingAck&&!savedSceneRequest)commandPending=false;
    if(editorPreviewVisible&&message.state.preview)frame=message.state.preview;
-   if(nativeFormChanged||foundChanged||searchChanged||scanActiveChanged||firstSetupPendingChanged||temperatureChanged||lcdTemperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
+   if(nativeFormChanged||foundChanged||searchChanged||scanActiveChanged||firstSetupPendingChanged||temperatureChanged||sourceSearchChanged||lcdTemperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
   }
  }catch(e){
   awaitingCommandAck=false;closing=false;commandPending=false;
@@ -3558,6 +3659,10 @@ function applyFooter() {
  sendDraftAction(command.op);
 }
 $('#footer-apply').onclick=applyFooter;
+$('#discard-source-changes').onclick=()=>discardSourceEdits();
+$('#source-leave-stay').onclick=stayInSources;
+$('#source-leave-discard').onclick=()=>discardSourceEdits(closeSourceLeave()?.next);
+$('#source-leave').addEventListener('cancel',event=>{event.preventDefault();stayInSources();});
 $('#scene-undo').onclick=undoSceneChange;
 $('#open-active').onclick=openActiveScene;
 $('.brand').onclick=event=>{event.preventDefault();changeView('library');};
