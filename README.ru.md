@@ -4,7 +4,9 @@
 
 **[Установщик для Windows](https://376east.github.io/prismestra/?download=1&lang=ru)** · [Найти устройство](https://376east.github.io/prismestra/devices/?lang=ru) · [Помощь](#помощь) · [English](README.md)
 
-Windows 10 / 11 (x64) · [Помощь с установкой](docs/windows-installer.md) · [Описание релиза](https://github.com/376east/prismestra/releases/latest)
+Windows 10 / 11 (x64) · [Помощь с установкой](docs/windows-installer.md)
+
+Если скачивание не началось, откройте [последний релиз на GitHub](https://github.com/376east/prismestra/releases/latest). В списке **Assets** найдите обычный установщик с именем `Prismestra-Setup-<версия>-x64.exe`.
 
 ## Как начать
 
