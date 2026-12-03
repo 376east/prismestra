@@ -39,6 +39,12 @@ DisableReadyPage=yes
 Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
+#ifndef LifecycleTest
+[Messages]
+en.SelectTasksLabel2=Review your choices and click Install.
+ru.SelectTasksLabel2=Проверьте параметры и нажмите «Установить».
+#endif
+
 [CustomMessages]
 en.StartAtSignIn=Start Prismestra when I sign in
 ru.StartAtSignIn=Запускать Prismestra при входе в Windows
