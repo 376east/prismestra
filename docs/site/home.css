@@ -129,48 +129,26 @@
   height: .94em;
   filter: brightness(0) invert(1) drop-shadow(0 2px .28em #090b12ce);
 }
-.scene-pause {
+.scene-navigation {
   position: absolute;
   inset: 0;
   z-index: 3;
-  width: 100%;
+  display: grid;
+  grid-template-columns: 35% 30% 35%;
+}
+.scene-navigation button {
   padding: 0;
   border: 0;
   background: transparent;
-  color: #fff;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
-.scene-pause:focus-visible { outline-offset: -4px; }
-.scene-pause-icon {
-  position: absolute;
-  right: .6rem;
-  bottom: .6rem;
-  display: grid;
-  place-items: center;
-  width: 1.8rem;
-  height: 1.8rem;
-  border-radius: .45rem;
-  background: #101010d9;
+.scene-navigation button:focus-visible {
+  outline-offset: -4px;
+  box-shadow: inset 0 0 0 3px #101010;
 }
-.scene-pause-icon::before {
-  content: "";
-  width: .56rem;
-  height: .68rem;
-  border-inline: 2px solid currentColor;
-}
-.scene-pause[aria-pressed="true"] .scene-pause-icon::before {
-  width: 0;
-  height: 0;
-  border-block: .34rem solid transparent;
-  border-inline: .5rem solid transparent;
-  border-inline-start-color: currentColor;
-  border-inline-end: 0;
-}
-@media (hover: hover) and (pointer: fine) {
-  .scene-pause-icon { opacity: 0; }
-  .scene-pause:is(:hover, :focus-visible, [aria-pressed="true"]) .scene-pause-icon { opacity: 1; }
-}
+#scene-pause { grid-column: 2; }
+#scene-next { grid-column: 3; }
 .scene-light::before {
   content: "";
   position: absolute;
@@ -222,7 +200,7 @@
   padding: .5rem .85rem .5rem 1.12rem;
   display: flex;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: .3rem .6rem;
   border-top: 1px solid color-mix(in srgb, var(--site-accent) 40%, var(--site-surface));
@@ -230,6 +208,7 @@
   font-size: .88rem;
 }
 .scene-options { display: flex; flex-wrap: wrap; align-items: center; gap: .18rem; }
+.scene-navigation-help { font-size: .75rem; }
 .scene-option {
   display: inline-flex;
   align-items: center;
@@ -246,7 +225,7 @@
 }
 .scene-option:hover { color: var(--site-text); }
 /* Native controls remain focusable and work before any script loads. */
-.scene-choice {
+.scene-choice, .scene-room-status {
   position: absolute;
   width: 1px;
   height: 1px;

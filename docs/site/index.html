@@ -8,9 +8,9 @@
   <title>Prismestra · Lighting for your PC and room</title>
   <link rel="icon" type="image/svg+xml" href="site-icon.svg?v=monochrome" sizes="any">
   <link rel="stylesheet" href="site.css?v=turquoise">
-  <link rel="stylesheet" href="home.css?v=scene-pause">
-  <script type="module" src="home.mjs?v=scene-pause"></script>
-  <script type="module" src="scene-preview.mjs?v=scene-pause"></script>
+  <link rel="stylesheet" href="home.css?v=scene-navigation">
+  <script type="module" src="home.mjs?v=scene-navigation"></script>
+  <script type="module" src="scene-preview.mjs?v=scene-navigation"></script>
 </head>
 <body class="home-page">
   <nav class="site-nav" id="site-navigation" aria-label="Project">
@@ -47,9 +47,12 @@
           </div>
           <div class="scene-shot" aria-hidden="true"><div class="scene-light"></div></div>
           <div class="scene-wordmark" aria-hidden="true"><img src="favicon.svg" alt="" width="40" height="40">Prismestra</div>
-          <button type="button" class="scene-pause" id="scene-pause" aria-label="Pause scene animation" aria-pressed="false" hidden>
-            <span class="scene-pause-icon" aria-hidden="true"></span>
-          </button>
+          <div class="scene-navigation" hidden>
+            <button type="button" id="scene-previous" aria-label="Previous room"></button>
+            <button type="button" id="scene-pause" aria-label="Pause automatic room changes" aria-pressed="false"></button>
+            <button type="button" id="scene-next" aria-label="Next room"></button>
+            <span class="scene-room-status" role="status"></span>
+          </div>
         </div>
         <figcaption class="scene-controls">
           <div class="scene-options" id="scene-options" role="group" aria-label="Lighting scenes">
@@ -57,6 +60,7 @@
             <label class="scene-option" for="scene-breathing" id="effect-breathing">Breathing</label>
             <label class="scene-option" for="scene-rainbow" id="effect-rainbow">Rainbow</label>
           </div>
+          <p class="scene-navigation-help" hidden></p>
         </figcaption>
       </figure>
     </header>
