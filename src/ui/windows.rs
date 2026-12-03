@@ -2988,7 +2988,7 @@ fn file_dialog_named(
             .map_err(|_| language.text("Неверный путь файла", "Invalid file path"))?,
     )))
 }
-fn save_dialog(hwnd: HWND, state: &State) -> Result<bool, String> {
+fn save_dialog(hwnd: HWND, state: &State) -> Result<Option<PathBuf>, String> {
     let (root, offline) = {
         let slot = state.app.try_borrow().map_err(|_| "UI занято")?;
         let app = slot.as_ref().ok_or("UI не создан")?;
@@ -3027,12 +3027,12 @@ fn save_dialog(hwnd: HWND, state: &State) -> Result<bool, String> {
             )
         };
         if confirmed != IDYES {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let standalone_path = if root.is_none() {
         let Some(path) = dialog(hwnd, state.language, true)? else {
-            return Ok(false);
+            return Ok(None);
         };
         Some(path)
     } else {
@@ -3061,10 +3061,10 @@ fn save_dialog(hwnd: HWND, state: &State) -> Result<bool, String> {
         app.save(&path)?;
         path
     };
-    app.path = Some(path);
+    app.path = Some(path.clone());
     app.dirty = false;
     app.status = "Профиль сохранён.".into();
-    Ok(true)
+    Ok(Some(path))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProfileCloseDecision {
@@ -3091,7 +3091,9 @@ fn confirm_profile_close(hwnd: HWND, state: &State) -> Result<ProfileCloseDecisi
             MB_YESNOCANCEL | MB_ICONQUESTION,
         )
     };
-    profile_close_decision(answer, || save_dialog(hwnd, state))
+    profile_close_decision(answer, || {
+        save_dialog(hwnd, state).map(|path| path.is_some())
+    })
 }
 
 fn profile_close_decision(
@@ -3168,6 +3170,75 @@ fn import_asset(app: &mut App, path: &Path, key: &str) -> Result<(), String> {
     app.refresh_editor(false);
     Ok(())
 }
+fn modal_profile_command(hwnd: HWND, state: &State, id: i32) -> Result<Option<PathBuf>, String> {
+    {
+        let slot = state.app.try_borrow().map_err(|_| "UI занято")?;
+        let a = slot.as_ref().ok_or("UI не создан")?;
+        if id == OPEN {
+            a.ready_to_open_profile()?;
+        }
+        if a.pending_open.is_some() || (id != SAVE && a.runtime.pending_configuration()) {
+            return Err("Дождитесь применения параметров".into());
+        }
+    }
+    if id == SAVE {
+        return save_dialog(hwnd, state);
+    }
+    if id == SAVE_PROFILE_COPY {
+        let root = state
+            .app
+            .try_borrow()
+            .map_err(|_| "UI занято")?
+            .as_ref()
+            .and_then(|app| app.installed_profile_root.clone())
+            .ok_or("Profile copy is only available in installed mode")?;
+        let Some(path) = dialog(hwnd, state.language, true)? else {
+            return Ok(None);
+        };
+        let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
+        let app = slot.as_mut().ok_or("UI не создан")?;
+        app.ready_to_save_installed_profile()?;
+        crate::app::installed::save_profile_copy(&root, &path, app.runtime.requested_document())?;
+        app.status = app
+            .language
+            .text("Копия профиля сохранена.", "Profile copy saved.")
+            .into();
+        return Ok(Some(path));
+    }
+    if id == EXPORT {
+        let Some(path) = profile_dialog(hwnd, state.language, true, true)? else {
+            return Ok(None);
+        };
+        let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
+        let a = slot.as_mut().ok_or("UI не создан")?;
+        let count = a.export_profile(&path)?;
+        a.status = format!(
+            "Профиль экспортирован. Медиафайлы в ZIP: {count}. «Мои сцены» и локальные привязки хранятся отдельно."
+        );
+        return Ok(Some(path));
+    }
+    if id == OPEN {
+        if !confirm_discard(hwnd, state)? {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        let fixture = webview_recovery_stand::take_profile_import_path();
+        #[cfg(not(test))]
+        let fixture: Option<PathBuf> = None;
+        let selected = match fixture {
+            Some(path) => Some(path),
+            None => dialog(hwnd, state.language, false)?,
+        };
+        let Some(path) = selected else {
+            return Ok(None);
+        };
+        let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
+        let a = slot.as_mut().ok_or("UI не создан")?;
+        a.open_profile(&path)?;
+        return Ok(Some(path));
+    }
+    Err("Unknown profile file operation".into())
+}
 fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
     if id == sources::MODULE_SELECT {
         return sources::module_dialog(hwnd, state);
@@ -3178,13 +3249,13 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
     if id == connections::APPLY_OUTPUTS {
         return connections::confirm_connection_apply(hwnd, state);
     }
+    if matches!(id, OPEN | SAVE | SAVE_PROFILE_COPY | EXPORT) {
+        return modal_profile_command(hwnd, state, id).map(|_| ());
+    }
     {
         let slot = state.app.try_borrow().map_err(|_| "UI занято")?;
         let a = slot.as_ref().ok_or("UI не создан")?;
-        if id == OPEN {
-            a.ready_to_open_profile()?;
-        }
-        if a.pending_open.is_some() || (id != SAVE && a.runtime.pending_configuration()) {
+        if a.pending_open.is_some() || a.runtime.pending_configuration() {
             return Err("Дождитесь применения параметров".into());
         }
     }
@@ -3229,62 +3300,6 @@ fn modal_command(hwnd: HWND, state: &State, id: i32) -> Result<(), String> {
         }
         import_asset(a, &path, key)?;
         return Ok(());
-    }
-    if id == SAVE {
-        save_dialog(hwnd, state)?;
-        return Ok(());
-    }
-    if id == SAVE_PROFILE_COPY {
-        let root = state
-            .app
-            .try_borrow()
-            .map_err(|_| "UI занято")?
-            .as_ref()
-            .and_then(|app| app.installed_profile_root.clone())
-            .ok_or("Profile copy is only available in installed mode")?;
-        let Some(path) = dialog(hwnd, state.language, true)? else {
-            return Ok(());
-        };
-        let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
-        let app = slot.as_mut().ok_or("UI не создан")?;
-        app.ready_to_save_installed_profile()?;
-        crate::app::installed::save_profile_copy(&root, &path, app.runtime.requested_document())?;
-        app.status = app
-            .language
-            .text("Копия профиля сохранена.", "Profile copy saved.")
-            .into();
-        return Ok(());
-    }
-    if id == EXPORT {
-        let Some(path) = profile_dialog(hwnd, state.language, true, true)? else {
-            return Ok(());
-        };
-        let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
-        let a = slot.as_mut().ok_or("UI не создан")?;
-        let count = a.export_profile(&path)?;
-        a.status = format!(
-            "Профиль экспортирован. Медиафайлы в ZIP: {count}. «Мои сцены» и локальные привязки хранятся отдельно."
-        );
-        return Ok(());
-    }
-    if id == OPEN {
-        if !confirm_discard(hwnd, state)? {
-            return Ok(());
-        }
-        #[cfg(test)]
-        let fixture = webview_recovery_stand::take_profile_import_path();
-        #[cfg(not(test))]
-        let fixture: Option<PathBuf> = None;
-        let selected = match fixture {
-            Some(path) => Some(path),
-            None => dialog(hwnd, state.language, false)?,
-        };
-        let Some(path) = selected else {
-            return Ok(());
-        };
-        let mut slot = state.app.try_borrow_mut().map_err(|_| "UI занято")?;
-        let a = slot.as_mut().ok_or("UI не создан")?;
-        return a.open_profile(&path);
     }
     if id == COLOR_EDIT {
         let (index, rgb, revision) = {
