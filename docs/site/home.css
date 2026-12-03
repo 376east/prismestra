@@ -266,6 +266,14 @@
   .home-page h2 { font-size: clamp(2.55rem, 1.4vw, 3.5rem); }
   .compatibility p { font-size: clamp(1rem, .58vw, 1.3rem); }
 }
+@media (min-width: 120rem) {
+  .hero {
+    width: min(69vw, 120rem);
+    grid-template-columns: minmax(0, .85fr) minmax(0, 1.65fr);
+    column-gap: clamp(3rem, 3vw, 4rem);
+  }
+  .hero h1 { font-size: clamp(4.45rem, 2.85vw, 5.5rem); }
+}
 @media (max-width: 55rem) {
   .hero { grid-template-columns: 1fr; gap: 1.35rem; padding-block: 2rem 2.1rem; }
   .hero .lead { max-width: 38ch; margin-block: .9rem 1.05rem; }
