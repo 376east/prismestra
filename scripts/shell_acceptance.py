@@ -135,14 +135,28 @@ def main():
     parser.add_argument('--revision', required=True)
     parser.add_argument('--artifact-sha256', required=True)
     parser.add_argument('--scenario', choices=sorted(SCENARIOS))
+    parser.add_argument('--summary', action='store_true',
+                        help='Report the build, verdict and counts without trace details')
     args = parser.parse_args()
     try:
         trace = json.loads(args.trace.read_text(encoding='utf-8-sig'))
         result = check_trace(trace, args.revision, args.artifact_sha256, args.scenario)
     except (OSError, KeyError, TypeError, ValueError) as error:
+        if args.summary:
+            parser.exit(2, 'Could not read the trace.\n' if isinstance(error, OSError) else 'Invalid trace.\n')
         parser.exit(2, f'Invalid trace: {error}\n')
+    status = result['status']
+    if args.summary:
+        result = {
+            'scenario': result['scenario'],
+            'revision': result['revision'],
+            'artifact_sha256': result['artifact_sha256'],
+            'status': status,
+            'violation_count': len(result['violations']),
+            'gap_count': len(result['gaps']),
+        }
     print(json.dumps(result, indent=2))
-    return {'pass': 0, 'fail': 1, 'inconclusive': 2}[result['status']]
+    return {'pass': 0, 'fail': 1, 'inconclusive': 2}[status]
 
 
 if __name__ == '__main__':
