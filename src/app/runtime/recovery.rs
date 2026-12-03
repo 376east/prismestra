@@ -45,6 +45,8 @@ pub(super) struct Recovery {
     attempts: usize,
     failed_generation: Option<u64>,
     due_us: Option<u64>,
+    #[cfg(any(windows, test))]
+    frame_outage: Option<(u64, u64)>,
     // Worker generation and submitted frame count when the radio arrived.
     bluetooth_retry: Option<(u64, u64)>,
     manual_retry: Option<OpenRgbRetryTicket>,
@@ -54,6 +56,42 @@ pub(super) struct Recovery {
     lcd_presence: LcdPresence,
 }
 impl Recovery {
+    #[cfg(any(windows, test))]
+    fn frame_receipts(
+        &mut self,
+        snapshot: &crate::runtime::output::Snapshot,
+        now: u64,
+    ) -> [Option<FrameReceipt>; 2] {
+        use crate::runtime::output::Phase;
+        if snapshot.submitted == 0 || !matches!(snapshot.phase, Phase::Ready | Phase::Failed) {
+            return [None, None];
+        }
+        let generation = snapshot.generation;
+        // A replacement may submit and then fail before the observer sees Ready.
+        let resumed = self
+            .frame_outage
+            .filter(|(lost_generation, _)| *lost_generation != generation)
+            .map(|(lost_generation, incident)| {
+                self.frame_outage = None;
+                FrameReceipt {
+                    incident,
+                    lost_generation,
+                    resumed_generation: Some(generation),
+                    now,
+                }
+            });
+        let lost = (snapshot.phase == Phase::Failed && self.frame_outage.is_none()).then(|| {
+            self.frame_outage = Some((generation, now));
+            FrameReceipt {
+                incident: now,
+                lost_generation: generation,
+                resumed_generation: None,
+                now,
+            }
+        });
+        [resumed, lost]
+    }
+
     fn observe(
         &mut self,
         generation: u64,
@@ -85,6 +123,40 @@ impl Recovery {
         // Also bound synchronous start failures (e.g. another owner acquired the lease).
         self.failed_generation = None;
         true
+    }
+}
+
+#[cfg(any(windows, test))]
+struct FrameReceipt {
+    incident: u64,
+    lost_generation: u64,
+    resumed_generation: Option<u64>,
+    now: u64,
+}
+
+#[cfg(any(windows, test))]
+impl FrameReceipt {
+    fn message(self, id: &str) -> String {
+        let alias = crate::app::assets::digest(id.as_bytes());
+        let revision = option_env!("PRISMESTRA_BUILD_SHA")
+            .or(option_env!("GITHUB_SHA"))
+            .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .unwrap_or("unavailable");
+        let event = if self.resumed_generation.is_some() {
+            "rgb_frame_resumed"
+        } else {
+            "rgb_frame_lost"
+        };
+        format!(
+            "event={event} pid={} output={} incident={:x} from={:x} gen={:x} at_us={:x} ver={} revision={revision}",
+            std::process::id(),
+            &alias.as_str()[..16],
+            self.incident,
+            self.lost_generation,
+            self.resumed_generation.unwrap_or(self.lost_generation),
+            self.now,
+            env!("CARGO_PKG_VERSION"),
+        )
     }
 }
 
@@ -552,6 +624,16 @@ impl Runtime {
                     continue;
                 }
                 let snapshot = self.host.status(id);
+                #[cfg(any(windows, test))]
+                if let Some(snapshot) = &snapshot {
+                    for receipt in state.frame_receipts(snapshot, now).into_iter().flatten() {
+                        let message = receipt.message(id);
+                        #[cfg(all(windows, not(test)))]
+                        crate::app::backend_diagnostics::queue_windows_event(6, message);
+                        #[cfg(test)]
+                        self.rgb_frame_receipts.push(message);
+                    }
+                }
                 if spec.action_required_error.is_some()
                     || snapshot.as_ref().is_some_and(|s| s.requires_action)
                 {
@@ -692,6 +774,46 @@ fn is_bound_surplife(device: &crate::devices::Device, spec: Option<&RgbSpec>) ->
 #[cfg(test)]
 mod tests {
     use super::Recovery;
+    use crate::runtime::output::{Phase, Snapshot};
+
+    #[test]
+    fn receipt_tracks_two_failures_even_when_ready_was_never_observed_between_them() {
+        let mut state = Recovery::default();
+        let mut observe = |phase, generation, submitted, now| {
+            let snapshot = Snapshot {
+                phase,
+                generation,
+                submitted,
+                received: submitted,
+                replaced: 0,
+                deferred: 0,
+                last_submitted: None,
+                error: None,
+                requires_action: false,
+                temporarily_unavailable: false,
+            };
+            state
+                .frame_receipts(&snapshot, now)
+                .into_iter()
+                .flatten()
+                .map(|receipt| {
+                    (
+                        receipt.incident,
+                        receipt.lost_generation,
+                        receipt.resumed_generation,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(observe(Phase::Failed, 1, 1, 10), [(10, 1, None)]);
+        assert!(observe(Phase::Failed, 2, 0, 20).is_empty());
+        assert_eq!(
+            observe(Phase::Failed, 3, 1, 30),
+            [(10, 1, Some(3)), (30, 3, None)]
+        );
+        assert!(observe(Phase::Failed, 3, 1, 31).is_empty());
+        assert_eq!(observe(Phase::Ready, 4, 1, 40), [(30, 3, Some(4))]);
+    }
 
     #[test]
     fn recovery_delays_and_budget_also_bound_failed_reconnection_factories() {
