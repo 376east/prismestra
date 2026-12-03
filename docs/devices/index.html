@@ -7,9 +7,9 @@
   <meta name="description" content="Find your device and see what Prismestra can control.">
   <title>Check your devices · Prismestra</title>
   <link rel="icon" type="image/svg+xml" href="../site-icon.svg?v=monochrome" sizes="any">
-  <link rel="stylesheet" href="../site.css?v=primary-download">
+  <link rel="stylesheet" href="../site.css?v=language-options">
   <link rel="stylesheet" href="lookup.css?v=aligned-cards">
-  <script src="lookup.mjs?v=primary-download" type="module"></script>
+  <script src="lookup.mjs?v=language-options" type="module"></script>
 </head>
 <body class="device-page">
   <nav class="site-nav" id="site-navigation" aria-label="Project">
@@ -19,7 +19,6 @@
         <a id="download" href="https://github.com/376east/prismestra/releases/latest">Download for Windows</a>
         <a id="devices" href="./" aria-current="page">Device catalog</a>
         <a id="manual-download" href="https://github.com/376east/prismestra/releases/latest">Release notes</a>
-        <a id="language" href="?lang=ru" hreflang="ru" lang="ru">Русский</a>
       </div>
     </div>
   </nav>
@@ -69,7 +68,13 @@
       <p id="provenance"></p>
       <a id="upstream" href="https://openrgb.org/devices_pipeline.html">OpenRGB development catalog</a>
     </details>
-    <p class="site-credit">© 2026 <a id="studio" href="https://376east.github.io/">37.6 East Studio</a> · <a id="site-license" href="https://github.com/376east/prismestra/blob/master/LICENSE">License</a></p>
+    <div class="footer-inner">
+      <p class="site-credit">© 2026 <a id="studio" href="https://376east.github.io/">37.6 East Studio</a> · <a id="site-license" href="https://github.com/376east/prismestra/blob/master/LICENSE">License</a></p>
+      <nav class="language-options" id="language-options" aria-label="Language">
+        <a id="language-en" href="?lang=en" lang="en" hreflang="en" aria-current="page" aria-label="English">EN</a>
+        <a id="language-ru" href="?lang=ru" lang="ru" hreflang="ru" aria-label="Русский">RU</a>
+      </nav>
+    </div>
   </footer>
   <!-- openrgb-catalog -->
 </body>

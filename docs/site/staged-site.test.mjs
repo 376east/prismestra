@@ -25,10 +25,11 @@ function stagedSite(t) {
 function page(t, url, html) {
   let focused;
   const element = (tagName) => ({
-    tagName, childNodes: [], dataset: {}, listeners: new Map(), textContent: '',
+    tagName, childNodes: [], dataset: {}, listeners: new Map(), attributes: new Map(), textContent: '',
     append(...children) { this.childNodes.push(...children); },
     replaceChildren(...children) { this.childNodes = children; },
-    setAttribute() {},
+    setAttribute(key, value) { this.attributes.set(key, value); },
+    removeAttribute(key) { this.attributes.delete(key); },
     focus() { focused = this; },
     addEventListener(event, listener) { this.listeners.set(event, listener); },
   });
@@ -37,6 +38,7 @@ function page(t, url, html) {
     const el = element(tagName);
     const href = /\bhref="([^"]+)"/.exec(attributes)?.[1];
     if (href) el.href = new URL(href, url).href;
+    if (attributes.includes('aria-current="page"')) el.setAttribute('aria-current', 'page');
     if (tagName === 'select') el.options = [element('option')];
     ids.set(id, el);
   }
@@ -113,6 +115,8 @@ test('the staged Russian home keeps one Setup action, release link and installat
   await import(moduleURL(site, html, 'home.mjs').href);
   assert.equal(ids.get('platform').textContent, 'Windows 10 / 11 (x64)');
   assert.equal(ids.get('manual-download').textContent, 'Описание релиза');
+  assert.equal(ids.get('language-en').attributes.has('aria-current'), false);
+  assert.equal(ids.get('language-ru').attributes.get('aria-current'), 'page');
   assert.equal(ids.get('download').textContent, 'Скачать для Windows');
   assert.equal(ids.get('footer-setup').textContent, 'Установка');
   assert.equal([...html.matchAll(/>Release notes<\/a>/g)].length, 1);
@@ -146,6 +150,21 @@ test('both staged pages use the transparent theme-aware icon and link back to th
   assert.equal(ids.get('studio').href, 'https://376east.github.io/');
   assert.equal(ids.get('studio').textContent, 'Студия 37.6 East');
   assert.equal(ids.get('site-license').textContent, 'Лицензия');
+});
+
+test('changing the catalog language preserves the live search and filters', async (t) => {
+  const { ids } = await lookup(t, '?lang=ru&q=Skydimo&category=displays&route=research');
+  assert.equal(ids.get('language-en').attributes.has('aria-current'), false);
+  assert.equal(ids.get('language-ru').attributes.get('aria-current'), 'page');
+  ids.get('query').value = 'Kraken';
+  ids.get('query').listeners.get('input')();
+  for (const language of ['en', 'ru']) {
+    const url = new URL(ids.get('language-' + language).href);
+    assert.equal(url.pathname, '/prismestra/devices/');
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      lang: language, q: 'Kraken', category: 'displays', route: 'research',
+    });
+  }
 });
 
 test('the staged home forwards a lookup and the devices page searches the release-bound catalog', async (t) => {
