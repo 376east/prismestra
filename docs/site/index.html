@@ -8,9 +8,9 @@
   <title>Prismestra · Lighting for your PC and room</title>
   <link rel="icon" type="image/svg+xml" href="site-icon.svg?v=monochrome" sizes="any">
   <link rel="stylesheet" href="site.css?v=turquoise">
-  <link rel="stylesheet" href="home.css?v=scene-navigation">
+  <link rel="stylesheet" href="home.css?v=light-composite">
   <script type="module" src="home.mjs?v=scene-navigation"></script>
-  <script type="module" src="scene-preview.mjs?v=scene-navigation"></script>
+  <script type="module" src="scene-preview.mjs?v=light-composite"></script>
 </head>
 <body class="home-page">
   <nav class="site-nav" id="site-navigation" aria-label="Project">
@@ -48,9 +48,9 @@
           <div class="scene-shot" aria-hidden="true"><div class="scene-light"></div></div>
           <div class="scene-wordmark" aria-hidden="true"><img src="favicon.svg" alt="" width="40" height="40">Prismestra</div>
           <div class="scene-navigation" hidden>
-            <button type="button" id="scene-previous" aria-label="Previous room"></button>
-            <button type="button" id="scene-pause" aria-label="Pause automatic room changes" aria-pressed="false"></button>
-            <button type="button" id="scene-next" aria-label="Next room"></button>
+            <button type="button" class="scene-edge" id="scene-previous" aria-label="Previous room" hidden><span class="scene-control-icon" aria-hidden="true"></span></button>
+            <button type="button" id="scene-pause" aria-label="Pause automatic room changes" aria-pressed="false"><span class="scene-control-icon" aria-hidden="true"></span></button>
+            <button type="button" class="scene-edge" id="scene-next" aria-label="Next room" hidden><span class="scene-control-icon" aria-hidden="true"></span></button>
             <span class="scene-room-status" role="status"></span>
           </div>
         </div>
@@ -60,7 +60,6 @@
             <label class="scene-option" for="scene-breathing" id="effect-breathing">Breathing</label>
             <label class="scene-option" for="scene-rainbow" id="effect-rainbow">Rainbow</label>
           </div>
-          <p class="scene-navigation-help" hidden></p>
         </figcaption>
       </figure>
     </header>

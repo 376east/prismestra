@@ -38,7 +38,7 @@ async function fetchMask(url) {
 async function prepareRoom(number, tier) {
   const prefix = 'room-' + String(number).padStart(2, '0');
   const photo = new URL('./shots/rooms/' + prefix + '-' + tier + '.webp', import.meta.url);
-  const mask = new URL('./shots/rooms/' + prefix + '-mask-' + tier + '.webp?v=light-zones', import.meta.url);
+  const mask = new URL('./shots/rooms/' + prefix + '-mask-' + tier + '.webp?v=light-composite', import.meta.url);
   let maskUrl;
   try {
     const [image, bytes] = await Promise.all([decodeImage(photo), fetchMask(mask)]);
@@ -69,9 +69,10 @@ function connectScenePreview() {
   const scene = document.getElementById('scene');
   const frame = scene.querySelector('.scene-frame');
   const navigation = frame.querySelector('.scene-navigation');
+  const previous = navigation.querySelector('#scene-previous');
   const pause = navigation.querySelector('#scene-pause');
+  const next = navigation.querySelector('#scene-next');
   const roomStatus = navigation.querySelector('.scene-room-status');
-  const help = scene.querySelector('.scene-navigation-help');
   const russian = document.documentElement.lang === 'ru';
   const shots = scene.querySelectorAll('.scene-shot');
   const poster = shots[0].querySelector('picture img');
@@ -94,6 +95,7 @@ function connectScenePreview() {
   let navigating = false;
   const history = [current];
   let historyIndex = 0;
+  const canBrowse = () => pausedByUser || reducedMotion.matches;
 
   function showShot(index) {
     shots[visible].classList.remove('is-current');
@@ -121,14 +123,6 @@ function connectScenePreview() {
     syncMotion();
   }
 
-  function updateNavigationHelp() {
-    const browse = russian ? 'Края — листать' : 'Sides to browse';
-    const action = russian ? (pausedByUser ? 'Центр — продолжить' : 'Центр — пауза') :
-      (pausedByUser ? 'Center to resume' : 'Center to pause');
-    const text = reducedMotion.matches ? browse : browse + ' · ' + action;
-    if (help.textContent !== text) help.textContent = text;
-  }
-
   async function fitCurrentRoom() {
     const shot = shots[visible];
     const targetTier = tier();
@@ -147,7 +141,7 @@ function connectScenePreview() {
   function syncMotion() {
     const stopped = !onScreen || document.hidden || reducedMotion.matches;
     pause.hidden = reducedMotion.matches;
-    updateNavigationHelp();
+    previous.hidden = next.hidden = !canBrowse();
     scene.toggleAttribute('data-motion-stopped', stopped);
     clearTimeout(timer);
     const targetTier = tier();
@@ -211,9 +205,8 @@ function connectScenePreview() {
   }
 
   async function stepRoom(direction) {
-    if (navigating) return;
+    if (navigating || !canBrowse()) return;
     navigating = true;
-    setPaused(true);
     const targetIndex = historyIndex + direction;
     const targetTier = tier();
     const fallback = ((current - 1 + direction + roomCount) % roomCount) + 1;
@@ -234,7 +227,7 @@ function connectScenePreview() {
             : 'Could not load the room';
           return;
         }
-        if (tier() !== targetTier) {
+        if (tier() !== targetTier || !canBrowse()) {
           URL.revokeObjectURL(room.maskUrl);
           return;
         }
@@ -258,11 +251,11 @@ function connectScenePreview() {
     }
   }
 
-  navigation.querySelector('#scene-previous').addEventListener('click', () => void stepRoom(-1));
-  navigation.querySelector('#scene-next').addEventListener('click', () => void stepRoom(1));
+  previous.addEventListener('click', () => void stepRoom(-1));
+  next.addEventListener('click', () => void stepRoom(1));
   pause.addEventListener('click', () => setPaused(!pausedByUser));
   navigation.addEventListener('keydown', event => {
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    if (!canBrowse() || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
     event.preventDefault();
     void stepRoom(event.key === 'ArrowLeft' ? -1 : 1);
   });
@@ -289,7 +282,6 @@ function connectScenePreview() {
   poster.decode().catch(() => {}).then(() => {
     posterReady = true;
     navigation.hidden = false;
-    help.hidden = false;
     syncMotion();
   });
 }
