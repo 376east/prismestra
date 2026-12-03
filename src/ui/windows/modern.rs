@@ -2231,25 +2231,33 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     device,
                 } => {
                     let (next, id) = page(&requested)?;
-                    if let Some(device) = device.as_deref()
-                        && (next != Page::Connections
-                            || !a
-                                .runtime
-                                .document()
+                    if let Some(device) = device.as_deref() {
+                        let document = a.runtime.document();
+                        let available = match next {
+                            Page::Connections => document
                                 .lighting
                                 .setup
                                 .devices
                                 .iter()
-                                .any(|d| d.id == device))
-                    {
-                        return Err("Выход недоступен для настройки подключения".into());
+                                .any(|output| output.id == device),
+                            Page::Lcd => document.lcd.iter().any(|lcd| lcd.device == device),
+                            _ => false,
+                        };
+                        if !available {
+                            return Err("Выход недоступен для настройки подключения".into());
+                        }
                     }
                     if next != a.page {
                         native_forms::guard_close(a)?;
                         a.command(id, 0)?;
                     }
                     if let Some(device) = device.as_deref() {
-                        a.select_connection_device(device)?;
+                        if next == Page::Lcd {
+                            a.editor.as_mut().ok_or("Нет параметров")?.select_lcd(device)?;
+                            a.refresh_editor(true);
+                        } else {
+                            a.select_connection_device(device)?;
+                        }
                     }
                 }
                 Command::SelectItem { index } => {
