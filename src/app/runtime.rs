@@ -499,6 +499,11 @@ impl Runtime {
     pub fn view_revision(&self) -> u64 {
         self.view_revision
     }
+
+    #[cfg(windows)]
+    pub(crate) fn document_revision(&self) -> u64 {
+        self.document_revision
+    }
     pub fn temperature_samples(&self) -> &[lcd::Sample] {
         &self.samples
     }

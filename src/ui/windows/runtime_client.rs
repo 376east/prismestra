@@ -189,6 +189,9 @@ impl Client {
     pub(super) fn view_revision(&self) -> u64 {
         self.view.revision
     }
+    pub(super) fn document_revision(&self) -> u64 {
+        self.view.document_revision
+    }
     pub(super) fn pending_configuration(&self) -> bool {
         self.view.pending
     }
