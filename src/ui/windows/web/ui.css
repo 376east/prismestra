@@ -1,5 +1,5 @@
 @font-face{font-family:PrismestraUI;src:url('assets/SourceSans3.ttf') format('truetype');font-weight:200 900;font-display:swap}
-:root{color-scheme:dark;--ui-bg:#0d0e10;--ui-sidebar:#121315;--ui-panel:#191b1e;--ui-raised:#292c31;--ui-field:#22252a;--ui-border:#30343a;--ui-text:#e9edf1;--ui-muted:#a3aab4;--ui-accent:#c8d6e5;--ui-on-accent:#12151a;--ui-selected:#242c36;--radius-panel:32px;--radius-dialog:40px;--radius-row:20px;--radius-field:16px;--command-height:36px;--icon-size:32px;--inset-panel:20px}
+:root{color-scheme:dark;--ui-bg:#101010;--ui-sidebar:#161616;--ui-panel:#1d1d1d;--ui-raised:#2d2d2d;--ui-field:#262626;--ui-border:#404040;--ui-text:#ffffff;--ui-muted:#aeaeae;--ui-accent:#93dfe7;--ui-on-accent:#000000;--ui-selected:#232323;--radius-panel:32px;--radius-dialog:40px;--radius-row:20px;--radius-field:16px;--command-height:36px;--icon-size:32px;--inset-panel:20px}
 *{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:var(--ui-border) transparent}
 [hidden]{display:none!important}body{margin:0;background:var(--ui-bg);color:var(--ui-text);font:450 14px/20px PrismestraUI,'Segoe UI',Arial,sans-serif}
 button,input,select{font:inherit;color:inherit}button{cursor:pointer;border:0;background:none}button:disabled,input:disabled{cursor:default;opacity:.45}button,a,input,select{-webkit-tap-highlight-color:transparent}a{color:inherit;text-decoration:none}h1,h2,p{margin:0}h1{font-size:22px;line-height:28px;font-weight:600;letter-spacing:-.3px}h2{font-weight:600}small{font-size:12px;line-height:18px}::selection{background:var(--ui-accent);color:var(--ui-on-accent)}input,select{caret-color:var(--ui-text)}
@@ -191,5 +191,5 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 @media (min-width:521px) and (max-width:780px){.master-brightness{width:190px}.master-brightness-label{flex-basis:76px}}
 
 #output-owner-guide{color:var(--ui-muted);font-size:12px;line-height:1.5}
-#output-owner-guide summary{padding-block:4px;color:var(--ui-accent);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+#output-owner-guide summary{padding-block:4px;color:var(--ui-text);cursor:pointer;text-decoration:underline;text-decoration-color:var(--ui-accent);text-underline-offset:2px}
 #output-owner-guide p{margin-block-start:8px}

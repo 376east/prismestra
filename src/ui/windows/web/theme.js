@@ -2,9 +2,10 @@
   'use strict';
   const appearanceText = (ru, en) => document.documentElement.lang === 'en' ? en : ru;
   const key = 'prismestra.dark-study.appearance.v1';
+  const turquoise = '#93dfe7';
   const presets = {
-    graphite: {base: '#0d0e10', accent: '#c8d6e5'},
-    light: {base: '#eeefed', accent: '#454f61'}
+    graphite: {base: '#101010', accent: turquoise},
+    light: {base: '#ffffff', accent: turquoise}
   };
   const defaults = {version: 1, ...presets.graphite};
   const validHex = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
@@ -45,7 +46,6 @@
       '--ui-on-accent': foreground(value.accent),
       '--ui-selected': accessibleSurface(.08)
     };
-    if (value.base.toLowerCase()==='#0d0e10' && value.accent.toLowerCase()==='#c8d6e5') Object.assign(tokens, {'--ui-sidebar':'#121315','--ui-panel':'#191b1e','--ui-raised':'#292c31','--ui-field':'#22252a','--ui-border':'#30343a','--ui-text':'#e9edf1','--ui-muted':'#a3aab4','--ui-on-accent':'#12151a','--ui-selected':'#242c36'});
     const backgrounds = ['--ui-bg', '--ui-sidebar', '--ui-panel', '--ui-raised', '--ui-field', '--ui-selected'].map(key => tokens[key]);
     if (backgrounds.some(background => contrast(background, tokens['--ui-muted']) < 4.5)) {
       for (let amount = .66; amount <= 1.001; amount += .01) {
@@ -65,14 +65,20 @@
   }
   let appearance = {...defaults};
   let notice = '';
+  function migrateAppearance(saved) {
+    const base = saved.base.toLowerCase();
+    const accent = saved.accent.toLowerCase();
+    if (base === '#0d0e10' && accent === '#c8d6e5') return {...defaults};
+    if (base === '#eeefed' && accent === '#454f61') return {version: 1, ...presets.light};
+    if (base === '#101722') return {...defaults, accent: accent === '#b9c5e3' ? defaults.accent : saved.accent};
+    return saved;
+  }
   try {
     const saved = localStorage.getItem(key);
     if (saved !== null) {
       const parsed = JSON.parse(saved);
       if (!valid(parsed)) throw Error('Invalid appearance');
-      appearance = parsed.base.toLowerCase() === '#101722'
-        ? {...defaults, accent: parsed.accent.toLowerCase() === '#b9c5e3' ? defaults.accent : parsed.accent}
-        : parsed;
+      appearance = migrateAppearance(parsed);
     }
   } catch { notice = appearanceText('Настройки недоступны. Используется графитовая тема.', 'Appearance settings are unavailable. Using the default theme.'); }
   function apply() {
@@ -99,7 +105,13 @@
     <label class="prism-appearance-color"><span>${appearanceText('Фон', 'Background')}</span><output id="prism-appearance-base-value"></output><input type="color" id="prism-appearance-base" aria-label="${appearanceText('Цвет фона', 'Background color')}"></label>
     <label class="prism-appearance-color"><span>${appearanceText('Акцент', 'Accent')}</span><output id="prism-appearance-accent-value"></output><input type="color" id="prism-appearance-accent" aria-label="${appearanceText('Цвет акцента', 'Accent color')}"></label>
     <div class="prism-appearance-swatches" aria-label="${appearanceText('Цвета акцента', 'Accent colors')}">
-      ${[['#d4d9e0',appearanceText('Серебристый', 'Silver')],['#b8a4ed',appearanceText('Лиловый', 'Lilac')],['#a4ceb7',appearanceText('Шалфей', 'Sage')],['#edaa94',appearanceText('Коралловый', 'Coral')]].map(([color,name]) => `<button type="button" data-prism-accent="${color}" style="--prism-swatch:${color}" aria-label="${name}" title="${name}"></button>`).join('')}
+      ${[
+        [turquoise, appearanceText('Бирюзовый', 'Turquoise')],
+        ['#c74834', appearanceText('Красный', 'Red')],
+        ['#a1e0c1', appearanceText('Зелёный', 'Green')],
+        ['#b8d2fc', appearanceText('Синий', 'Blue')],
+        ['#f0cc83', appearanceText('Охра', 'Ochre')]
+      ].map(([color,name]) => `<button type="button" data-prism-accent="${color}" style="--prism-swatch:${color}" aria-label="${name}" title="${name}"></button>`).join('')}
     </div>
     <div class="prism-appearance-footer"><button type="button" id="prism-appearance-reset">${appearanceText('Сбросить', 'Reset')}</button><span id="prism-appearance-status" role="status" aria-live="polite"></span></div>`;
   trigger.after(panel);
