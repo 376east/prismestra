@@ -193,7 +193,7 @@ let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturnId = null;
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
-let activeBrightnessDraft = null;
+let activeBrightnessDraft = null, activeBrightnessReceipt = null;
 let consumedSceneUndo = null, sceneUndoNotice = null;
 let acceptedOutputScene = null;
 let deviceInspection = null, deviceRemovalAnnouncement = null;
@@ -688,8 +688,8 @@ function syncControls(keepRetryFocus) {
  if(startup&&view==='settings')startup.disabled=busy()||!!settingsInFlight||state?.signInStartup?.pending||typeof state?.signInStartup?.enabled!=='boolean';
  $('#play').disabled=busy();
  const light=!!(state?.groups?.pc||state?.groups?.door);$('#play').textContent=light?ui('Выключить свет','Turn lights off'):ui('Включить свет','Turn lights on');
- const brightnessScene=activeBrightnessDraft&&state.library.find(entry=>entry.id===state.activeSceneId);
- $('#player-name').textContent=brightnessScene?sceneLabel(brightnessScene):state?effectLabel(state.scene.effect):'Prismestra';
+ const activeScene=state?.library.find(entry=>entry.id===state.activeSceneId);
+ $('#player-name').textContent=activeScene?sceneLabel(activeScene):state?effectLabel(state.scene.effect):'Prismestra';
  const startupStatus=english?englishStartupStatus.get(state?.startupStatus):null;
  const playerStatus=$('#player-status');
  const runtimeStatus=state?.status==='Сцена изменена и ещё не сохранена.'?'':state?.status;
@@ -2544,6 +2544,7 @@ function confirmDraftSwitch(target, name, displayName) {
 function activateScene(scene,entry=null,editor=false) {
  if(busy())return;
  sceneUndoNotice=null;
+ activeBrightnessReceipt=null;
  const request=++sceneActivationRequest;
  const submitted=clone(scene);
  const command={op:'apply_scene',scene:submitted,request};
@@ -2571,7 +2572,8 @@ function applyActiveBrightness() {
  if(!send({op:'apply_active_brightness',request,brightness:edit.brightness,expected_scene:edit.base,
   expected_id:edit.id,profile_revision:edit.profileRevision}))return;
  if(sceneActivation?.id)syncSceneActivation(sceneActivation.id,null);
- sceneActivation={request,pending:true,activeBrightness:true,profileRevision:edit.profileRevision,scene:{...edit.base,brightness:edit.brightness}};
+ sceneActivation={request,pending:true,activeBrightness:true,brightnessId:edit.id,
+  profileRevision:edit.profileRevision,scene:{...edit.base,brightness:edit.brightness}};
  syncControls();
 }
 function availableSceneUndo() {
@@ -2586,8 +2588,9 @@ function syncSceneUndo() {
  const undo=availableSceneUndo();
  const pending=sceneActivation?.undo;
  const cancel=!!activeBrightnessDraft;
- controls.hidden=!visible||!(cancel||undo||pending);
- if(controls.hidden&&document.activeElement===controls)$('#open-active').focus({preventScroll:true});
+ const hide=!visible||!(cancel||undo||pending);
+ if(hide&&document.activeElement===controls)$('#open-active').focus({preventScroll:true});
+ controls.hidden=hide;
  controls.setAttribute('aria-disabled',String(!!busy()));
  controls.textContent=pending?ui('Возвращаем…','Restoring…'):cancel?ui('Отменить правку яркости','Discard brightness edit'):
   undo?.kind==='brightness'?ui('Вернуть яркость','Restore brightness'):ui('Вернуть сцену','Restore scene');
@@ -2596,16 +2599,32 @@ function syncSceneUndo() {
  const status=!visible?'':pending?ui('Возвращаем предыдущее состояние…','Restoring the previous state…'):
   sceneActivation?.activeBrightness?ui('Применяем яркость активной сцены…','Applying active scene brightness…'):
   cancel?ui('Предпросмотр яркости активной сцены. Изменение ещё не применено.','Active scene brightness preview. The change is not applied.'):
-  sceneUndoNotice?.text??'';
+  sceneUndoNotice?.text??brightnessReceiptMessage();
  const live=$('#scene-undo-status');
  if(live.textContent!==status)live.textContent=status;
  return status;
+}
+function brightnessReceiptMessage() {
+ if(!activeBrightnessReceipt)return '';
+ if(!activeBrightnessMatches(activeBrightnessReceipt)){
+  activeBrightnessReceipt=null;
+  return '';
+ }
+ const output=activeBrightnessReceipt.output;
+ const applied=output==='preview_only'?ui('Яркость применена в предпросмотре.','Brightness applied to preview.'):
+  output==='no_active_rgb'?ui('Яркость применена. Нет активных RGB-выходов.','Brightness applied. No active RGB outputs.'):
+  ui('Яркость активной сцены применена.','Active scene brightness applied.');
+ return state.dirty?applied+' '+ui('Сохраните профиль отдельно.','Save the profile separately.'):applied;
 }
 function undoSceneChange() {
  if(busy()||!['editor','library'].includes(view))return;
  if(activeBrightnessDraft){
   activeBrightnessDraft=null;
   sceneUndoNotice=null;
+  if(document.activeElement===$('#scene-undo')){
+   const slider=$('#master-brightness');
+   (slider.disabled?$('#open-active'):slider).focus({preventScroll:true});
+  }
   syncControls();
   return;
  }
@@ -2664,7 +2683,10 @@ function receiveSceneActivation({request,status,output,message,lamp}) {
  }
  if(sceneActivation.activeBrightness){
   if(status==='applied'){
-   if(activeBrightnessDraft&&activeBrightnessMatches(activeBrightnessDraft))state.scene=sceneActivation.scene;
+   const {scene,brightnessId:id,profileRevision}=sceneActivation;
+   if(activeBrightnessDraft&&activeBrightnessMatches(activeBrightnessDraft))state.scene=scene;
+   const receipt={base:scene,id,profileRevision,output};
+   if(activeBrightnessMatches(receipt))activeBrightnessReceipt=receipt;
    activeBrightnessDraft=null;
   }else if(status==='failed')showError(ui(message||'Не удалось применить яркость активной сцены.','Could not apply active scene brightness.'),false,{allowRetry:false});
   else return;
