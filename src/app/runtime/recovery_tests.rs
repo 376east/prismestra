@@ -2798,12 +2798,15 @@ fn managed_openrgb_relaunch_preserves_the_outage_pair_and_independent_frames() {
     working(&mut runtime, "b", &mut now);
     let sdk_generation = runtime.host.status("a").unwrap().generation;
     let neighbor_generation = runtime.host.status("b").unwrap().generation;
-    let neighbor_frames = independent.frames.lock().unwrap().len();
     disconnected(&mut runtime, &sdk, "a", &mut now);
     assert_eq!(runtime.rgb_frame_receipts.len(), 1);
+    assert_eq!(runtime.host.status("a").unwrap().phase, Phase::Failed);
+    let neighbor_frames = independent.frames.lock().unwrap().len();
     tick(&mut runtime, &mut now);
     wait(|| independent.frames.lock().unwrap().len() > neighbor_frames);
     assert_eq!(runtime.host.status("a").unwrap().phase, Phase::Failed);
+    let during_outage = independent.frames.lock().unwrap().len() - neighbor_frames;
+    eprintln!("Independent frames while SDK stayed failed: {during_outage}");
     runtime.accept_managed_backend_ready(2);
     sdk.fail.store(false, Ordering::SeqCst);
     tick(&mut runtime, &mut now);
