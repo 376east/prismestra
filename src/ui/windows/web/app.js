@@ -663,6 +663,10 @@ function syncControls(keepRetryFocus) {
  });
  document.querySelectorAll('[data-native-control]').forEach(node=>node.disabled=nativeControlDisabled(node));
  const copyOutput=$('[data-copy-output]');if(copyOutput)copyOutput.disabled=closing||!!pendingView||commandPending;
+ if(recoveryJournal){
+  if(state?.recoveryJournal!==true||recoveryJournal.profile!==state.profileRevision)closeRecoveryJournal();
+  else if(!same(recoveryJournal.scope,recoveryJournalScope()))requestRecoveryJournal();
+ }
  document.querySelectorAll('[data-local-discard]').forEach(node=>{node.hidden=!currentPageStaged();node.disabled=closing||commandPending;});
  const masterBrightness=$('#master-brightness');
  masterBrightness.disabled=busy()||!activeBrightnessAvailable()||placementDirty();
@@ -1344,6 +1348,7 @@ function nativeProperties() {
   ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
   ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${binding==='unbound'?ui('Настроить привязку','Set up binding'):ui('Открыть подключение устройства','Open device connection')}</button>` : '';
+ const journal=view==='devices'&&journalDevice(editor.deviceId)?recoveryJournalButton(editor.deviceId):'';
  const copy=view==='devices'&&repair
   ? `<button class="button" data-action="copy-output-status" data-copy-output="${esc(editor.deviceId)}">${ui('Скопировать статус','Copy status')}</button><span id="output-copy-result" class="muted" role="status"></span>` : '';
  const target = view==='temperatures'&&!editor.targets.length
@@ -1358,7 +1363,7 @@ function nativeProperties() {
   ? `<details id="native-runtime-diagnostics" ${state.detail?'':'hidden'}><summary>Technical details</summary><p id="native-runtime-detail">${esc(outputDetail(state.detail||''))}</p></details>`
   : `<p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(outputDetail(state.detail||''))}</p>`;
  const empty=view==='temperatures'?'' : `<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`;
- return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}${management}</div>
+ return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}${journal}${management}</div>
   <div class="parameter-panel">${bindingHint?`<p id="device-binding-hint" class="parameter-note" role="status">${bindingHint}</p>`:''}${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
   <div class="native-property-actions">${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
  </section>${remaining&&(view!=='lcd'||remaining.fields.length||remaining.actions.length||remaining.notes.length||remaining.notice)?renderNativeForm(remaining):''}`;
@@ -1781,6 +1786,131 @@ function renderDevices(candidates) {
 function discoveredArgbRef(controller) {
  return state?.native&&typeof controller?.setupRef==='string'&&controller.setupRef?controller.setupRef:null;
 }
+let recoveryJournal = null, recoveryJournalSequence = 0;
+const recoveryJournalLimit = 48;
+const journalDate = new Intl.DateTimeFormat(english?'en':'ru', {dateStyle:'medium',timeStyle:'medium'});
+function journalDevice(id) {
+ return state?.devices.find(device=>device.id===id&&['canvas','ambient'].includes(device.role)&&
+  !['home_assistant','unsupported'].includes(device.driver?.type));
+}
+function recoveryJournalButton(device) {
+ return state?.recoveryJournal===true?
+  `<button class="button" id="open-recovery-journal" data-action="recovery-journal"${device===undefined?'':` data-journal-device="${esc(device)}"`}>${ui('Журнал восстановления','Recovery journal')}</button>`:'';
+}
+function openRecoveryJournal(button) {
+ if(closing||recoveryJournal||state?.recoveryJournal!==true)return;
+ const device=button.dataset.journalDevice;
+ if(device!==undefined&&!journalDevice(device))return;
+ recoveryJournal={device,profile:state.profileRevision,opener:button,pending:false,timer:null};
+ $('#recovery-journal-dialog').showModal();
+ $('#journal-title').focus();
+ requestRecoveryJournal();
+}
+function resetRecoveryJournal() {
+ if(!recoveryJournal)return;
+ const {opener,timer}=recoveryJournal;
+ clearTimeout(timer);
+ recoveryJournal=null;
+ if(closing)return;
+ if(opener.isConnected)opener.focus({preventScroll:true});
+ else restoreFocus('#open-recovery-journal');
+}
+function closeRecoveryJournal() {
+ if(!recoveryJournal)return;
+ $('#recovery-journal-dialog').close();
+ resetRecoveryJournal();
+}
+$('#recovery-journal-dialog').addEventListener('close',()=>{
+ if(!$('#recovery-journal-dialog').open)resetRecoveryJournal();
+});
+
+function recoveryJournalScope() {
+ const files=state?.profileFiles;
+ return files?[files.edited?.id??null,files.output?.id??null]:null;
+}
+function requestRecoveryJournal() {
+ const journal=recoveryJournal;
+ if(!journal||closing)return;
+ clearTimeout(journal.timer);
+ const device=journalDevice(journal.device);
+ $('#journal-scope').textContent=journal.device===undefined?ui('Все выходы','All outputs'):
+  device?deviceLabel(device,state.devices):ui('Выбранный выход','Selected output');
+ $('#journal-all').hidden=journal.device===undefined;
+ $('#journal-entries').innerHTML='';
+ journal.scope=recoveryJournalScope();
+ $('#journal-refresh').setAttribute('aria-disabled','true');
+ if(journal.scope&&journal.scope[0]!==journal.scope[1]){
+  journal.pending=false;
+  $('#journal-status').textContent=journal.scope[1]
+   ?ui('Журнал временно недоступен. Подсветка использует другой профиль.',
+    'The journal is temporarily unavailable. The lights are using a different profile.')
+   :ui('Журнал временно недоступен. Сначала примените профиль к выходам.',
+    'The journal is temporarily unavailable. Apply the profile to the outputs first.');
+  return;
+ }
+ const request=recoveryJournalSequence=recoveryJournalSequence%0xffffffff+1;
+ journal.request=request;
+ journal.pending=true;
+ $('#journal-status').textContent=ui('Читаем журнал…','Reading the journal…');
+ const payload={op:'recovery_journal',request};
+ if(journal.device!==undefined)payload.device=journal.device;
+ if(!send(payload)){
+  receiveRecoveryJournal({request,status:'unavailable'});
+ }else if(journal.pending){
+  journal.timer=setTimeout(()=>receiveRecoveryJournal({request,status:'unavailable'}),10000);
+ }
+}
+function receiveRecoveryJournal({request,status,entries,truncated}) {
+ const journal=recoveryJournal;
+ if(!journal?.pending||request!==journal.request||journal.profile!==state?.profileRevision||
+    !same(journal.scope,recoveryJournalScope()))return;
+ journal.pending=false;
+ clearTimeout(journal.timer);
+ $('#journal-refresh').setAttribute('aria-disabled','false');
+ const notices={
+  unavailable:ui('Журнал недоступен. Попробуйте обновить.','The journal is unavailable. Try refreshing.'),
+  busy:ui('Журнал занят. Попробуйте обновить.','The journal is busy. Try refreshing.'),
+  invalid_device:ui('Выход больше недоступен. Откройте журнал всех выходов.','That output is unavailable. Open the journal for all outputs.'),
+  stale:ui('Данные изменились во время чтения. Обновите журнал.','The data changed during the request. Refresh the journal.')
+ };
+ let message=Object.hasOwn(notices,status)?notices[status]:notices.unavailable;
+ if(status==='ok'&&Array.isArray(entries)){
+  const incidents=new Map();
+  let count=0;
+  for(const entry of entries.slice(0,recoveryJournalLimit)){
+   if(!entry||entry.attribution!=='verified'||!['frame_lost','frame_resumed'].includes(entry.event)||
+      typeof entry.incidentId!=='string'||
+      !Number.isSafeInteger(entry.occurredAtUtcMs)||Math.abs(entry.occurredAtUtcMs)>8640000000000000||
+      (journal.device!==undefined&&entry.deviceId!==journal.device))continue;
+   const device=journalDevice(entry.deviceId);
+   if(!device)continue;
+   const key=JSON.stringify([device.id,entry.incidentId]);
+   const incident=incidents.get(key)??{device,events:[]};
+   incident.events.push(entry);
+   incidents.set(key,incident);
+   count++;
+  }
+  $('#journal-entries').innerHTML=[...incidents.values()].map(({device,events})=>{
+   const label=deviceLabel(device,state.devices);
+   const transport=transportLabels.get(device.driver?.type)??ui('Неизвестный транспорт','Unknown transport');
+   const outcomes=events.map(entry=>{
+    const time=new Date(entry.occurredAtUtcMs);
+    const label=entry.event==='frame_lost'?ui('Передача прервалась','Frame delivery stopped'):
+     ui('Передача возобновилась','Frame delivery resumed');
+    const revision=/^[a-f0-9]{40}$/i.test(entry.revision??'')?entry.revision.slice(0,8):'';
+    const build=typeof entry.buildVersion==='string'&&entry.buildVersion?
+     `<small>${ui('Сборка','Build')} ${esc(entry.buildVersion)}${revision?` · ${esc(revision)}`:''}</small>`:'';
+    return `<li><strong>${label}</strong> <time datetime="${time.toISOString()}">${esc(journalDate.format(time))}</time>${build}</li>`;
+   }).join('');
+   const complete=events.some(entry=>entry.event==='frame_lost')&&events.some(entry=>entry.event==='frame_resumed');
+   return `<li class="journal-incident"><h3>${esc(label)}</h3><p class="muted">${esc(transport)} · <code>${esc(device.id)}</code></p>
+    <ul>${outcomes}</ul>${complete?'':`<p class="muted">${ui('Парного события в этой выборке нет.','The matching event is absent from these results.')}</p>`}</li>`;
+  }).join('');
+  message=count?ui(`Событий: ${count}.`,`Events: ${count}.`):ui('Событий восстановления не найдено.','No recovery events found.');
+  if(truncated===true)message+=' '+ui('Показана только последняя доступная часть журнала.','Only the most recent available part of the journal is shown.');
+ }
+ $('#journal-status').textContent=message;
+}
 function openArgbChannels(device,label,restoreFocus,returnToDiscovery,fallbackChannels) {
  window.argbChannel?.open(device,label,{
   list: request=>send({op:'argb_channels',...request}),
@@ -1823,6 +1953,7 @@ function renderNativeForm(form=nativeFormForView()) {
  // Connections lists applied devices in profile order before any monitor targets.
  const connectionDevice=typeof selected==='string'&&/^\d+$/.test(selected)?state.devices[Number(selected)]:null;
  const bleHelp=bleBindingMethod(connectionDevice?.driver?.type);
+ const journal=journalDevice(connectionDevice?.id)?recoveryJournalButton(connectionDevice.id):'';
  return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
   const help=field.id===connectionEndpointField?bleHelp:'';
   const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''} ${help?'aria-describedby="ble-connection-help"':''}`;
@@ -1840,7 +1971,7 @@ function renderNativeForm(form=nativeFormForView()) {
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
   }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
   return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}</div>`;
- }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.filter(item=>
+ }).join('')}</div>${bindingHelp}<div class="native-property-actions">${journal}${form.actions.filter(item=>
   !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
     (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
 }
@@ -1949,7 +2080,7 @@ function renderSettings() {
  return heading(pages.settings,ui('Настройки приложения и профиля.','Application and profile settings.'))
   + `<div class="settings-sections">${renderProfileSettings()}${renderSignInStartup()}${language}
     <button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить изменения настроек','Discard settings changes')}</button>
-    <section class="parameter-panel"><h2>${ui('Диагностика','Diagnostics')}</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources',ui('Источники температур','Temperature sources'))}</div></section>
+    <section class="parameter-panel"><h2>${ui('Диагностика','Diagnostics')}</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources',ui('Источники температур','Temperature sources'))}${recoveryJournalButton()}</div></section>
     <section class="parameter-panel"><h2>${ui('Алиса','Alice')}</h2><div class="settings-links"><button class="button" data-action="alice-open">${ui('Управление лампами','Lamp controls')}</button></div></section>
     <section class="parameter-panel"><h2>${ui('Расписание','Schedule')}</h2><p class="parameter-note">${schedule}</p><div class="settings-links">${pageButton('schedule',ui('Управлять расписанием','Manage schedule'))}</div></section>
   </div>`;
@@ -2625,6 +2756,7 @@ window.prismestraReceive = message => {
   if(message.kind==='canvas_device_preview'){receivePlacementPreview(message);return;}
   if(message.kind==='argb_channels'||message.kind==='argb_channel_saved'){window.argbChannel?.receive(message);return;}
   if(message.kind==='output_retry'){receiveOutputRetry(message);return;}
+  if(message.kind==='recovery_journal'){receiveRecoveryJournal(message);return;}
   if(message.kind==='scene_activation'){receiveSceneActivation(message);return;}
   if(message.kind==='card_preview'){
    if(message.poster===true)receiveCardPoster(message);
@@ -2738,7 +2870,8 @@ window.prismestraReceive = message => {
      (Object.hasOwn(message.state,'unconfiguredArgb')&&!same(state.unconfiguredArgb,message.state.unconfiguredArgb)) ||
     (Object.hasOwn(message.state,'argbDevice')&&state.argbDevice!==message.state.argbDevice)
    );
-   const nativeFormChanged=(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
+   const journalChanged=Object.hasOwn(message.state,'recoveryJournal')&&state.recoveryJournal!==message.state.recoveryJournal;
+   const nativeFormChanged=journalChanged||(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
    const temperatureChanged=['temperatures','sources'].includes(view)&&Object.hasOwn(message.state,'temperatureStatus')
     && !same(state.temperatureStatus,message.state.temperatureStatus);
    const lcdTemperatureChanged=view==='lcd'&&Object.hasOwn(message.state,'lcdTemperature')&&
@@ -2976,6 +3109,18 @@ document.addEventListener('click',event=>{
   return;
  }
  switch(b.dataset.action){
+ case 'recovery-journal':openRecoveryJournal(b);break;
+ case 'recovery-journal-refresh':
+  if(recoveryJournal&&!recoveryJournal.pending)requestRecoveryJournal();
+  break;
+ case 'recovery-journal-all':
+  if(recoveryJournal&&recoveryJournal.device!==undefined){
+   recoveryJournal.device=undefined;
+   $('#journal-refresh').focus();
+   requestRecoveryJournal();
+  }
+  break;
+ case 'recovery-journal-close':closeRecoveryJournal();break;
  case 'copy-output-status':void copyOutputStatus(b.dataset.copyOutput);break;
  case 'alice-open':openAlice();break;
  case 'alice-close':$('#alice-dialog').close();break;
