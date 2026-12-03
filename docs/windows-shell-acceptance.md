@@ -42,4 +42,6 @@ Attach the receipt by adding `--process-exit-receipt resident-exit.json`, `--exp
 python scripts/shell_acceptance.py evidence.json --scenario uninstall --revision COMMIT --artifact-sha256 ARTIFACT_SHA256
 ```
 
+Add `--summary` to share the scenario, build identifiers, verdict and counts of violations and evidence gaps. The summary omits paths, process and window details, and input values in error messages. It uses the same exit codes as the detailed report.
+
 Exit code `0` confirms the scenario on the expected artifact with complete controls. Exit code `1` reports a shell started by the product or a visible product console. Exit code `2` means evidence is invalid or incomplete, including an unattributed shell or visible console. Apply the same checker to the control release and the candidate for each applicable launch path. Record the exact source revision and hash of each tested artifact.
