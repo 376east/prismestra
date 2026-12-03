@@ -208,6 +208,10 @@ impl Effect {
         !matches!(self, Self::NoiseMap | Self::Breathing | Self::RainbowWave)
     }
 
+    pub(crate) fn supports_device_look(self) -> bool {
+        !(self.uses_audio() || self.uses_context() || self.uses_reactive())
+    }
+
     pub fn limits(self) -> (i32, i32) {
         match self {
             Self::Breathing => (10, 200),

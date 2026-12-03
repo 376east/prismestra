@@ -1397,10 +1397,12 @@ fn snapshot(state: &State) -> Result<Value, String> {
         .map(|effect| json!({
             "id":effect,"name":effect.label(),"audio":effect.uses_audio(),"context":effect.uses_context(),
             "reactive":effect.reactive_source(),
+            "perDevice":effect.supports_device_look(),
             "directColor":matches!(effect, Effect::CameraColor | Effect::CameraMotion | Effect::MediaAmbience)
         }))
         .collect::<Vec<_>>();
     value["state"]["effects"] = json!(effects);
+    value["state"]["sceneDeviceLooks"] = json!(true);
     value["state"]["draftMapRevision"] = json!(draft_map_revision);
     let placement_setup = draft_map_input(app).map_or_else(
         || &app.runtime.document().lighting.setup,

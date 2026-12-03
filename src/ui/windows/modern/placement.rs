@@ -160,6 +160,39 @@ mod tests {
     }
 
     #[test]
+    fn device_appearance_changes_only_its_logical_points_in_preview_and_host() {
+        use crate::runtime::scene::DeviceLook;
+
+        let setup = setup(2);
+        let mut original = example();
+        original.effect = Effect::ColorCycle;
+        original.colors = vec![0x00ff00];
+        original.brightness = 100;
+        let mut updated = original.clone();
+        updated.device_looks.insert(
+            "test".into(),
+            DeviceLook {
+                effect: Some(Effect::ColorCycle),
+                colors: Some(vec![0xff0000]),
+            },
+        );
+        let mut host = Host::new(setup.clone(), updated.clone()).unwrap();
+        host.tick(0).unwrap();
+        for (id, expected) in [("test", 0xff0000), ("other", 0x00ff00)] {
+            let frame = draft_snapshot(&setup, &updated, id, 0).unwrap();
+            assert!(frame.entries.iter().all(|entry| entry.color == expected));
+            assert!(
+                host.frame(id)
+                    .unwrap()
+                    .iter()
+                    .all(|color| color.rrggbb() == expected)
+            );
+        }
+        let baseline = draft_snapshot(&setup, &original, "test", 0).unwrap();
+        assert!(baseline.entries.iter().all(|entry| entry.color == 0x00ff00));
+    }
+
+    #[test]
     fn placement_pages_sparse_logical_points_and_matches_the_draft_engine() {
         let setup = setup(PAGE_SIZE + 3);
         let scene = Scene {
