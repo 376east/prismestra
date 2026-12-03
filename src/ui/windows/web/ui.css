@@ -171,3 +171,5 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 #alice-lamp-list input{flex:none}
 #alice-color-actions{align-items:center;margin-block:8px}
 #alice-dialog #alice-color{width:54px;margin:0;padding:4px}
+
+.footer-actions{display:flex;align-items:center;gap:8px}.footer-actions button[aria-disabled=true]{opacity:.45;cursor:default}
