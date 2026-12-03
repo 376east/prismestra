@@ -2777,30 +2777,79 @@ fn recovery_reopens_only_failed_output_after_submission_and_restores_current_off
 }
 
 #[test]
-fn recovery_has_three_attempts_even_when_each_replacement_submits_successfully() {
+fn recovery_flap_exhausts_three_attempts_without_restarting_healthy_output() {
     let mut runtime = runtime();
-    let link = Arc::new(Link::default());
-    runtime.attach_rgb("a", vec![], factory(&link)).unwrap();
-    runtime.enable_output_recovery("a").unwrap();
+    let a = Arc::new(Link::default());
+    let b = Arc::new(Link::default());
+    runtime.attach_rgb("a", vec![], factory(&a)).unwrap();
+    runtime.attach_rgb("b", vec![], factory(&b)).unwrap();
+    runtime.enable_registered_output_recovery();
+    let mut scene = runtime.project().scene.clone();
+    scene.effect = crate::lighting::scene::Effect::Breathing;
+    scene.speed = 35;
+    runtime.set_scene(scene).unwrap();
     let mut now = 0;
     working(&mut runtime, "a", &mut now);
-    for delay in [1_000_000, 5_000_000, 15_000_000] {
-        disconnected(&mut runtime, &link, "a", &mut now);
-        let generation = runtime.host.status("a").unwrap().generation;
-        link.fail.store(false, Ordering::SeqCst);
-        now += delay;
+    working(&mut runtime, "b", &mut now);
+    let healthy_generation = runtime.host.status("b").unwrap().generation;
+    let neighbor_advances = |runtime: &Runtime, before| {
         wait(|| {
-            tick(&mut runtime, &mut now);
-            let status = runtime.host.status("a").unwrap();
-            status.generation != generation && status.submitted > 0
+            let healthy = runtime.host.status("b").unwrap();
+            assert_eq!(healthy.generation, healthy_generation);
+            assert_eq!(healthy.phase, Phase::Ready);
+            assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+            healthy.submitted > before
         });
-        runtime.enable_output_recovery("a").unwrap(); // Idempotent, not a budget reset.
+    };
+
+    for (failure, retry_delay) in [Some(1_000_000), Some(5_000_000), Some(15_000_000), None]
+        .into_iter()
+        .enumerate()
+    {
+        let opened = failure + 1;
+        let previous = runtime.host.status("a").unwrap();
+        let neighbor_before = runtime.host.status("b").unwrap().submitted;
+        assert!(previous.submitted > 0);
+        a.fail.store(true, Ordering::SeqCst);
+        tick(&mut runtime, &mut now);
+        // Observe and reap the old worker without advancing the retry clock.
+        wait(|| {
+            runtime.tick(now, 1_800_000_000).unwrap();
+            runtime.host.status("a").unwrap().phase == Phase::Failed
+                && runtime.host.output_reaped("a")
+        });
+        runtime.tick(now, 1_800_000_000).unwrap();
+        neighbor_advances(&runtime, neighbor_before);
+        a.fail.store(false, Ordering::SeqCst);
+
+        assert_eq!(
+            runtime.output_recovery["a"].retry_scheduled(),
+            retry_delay.is_some()
+        );
+        let neighbor_before = runtime.host.status("b").unwrap().submitted;
+        now += retry_delay.map_or(100_000_000, |delay| delay - 1);
+        runtime.tick(now, 1_800_000_000).unwrap();
+        let waiting = runtime.host.status("a").unwrap();
+        assert_eq!(waiting.generation, previous.generation);
+        assert_eq!(waiting.phase, Phase::Failed);
+        assert_eq!(a.calls.load(Ordering::SeqCst), opened);
+        neighbor_advances(&runtime, neighbor_before);
+
+        if retry_delay.is_some() {
+            let neighbor_before = runtime.host.status("b").unwrap().submitted;
+            now += 1;
+            runtime.tick(now, 1_800_000_000).unwrap();
+            assert_ne!(
+                runtime.host.status("a").unwrap().generation,
+                previous.generation
+            );
+            working(&mut runtime, "a", &mut now);
+            assert_eq!(a.calls.load(Ordering::SeqCst), opened + 1);
+            neighbor_advances(&runtime, neighbor_before);
+            runtime.enable_output_recovery("a").unwrap(); // Idempotent, not a budget reset.
+        }
     }
-    disconnected(&mut runtime, &link, "a", &mut now);
-    link.fail.store(false, Ordering::SeqCst);
-    now += 100_000_000;
-    tick(&mut runtime, &mut now);
-    assert_eq!(link.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(a.calls.load(Ordering::SeqCst), 4);
     assert_eq!(runtime.host.status("a").unwrap().phase, Phase::Failed);
     drain(&mut runtime);
 }
@@ -3291,6 +3340,15 @@ fn assert_plan_preserves_neighbor(change: PlanChange) {
     runtime
         .attach_rgb("b", healthy_keys, factory(&healthy))
         .unwrap();
+    #[cfg(windows)]
+    if let Some(local) = &local {
+        // The manually attached outputs stand in for an already applied
+        // native plan, including its binding-scoped journal attribution.
+        for id in ["a", "b"] {
+            let token = crate::app::recovery_journal::output_token(id, &local.devices[id]).unwrap();
+            runtime.register_journal_output_token(id.into(), token);
+        }
+    }
     let recover_neighbor = matches!(change, PlanChange::RecoverNeighbor);
     if recover_neighbor {
         runtime.enable_output_recovery("b").unwrap();
