@@ -100,7 +100,9 @@
   inset: 0;
   z-index: 2;
   overflow: hidden;
-  opacity: .9;
+  /* Add light to each photo instead of painting over its highlights and texture. */
+  mix-blend-mode: screen;
+  opacity: .76;
   -webkit-mask: var(--light-mask, none) center / 100% 100% no-repeat;
   mask: var(--light-mask, none) center / 100% 100% no-repeat;
   pointer-events: none;
