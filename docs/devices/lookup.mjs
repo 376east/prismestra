@@ -1,4 +1,4 @@
-import { buildCatalog, deviceCategories, findCards, modelWithoutRevision } from './catalog.mjs?v=device-search';
+import { buildCatalog, deviceCategories, findCards, modelWithoutRevision } from './catalog.mjs?v=limit-copy';
 
 const pageSize = 24;
 const categories = Object.keys(deviceCategories);
@@ -18,6 +18,7 @@ const copy = {
     title: 'Check your devices', intro: 'Find your model to see what Prismestra can control and how to set it up.',
     download: 'Download for Windows', manualDownload: 'Release notes', device: 'Model or device type', filter: 'Category', all: 'Any category',
     browse: 'Browse by category', results: 'Matching devices', more: 'Show more', report: 'Report a device',
+    reportInfo: 'The report is public and requires a GitHub account.',
     catalog: 'About the catalog', upstream: 'OpenRGB development catalog',
     placeholder: 'Surplife E1, keyboard, B650 Eagle AX…', loading: 'Loading devices…',
     empty: 'No matches. Try a shorter model name or report your exact model.',
@@ -54,6 +55,7 @@ const copy = {
     title: 'Проверьте свои устройства', intro: 'Найдите свою модель, чтобы узнать, чем можно управлять и как подключить устройство.',
     download: 'Скачать для Windows', manualDownload: 'Описание релиза', device: 'Модель или тип устройства', filter: 'Категория', all: 'Любая категория',
     browse: 'По категориям', results: 'Найденные устройства', more: 'Показать ещё', report: 'Сообщить об устройстве',
+    reportInfo: 'Отчёт будет публичным. Нужен аккаунт GitHub. В английской форме укажите модель и ревизию, способ подключения и что произошло. Можно приложить материалы без личных данных.',
     catalog: 'О каталоге', upstream: 'Каталог новых сборок OpenRGB',
     placeholder: 'Surplife E1, клавиатура, B650 Eagle AX…', loading: 'Загружаем устройства…',
     empty: 'Совпадений нет. Попробуйте сократить название или сообщите точную модель.',
@@ -157,6 +159,10 @@ function deviceRow(card, t, lang, route) {
       if (anchor) hint.append(' ', sourceLink(`${connectionDocs}#${anchor}`, t.connect));
       row.append(hint);
     }
+    if (status !== 'verified') {
+      const verifiedNote = entries.find((entry) => entry.status === 'verified' && entry[noteKey])?.[noteKey];
+      if (verifiedNote) row.append(node('p', verifiedNote, 'connection-hint'));
+    }
     const group = node('div', '', 'evidence-group');
     if (capabilities.size > 1) group.append(node('h3', t[capability]));
     for (const entry of entries) {
@@ -219,6 +225,7 @@ async function start() {
   const results = el('results');
   const more = el('more');
   const reportMissing = el('report-missing');
+  const reportInfo = el('report-missing-info');
   const retryCatalog = el('retry-catalog');
   const clearFilters = el('clear-filters');
   const browse = el('browse');
@@ -230,7 +237,7 @@ async function start() {
     'filter-label': t.filter, count: t.loading,
     'catalog-label': t.catalog, upstream: t.upstream, more: t.more, 'report-missing': t.report,
     setup: t.setup, research: t.showResearch, 'clear-source': t.clearSource, 'clear-filters': t.clearFilters,
-    'retry-catalog': t.retry,
+    'retry-catalog': t.retry, 'report-missing-info': t.reportInfo,
     studio: t.studio, 'site-license': t.license,
   })) el(id).textContent = value;
   results.setAttribute('aria-label', t.results);
@@ -318,7 +325,7 @@ async function start() {
     count.hidden = !message;
     retryCatalog.hidden = !missing;
     clearFilters.hidden = !filtersHideMatches;
-    reportMissing.hidden = !trimmed || size > 0 || filtersHideMatches || missing === sources.length;
+    reportInfo.hidden = reportMissing.hidden = !trimmed || size > 0 || filtersHideMatches || missing === sources.length;
     const newRows = filtered.slice(appendFrom, limit).map((card) => deviceRow(card, t, lang, route));
     if (appendFrom) results.append(...newRows);
     else results.replaceChildren(...newRows);

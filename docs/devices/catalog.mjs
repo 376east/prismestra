@@ -1,4 +1,4 @@
-import { familyCoverage, retailModels, revision as coverageRevision } from './openrgb-coverage.mjs';
+import { familyCoverage, retailModels, revision as coverageRevision } from './openrgb-coverage.mjs?v=limit-copy';
 
 const board = 'Gigabyte B650 EAGLE AX';
 const fusion = 'Gigabyte RGB Fusion 2 USB';

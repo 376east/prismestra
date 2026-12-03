@@ -8,8 +8,8 @@
   <title>Check your devices · Prismestra</title>
   <link rel="icon" type="image/svg+xml" href="../site-icon.svg?v=monochrome" sizes="any">
   <link rel="stylesheet" href="../site.css?v=turquoise">
-  <link rel="stylesheet" href="lookup.css?v=source-retry">
-  <script src="lookup.mjs?v=source-retry" type="module"></script>
+  <link rel="stylesheet" href="lookup.css?v=limit-copy">
+  <script src="lookup.mjs?v=limit-copy" type="module"></script>
 </head>
 <body class="device-page">
   <nav class="site-nav" id="site-navigation" aria-label="Project">
@@ -52,7 +52,8 @@
       <p id="count" role="status">Loading devices…</p>
       <button id="retry-catalog" type="button" hidden>Retry loading</button>
       <button id="clear-filters" type="button" hidden>Clear filters</button>
-      <a id="report-missing" href="https://github.com/376east/prismestra/issues/new?template=device.yml" hidden>Report a device</a>
+      <p id="report-missing-info" hidden>The report is public and requires a GitHub account.</p>
+      <a id="report-missing" href="https://github.com/376east/prismestra/issues/new?template=device.yml" aria-describedby="report-missing-info" hidden>Report a device</a>
       <ul id="results" class="results" role="list" aria-label="Matching devices"></ul>
       <button id="more" type="button" hidden>Show more</button>
       <noscript><p>JavaScript is required for search. See the <a href="https://github.com/376east/prismestra/blob/master/docs/compatibility.md">compatibility guide</a>.</p></noscript>
