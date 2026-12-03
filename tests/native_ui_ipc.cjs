@@ -896,6 +896,49 @@ console.log('PASS: candidate identity, applied precedence, metadata replacement,
 console.log('PASS: draft, unbound and bound device states target the correct logical device');
 
 {
+ const legacy={id:'legacy',label:'Лента',role:'canvas',driver:{type:'door_ble'},leds:153,enabled:false};
+ const e1={...legacy,id:'e1',driver:{type:'surplife_e1_pixels'},leds:120};
+ const devices=[legacy,e1];
+ const enabled={key:'enabled',label:'Включено',value:'false',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
+ const showDevice=(deviceBinding,index)=>receiveDeviceState('snapshot',{...initial,
+  devices:deviceBinding==='draftOnly'?[legacy]:devices,draftDevices:devices,
+  editor:{page:'devices',index,deviceId:devices[index].id,targets:devices.map(({label})=>label),
+   fields:[enabled],dirty:deviceBinding==='draftOnly',deviceBinding}
+ });
+ const click=dataset=>events.click({target:{closest:()=>({dataset,hasAttribute:()=>false})}});
+ vm.runInContext('view="devices";pendingView=null',context);
+ showDevice('draftOnly',1);
+ assert.match(mainMarkup,/Surplife BLE, ручной MAC/);
+ assert.match(mainMarkup,/Surplife E1, проверка числа LED/);
+ assert.match(mainMarkup,/Сначала примените добавление[^<]*известный MAC/);
+ assert.doesNotMatch(mainMarkup,/data-connection-device="e1"|option value="true"/);
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ showDevice('unbound',0);
+ assert.match(mainMarkup,/Введите известный MAC-адрес контроллера вручную/);
+ assert.doesNotMatch(mainMarkup,/прочитать число точек/);
+ showDevice('unbound',1);
+ assert.match(mainMarkup,/проверить адрес и прочитать число точек/);
+ click({view:'connections',connectionDevice:e1.id});
+ assert.deepEqual(commands.at(-1),{op:'page',page:'connections',device:e1.id});
+ const showConnection=(value)=>receiveDeviceState('snapshot',{...initial,devices,
+  nativeForm:{page:'connections',fields:[
+   {id:1801,kind:'select',value,label:'Подключение для',enabled:true,choices:[]},
+   {id:1806,kind:'text',value:'',label:'MAC Bluetooth-контроллера',enabled:true}
+  ],actions:[],notes:[]}});
+ showConnection('1');
+ assert.match(mainMarkup,/data-native-field="1806"[^>]*aria-describedby="ble-connection-help"/);
+ assert.match(mainMarkup,/id="ble-connection-help"[^>]*>[^<]*прочитать число точек/);
+ showConnection('0');
+ assert.match(mainMarkup,/id="ble-connection-help"[^>]*>[^<]*вручную/);
+ showConnection('');
+ assert.doesNotMatch(mainMarkup,/ble-connection-help/);
+ showConnection('2');
+ assert.doesNotMatch(mainMarkup,/ble-connection-help/,'monitor targets cannot inherit the BLE hint');
+}
+console.log('PASS: BLE binding guidance distinguishes manual MAC and E1 capability checks using the selected applied device');
+
+{
  const empty = {...foundState, devices: [], deviceCandidates: [], startupDiscoveryRetry: true};
  vm.runInContext('view="library"',context);
  receiveDeviceState('snapshot', empty);
@@ -1736,6 +1779,18 @@ console.log('PASS: Alice sends one explicit batch, intersects capabilities, and 
  const beforePreview=commands.length;
  click({preview:light.id});
  assert.equal(commands.length,beforePreview);
+ assert.match(mainMarkup,/data-alice-scene="lamp-scene"[^>]*>Лампа · Настольная/,'the editor shows the saved scene lamp');
+ click({aliceScene:light.id});
+ assert.equal(find('#alice-scene-scope').hidden,false);
+ assert.equal(find('#alice-direct-actions').hidden,true);
+ assert.equal(find('#alice-color-actions').hidden,true);
+ assert.equal(find('#alice-bound-lamp').textContent,'Выбрана лампа «Настольная».');
+ assert.deepEqual(commands.slice(beforePreview).map(command=>command.op),['alice'],'opening binding settings does not apply the scene');
+ click({action:'alice-close'});
+ vm.runInContext('loadEntry(state.library.find(entry=>entry.id==="plain-scene"))',context);
+ assert.match(mainMarkup,/data-alice-scene="plain-scene"[^>]*>Добавить лампу/);
+ assert.doesNotMatch(mainMarkup,/data-alice-scene="lamp-scene"/,'the plain scene does not inherit the previous binding');
+ assert.match(vm.runInContext('selectedId=null;renderScene()',context),/Сохраните сцену в библиотеку/);
  click({apply:plain.id});
  const plainApply=commands.at(-1);
  assert.equal(plainApply.id,plain.id);

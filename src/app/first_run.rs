@@ -1687,7 +1687,7 @@ fn save_lcd_media(root: &Path) -> Result<AssetId, String> {
 #[cfg(test)]
 #[path = "../../tests/support/openrgb_peer.rs"]
 #[allow(dead_code)]
-mod openrgb_peer;
+pub(super) mod openrgb_peer;
 
 #[cfg(test)]
 #[path = "first_run/mixed_outputs.rs"]

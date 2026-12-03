@@ -1011,6 +1011,130 @@ impl Drop for OwnershipStand {
 
 #[cfg(windows)]
 #[test]
+fn foreign_sdk_blocks_only_its_route_and_leaving_the_output_disabled_persists() {
+    use crate::app::managed_backend::listener_owner;
+    use crate::app::{first_run::openrgb_peer, lighting_outputs::Local};
+    use sha2::{Digest, Sha256};
+    use std::{fs, net::TcpListener};
+
+    for speaks_sdk6 in [true, false] {
+        let sdk = speaks_sdk6.then(|| openrgb_peer::Peer::new(false));
+        let unknown = (!speaks_sdk6).then(|| TcpListener::bind("127.0.0.1:0").unwrap());
+        let mut stand = OwnershipStand::new();
+        stand.endpoint = sdk.as_ref().map_or_else(
+            || unknown.as_ref().unwrap().local_addr().unwrap(),
+            |fixture| fixture.endpoint,
+        );
+        let config_path = stand.state.join("managed-openrgb.json");
+        let fixture_exe = stand.state.join("inert.exe");
+        let image = b"not executable; foreign listener must prevent spawn";
+        fs::write(&fixture_exe, image).unwrap();
+        let pin: String = Sha256::digest(image)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        fs::write(
+            config_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "enabled": true, "executable": fixture_exe,
+                "config_dir": stand.state, "endpoint": stand.endpoint,
+                "expected_executable_sha256": pin,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(stand.state.join("backend-task.json")).unwrap();
+        let (document, local, plan) = stand.candidate(false, true);
+        let mut owner = Runtime::new(document.clone(), None).unwrap();
+        owner
+            .request_startup_outputs_for(&stand.state, None, &local, document.clone(), plan)
+            .unwrap();
+        let mut now = 0;
+        working(&mut owner, "b", &mut now);
+        wait(|| {
+            tick(&mut owner, &mut now);
+            owner
+                .managed_backend_detail()
+                .is_some_and(|detail| detail.contains("foreign listener"))
+                && owner
+                    .host
+                    .status("sdk")
+                    .is_some_and(|status| status.phase == Phase::Failed)
+        });
+        let generation = owner.host.status("b").unwrap().generation;
+        let before = owner.host.status("b").unwrap().submitted;
+        assert_eq!(stand.managed.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            listener_owner(stand.endpoint).unwrap(),
+            Some(std::process::id())
+        );
+        if let Some(sdk) = &sdk {
+            assert!(
+                sdk.calls.lock().unwrap().is_empty(),
+                "managed route must never probe the foreign SDK"
+            );
+        }
+
+        // The supported action today is to disable only the affected output.
+        // Its binding remains available for a deliberate future change.
+        let mut proposed = document.clone();
+        proposed
+            .lighting
+            .setup
+            .devices
+            .iter_mut()
+            .find(|device| device.id == "sdk")
+            .unwrap()
+            .enabled = false;
+        let (_, _, mut proposed_plan) = stand.candidate(false, true);
+        proposed_plan.rgb.retain(|(id, _, _)| id != "sdk");
+        owner
+            .request_startup_outputs_for(
+                &stand.state,
+                Some(&local),
+                &local,
+                proposed.clone(),
+                proposed_plan.clone(),
+            )
+            .unwrap();
+        working(&mut owner, "b", &mut now);
+        wait(|| {
+            tick(&mut owner, &mut now);
+            owner.document() == &proposed && owner.host.status("b").unwrap().submitted > before
+        });
+        assert_eq!(owner.host.status("b").unwrap().generation, generation);
+        assert_eq!(owner.document().lighting.scene, document.lighting.scene);
+        let profile = stand.state.join("profile.json");
+        let bindings = stand.state.join("local.json");
+        owner.document().save(&profile).unwrap();
+        fs::write(&bindings, serde_json::to_vec(&local).unwrap()).unwrap();
+        drain(&mut owner);
+        owner.release_managed_backend();
+
+        let saved = Document::load(&profile).unwrap();
+        let saved_bindings = Local::read(&bindings, &saved).unwrap();
+        assert_eq!(saved_bindings, local);
+        let mut fresh = Runtime::new(saved.clone(), None).unwrap();
+        fresh
+            .request_startup_outputs_for(&stand.state, None, &saved_bindings, saved, proposed_plan)
+            .unwrap();
+        let mut fresh_now = 0;
+        working(&mut fresh, "b", &mut fresh_now);
+        assert!(fresh.host.status("sdk").is_none());
+        assert_eq!(stand.managed.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            listener_owner(stand.endpoint).unwrap(),
+            Some(std::process::id())
+        );
+        if let Some(sdk) = &sdk {
+            assert!(sdk.calls.lock().unwrap().is_empty());
+        }
+        drain(&mut fresh);
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn managed_cold_admission_preserves_reserved_direct_and_independent_outputs() {
     let stand = OwnershipStand::new();
     let (document, _, outputs) = stand.candidate(true, false);

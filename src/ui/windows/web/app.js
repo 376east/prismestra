@@ -161,6 +161,7 @@ const settingsPages = ['temperatures','connections','sources','schedule'];
 const devicePresetField = 714;
 const lcdDeviceActions = new Set([711,712]);
 const saveConnectionBinding = 1811, applySavedConnections = 1818;
+const connectionTargetField = 1801, connectionEndpointField = 1806;
 const applySchedule = 407, saveSensor = 1104;
 const glyphs = {
  library:'<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>',
@@ -299,6 +300,7 @@ function focusKey(node=document.activeElement) {
  if(node.id) return '#'+CSS.escape(node.id);
  if(node.dataset?.deviceId!==undefined)return deviceFocusKey(node.dataset.deviceId);
  for(const key of ['view','action','preview','edit','apply','remove','field','param','color','target','group','asset','remove-color','native-field','native-action']) if(node.dataset?.[key] !== undefined) return `[data-${key}="${CSS.escape(node.dataset[key])}"]`;
+ if(node.dataset?.aliceScene!==undefined)return `[data-alice-scene="${CSS.escape(node.dataset.aliceScene)}"]`;
  return null;
 }
 function restoreFocus(key, selection) {
@@ -746,7 +748,7 @@ function renderLibrary() {
      <button class="icon-button" data-edit="${esc(item.id)}" aria-label="${ui('Редактировать','Edit')}: ${esc(sceneLabel(item))}" title="${ui('Редактировать','Edit')}" data-mutation ${disabled()}>${icon('edit')}</button>
      ${item.builtIn?'':`<button class="icon-button" data-remove="${esc(item.id)}" aria-label="${ui('Удалить','Delete')}: ${esc(sceneLabel(item))}" data-mutation ${disabled()}>${icon('trash')}</button>`}
     </div>
-    ${item.builtIn||(!state.native&&!item.aliceLampStale)?'':`<button class="button" data-alice-scene="${esc(item.id)}" data-mutation ${disabled()}>${item.aliceLampStale?ui('Привязка лампы устарела','Lamp binding needs review'):item.aliceLamp?ui('Лампа · ','Lamp · ')+esc(item.aliceLamp.label):ui('Добавить лампу','Add a lamp')}</button>`}
+    ${sceneLampButton(item)}
     <div id="scene-activation-${esc(item.id)}" class="scene-activation-status" role="status" aria-atomic="true"></div>
     <button id="scene-devices-${esc(item.id)}" class="button scene-devices" data-view="devices" hidden>${ui('Проверить устройства','Check devices')}</button>
    </div>
@@ -838,10 +840,22 @@ function reorderPalette(actionCode) {
  }
  requestPreview();
 }
+function canOpenSceneLamp(entry) {
+ return entry&&!entry.builtIn&&(state?.native||entry.aliceLampStale);
+}
+function sceneLampButton(entry) {
+ if(!canOpenSceneLamp(entry))return '';
+ const label=entry.aliceLampStale?ui('Привязка лампы устарела','Lamp binding needs review')
+  :entry.aliceLamp?ui('Лампа · ','Lamp · ')+entry.aliceLamp.label:ui('Добавить лампу','Add a lamp');
+ return `<button class="button" data-alice-scene="${esc(entry.id)}" data-mutation ${disabled()} aria-label="${esc(`${label}: ${sceneLabel(entry)}`)}">${esc(label)}</button>`;
+}
 function renderScene() {
+ const saved=selectedId&&state.library.find(item=>item.id===selectedId);
+ const lamp=sceneLampButton(saved);
+ const lampHint=state.native&&!lamp?`<p class="parameter-note">${ui('Сохраните сцену в библиотеку, чтобы привязать лампу Алисы.','Save the scene to your library to link an Alice light.')}</p>`:'';
  const effectIds=Object.keys(effects);
  if(!Object.hasOwn(effects,draft.effect))effectIds.unshift(draft.effect);
- return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):''))+`<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout${placementOpen?' placement-editing':''}"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
+ return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):'')+lamp)+`${lampHint}<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout${placementOpen?' placement-editing':''}"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
 }
 function deviceLabel(device,devices) {
  const ids=[...new Set(devices.filter(item=>item.label===device.label).map(item=>item.id))].sort();
@@ -1188,11 +1202,8 @@ function nativeProperties() {
  const management=lcdActions.length?`<div class="lcd-device-actions">${lcdActions.map(item=>nativeActionButton(aux,item)).join('')}</div>`:'';
  const remaining=lcdActions.length?{...aux,actions:aux.actions.filter(item=>!lcdDeviceActions.has(Number(item.id)))}:aux;
  const binding=view==='devices'?editor.deviceBinding:null;
- const bindingHint=binding==='draftOnly'
-  ? ui('Сначала примените добавление. Устройство пока выключено. Затем откройте «Подключения» и настройте привязку.','Apply the new device while it is off. Then open Connections to set up its binding.')
-  : binding==='unbound'
-   ? ui('Перед включением откройте «Подключения», найдите устройство и примените привязку.','Before enabling, open Connections, find the device, and apply its binding.')
-   : '';
+ const device=binding?(state.draftDevices??state.devices).find(item=>item.id===editor.deviceId):null;
+ const bindingHint=deviceBindingHelp(binding,device?.driver?.type);
  const argb=view==='devices'&&state.argbDevice
   ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
@@ -1215,6 +1226,23 @@ function nativeProperties() {
   <div class="parameter-panel">${bindingHint?`<p id="device-binding-hint" class="parameter-note" role="status">${bindingHint}</p>`:''}${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
   <div class="native-property-actions">${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
  </section>${remaining&&(view!=='lcd'||remaining.fields.length||remaining.actions.length||remaining.notes.length||remaining.notice)?renderNativeForm(remaining):''}`;
+}
+function bleBindingMethod(driver) {
+ if(driver==='door_ble')return ui('Введите известный MAC-адрес контроллера вручную.','Enter the known controller MAC address manually.');
+ if(driver==='surplife_e1_pixels')return ui(
+  'Введите известный MAC-адрес. Чтобы проверить адрес и прочитать число точек, нажмите «Найти устройства».',
+  'Enter the known MAC address. To check the address and read the LED count, choose Find devices.');
+ return '';
+}
+function deviceBindingHelp(binding,driver) {
+ const ble=bleBindingMethod(driver);
+ if(binding==='draftOnly')return ble
+  ? ui('Сначала примените добавление, пока устройство выключено. Затем в «Подключениях» понадобится известный MAC-адрес контроллера.','Apply the new device while it is off. Then you will need the known controller MAC address in Connections.')
+  : ui('Сначала примените добавление. Устройство пока выключено. Затем откройте «Подключения» и настройте привязку.','Apply the new device while it is off. Then open Connections to set up its binding.');
+ if(binding==='unbound')return ble
+  ? `${ui('Откройте «Подключения».','Open Connections.')} ${ble} ${ui('Примените привязку перед включением устройства.','Apply the binding before enabling the device.')}`
+  : ui('Перед включением откройте «Подключения», найдите устройство и примените привязку.','Before enabling, open Connections, find the device, and apply its binding.');
+ return '';
 }
 function renderDocumentTarget(editor) {
  const devices=view==='devices'?(state.draftDevices??state.devices):state.devices;
@@ -1530,7 +1558,9 @@ function renderDevices(candidates) {
    :d.role==='lcd'?ui('Медиа LCD','LCD media')
    :d.role==='canvas'?ui('Поток RGB','RGB stream')
    :d.role==='ambient'?ui('Экранная подсветка','Screen lighting'):d.role;
-  const description=[transportLabels.get(type)??type,capability].filter(Boolean).join(' · ');
+  const ble=type==='door_ble'?ui('Surplife BLE, ручной MAC','Surplife BLE, manual MAC')
+   :type==='surplife_e1_pixels'?ui('Surplife E1, проверка числа LED','Surplife E1, LED count check'):'';
+  const description=[ble||transportLabels.get(type)||type,capability].filter(Boolean).join(' · ');
   return `<article class="device">
   <div class="device-symbol">${icon('devices')}</div>
   <div class="device-info"><h2>${esc(label)}</h2><p>${esc(description)}</p></div>
@@ -1559,6 +1589,7 @@ function renderDevices(candidates) {
   ? action(ui('Добавить устройство','Add device'),'focus-device-setup',true)
   : '';
  const shortcuts = startupDiscoveryAction() + add + pageButton('connections')
+  + action(ui('Лампы Алисы','Alice lights'),'alice-open')
   + (outputPageAvailable('lcd') ? pageButton('lcd',ui('Настроить LCD','Set up LCD')) : '')
   + (outputPageAvailable('ambient') ? pageButton('ambient',ui('Настроить экран','Set up screen lighting')) : '');
  const description=firstSetup
@@ -1611,8 +1642,13 @@ function renderNativeForm(form=nativeFormForView()) {
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note">${ui('Кнопка «Применить» сохранит привязку и предложит переключить подключения, если это доступно.','Apply saves the binding and offers to switch connections when available.')}</p>`
   : '';
+ const selected=form.page==='connections'?form.fields.find(field=>field.id===connectionTargetField)?.value:null;
+ // Connections lists applied devices in profile order before any monitor targets.
+ const connectionDevice=typeof selected==='string'&&/^\d+$/.test(selected)?state.devices[Number(selected)]:null;
+ const bleHelp=bleBindingMethod(connectionDevice?.driver?.type);
  return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
-  const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''}`;
+  const help=field.id===connectionEndpointField?bleHelp:'';
+  const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''} ${help?'aria-describedby="ble-connection-help"':''}`;
   const label=english&&form.page==='sources'?englishSourceFields[field.id]??field.label:field.label;
   if(sources&&field.kind==='select'&&!field.choices.some(choice=>
    !['','Выберите…','Choose…'].includes(choice.label.trim()))) {
@@ -1626,7 +1662,7 @@ function renderNativeForm(form=nativeFormForView()) {
     : choice.label;
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
   }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
-  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}</div>`;
+  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.filter(item=>
   !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
     (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
@@ -2473,6 +2509,7 @@ function openAlice(scene) {
  $('#alice-bound-lamp').textContent=stale ? ui('Сцена изменилась. Лампа не будет участвовать, пока вы заново не сохраните привязку.','The scene changed. Save the lamp binding again to use it with this scene.')
   : binding ? ui(`Выбрана лампа «${binding.label}».`,`Selected lamp: “${binding.label}”.`) : '';
  $('#alice-bound-lamp').hidden=!binding&&!stale;
+ $('#alice-scene-scope').hidden=!scene;
  $('#alice-unbind').hidden=!binding&&!stale;
  $('#alice-reconfigure').hidden=!stale||!state.native;
  $('#alice-direct-actions').hidden=Boolean(scene);
@@ -2587,7 +2624,7 @@ document.addEventListener('click',event=>{
  if(b.dataset.preview!==undefined){const entry=state?.library.find(e=>e.id===b.dataset.preview);if(entry)openEntry(entry);return;}
  if(b.dataset.edit){const entry=state.library.find(e=>e.id===b.dataset.edit);if(entry)openEntry(entry);return;}
  if(b.dataset.apply){const entry=state.library.find(e=>e.id===b.dataset.apply);if(entry)activateScene(entry.scene,entry);return;}
- if(b.dataset.aliceScene){const entry=state.library.find(e=>e.id===b.dataset.aliceScene);if(entry&&!entry.builtIn)openAlice(entry);return;}
+ if(b.dataset.aliceScene){const entry=state.library.find(e=>e.id===b.dataset.aliceScene);if(canOpenSceneLamp(entry))openAlice(entry);return;}
  if(b.dataset.remove){const entry=state.library.find(e=>e.id===b.dataset.remove);if(entry&&!entry.builtIn){dialogReturn=focusKey();$('#remove-description').textContent=ui(`Удалить сцену «${entry.name}» из профиля? Запущенный эффект продолжит работать.`,`Delete “${entry.name}” from the profile? The active effect will keep running.`);$('#remove-dialog').dataset.id=entry.id;$('#remove-dialog').showModal();$('#cancel-remove').focus();}return;}
  if(b.dataset.removeColor!==undefined){
   if(draft.colors.length>1){
