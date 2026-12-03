@@ -675,6 +675,117 @@ fn lan_wled_candidates_keep_each_address_for_a_shared_mac() {
 }
 
 #[cfg(windows)]
+pub fn surplife_scan_factory(exclude: std::collections::BTreeSet<u64>) -> Factory {
+    Arc::new(move |target, cancel| {
+        let mut control = crate::runtime::adapters::Control::new(cancel);
+        surplife_inventory(target, || {
+            crate::transport::ble_windows::discover_pixel_controllers(&mut control, &exclude)
+        })
+    })
+}
+
+#[cfg(windows)]
+fn surplife_inventory(
+    target: Target,
+    probe: impl FnOnce() -> Result<Vec<crate::transport::ble_windows::PixelProbe>, String>,
+) -> Result<Inventory, String> {
+    if !matches!(&target, Target::Device(d) if d.driver == Driver::SurplifeE1Pixels) {
+        return Err("Surplife discovery target changed".into());
+    }
+    let mut inventory = Inventory::empty(target);
+    for result in probe()? {
+        match result.capacity {
+            Ok(points) if (1..=crate::lighting::door::MAX_PIXEL_POINTS).contains(&points) => {
+                inventory
+                    .candidates
+                    .push(surplife_candidate(result.address, points));
+            }
+            _ => inventory.issues.push(format!(
+                "Surplife E1 · …{:04X}: EA81",
+                result.address & 0xffff
+            )),
+        }
+    }
+    Ok(inventory)
+}
+
+#[cfg(windows)]
+fn surplife_candidate(address: u64, points: usize) -> Candidate {
+    Candidate {
+        controller: None,
+        wled: None,
+        label: format!("Surplife E1 · {points} LED · {address:012X}"),
+        draft: Draft {
+            endpoint: format!("{address:012X}"),
+            serial: points.to_string(),
+            ..Default::default()
+        },
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn ble_connection_inventory_preserves_similar_e1_candidates_and_probe_failures() {
+    use crate::transport::ble_windows::PixelProbe;
+    let target = Target::Device(
+        crate::app::device_setup::preset("surplife-e1")
+            .unwrap()
+            .device("strip")
+            .unwrap(),
+    );
+    let empty = surplife_inventory(target.clone(), || Ok(vec![])).unwrap();
+    assert!(empty.candidates.is_empty() && empty.issues.is_empty());
+    assert_eq!(
+        surplife_inventory(target.clone(), || Err("fixture: radio unavailable".into())),
+        Err("fixture: radio unavailable".into())
+    );
+    let inventory = surplife_inventory(target.clone(), || {
+        Ok(vec![
+            PixelProbe {
+                address: 0x0200_0000_1234,
+                capacity: Ok(153),
+            },
+            PixelProbe {
+                address: 0x0200_0001_1234,
+                capacity: Ok(153),
+            },
+            PixelProbe {
+                address: 0x0200_0002_1234,
+                capacity: Err("fixture failure".into()),
+            },
+            PixelProbe {
+                address: 0x0200_0003_1234,
+                capacity: Ok(4097),
+            },
+        ])
+    })
+    .unwrap();
+    inventory.validate(&target).unwrap();
+    assert_eq!(inventory.candidates.len(), 2);
+    assert_eq!(inventory.issues.len(), 2);
+    assert_eq!(inventory.candidates[0].draft.serial, "153");
+    assert_eq!(inventory.candidates[1].draft.serial, "153");
+    assert_ne!(inventory.candidates[0].label, inventory.candidates[1].label);
+    let Target::Device(device) = target else {
+        unreachable!()
+    };
+    assert!(matches!(
+        inventory.candidates[1].draft.binding(&device).unwrap(),
+        crate::devices::Binding::Ble {
+            address: 0x0200_0001_1234
+        }
+    ));
+
+    let door = Target::Device(
+        crate::app::device_setup::preset("door20")
+            .unwrap()
+            .device("door")
+            .unwrap(),
+    );
+    assert!(surplife_inventory(door, || panic!("DoorBle must not be probed as E1")).is_err());
+}
+
+#[cfg(windows)]
 pub fn surplife_factory(address: u64) -> Factory {
     Arc::new(move |target, cancel| {
         use crate::transport::ble::{Backend, Link};
@@ -691,16 +802,9 @@ pub fn surplife_factory(address: u64) -> Factory {
         )?;
         let points = link.pixel_capacity(&mut control)?;
         let mut inventory = Inventory::empty(target);
-        inventory.candidates.push(Candidate {
-            controller: None,
-            wled: None,
-            label: format!("Surplife E1 · {points} точек · {address:012X}"),
-            draft: Draft {
-                endpoint: format!("{address:012X}"),
-                serial: points.to_string(),
-                ..Default::default()
-            },
-        });
+        inventory
+            .candidates
+            .push(surplife_candidate(address, points));
         Ok(inventory)
     })
 }

@@ -63,6 +63,17 @@ enum Command {
         request: u32,
         device: String,
     },
+    FindBleConnection {
+        request: u32,
+        device: String,
+        #[serde(rename = "profileRevision")]
+        profile_revision: String,
+    },
+    SelectBleConnection {
+        request: u32,
+        device: String,
+        index: usize,
+    },
     ArgbChannelSave {
         request: u32,
         device: String,
@@ -1515,6 +1526,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
     value["state"]["profileRevision"] = json!(app.profile_revision.to_string());
     value["state"]["profileFiles"] = profile_files::snapshot(app);
     value["state"]["recoveryJournal"] = json!(true);
+    value["state"]["bleConnectionSearch"] = json!(app.ble_connection_search_available());
     let effects = Effect::ALL
         .iter()
         .copied()
@@ -2218,9 +2230,44 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     fields,
                     editor_fields,
                 } => {
+                    if id == connections::LIST && a.has_explicit_ble_search() {
+                        return Err(a
+                            .language
+                            .text(
+                                "Выберите результат текущего поиска Bluetooth.",
+                                "Select a Bluetooth result from the current search.",
+                            )
+                            .into());
+                    }
                     stage_fields(a, &editor_fields)?;
                     stage_native(a, &fields)?;
                     native_forms::set_field(a, id, &value)?;
+                }
+                Command::FindBleConnection {
+                    request,
+                    device,
+                    profile_revision,
+                } => {
+                    if profile_revision != a.profile_revision.to_string() || busy(a) {
+                        return Err(a
+                            .language
+                            .text(
+                                "Профиль или подключения изменились. Повторите поиск.",
+                                "The profile or connections have changed. Search again.",
+                            )
+                            .into());
+                    }
+                    a.find_ble_connection(request, device)?;
+                }
+                Command::SelectBleConnection {
+                    request,
+                    device,
+                    index,
+                } => {
+                    if busy(a) {
+                        return Err("Wait for the current operation to finish.".into());
+                    }
+                    a.select_ble_connection(request, &device, index)?;
                 }
                 Command::ApplyScene { scene, request, id } => {
                     let mut sessions = state.modern_session.borrow_mut();
@@ -2615,6 +2662,12 @@ pub(super) fn maintain(state: &State) {
         let profile_operation = command.as_ref().ok().and_then(profile_files::operation);
         let retries_discovery = matches!(&command, Ok(Command::RetryStartupDiscovery));
         let changes_language = matches!(&command, Ok(Command::SetUiLanguage { .. }));
+        let ble_search = match &command {
+            Ok(Command::FindBleConnection {
+                request, device, ..
+            }) => Some((*request, device.clone())),
+            _ => None,
+        };
         let binding_save_request = match &command {
             Ok(Command::NativeAction {
                 id: connections::SAVE_BINDING,
@@ -2636,6 +2689,8 @@ pub(super) fn maintain(state: &State) {
                     profile_files::rejection(action, request, &message)
                 } else if let Some(request) = binding_save_request {
                     json!({"kind":"connection_binding_save_failed","request":request,"message":message})
+                } else if let Some((request, device)) = ble_search {
+                    json!({"kind":"ble_connection_search_failed","request":request,"device":device,"message":message})
                 } else if changes_language {
                     json!({"kind":"error","code":"uiLanguage","message":message})
                 } else if retries_discovery {
