@@ -40,6 +40,20 @@ const openRgbFamilyNotes = new Map([
   ['Corsair DRAM', ['Support depends on the lighting controller in the memory module.', 'Поддержка зависит от контроллера подсветки в модуле памяти.']],
   ['ENE SMBus DRAM', ['This driver covers several memory brands. Search by the model or part number printed on your module.', 'С этим драйвером работает память разных брендов. Ищите модель или номер с наклейки модуля.']],
 ]);
+const openRgbCapabilityNotes = new Map([
+  ['3151:4010', [
+    'Whole-keyboard color. Scene color accuracy is unverified.',
+    'Общий цвет клавиатуры. Точность цвета сцены ещё не подтверждена.',
+  ]],
+  ['046D:C33F', [
+    'Per-key control through OpenRGB.',
+    'Управление по клавишам через OpenRGB.',
+  ]],
+  ['1462:7D85', [
+    'Color control by zone. Individual LED control through OpenRGB is unverified for this model.',
+    'Управление цветом по зонам. Индивидуальное управление светодиодами через OpenRGB для этой модели не подтверждено.',
+  ]],
+]);
 const withoutDirect = new Map([
   ['Corsair Vengeance RGB DRAM', { type: 'RAM', source: 'CorsairVengeanceController/RGBController_CorsairVengeance.cpp#L20' }],
   ['Lenovo Legion K510 Mini Pro', { type: 'Keyboard', source: 'LenovoControllers/LenovoLegionK510Controller/RGBController_LenovoK510.cpp#L38' }],
@@ -85,7 +99,8 @@ function entryFor(device, catalog, inherited) {
   } : withoutDirect.get(device.name)) : undefined;
   const modes = known?.source;
   const status = inherited ? (modes || device.scenes === 'unavailable' ? 'no-direct' : 'openrgb-listed') : device.status;
-  const [note, noteRu] = (inherited && openRgbFamilyNotes.get(device.name)) || [];
+  const capabilityNote = pinned && device.aliases?.map((alias) => openRgbCapabilityNotes.get(alias.toUpperCase())).find(Boolean);
+  const [note, noteRu] = capabilityNote || (inherited && openRgbFamilyNotes.get(device.name)) || [];
   const [scope, familyNote, familyNoteRu] = pinned ? familyCoverage(device.name) : [];
   const aliases = pinned ? openRgbAliases.get(device.name) : undefined;
   const settings = pinned && device.source?.includes('/Controllers/GoveeController/') ? goveeConnection

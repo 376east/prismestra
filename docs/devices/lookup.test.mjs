@@ -195,6 +195,27 @@ test('matches USB pairs and interface IDs exactly across supported formats', () 
   assert.equal(find('046d:c539', '', 'openrgb')[0].name, 'Logitech Lightspeed Receiver');
 });
 
+test('shows model-specific capability notes without widening them to neighboring devices', () => {
+  for (const [query, en, ru] of [
+    ['3151:4010', /whole-keyboard.*unverified/i, /Общий цвет.*не подтверждена/],
+    ['046D:C33F', /per-key.*OpenRGB/i, /по клавишам.*OpenRGB/],
+    ['264A:233C MI_01', /PNG\/APNG.*MP4, MOV and AVI are unavailable/, /PNG\/APNG.*MP4, MOV и AVI недоступны/],
+    ['MEG Z790 GODLIKE', /by zone.*Individual LED/, /по зонам.*Индивидуальное управление/],
+  ]) {
+    const matches = find(query);
+    assert.equal(matches.length, 1, query);
+    assert.match(matches[0].entries[0].note, en);
+    assert.match(matches[0].entries[0].noteRu, ru);
+  }
+  for (const query of ['3151:4011', 'MAG B550 TOMAHAWK', '0DB0:E777']) {
+    const matches = find(query);
+    assert.equal(matches.length, 1, query);
+    assert.doesNotMatch(matches[0].entries[0].note ?? '', /Whole-keyboard|by zone/i);
+  }
+  const unpinned = buildCatalog({ ...openrgb, revision: 'different' }, prismestra);
+  assert.equal(findCards(unpinned, '046D:C33F')[0].entries[0].note, undefined);
+});
+
 test('search respects word boundaries and recognizes common device types', () => {
   const wled = named('WLED');
   const howl = named('SteelSeries Rival 310 CS:GO Howl Edition');

@@ -24,6 +24,7 @@ const copy = {
     filteredEmpty: 'No matches with the current filters.',
     unavailable: 'The catalog could not be loaded. See the compatibility guide.',
     partial: ' Part of the catalog could not be loaded.', details: 'Technical details',
+    retry: 'Retry loading', retrying: 'Retrying…',
     sourceFilters: { openrgb: 'OpenRGB listings', native: 'Prismestra connections', research: 'Research' },
     clearSource: 'Clear filter', clearFilters: 'Clear filters', showResearch: 'Show devices under research',
     openrgbAlias: (name) => `May appear in OpenRGB as “${name}”.`,
@@ -59,6 +60,7 @@ const copy = {
     filteredEmpty: 'С текущими фильтрами совпадений нет.',
     unavailable: 'Каталог не загрузился. Воспользуйтесь справочником совместимости.',
     partial: ' Часть каталога не загрузилась.', details: 'Технические подробности',
+    retry: 'Повторить загрузку', retrying: 'Повторяем загрузку…',
     sourceFilters: { openrgb: 'Каталог OpenRGB', native: 'Подключения Prismestra', research: 'Исследование' },
     clearSource: 'Снять фильтр', clearFilters: 'Сбросить фильтры', showResearch: 'Показать устройства на проверке',
     openrgbAlias: (name) => `В OpenRGB может отображаться как «${name}».`,
@@ -217,6 +219,7 @@ async function start() {
   const results = el('results');
   const more = el('more');
   const reportMissing = el('report-missing');
+  const retryCatalog = el('retry-catalog');
   const clearFilters = el('clear-filters');
   const browse = el('browse');
   const sourceFilter = el('source-filter');
@@ -227,6 +230,7 @@ async function start() {
     'filter-label': t.filter, count: t.loading,
     'catalog-label': t.catalog, upstream: t.upstream, more: t.more, 'report-missing': t.report,
     setup: t.setup, research: t.showResearch, 'clear-source': t.clearSource, 'clear-filters': t.clearFilters,
+    'retry-catalog': t.retry,
     studio: t.studio, 'site-license': t.license,
   })) el(id).textContent = value;
   results.setAttribute('aria-label', t.results);
@@ -250,26 +254,39 @@ async function start() {
   research.href = researchUrl.href;
 
   const embeddedOpenRGB = el('openrgb-catalog');
-  const loads = await Promise.allSettled(['openrgb.json', 'prismestra.json'].map(async (path) => {
-    let catalog;
-    if (path === 'openrgb.json' && embeddedOpenRGB) {
-      catalog = JSON.parse(embeddedOpenRGB.content.textContent);
-    } else {
-      const response = await fetch(path);
-      if (!response.ok) throw new Error('Catalog request failed: ' + response.status);
-      catalog = await response.json();
-    }
-    if (!Array.isArray(catalog.devices)) throw new Error('Invalid catalog');
-    return catalog;
-  }));
-  const [openrgb, native] = loads.map((result) => result.status === 'fulfilled' ? result.value : null);
-  const cards = buildCatalog(openrgb, native);
-  const missing = loads.filter((result) => result.status === 'rejected').length;
-  el('provenance').textContent = t.noCheck;
-  if (openrgb) {
-    const source = sourceLink(openrgb.source, 'OpenRGB ' + openrgb.revision.slice(0, 7));
-    if (source) el('provenance').append(' ', source);
+  const sources = ['openrgb.json', 'prismestra.json'];
+  const catalogs = new Map();
+  let cards, retrying = false;
+
+  async function loadSources(paths, retry = false) {
+    await Promise.allSettled(paths.map(async (path) => {
+      let catalog;
+      if (path === 'openrgb.json' && embeddedOpenRGB && !retry) {
+        catalog = JSON.parse(embeddedOpenRGB.content.textContent);
+      } else {
+        const response = await fetch(path, retry ? { cache: 'reload' } : undefined);
+        if (!response.ok) throw new Error('Catalog request failed: ' + response.status);
+        catalog = await response.json();
+      }
+      if (!Array.isArray(catalog?.devices)) throw new Error('Invalid catalog');
+      catalogs.set(path, catalog);
+    }));
   }
+
+  function updateCatalog() {
+    const openrgb = catalogs.get('openrgb.json');
+    cards = buildCatalog(openrgb, catalogs.get('prismestra.json'));
+    const provenance = el('provenance');
+    provenance.textContent = t.noCheck;
+    if (typeof openrgb?.revision === 'string') {
+      const source = sourceLink(openrgb.source, 'OpenRGB ' + openrgb.revision.slice(0, 7));
+      if (source) provenance.append(' ', source);
+    }
+    updateBrowse();
+  }
+
+  await loadSources(sources);
+  updateCatalog();
 
   const languageLinks = ['language-en', 'language-ru'].map(el);
   let limit = pageSize;
@@ -293,13 +310,15 @@ async function start() {
       && (trimmed ? findCards(cards, query.value).length > 0 : cards.length > 0);
     const shown = size > limit ? ' · ' + (lang === 'ru' ? 'показано ' : 'showing ') + limit : '';
     const total = (lang === 'ru' ? 'Найдено: ' : 'Matches: ') + size + shown;
-    const message = missing === loads.length ? t.unavailable
+    const missing = sources.length - catalogs.size;
+    const message = missing === sources.length ? t.unavailable
       : ((active ? (size ? total : filtersHideMatches ? t.filteredEmpty : t.empty) : '') + (missing ? t.partial : ''));
     const revision = size > 0 && modelWithoutRevision(trimmed) !== trimmed ? ' ' + t.revision : '';
     count.textContent = message + revision;
     count.hidden = !message;
+    retryCatalog.hidden = !missing;
     clearFilters.hidden = !filtersHideMatches;
-    reportMissing.hidden = !trimmed || size > 0 || filtersHideMatches || missing === loads.length;
+    reportMissing.hidden = !trimmed || size > 0 || filtersHideMatches || missing === sources.length;
     const newRows = filtered.slice(appendFrom, limit).map((card) => deviceRow(card, t, lang, route));
     if (appendFrom) results.append(...newRows);
     else results.replaceChildren(...newRows);
@@ -323,7 +342,9 @@ async function start() {
     render();
   }
 
-  if (cards.length) {
+  function updateBrowse() {
+    browse.replaceChildren();
+    if (!cards.length) return;
     const availableCategories = new Set(cards.map((card) => card.category));
     browse.append(node('span', t.browse));
     for (const category of categories.filter((value) => availableCategories.has(value))) {
@@ -337,10 +358,29 @@ async function start() {
       browse.append(button);
     }
   }
+
+  async function retryMissingSources() {
+    if (retrying || catalogs.size === sources.length) return;
+    const previousCount = catalogs.size;
+    retrying = true;
+    retryCatalog.setAttribute('aria-disabled', 'true');
+    retryCatalog.textContent = t.retrying;
+    await loadSources(sources.filter((path) => !catalogs.has(path)), true);
+    retrying = false;
+    retryCatalog.removeAttribute('aria-disabled');
+    retryCatalog.textContent = t.retry;
+    if (catalogs.size === previousCount) return;
+    if (catalogs.size === sources.length && document.activeElement === retryCatalog) query.focus();
+    updateCatalog();
+    render();
+  }
+
   el('filters').addEventListener('submit', (event) => {
     event.preventDefault();
     applyFilters();
+    return retryMissingSources();
   });
+  retryCatalog.addEventListener('click', retryMissingSources);
   query.addEventListener('input', applyFilters);
   filter.addEventListener('change', () => {
     applyFilters();

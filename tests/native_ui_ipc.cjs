@@ -1929,6 +1929,55 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
 console.log('PASS: scene activation survives an unrelated error, ignores stale replies, and settles only on matching rejection or success');
 
 {
+ const soft={...scene,effect:'noise',brightness:54};
+ const breathing={...scene,effect:'breathing',brightness:68};
+ const active={...initial,scene:soft,activeSceneId:'soft',profileRevision:'scene-ack-profile',
+  lastSceneApplyRequest:0,library:[
+   {id:'soft',name:'Soft light',scene:soft},{id:'breathing',name:'Breathing',scene:breathing},
+  ]};
+ vm.runInContext('view="library";draft=null;sceneActivation=null;previewQueued=false;pendingView=null',context);
+ receiveDeviceState('snapshot',active);
+ const clickApply=id=>events.click({target:{closest:()=>({dataset:{apply:id},hasAttribute:()=>true})}});
+ const reply=request=>vm.runInContext(
+  'window.prismestraReceive('+JSON.stringify({kind:'scene_activation',request,status:'applied',output:'active_rgb'})+')',context);
+ const slider=Object.assign(find('#master-brightness'),{id:'master-brightness'});
+ clickApply('breathing');
+ const activation=commands.at(-1);
+ assert.equal(activation.op,'apply_scene');
+ assert.equal(activation.id,'breathing');
+ reply(activation.request);
+ assert.equal(slider.disabled,true,'the scene ACK cannot make brightness available on the previous snapshot');
+ assert.match(find('#scene-undo-status').textContent,/Обновляем активную сцену/);
+ receiveDeviceState('snapshot',active);
+ receiveDeviceState('status',{scene:breathing,profileRevision:active.profileRevision});
+ slider.value='71';
+ events.input({target:slider});
+ find('#footer-apply').onclick();
+ assert.equal(slider.disabled,true,'neither an older snapshot nor a partial status supplies the active ID');
+ assert.equal(commands.at(-1),activation);
+ const fresh={...active,scene:breathing,activeSceneId:'breathing',lastSceneApplyRequest:activation.request};
+ receiveDeviceState('snapshot',fresh);
+ assert.equal(slider.disabled,false);
+ assert.equal(slider.value,68);
+ assert.doesNotMatch(find('#scene-undo-status').textContent,/Обновляем активную сцену/);
+ slider.value='71';
+ events.input({target:slider});
+ find('#footer-apply').onclick();
+ const brightness=commands.at(-1);
+ assert.deepEqual(brightness,{op:'apply_active_brightness',request:brightness.request,brightness:71,
+  expected_scene:breathing,expected_id:'breathing',profile_revision:active.profileRevision});
+ reply(brightness.request);
+
+ clickApply('soft');
+ const next=commands.at(-1);
+ receiveDeviceState('snapshot',{...active,lastSceneApplyRequest:next.request});
+ assert.equal(slider.disabled,true,'a fresh snapshot does not replace the scene command ACK');
+ reply(next.request);
+ assert.equal(slider.disabled,false,'a fresh snapshot received before the ACK already satisfies the wait');
+}
+console.log('PASS: footer brightness waits for the full scene snapshot after Apply and targets the confirmed scene');
+
+{
  const rainbow={...scene,effect:'rainbow_wave',brightness:71};
  const breathing={...scene,effect:'breathing',brightness:34};
  const active={...initial,scene:rainbow,activeSceneId:'rainbow',profileRevision:'footer-profile',
