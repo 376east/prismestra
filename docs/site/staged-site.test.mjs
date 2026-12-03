@@ -115,8 +115,29 @@ test('the staged Russian home links the installer guide and release notes', asyn
   assert.equal(ids.get('manual-download').textContent, 'Описание релиза');
   assert.equal(ids.get('guide').textContent, 'Помощь с установкой');
   assert.match(ids.get('guide').href, /windows-installer\.md$/);
+  assert.equal(ids.get('studio').textContent, 'Студия 37.6 East');
+  assert.equal(ids.get('studio').href, 'https://376east.github.io/');
+  assert.equal(ids.get('footer-devices').href, 'devices/?lang=ru');
+  assert.match(ids.get('site-license').href, /\/LICENSE$/);
   assert.doesNotMatch(html, /shots\/editor\.webp|View full size/);
   assert.ok(!existsSync(join(site, 'shots', 'editor.webp')));
+});
+
+test('both staged pages use the transparent theme-aware icon and link back to the studio', async (t) => {
+  const site = stagedSite(t);
+  const home = readFileSync(join(site, 'index.html'), 'utf8');
+  const catalog = readFileSync(join(site, 'devices', 'index.html'), 'utf8');
+  const icon = readFileSync(join(site, 'site-icon.svg'), 'utf8');
+  assert.match(home, /rel="icon"[^>]*href="site-icon\.svg\?v=monochrome"/);
+  assert.match(catalog, /rel="icon"[^>]*href="\.\.\/site-icon\.svg\?v=monochrome"/);
+  assert.match(icon, /prefers-color-scheme:\s*dark/);
+  assert.doesNotMatch(icon, /<rect\b|\bstroke=/);
+  assert.ok(!existsSync(join(site, 'site-icon.png')));
+  assert.ok(!existsSync(join(site, 'favicon.ico')));
+  const { ids } = await lookup(t, '?lang=ru');
+  assert.equal(ids.get('studio').href, 'https://376east.github.io/');
+  assert.equal(ids.get('studio').textContent, 'Студия 37.6 East');
+  assert.equal(ids.get('site-license').textContent, 'Лицензия');
 });
 
 test('the staged home forwards a lookup and the devices page searches the release-bound catalog', async (t) => {

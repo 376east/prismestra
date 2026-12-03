@@ -43,6 +43,11 @@ function showRussian() {
     'model-search': 'Найти устройство',
     guide: 'Помощь с установкой',
     contribute: 'Как помочь проекту',
+    studio: 'Студия 37.6 East',
+    'footer-devices': 'Совместимость',
+    'footer-setup': 'Установка',
+    'footer-report': 'Сообщить о проблеме',
+    'site-license': 'Лицензия',
   };
   document.documentElement.lang = 'ru';
   document.title = 'Prismestra · Подсветка ПК и комнаты';
@@ -59,6 +64,8 @@ function showRussian() {
   }
   document.getElementById('home').href = '?lang=ru';
   devices.href = 'devices/?lang=ru';
+  document.getElementById('footer-devices').href = 'devices/?lang=ru';
+  document.getElementById('footer-links').setAttribute('aria-label', 'Ссылки проекта');
   language.href = '?lang=en';
   language.lang = 'en';
   language.hreflang = 'en';

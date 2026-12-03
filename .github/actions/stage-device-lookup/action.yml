@@ -24,9 +24,8 @@ runs:
         mkdir -p _site/devices _site/shots/flipbook
         cp docs/site/{index.html,site.css,home.css,home.mjs,scene-preview.mjs} _site/
         cp docs/site/shots/flipbook/{poster,poster-mask,rooms,lights}.webp _site/shots/flipbook/
-        cp docs/site/site-icon.{png,svg} _site/
+        cp docs/site/site-icon.svg _site/
         cp src/ui/windows/web/assets/favicon.svg _site/
-        cp resources/prismestra.ico _site/favicon.ico
         cp docs/devices/{index.html,lookup.css,lookup.mjs,catalog.mjs,openrgb-coverage.mjs,openrgb.json,prismestra.json} _site/devices/
     - name: Exercise staged download and device lookup
       shell: bash

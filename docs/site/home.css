@@ -247,7 +247,7 @@
 .search-button { background: transparent; color: var(--site-text); border-color: #43475a; }
 .search-button:hover { background: #26253a; }
 .site-footer { border-top: 1px solid var(--site-line); }
-.footer-inner { padding-block: .9rem; }
+.footer-inner { justify-content: space-between; row-gap: .35rem; padding-block: .9rem; }
 .site-footer .text-link { display: inline-flex; align-items: center; min-height: 44px; }
 
 @media (min-width: 100rem) {
