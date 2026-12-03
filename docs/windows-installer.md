@@ -20,7 +20,7 @@ Setup installs Prismestra in Program Files. Setup opens in Russian when Windows 
 
 ## Updates and uninstall
 
-During updates and repairs, **Start Prismestra when you sign in** defaults to **Keep the current setting**. Choose **Turn on** or **Turn off** to change it. For an unattended update, use `/MERGETASKS=autostart` to turn it on or `/MERGETASKS=disableautostart` to turn it off. Setup applies the change only for the verified ordinary account that opened it.
+On the **Update Prismestra** screen, select **Update** to keep your startup setting and both shortcuts as they are. Open **Change startup and shortcuts** to turn sign-in startup on or off, or to add or remove a shortcut. For an unattended update, use `/MERGETASKS=autostart` to turn sign-in startup on or `/MERGETASKS=disableautostart` to turn it off. Setup applies the startup change only for the verified ordinary account that opened it. Shortcut tasks are `startmenuicon` and `desktopicon` to create, and `removestartmenu` and `removedesktop` to remove.
 
 Choose **Check for updates…** in the notification area to see the installed version and check the official Windows releases. Prismestra checks for newer public releases. After confirmation, Prismestra opens the release notes in your browser so you can download and run Setup. Portable and development builds without a known Setup version show their build version and skip the check.
 
