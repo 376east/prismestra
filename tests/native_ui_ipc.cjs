@@ -7,6 +7,7 @@ class Node {
  constructor(){this.tagName='INPUT';this.validity={valid:true};this.dataset={};this.style={};this.width=104;this.height=72;this.value='';this.disabled=false;this.innerHTML='';this.textContent='';this.attributes=new Map();}
  getAttribute(name){return this.attributes.get(name)??null;}
  setAttribute(name,value){this.attributes.set(name,String(value));}
+ removeAttribute(name){this.attributes.delete(name);}
  get title(){return this.getAttribute('title')??'';}
  set title(value){this.setAttribute('title',value);}
  focus(){document.activeElement=this;}select(){}hasAttribute(name){return name==='data-target'&&this.dataset.target!==undefined||this.attributes.has(name);}before(){}append(){}addEventListener(){}setCustomValidity(){}reportValidity(){}showModal(){this.open=true;}close(){this.open=false;}getContext(){return {fillRect(){},clearRect(){},createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),putImageData:pixels=>{this.lastPixels=pixels;}};}
@@ -563,12 +564,12 @@ console.log('PASS: the common Apply uses the active document or native form rath
  const select=(key,value)=>events.change({target:Object.assign(new Node(),{tagName:'SELECT',dataset:{field:key},value})});
  vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
  snapshot('','false',true);
- assert.match(mainMarkup,/data-field="screen_source".*Выберите источник….*data-field="enabled".*value="true"\s+disabled/s);
+ assert.match(mainMarkup,/data-field="screen_source".*Выберите источник….*data-field="enabled"[^>]*data-enable-blocked disabled/s);
  assert.match(mainMarkup,/Для захвата монитора примените его привязку в «Подключениях»/);
  select('screen_source','screen-1');
  assert.deepEqual(commands.at(-1),{op:'set_field',key:'screen_source',value:'screen-1',fields:[]});
  snapshot('screen-1','false',true);
- assert.doesNotMatch(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
+ assert.doesNotMatch(mainMarkup,/data-field="enabled"[^>]*data-enable-blocked disabled/);
  select('enabled','true');
  assert.deepEqual(commands.at(-1),{op:'set_field',key:'enabled',value:'true',fields:[]});
  snapshot('screen-1','true',true);
@@ -630,7 +631,7 @@ console.log('PASS: the common Apply uses the active document or native form rath
  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
  snapshot('screen-1','true',false);
  assert.match(mainMarkup,/value="screen-1" selected/);
- assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true" selected/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*\bchecked\b/);
 
  select('screen_source','@scene_edges');
  assert.deepEqual(commands.at(-1),{op:'set_field',key:'screen_source',value:'@scene_edges',fields:[]});
@@ -668,7 +669,7 @@ console.log('PASS: SkyDimo distinguishes monitor binding recovery from shared sc
  snapshot(suggested);
  assert.match(status.textContent,/Предлагаемый монитор: Example Monitor <1>/);
  assert.doesNotMatch(mainMarkup,/1{64}|Example Monitor <1>/,'neither the opaque token nor an HTML label belongs in markup');
- assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*data-enable-blocked disabled/);
  assert.equal(footer.disabled,false,'a suggestion can be applied even after a disabled route has already been saved');
  const name=find('#field-2');
  name.value='Renamed SkyDimo';
@@ -706,7 +707,7 @@ console.log('PASS: SkyDimo distinguishes monitor binding recovery from shared sc
  snapshot({source:suggested.source,status:'applied',label:latest.label});
  assert.equal(fault.hidden,true);
  assert.match(status.textContent,/Активная привязка: Replacement monitor/);
- assert.doesNotMatch(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
+ assert.doesNotMatch(mainMarkup,/data-field="enabled"[^>]*data-enable-blocked disabled/);
  assert.equal(footer.disabled,true,'the applied monitor no longer authorizes another binding write');
  snapshot({source:suggested.source,status:'applied',label:latest.label},{enabled:'true',dirty:true});
  footer.onclick();
@@ -1079,7 +1080,7 @@ console.log('PASS: candidate identity, applied precedence, metadata replacement,
  assert.match(mainMarkup,/device-status-manual-fusion">В черновике/);
  assert.doesNotMatch(mainMarkup,/data-candidate-id="manual-fusion"|data-output-status="manual-fusion"|data-connection-device="manual-fusion"/);
  assert.match(mainMarkup,/Сначала примените добавление/);
- assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="false" selected>Нет<\/option><\/select>/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*data-enable-blocked disabled/);
  click({deviceId:fusion.id});
  assert.deepEqual(commands.at(-1),{op:'select_device',id:fusion.id});
  snapshot('draftOnly',[incumbent],[incumbent],true);
@@ -1087,13 +1088,13 @@ console.log('PASS: candidate identity, applied precedence, metadata replacement,
 
  snapshot('unbound',[incumbent,fusion],[incumbent,fusion]);
  assert.match(mainMarkup,/data-connection-device="manual-fusion"[^>]*>Настроить привязку/);
- assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="false" selected>Нет<\/option><\/select>/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*data-enable-blocked disabled/);
  click({view:'connections',connectionDevice:fusion.id});
  assert.deepEqual(commands.at(-1),{op:'page',page:'connections',device:fusion.id});
  vm.runInContext('view="devices";pendingView=null',context);
  snapshot('bound',[incumbent,fusion],[incumbent,fusion]);
  assert.doesNotMatch(mainMarkup,/id="device-binding-hint"/);
- assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"/);
+ assert.match(mainMarkup,/type="checkbox"[^>]*data-field="enabled"/);
 }
 console.log('PASS: draft, unbound and bound device states target the correct logical device');
 
@@ -1116,7 +1117,7 @@ console.log('PASS: draft, unbound and bound device states target the correct log
  }});
  vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
  snapshot();
- assert.match(mainMarkup,/data-field="enabled" aria-describedby="unavailable-output-help"/);
+ assert.match(mainMarkup,/data-field="enabled" aria-describedby="unavailable-output-help device-enabled-draft device-enabled-error"/);
  assert.equal(help.hidden,false);
  assert.match(help.textContent,/^Если этим выходом управляет другая программа, .*Привязка сохранится\./);
  assert.match(help.textContent,/после перезапуска.*«Настройки» → «Профиль».*«Сохранить активный профиль»\.$/);
@@ -1144,6 +1145,37 @@ console.log('PASS: draft, unbound and bound device states target the correct log
  assert.equal(help.hidden,true);
 }
 console.log('PASS: conditional occupancy guidance follows only the selected enabled OpenRGB output');
+
+{
+ const output={id:'checkbox-fixture',label:'Fixture',role:'canvas',enabled:true};
+ const fields=value=>[{key:'enabled',label:'Включено',value:String(value),choices:[
+  {value:'true',label:'Да'},{value:'false',label:'Нет'},
+ ]}];
+ const snapshot=(applied,staged,dirty)=>receiveDeviceState('snapshot',{...initial,profileRevision:'checkbox-profile',
+  devices:[{...output,enabled:applied}],draftDevices:[{...output,enabled:staged}],
+  editor:{page:'devices',deviceId:output.id,index:0,targets:[output.label],fields:fields(staged),dirty}});
+ vm.runInContext('view="devices";pendingView=null;formStages.clear()',context);
+ snapshot(true,true,false);
+ const checkbox=Object.assign(new Node(),{type:'checkbox',checked:false,dataset:{field:'enabled'}});
+ events.input({target:checkbox});
+ assert.equal(vm.runInContext('currentGenericStages().length',context),0,'boolean edits are not staged as text');
+ events.change({target:checkbox});
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'enabled',value:'false',fields:[]});
+ snapshot(true,false,true);
+ assert.match(find('#device-enabled-draft').textContent,/Не применено/);
+ assert.equal(vm.runInContext('state.devices[0].enabled',context),true);
+ assert.match(find('#footer-apply').getAttribute('aria-label'),/изменения устройств/);
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ vm.runInContext('window.prismestraReceive({kind:"error",message:"Fixture output rejection"})',context);
+ assert.match(find('#device-enabled-error').textContent,/Не удалось применить состояние выхода/);
+ assert.equal(vm.runInContext('state.devices[0].enabled',context),true);
+ find('#footer-apply').onclick();
+ snapshot(false,false,false);
+ assert.equal(find('#device-enabled-error').hidden,true);
+ assert.equal(find('#device-enabled-draft').hidden,true);
+}
+console.log('PASS: the device checkbox stages one boolean, shows scoped failure, and updates only on Apply');
 
 {
  const legacy={id:'legacy',label:'Лента',role:'canvas',driver:{type:'door_ble'},leds:153,enabled:false};
