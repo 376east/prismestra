@@ -22,6 +22,21 @@ fn supports_ambient_assignment(driver: &Driver) -> bool {
     )
 }
 
+#[cfg(any(windows, test))]
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum AppliedSwitches {
+    Lcd {
+        enabled: bool,
+        overlay: bool,
+    },
+    Ambient {
+        enabled: bool,
+        reverse: bool,
+        borders: bool,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct Field {
     pub key: &'static str,
@@ -163,6 +178,39 @@ impl Editor {
                 .routes
                 .get(self.index)
                 .map(|route| route.device.as_str()),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn applied_switches(&self, applied: &Document) -> Option<AppliedSwitches> {
+        let id = self.selected_output_id()?;
+        let device = applied
+            .lighting
+            .setup
+            .devices
+            .iter()
+            .find(|device| device.id == id)?;
+        match (self.page, device.role) {
+            (Page::Lcd, Role::Lcd) => {
+                let lcd = applied.lcd.iter().find(|lcd| lcd.device == id)?;
+                Some(AppliedSwitches::Lcd {
+                    enabled: lcd.config.enabled,
+                    overlay: lcd.config.overlay_enabled,
+                })
+            }
+            (Page::Ambient, Role::Ambient) => {
+                let route = applied
+                    .ambient
+                    .routes
+                    .iter()
+                    .find(|route| route.device == id)?;
+                Some(AppliedSwitches::Ambient {
+                    enabled: route.enabled && device.enabled,
+                    reverse: route.zone.reverse,
+                    borders: route.processing.borders.enabled,
+                })
+            }
             _ => None,
         }
     }
@@ -1673,6 +1721,69 @@ mod tests {
             },
         }
     }
+
+    #[test]
+    fn applied_switches_lcd_follows_the_logical_output_after_draft_reorder() {
+        let mut applied = document();
+        let mut second_device = applied.lighting.setup.devices[1].clone();
+        second_device.id = "another-lcd".into();
+        applied.lighting.setup.devices.push(second_device);
+        let mut second_lcd = applied.lcd[0].clone();
+        second_lcd.device = "another-lcd".into();
+        second_lcd.config.enabled = true;
+        second_lcd.config.overlay_enabled = false;
+        applied.lcd[0].config.enabled = false;
+        applied.lcd[0].config.overlay_enabled = true;
+        applied.lcd.push(second_lcd);
+        let mut editor = Editor {
+            document: applied.clone(),
+            page: Page::Lcd,
+            index: 0,
+        };
+        editor.document.lcd.swap(0, 1);
+        editor.document.lcd[0].config.enabled = false;
+        editor.document.lcd[0].config.overlay_enabled = true;
+        assert_eq!(
+            serde_json::to_value(editor.applied_switches(&applied)).unwrap(),
+            serde_json::json!({"enabled":true,"overlay":false})
+        );
+        editor.index = 1;
+        assert_eq!(
+            serde_json::to_value(editor.applied_switches(&applied)).unwrap(),
+            serde_json::json!({"enabled":false,"overlay":true})
+        );
+        applied.lcd.clear();
+        assert!(editor.applied_switches(&applied).is_none());
+    }
+
+    #[test]
+    fn applied_switches_ambient_uses_both_applied_gates_and_omits_missing_outputs() {
+        let mut applied = document();
+        applied.ambient.routes[0].zone.reverse = true;
+        let mut editor = Editor {
+            document: applied.clone(),
+            page: Page::Ambient,
+            index: 0,
+        };
+        editor.document.lighting.setup.devices[0].enabled = true;
+        editor.document.ambient.routes[0].zone.reverse = false;
+        editor.document.ambient.routes[0].processing.borders.enabled = true;
+        assert_eq!(
+            serde_json::to_value(editor.applied_switches(&applied)).unwrap(),
+            serde_json::json!({"enabled":false,"reverse":true,"borders":false})
+        );
+        applied.lighting.setup.devices[0].enabled = true;
+        applied.ambient.routes[0].processing.borders.enabled = true;
+        assert_eq!(
+            serde_json::to_value(editor.applied_switches(&applied)).unwrap(),
+            serde_json::json!({"enabled":true,"reverse":true,"borders":true})
+        );
+        applied.lighting.setup.devices.remove(0);
+        assert!(editor.applied_switches(&applied).is_none());
+        editor.page = Page::Devices;
+        assert!(editor.applied_switches(&applied).is_none());
+    }
+
     #[test]
     fn ambient_toggle_controls_both_gates_and_partial_roundtrip_is_lossless() {
         let mut e = Editor {

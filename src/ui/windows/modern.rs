@@ -1460,7 +1460,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
             .iter()
             .map(|field| editor_field(field, editor.page, state.language))
             .collect::<Vec<_>>();
-        json!({
+        let mut dto = json!({
             "page": page_name(editor.page),
             "index": editor.index,
             "deviceId": editor.selected_connection_device(),
@@ -1469,7 +1469,11 @@ fn snapshot(state: &State) -> Result<Value, String> {
             "targets": super::super::editor::Editor::targets(&editor.document, editor.page),
             "fields": fields,
             "dirty": app.editor_dirty
-        })
+        });
+        if let Some(switches) = editor.applied_switches(app.runtime.document()) {
+            dto["appliedSwitches"] = json!(switches);
+        }
+        dto
     });
     let library = session
         .catalog
