@@ -346,6 +346,7 @@ impl Workspace {
             .push(super::ambient_windows::Binding {
                 source: source.into(),
                 device_name: name.into(),
+                fingerprint: None,
             });
         next.validate_draft(document)?;
         self.local = next;
@@ -356,6 +357,36 @@ impl Workspace {
         let n = self.local.monitors.monitors.len();
         self.local.monitors.monitors.retain(|m| m.source != source);
         self.dirty |= n != self.local.monitors.monitors.len();
+    }
+
+    pub(crate) fn stage_confirmed_monitor(
+        &mut self,
+        document: &Document,
+        monitor: &super::ambient_windows::Binding,
+    ) -> Result<(), String> {
+        if monitor.fingerprint.is_none()
+            || !document
+                .ambient
+                .sources
+                .iter()
+                .any(|source| source.key == monitor.source)
+            || self
+                .local
+                .monitors
+                .monitors
+                .iter()
+                .any(|entry| entry.source == monitor.source)
+        {
+            return Err(
+                "The monitor source already has a draft binding or is no longer available.".into(),
+            );
+        }
+        let mut next = self.local.clone();
+        next.monitors.monitors.push(monitor.clone());
+        next.validate_draft(document)?;
+        self.local = next;
+        self.dirty = true;
+        Ok(())
     }
     pub fn orphan_ids(&self, document: &Document) -> Vec<String> {
         self.local

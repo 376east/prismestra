@@ -240,6 +240,8 @@
       "source": "https://github.com/376east/prismestra/blob/550017bb09f933a653ef113290c55137b469cf78/src/lcd/hid_policy.rs",
       "route": "Prismestra TT LCD",
       "status": "implemented",
+      "note": "JPG, BMP, PNG/APNG and GIF. MP4, MOV and AVI are unavailable.",
+      "noteRu": "JPG, BMP, PNG/APNG и GIF. MP4, MOV и AVI недоступны.",
       "detail": "The TH420 V2 Ultra EX ARGB Sync LCD uses USB ID 264A:233C. Prismestra sends images to the display and reads liquid temperature over a separate interface.",
       "detailRu": "Экран TH420 V2 Ultra EX ARGB Sync определяется по USB как 264A:233C. Prismestra выводит изображения и получает температуру жидкости через отдельный интерфейс.",
       "model": "Thermaltake TH420 V2 Ultra EX ARGB Sync",

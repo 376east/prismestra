@@ -74,16 +74,48 @@ function moduleURL(directory, html, basename) {
   return new URL(source, pathToFileURL(`${directory}/`));
 }
 
-async function lookup(t, parameters, lang = 'en') {
+async function lookup(t, parameters, lang = 'en', requestCatalog) {
   const site = stagedSite(t);
   const devices = join(site, 'devices');
   const route = lang === 'ru' ? 'ru/devices/' : 'devices/';
   const html = readFileSync(join(site, route, 'index.html'), 'utf8');
   const browser = page(t, new URL(route + parameters, publishedSite).href, html);
-  t.mock.method(globalThis, 'fetch', async (path) => new Response(readFileSync(join(devices, path))));
+  t.mock.method(globalThis, 'fetch', requestCatalog ?? (async (path) => new Response(readFileSync(join(devices, path)))));
   await import(moduleURL(devices, html, 'lookup.mjs').href);
   await new Promise((resolve) => setImmediate(resolve));
   return browser;
+}
+
+for (const lang of ['en', 'ru']) {
+  test('retry restores only the failed source and keeps the search in ' + lang, async (t) => {
+    const calls = [];
+    let attempts = 0;
+    const { ids, history } = await lookup(t, '?q=X741', lang, async (path, options) => {
+      calls.push([path, options?.cache]);
+      if (path === 'openrgb.json') return Response.json({ devices: [] });
+      if (++attempts < 3) return new Response(null, { status: 503 });
+      return Response.json({ devices: [{ name: 'Fixture X741 Keyboard', type: 'Keyboard', status: 'implemented' }] });
+    });
+    const retry = ids.get('retry-catalog');
+    const count = ids.get('count');
+    const partial = lang === 'ru' ? /Часть каталога не загрузилась/ : /Part of the catalog could not be loaded/;
+    assert.equal(retry.hidden, false);
+    assert.match(count.textContent, partial);
+    assert.equal(ids.get('report-missing').hidden, false);
+    await ids.get('filters').listeners.get('submit')({ preventDefault() {} });
+    assert.equal(retry.hidden, false, 'another failure remains retryable');
+    assert.match(count.textContent, partial);
+    await retry.listeners.get('click')();
+    assert.equal(retry.hidden, true);
+    assert.doesNotMatch(count.textContent, partial);
+    assert.equal(ids.get('report-missing').hidden, true);
+    assert.equal(ids.get('results').childNodes[0].childNodes[0].textContent, 'Fixture X741 Keyboard');
+    assert.equal(ids.get('query').value, 'X741');
+    assert.equal(history.mock.calls.at(-1).arguments.at(-1).search, '?q=X741');
+    assert.deepEqual(calls.filter(([path]) => path === 'prismestra.json'),
+      [['prismestra.json', undefined], ['prismestra.json', 'reload'], ['prismestra.json', 'reload']]);
+    assert.ok(calls.filter(([path]) => path === 'openrgb.json').length <= 1, 'working OpenRGB is not retried');
+  });
 }
 
 function rowNodes(ids, model) {

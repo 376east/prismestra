@@ -98,7 +98,7 @@ vm.runInContext('window.prismestraReceive({kind:"error",message:"Save connection
 vm.runInContext('changeView("schedule");window.prismestraReceive(payload)',context);assert.equal(vm.runInContext('pendingView',context),null,'snapshot acknowledges requested view');
 vm.runInContext('view="devices";state.editor={page:"devices",index:0,targets:["Device"],fields:[],dirty:true};render()',context);const beforeDirtyNavigation=commands.length;vm.runInContext('changeView("sources")',context);assert.equal(vm.runInContext('view',context),'devices');assert.equal(commands.length,beforeDirtyNavigation);assert.ok(find('#native-error').innerHTML.includes('Примените или отмените'));
 // Additional controls use details, keeping basic controls visible and open state across render.
-vm.runInContext('state.editor.dirty=false;view="editor";advancedOpen=false;render()',context);let markup=find('#main').innerHTML;assert.ok(markup.indexOf('data-param="brightness"')<markup.indexOf('<details'));assert.ok(markup.indexOf('data-param="speed"')<markup.indexOf('<details'));assert.ok(markup.indexOf('data-param="fps"')>markup.indexOf('<details'));assert.ok(markup.includes('Основной свет'));assert.ok(markup.includes('Дополнительный свет'));assert.ok(!markup.includes('Дверная лента'));events.toggle({target:{id:'advanced-scene',open:true}});vm.runInContext('render()',context);assert.ok(find('#main').innerHTML.includes('<details id="advanced-scene" open>'));
+vm.runInContext('state.editor.dirty=false;view="editor";advancedOpen=false;render()',context);let markup=find('#main').innerHTML;assert.ok(markup.indexOf('data-param="brightness"')<markup.indexOf('<details id="advanced-scene"'));assert.ok(markup.indexOf('data-param="speed"')<markup.indexOf('<details id="advanced-scene"'));assert.ok(markup.indexOf('data-param="fps"')>markup.indexOf('<details id="advanced-scene"'));assert.ok(markup.includes('Основной свет'));assert.ok(markup.includes('Дополнительный свет'));assert.ok(!markup.includes('Дверная лента'));events.toggle({target:{id:'advanced-scene',open:true}});vm.runInContext('render()',context);assert.ok(find('#main').innerHTML.includes('<details id="advanced-scene" open>'));
 // Palette structure edits reuse scene preview and leave the authoritative profile alone.
 const paletteScene={...structuredClone(scene),colors:[0x081426,0x154760,0x2db6ae,0xe3b769,0xf2d9a2]};
 context.paletteScene=paletteScene;
@@ -231,6 +231,38 @@ const discard={dataset:{action:'discard-fields'},disabled:false,hasAttribute:()=
 const aux={page:'devices',fields:[{id:411,label:'Name',kind:'text',value:'',choices:[],enabled:true},{id:412,label:'Driver',kind:'select',value:'missing',choices:[{label:'First driver',value:'first'}],enabled:true}],actions:[{id:410,label:'Add device',enabled:true}],notes:['No configured devices']};context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeAux:aux,editor:{page:'devices',index:0,targets:[],fields:[],dirty:false}}};vm.runInContext('window.prismestraReceive(payload)',context);assert.ok(find('#main').innerHTML.includes('Add device'));assert.ok(!find('#main').innerHTML.includes('Расширенные настройки'));assert.ok(find('#main').innerHTML.includes('<option value="" disabled selected>Выберите…</option>'));
 const auxName=find('#native-field-0');auxName.value='New device';events.input({target:auxName});const add={dataset:{nativeAction:'410'},disabled:false,hasAttribute:()=>false};events.click({target:{closest:()=>add}});assert.equal(commands.at(-1).op,'native_action');assert.equal(commands.at(-1).id,410);assert.deepEqual(commands.at(-1).fields,[{id:411,value:'New device'}]);vm.runInContext('window.prismestraReceive(payload)',context);
 // Metadata recovery skips invalid and disabled text payloads and clears only after acknowledgment.
+{
+ const form={page:'sources',dirty:true,fields:[
+  {id:1120,label:'Sensor identifier',kind:'text',value:'GPU',choices:[],enabled:true},
+ ],actions:[{id:1107,label:'Discard changes',enabled:true}],notes:['40 °C']};
+ const snapshot=nativeForm=>{
+  context.payload={kind:'snapshot',state:{...initial,nativeForm}};
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ vm.runInContext('formStages.clear();view="sources";pendingView=null;draft.brightness=32',context);
+ snapshot(form);
+ const input=find('#native-field-0');
+ input.value='GPU temp';
+ events.input({target:input});
+ vm.runInContext('changeView("devices")',context);
+ assert.equal(find('#source-leave').open,true);
+ assert.equal(document.activeElement,find('#source-leave-stay'));
+ find('#source-leave-discard').onclick();
+ assert.deepEqual(commands.at(-1),{op:'native_action',id:1107});
+ snapshot(form);
+ assert.equal(find('#native-field-0').value,'GPU temp','an old dirty snapshot must preserve the staged input');
+ assert.equal(vm.runInContext('view',context),'sources');
+ vm.runInContext('window.prismestraReceive({kind:"error",message:"Temporary source reset failure"});changeView("devices")',context);
+ assert.equal(find('#native-field-0').value,'GPU temp','a rejected reset must preserve the staged input');
+ find('#source-leave-discard').onclick();
+ snapshot({...form,dirty:false});
+ assert.deepEqual(commands.at(-1),{op:'page',page:'devices'});
+ assert.equal(vm.runInContext('currentPageStaged()',context),false);
+ assert.equal(vm.runInContext('draft.brightness',context),32);
+ vm.runInContext('pendingView=null',context);
+}
+console.log('PASS: source discard follows a confirmed clean form, preserves text on failure and keeps the scene draft');
+
 const recoveryForm={page:'schedule',dirty:true,fields:[{id:401,label:'Time',kind:'text',value:'10:00',choices:[],enabled:true}],actions:[{id:408,label:'Reset schedule',enabled:true}],notes:[]};context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm:recoveryForm}};vm.runInContext('view="schedule";window.prismestraReceive(payload)',context);const time=find('#native-field-0');time.value='bad-time';events.input({target:time});const beforeScheduleNavigation=commands.length;vm.runInContext('changeView("sources")',context);assert.equal(vm.runInContext('view',context),'schedule');assert.equal(commands.length,beforeScheduleNavigation);
 vm.runInContext('send({op:"native_action",id:408},true)',context);assert.equal(commands.at(-1).fields,undefined);assert.equal(commands.at(-1).editor_fields,undefined);assert.equal(vm.runInContext('stagedDirty()',context),true,'reset waits for ack before discarding local stage');vm.runInContext('window.prismestraReceive(payload)',context);assert.equal(vm.runInContext('stagedDirty()',context),false);
 const retryForm={...structuredClone(recoveryForm),fields:[{...recoveryForm.fields[0],enabled:true}],actions:[{id:409,label:'Retry',enabled:true}]};context.payload={kind:'snapshot',state:{...structuredClone(initial),pending:true,nativeForm:retryForm}};vm.runInContext('window.prismestraReceive(payload)',context);find('#native-field-0').value='invalid';events.input({target:find('#native-field-0')});context.metadata={kind:'status',state:{nativeForm:{...retryForm,fields:[{...retryForm.fields[0],enabled:false}]}}};vm.runInContext('window.prismestraReceive(metadata);send({op:"native_action",id:409},true)',context);assert.deepEqual(commands.at(-1).fields,[],'disabled fault fields cannot block retry');assert.equal(vm.runInContext('stagedDirty()',context),true,'unsent disabled text is retained');vm.runInContext('window.prismestraReceive(payload)',context);
@@ -519,7 +551,8 @@ console.log('PASS: the common Apply uses the active document or native form rath
 {
  const device={id:'sky',label:'SkyDimo',role:'ambient',enabled:false,leds:3};
  const source={key:'screen_source',label:'Источник',value:'',choices:[
-  {value:'',label:'Выберите источник…'},{value:'@scene_edges',label:'Края общей сцены'},
+  {value:'',label:'Выберите источник…'},{value:'screen-1',label:'screen-1'},
+  {value:'@scene_edges',label:'Края общей сцены'},
  ]};
  const enabled={key:'enabled',label:'Включено',value:'false',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
  const snapshot=(selected,active,dirty)=>{
@@ -531,20 +564,171 @@ console.log('PASS: the common Apply uses the active document or native form rath
  vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
  snapshot('','false',true);
  assert.match(mainMarkup,/data-field="screen_source".*Выберите источник….*data-field="enabled".*value="true"\s+disabled/s);
- select('screen_source','@scene_edges');
- assert.deepEqual(commands.at(-1),{op:'set_field',key:'screen_source',value:'@scene_edges',fields:[]});
- snapshot('@scene_edges','false',true);
+ assert.match(mainMarkup,/Для захвата монитора примените его привязку в «Подключениях»/);
+ select('screen_source','screen-1');
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'screen_source',value:'screen-1',fields:[]});
+ snapshot('screen-1','false',true);
  assert.doesNotMatch(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
  select('enabled','true');
  assert.deepEqual(commands.at(-1),{op:'set_field',key:'enabled',value:'true',fields:[]});
- snapshot('@scene_edges','true',true);
+ snapshot('screen-1','true',true);
  find('#footer-apply').onclick();
  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
  vm.runInContext('window.prismestraReceive({kind:"error",message:"Enabled ambient route has no local monitor binding"})',context);
- assert.match(find('#native-error').innerHTML,/нет активной привязки монитора/);
+ assert.match(find('#native-error').innerHTML,/нет активной привязки монитора.*выключенной подсветкой.*Подключения.*найдите монитор/);
+ assert.doesNotMatch(find('#native-error').innerHTML,/retry-document/);
+ select('enabled','false');
+ snapshot('screen-1','false',true);
+ find('#footer-apply').onclick();
+ snapshot('screen-1','false',false);
+ assert.match(mainMarkup,/value="screen-1" selected/,'a disabled draft can be applied before configuring the monitor');
+ const navigate=page=>events.click({target:{closest:()=>({dataset:{view:page},hasAttribute:()=>false})}});
+ navigate('connections');
+ assert.deepEqual(commands.at(-1),{op:'page',page:'connections'});
+ const target={id:1801,label:'Устройство или источник',kind:'select',enabled:true,value:'0',
+  choices:[{value:'0',label:'SkyDimo · sky'},{value:'1',label:'Экран · screen-1'}]};
+ const monitor={id:1803,label:'Найденный монитор',kind:'select',enabled:true,value:'',
+  choices:[{value:'0',label:'DISPLAY1'}]};
+ const scan={id:1802,label:'Найти',enabled:true};
+ const save={id:1811,label:'Сохранить',enabled:false,accepts_staged_text:true};
+ const apply={id:1818,label:'Применить',enabled:true};
+ const connections=(fields,needsApply=false,saved,ready=false)=>{
+  context.payload={kind:'snapshot',state:{...initial,devices:[device],
+   nativeForm:{page:'connections',dirty:ready,needsApply,fields,actions:[scan,{...save,enabled:ready},apply],notes:[]}}};
+  if(saved!==undefined)context.payload.connectionBindingSaved=saved;
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ const selectNative=(id,value)=>events.change({target:Object.assign(new Node(),
+  {tagName:'SELECT',dataset:{nativeField:String(id)},value})});
+ connections([target]);
+ selectNative(target.id,'1');
+ assert.equal(commands.at(-1).id,target.id);
+ assert.equal(commands.at(-1).value,'1');
+ const selected={...target,value:'1'};
+ connections([selected]);
+ events.click({target:{closest:()=>({dataset:{nativeAction:String(scan.id)},hasAttribute:()=>false})}});
+ assert.equal(commands.at(-1).id,scan.id);
+ connections([selected,monitor]);
+ selectNative(monitor.id,'0');
+ assert.equal(commands.at(-1).id,monitor.id);
+ const found={...monitor,value:'0'};
+ connections([selected,found],false,undefined,true);
+ find('#footer-apply').onclick();
+ const saveCommand=commands.at(-1);
+ assert.equal(saveCommand.id,save.id);
+ connections([selected,found],true,saveCommand.request);
+ assert.equal(commands.at(-1).id,apply.id);
+ connections([selected,found]);
+ assert.equal(find('#footer-apply').disabled,true);
+
+ navigate('devices');
+ assert.deepEqual(commands.at(-1),{op:'page',page:'devices'});
+ snapshot('screen-1','false',false);
+ select('enabled','true');
+ snapshot('screen-1','true',true);
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ snapshot('screen-1','true',false);
+ assert.match(mainMarkup,/value="screen-1" selected/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true" selected/);
+
+ select('screen_source','@scene_edges');
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'screen_source',value:'@scene_edges',fields:[]});
+ snapshot('@scene_edges','false',true);
+ assert.match(mainMarkup,/края общей сцены без захвата монитора/);
+ select('enabled','true');
+ snapshot('@scene_edges','true',true);
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ snapshot('@scene_edges','true',false);
+ assert.match(mainMarkup,/value="@scene_edges" selected/);
  vm.runInContext('view="connections"',context);
 }
-console.log('PASS: choose a screen source and enable SkyDimo from the same device draft');
+console.log('PASS: SkyDimo distinguishes monitor binding recovery from shared scene edges');
+
+{
+ const device={id:'sky',label:'SkyDimo',role:'ambient',enabled:false,leds:77};
+ const disabledField={key:'enabled',label:'Включено',value:'false',
+  choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
+ const source={key:'screen_source',label:'Источник',value:'screen-1',
+  choices:[{value:'screen-1',label:'screen-1'},{value:'@scene_edges',label:'Края общей сцены'}]};
+ const suggested={source:'screen-1',status:'suggested',label:'Example Monitor <1>',offer:'1'.repeat(64)};
+ const snapshot=(screenBinding,{sourceValue='screen-1',enabled='false',dirty=false,pending=false}={})=>{
+  context.payload={kind:'snapshot',state:{...initial,pending,profileRevision:'monitor-profile',devices:[device],
+   editor:{page:'devices',index:0,deviceId:device.id,targets:[device.label],dirty,screenBinding,
+    fields:[{...source,value:sourceValue},{...disabledField,value:enabled},{key:'name',label:'Имя',value:device.label}]}}};
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ const error=message=>vm.runInContext(
+  'window.prismestraReceive('+JSON.stringify({kind:'error',message})+')',context);
+ const footer=find('#footer-apply');
+ const status=find('#screen-binding-status');
+ const fault=find('#screen-binding-error');
+ vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
+ snapshot(suggested);
+ assert.match(status.textContent,/Предлагаемый монитор: Example Monitor <1>/);
+ assert.doesNotMatch(mainMarkup,/1{64}|Example Monitor <1>/,'neither the opaque token nor an HTML label belongs in markup');
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
+ assert.equal(footer.disabled,false,'a suggestion can be applied even after a disabled route has already been saved');
+ const name=find('#field-2');
+ name.value='Renamed SkyDimo';
+ events.input({target:name});
+ footer.onclick();
+ const first={op:'apply_fields',monitorOffer:suggested.offer,fields:[{key:'name',value:'Renamed SkyDimo'}]};
+ assert.deepEqual(commands.at(-1),first);
+ error('Turn off the screen output before applying a suggested monitor.');
+ assert.match(fault.textContent,/выключите экранную подсветку/);
+ snapshot(suggested);
+ assert.equal(footer.disabled,false,'a fresh disabled output can retry the same valid suggestion');
+ footer.onclick();
+ assert.deepEqual(commands.at(-1),first);
+ const beforeStale=commands.length;
+ snapshot(suggested);
+ footer.onclick();
+ assert.equal(commands.length,beforeStale,'an intermediate snapshot cannot send a second Apply');
+ assert.equal(find('#field-2').value,'Renamed SkyDimo');
+ error('Screen monitor suggestion changed. Review the current source and try again.');
+ assert.match(fault.textContent,/Предложение монитора изменилось/);
+ assert.deepEqual(commands.at(-1),{op:'snapshot'},'the host needs an explicit refresh after rejecting the old offer');
+ snapshot(suggested);
+ assert.equal(find('#field-2').value,'Renamed SkyDimo','the stale offer rejection retains the edit');
+ const latest={...suggested,label:'Replacement monitor',offer:'2'.repeat(64)};
+ snapshot(latest);
+ assert.match(status.textContent,/Предлагаемый монитор: Replacement monitor/);
+ footer.onclick();
+ assert.deepEqual(commands.at(-1),{...first,monitorOffer:latest.offer});
+ snapshot(latest,{pending:true});
+ snapshot(latest);
+ assert.equal(find('#field-2').value,'Renamed SkyDimo','canceling the native switch preserves staged input');
+ assert.equal(footer.disabled,false);
+ footer.onclick();
+ assert.deepEqual(commands.at(-1),{...first,monitorOffer:latest.offer});
+ snapshot({source:suggested.source,status:'applied',label:latest.label});
+ assert.equal(fault.hidden,true);
+ assert.match(status.textContent,/Активная привязка: Replacement monitor/);
+ assert.doesNotMatch(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
+ assert.equal(footer.disabled,true,'the applied monitor no longer authorizes another binding write');
+ snapshot({source:suggested.source,status:'applied',label:latest.label},{enabled:'true',dirty:true});
+ footer.onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]},'the separate enable uses the normal Apply');
+ snapshot({source:suggested.source,status:'applied',label:latest.label},{enabled:'true'});
+ assert.match(status.textContent,/Активная привязка: Replacement monitor/);
+ for(const [binding,options] of [
+  [{source:suggested.source,status:'unavailable'},{}],
+  [{source:suggested.source,status:'choiceRequired'},{}],
+  [suggested,{sourceValue:'@scene_edges'}],
+  [{...suggested,source:'other-source'},{}],
+  [null,{}],
+  [suggested,{enabled:'true'}],
+ ]) {
+  snapshot(binding,{...options,dirty:true});
+  footer.onclick();
+  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ }
+ snapshot(null);
+ vm.runInContext('view="connections"',context);
+}
+console.log('PASS: proposed monitor applies while off, rejects stale offers, and unlocks normal output Apply after confirmation');
 
 // First-time portable setup uses the existing native action bridge.
 const portableAction={id:1822,label:'Настроить локальный OpenRGB…',enabled:true};
@@ -925,6 +1109,7 @@ console.log('PASS: draft, unbound and bound device states target the correct log
    fields:[{...fields[0],value:String(draftEnabled)}],dirty:!draftEnabled,deviceBinding},
  });
  const help=find('#unavailable-output-help');
+ const guide=find('#output-owner-guide');
  const status=(label,reason)=>receiveDeviceState('status',{deviceActivity:{
   labels:{[target.id]:label,[neighbor.id]:'Кадры отправлены'},
   reasons:reason?{[target.id]:reason}:{},
@@ -935,17 +1120,24 @@ console.log('PASS: draft, unbound and bound device states target the correct log
  assert.equal(help.hidden,false);
  assert.match(help.textContent,/^Если этим выходом управляет другая программа, .*Привязка сохранится\./);
  assert.match(help.textContent,/после перезапуска.*«Настройки» → «Профиль».*«Сохранить активный профиль»\.$/);
+ assert.doesNotMatch(help.textContent,/SignalRGB|Armoury Crate/,'the availability hint does not identify an owner');
+ assert.equal(guide.hidden,false);
+ const guideMarkup=mainMarkup.match(/<details id="output-owner-guide" hidden>([\s\S]*?)<\/details>/)?.[1];
+ assert.match(guideMarkup,/<summary>Управление подсветкой из другой программы<\/summary>/);
+ assert.doesNotMatch(guideMarkup,/data-action|<button|href=/,'help opens locally and has no command or navigation handler');
  snapshot(0,true,'bound',false);
  assert.doesNotMatch(help.textContent,/Сохранить активный профиль/);
  snapshot();
  status('Ожидает повтора','endpointLeaseBusy');
  assert.equal(help.hidden,true);
+ assert.equal(guide.hidden,true);
  status('Ожидает повтора');
  assert.equal(help.hidden,false);
  status('Кадры отправлены');
  assert.equal(help.hidden,true);
  snapshot(1);
  assert.equal(help.hidden,true);
+ assert.equal(guide.hidden,true);
  snapshot(0,false);
  assert.equal(help.hidden,true);
  snapshot(0,true,'unbound');
@@ -1470,7 +1662,8 @@ function selectScene(id){
  const click=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>false})}});
  restoreDraft(base);
  evaluate('view="editor";placementOpen=true;placementSelection="b";render()');
- assert.match(evaluate('renderDeviceLookPanel()'),/Вид устройства · RGB · 2/);
+ assert.match(evaluate('renderDeviceLookPanel(placementDevices())'),/Вид устройства/);
+ assert.match(evaluate('renderPlacementPicker(placementDevices())'),/value="b" selected>RGB · 2/);
  assert.doesNotMatch(evaluate('renderDeviceLook()'),/value="audio_level"/);
  update('device-look-effect','audio_level');
  assert.equal(evaluate('draft.device_looks'),undefined);
@@ -1821,7 +2014,7 @@ console.log('PASS: Settings return focus waits for acknowledgement and respects 
  assert.equal(document.activeElement,select);
  assert.equal(commands.length,beforeChoice,'changing the effect is a draft edit');
  assert.equal(vm.runInContext('draft.speed',context),10,'the effect-specific speed limit applies');
- const parameters=find('#scene-parameters').innerHTML;
+ const parameters=find('#scene-effect-parameters').innerHTML;
  assert.match(parameters,/<details id="advanced-scene" open>/);
  assert.doesNotMatch(parameters,/data-param="noise.frequency"/);
  vm.runInContext('flushPreview()',context);
@@ -1846,11 +2039,11 @@ console.log('PASS: 80 effect choices in provider order, shared escaped labels an
  assert.ok(Number.isInteger(request));
  receiveDeviceState('snapshot',{...initial,scene:camera,draftScene:null,effects,native:true,captureAuthorized:true});
  const status=find('.scene-status');
- assert.equal(status.textContent,'','a snapshot alone does not confirm the requested Apply');
+ assert.equal(status.textContent,'Применяем сцену…','a snapshot alone does not confirm the requested Apply');
  const reply=request=>vm.runInContext(
   'window.prismestraReceive('+JSON.stringify({kind:'scene_activation',request,status:'applied',output:'no_active_rgb'})+')',context);
  reply(request+1);
- assert.equal(status.textContent,'','stale scene replies do not confirm Apply');
+ assert.equal(status.textContent,'Применяем сцену…','stale scene replies do not confirm Apply');
  reply(request);
  assert.equal(status.textContent,'Сцена применена. Нет активных RGB-выходов.');
  assert.equal(find('#footer-apply').disabled,true,'an applied unchanged scene needs no second click');
@@ -1919,6 +2112,55 @@ console.log('PASS: restored capture is inert and can be explicitly applied witho
  assert.equal(vm.runInContext('draft.brightness',context),65,'activation does not replace the editor draft');
 }
 console.log('PASS: scene activation survives an unrelated error, ignores stale replies, and settles only on matching rejection or success');
+
+{
+ const soft={...scene,effect:'noise',brightness:54};
+ const breathing={...scene,effect:'breathing',brightness:68};
+ const active={...initial,scene:soft,activeSceneId:'soft',profileRevision:'scene-ack-profile',
+  lastSceneApplyRequest:0,library:[
+   {id:'soft',name:'Soft light',scene:soft},{id:'breathing',name:'Breathing',scene:breathing},
+  ]};
+ vm.runInContext('view="library";draft=null;sceneActivation=null;previewQueued=false;pendingView=null',context);
+ receiveDeviceState('snapshot',active);
+ const clickApply=id=>events.click({target:{closest:()=>({dataset:{apply:id},hasAttribute:()=>true})}});
+ const reply=request=>vm.runInContext(
+  'window.prismestraReceive('+JSON.stringify({kind:'scene_activation',request,status:'applied',output:'active_rgb'})+')',context);
+ const slider=Object.assign(find('#master-brightness'),{id:'master-brightness'});
+ clickApply('breathing');
+ const activation=commands.at(-1);
+ assert.equal(activation.op,'apply_scene');
+ assert.equal(activation.id,'breathing');
+ reply(activation.request);
+ assert.equal(slider.disabled,true,'the scene ACK cannot make brightness available on the previous snapshot');
+ assert.match(find('#scene-undo-status').textContent,/Обновляем активную сцену/);
+ receiveDeviceState('snapshot',active);
+ receiveDeviceState('status',{scene:breathing,profileRevision:active.profileRevision});
+ slider.value='71';
+ events.input({target:slider});
+ find('#footer-apply').onclick();
+ assert.equal(slider.disabled,true,'neither an older snapshot nor a partial status supplies the active ID');
+ assert.equal(commands.at(-1),activation);
+ const fresh={...active,scene:breathing,activeSceneId:'breathing',lastSceneApplyRequest:activation.request};
+ receiveDeviceState('snapshot',fresh);
+ assert.equal(slider.disabled,false);
+ assert.equal(slider.value,68);
+ assert.doesNotMatch(find('#scene-undo-status').textContent,/Обновляем активную сцену/);
+ slider.value='71';
+ events.input({target:slider});
+ find('#footer-apply').onclick();
+ const brightness=commands.at(-1);
+ assert.deepEqual(brightness,{op:'apply_active_brightness',request:brightness.request,brightness:71,
+  expected_scene:breathing,expected_id:'breathing',profile_revision:active.profileRevision});
+ reply(brightness.request);
+
+ clickApply('soft');
+ const next=commands.at(-1);
+ receiveDeviceState('snapshot',{...active,lastSceneApplyRequest:next.request});
+ assert.equal(slider.disabled,true,'a fresh snapshot does not replace the scene command ACK');
+ reply(next.request);
+ assert.equal(slider.disabled,false,'a fresh snapshot received before the ACK already satisfies the wait');
+}
+console.log('PASS: footer brightness waits for the full scene snapshot after Apply and targets the confirmed scene');
 
 {
  const rainbow={...scene,effect:'rainbow_wave',brightness:71};
@@ -3063,10 +3305,10 @@ async function checkOutputStatusCopy() {
  context.payload={kind:'snapshot',state:{...draftState,canvasPlacement,draftMapRevision:'7',editor:{page:'devices',dirty:false}}};
  evaluate('window.prismestraReceive(payload)');
  assert.match(evaluate('renderPlacementObjects()'),/Strip &lt;1&gt;/);
- assert.match(evaluate('renderPlacementControls()'),/value="strip" selected/);
+ assert.match(evaluate('renderPlacementPicker(placementDevices())'),/value="strip" selected/);
  canvasPlacement.objects.push({id:'overlap',label:'Strip <1>',bounds:[1,1,2,1]});
  events.change({target:{id:'placement-picker',value:'overlap'}});
- assert.match(evaluate('renderPlacementControls()'),/value="overlap" selected>Strip &lt;1&gt; · 1/);
+ assert.match(evaluate('renderPlacementPicker(placementDevices())'),/value="overlap" selected>Strip &lt;1&gt; · 1/);
  assert.match(evaluate('renderPlacementObjects()'),/aria-label="Strip &lt;1&gt; · 2"/);
  canvasPlacement.devicePreview=true;
  canvasPlacement.objects[0].bounds=[0,0,12,10];
@@ -3096,7 +3338,7 @@ async function checkOutputStatusCopy() {
  assert.equal(evaluate('placementSelection'),'strip');
  assert.equal(commands.length,beforeClick,'selecting a cached device sends no request');
  assert.match(evaluate('renderPlacementObjects()'),/id="placement-strip"[^>]*aria-pressed="true"/);
- assert.match(evaluate('renderPlacementControls()'),/id="placement-grow"[^>]*>Увеличить масштаб/);
+ assert.match(evaluate('renderPlacementControls(placementDevices())'),/id="placement-grow"[^>]*>Увеличить масштаб/);
  assert.equal((evaluate('renderPlacementObjects()').match(/data-placement-corner=/g)||[]).length,4);
  evaluate('placementPreview=null;syncPlacementPreview()');
  const page1=commands.at(-1),first24=Array.from({length:24},(_,led)=>({x:1+led%6,y:1+Math.floor(led/6),color:led,led}));
@@ -3713,6 +3955,23 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.match(mainMarkup,/role="status">Provider failure &lt;probe&gt;<\/p>[\s\S]*class="native-form"/);
  assert.match(mainMarkup,isEnglish?/No search results. Select Find sensors when available/:/Нет результатов поиска/);
 
+ const sensorForm={...providerForm,actions:[],fields:[
+  {...providerForm.fields[0],value:'0',choices:[{value:'0',label:'Датчики'}]},
+  {...providerForm.fields[1],value:'0',choices:[{value:'0',label:'gpu · v1'}]},
+  {id:1102,label:'Имя датчика',kind:'text',value:'gpu',enabled:true,choices:[]},
+  {id:1120,label:'Идентификатор',kind:'text',value:'GPU',enabled:true,choices:[]},
+ ],notes:['40 °C','Provider details']};
+ receive('snapshot',{...base,nativeForm:sensorForm});
+ assert.match(mainMarkup,/data-native-field="1102"[^>]+value="gpu" readonly aria-describedby="sensor-name-help"/);
+ const sensorMarkup=mainMarkup;
+ receive('status',{nativeForm:{...sensorForm,notes:['42 °C','Provider details']}});
+ assert.equal(find('#source-reading-status').textContent,'42 °C');
+ assert.equal(mainMarkup,sensorMarkup,'reading-only updates do not replace the source form');
+ const newSensor={...sensorForm,fields:sensorForm.fields.map(field=>
+  [1101,1102].includes(field.id)?{...field,value:''}:field)};
+ receive('status',{nativeForm:newSensor});
+ assert.doesNotMatch(mainMarkup,/data-native-field="1102"[^>]+readonly/,'the new sensor name remains editable');
+
  const seeded=[['current','Моя сцена','noise_map'],['noise','Мягкий свет','noise_map'],
   ['rainbow','Радуга','rainbow_wave'],['breathing','Дыхание','breathing']];
  const library=seeded.map(([id,name,effect])=>({id,name,scene:{...scene,effect}}));
@@ -3727,7 +3986,7 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.match(mainMarkup,/data-preview="scene-2"[^>]+Моя сцена/);
  vm.runInContext('loadEntry(state.library[1]);view="editor";render()',target);
  assert.ok(mainMarkup.includes('<h1>'+translate(['Soft light','Мягкий свет'])+'</h1>'));
- assert.match(mainMarkup,isEnglish?/Apply updates the current lighting scene\. Save to library keeps this draft for later\./:/«Применить» меняет текущую подсветку\. «Сохранить в библиотеку» сохраняет черновик/);
+ assert.match(mainMarkup,isEnglish?/Draft brightness/:/Яркость черновика/);
  assert.match(mainMarkup,isEnglish?/aria-label="Scene draft preview"/:/aria-label="Предпросмотр черновика сцены"/);
  assert.equal(vm.runInContext('draftOrigin.name',target),'Мягкий свет');
  console.log(`PASS: ${isEnglish?'English':'Russian'} LCD and screen lighting presentation, unchanged IPC values and seeded scene labels`);
