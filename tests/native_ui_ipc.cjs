@@ -1150,7 +1150,7 @@ console.log('PASS: conditional occupancy guidance follows only the selected enab
  const output={id:'checkbox-fixture',label:'Fixture',role:'canvas',enabled:true};
  const fields=value=>[{key:'enabled',label:'Включено',value:String(value),choices:[
   {value:'true',label:'Да'},{value:'false',label:'Нет'},
- ]}];
+ ]},{key:'rate',label:'Частота',value:'48',choices:[]}];
  const snapshot=(applied,staged,dirty)=>receiveDeviceState('snapshot',{...initial,profileRevision:'checkbox-profile',
   devices:[{...output,enabled:applied}],draftDevices:[{...output,enabled:staged}],
   editor:{page:'devices',deviceId:output.id,index:0,targets:[output.label],fields:fields(staged),dirty}});
@@ -1165,6 +1165,19 @@ console.log('PASS: conditional occupancy guidance follows only the selected enab
  assert.match(find('#device-enabled-draft').textContent,/Не применено/);
  assert.equal(vm.runInContext('state.devices[0].enabled',context),true);
  assert.match(find('#footer-apply').getAttribute('aria-label'),/изменения устройств/);
+ const rate=find('#field-1');
+ rate.value='invalid';
+ events.input({target:rate});
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[{key:'rate',value:'invalid'}]});
+ vm.runInContext('window.prismestraReceive({kind:"error",message:"Введите корректное число"})',context);
+ assert.match(find('#native-error').innerHTML,/Введите корректное число/);
+ assert.equal(find('#device-enabled-error').hidden,true);
+ assert.equal(rate.value,'invalid');
+ assert.match(find('#device-enabled-draft').textContent,/Не применено/);
+ assert.equal(vm.runInContext('state.editor.fields[0].value',context),'false');
+ rate.value='48';
+ events.input({target:rate});
  find('#footer-apply').onclick();
  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
  vm.runInContext('window.prismestraReceive({kind:"error",message:"Fixture output rejection"})',context);

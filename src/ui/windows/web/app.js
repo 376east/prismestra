@@ -109,6 +109,7 @@ const outputDetails=new Map([
  ['Нет показаний','No readings'],
 ]);
 const editorErrors=new Map([
+ ['Введите корректное число','Enter a valid number.'],
  ['Выберите устройство','Select an output.'],
  ['Выберите устройство экранной подсветки','Select a screen lighting output.'],
  ['Выберите связь с экраном','Select a screen lighting route.'],
@@ -3194,6 +3195,7 @@ window.prismestraReceive = message => {
    if(pendingProfileFile?.request===null)pendingProfileFile=null;
    if(connectionSave!==null){closing=false;showRuntimeError(message.message,true);syncControls();return;}
    const failedDeviceEnable=message.message!=='Enabled ambient route has no local monitor binding'&&
+    !editorErrors.has(message.message)&&
     deviceEnabledApplying&&same(deviceEnabledApplying,deviceEnabledEdit());
    if(failedDeviceEnable)deviceEnabledIssue=deviceEnabledApplying;
    deviceEnabledApplying=null;
@@ -3812,7 +3814,8 @@ function applyFooter() {
  }
  if(view==='settings'){applySettings();return;}
  if(command.op==='apply_fields'&&view==='devices'){
-  deviceEnabledApplying=deviceEnabledEdit();
+  // The host validates submitted text fields before applying the device draft.
+  deviceEnabledApplying=currentGenericStages().length?null:deviceEnabledEdit();
   deviceEnabledIssue=null;
  }
  sendDraftAction(command.op);
