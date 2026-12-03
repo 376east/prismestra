@@ -251,7 +251,6 @@
 .site-footer .text-link { display: inline-flex; align-items: center; min-height: 44px; }
 
 @media (min-width: 100rem) {
-  .home-page .site-wrap { width: clamp(76rem, 76vw, 138rem); }
   .hero { gap: clamp(4.7rem, 4vw, 8rem); }
   .hero h1 { font-size: clamp(4.45rem, 2.85vw, 7.25rem); }
   .hero .lead { font-size: clamp(1.23rem, .75vw, 1.8rem); }
