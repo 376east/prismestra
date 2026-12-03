@@ -1,12 +1,13 @@
 :root {
   color-scheme: dark;
-  --site-bg: #080a0f;
-  --site-surface: #10131d;
-  --site-text: #f4f3fa;
-  --site-muted: #a9adbe;
-  --site-line: #2a2e3b;
-  --site-accent: #c3b9ff;
-  --site-on-accent: #16122b;
+  --site-bg: #000000;
+  --site-surface: #101010;
+  --site-text: #ffffff;
+  --site-muted: #c2c2c2;
+  --site-line: #3b3b3b;
+  --site-field-line: #858585;
+  --site-accent: #93dfe7;
+  --site-on-accent: #000000;
   --site-radius: 14px;
   --site-radius-large: 22px;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -21,7 +22,7 @@ body { margin: 0; }
 button, input, select { font: inherit; }
 a { color: var(--site-accent); text-underline-offset: .2em; }
 :where(a, button, input, select, summary):focus-visible {
-  outline: 2px solid var(--site-accent);
+  outline: 2px solid var(--site-text);
   outline-offset: 4px;
 }
 .site-wrap { width: min(100% - 3.25rem, 76rem); margin-inline: auto; }

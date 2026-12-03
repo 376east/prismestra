@@ -918,8 +918,8 @@ console.log('PASS: draft, unbound and bound device states target the correct log
  const neighbor={...target,id:'neighbor-sdk',label:'Independent fixture'};
  const devices=[target,neighbor];
  const fields=[{key:'enabled',label:'Включено',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]}];
- const snapshot=(index=0,draftEnabled=true,deviceBinding='bound')=>receiveDeviceState('snapshot',{...initial,
-  devices,draftDevices:devices.map((device,i)=>i===index?{...device,enabled:draftEnabled}:device),
+ const snapshot=(index=0,draftEnabled=true,deviceBinding='bound',installedProfile=true)=>receiveDeviceState('snapshot',{...initial,
+  installedProfile,devices,draftDevices:devices.map((device,i)=>i===index?{...device,enabled:draftEnabled}:device),
   deviceActivity:{labels:{[target.id]:'Недоступно',[neighbor.id]:'Кадры отправлены'}},
   editor:{page:'devices',index,deviceId:devices[index].id,targets:devices.map(d=>d.label),
    fields:[{...fields[0],value:String(draftEnabled)}],dirty:!draftEnabled,deviceBinding},
@@ -933,7 +933,11 @@ console.log('PASS: draft, unbound and bound device states target the correct log
  snapshot();
  assert.match(mainMarkup,/data-field="enabled" aria-describedby="unavailable-output-help"/);
  assert.equal(help.hidden,false);
- assert.match(help.textContent,/^Если этим выходом управляет другая программа, .*Привязка сохранится\.$/);
+ assert.match(help.textContent,/^Если этим выходом управляет другая программа, .*Привязка сохранится\./);
+ assert.match(help.textContent,/после перезапуска.*«Настройки» → «Профиль».*«Сохранить активный профиль»\.$/);
+ snapshot(0,true,'bound',false);
+ assert.doesNotMatch(help.textContent,/Сохранить активный профиль/);
+ snapshot();
  status('Ожидает повтора','endpointLeaseBusy');
  assert.equal(help.hidden,true);
  status('Ожидает повтора');

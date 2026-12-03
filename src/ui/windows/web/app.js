@@ -241,9 +241,13 @@ function syncUnavailableOutputHelp() {
  const visible=state.native&&editor.deviceBinding==='bound'&&device?.enabled&&enabled&&
   device.driver?.type==='open_rgb'&&!state.deviceActivity?.reasons?.[id]&&
   (status==='Недоступно'||status==='Ожидает повтора');
- const text=visible?ui(
+ const disableHelp=ui(
   'Если этим выходом управляет другая программа, выберите «Нет» в поле «Включено» и нажмите «Применить». Привязка сохранится.',
-  'If another app controls this output, set Enabled to No and choose Apply. Its binding will be kept.'):'';
+  'If another app controls this output, set Enabled to No and choose Apply. Its binding will be kept.');
+ const saveHelp=state.installedProfile===true?ui(
+  ' Чтобы выход оставался выключенным после перезапуска, откройте «Настройки» → «Профиль» и нажмите «Сохранить активный профиль».',
+  ' To keep it off after a restart, open Settings → Profile and choose Save active profile.'):'';
+ const text=visible?disableHelp+saveHelp:'';
  if(help.textContent!==text)help.textContent=text;
  help.hidden=!text;
 }
