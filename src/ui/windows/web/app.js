@@ -197,7 +197,7 @@ let deviceEnabledApplying = null, deviceEnabledIssue = null;
 let screenOfferInFlight = null, screenBindingIssue = null;
 let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
-let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturnId = null;
+let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturn = null;
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
 let editorOutputInspection = null;
 let activeBrightnessDraft = null, activeBrightnessReceipt = null;
@@ -922,6 +922,7 @@ function syncControls(keepRetryFocus) {
   setTextIfChanged($('#master-value'),brightness+'%');
  }
  if(editorOutputInspection&&!inspectingEditorOutputs())editorOutputInspection=null;
+ if(libraryReturn&&libraryReturn.profile!==state?.profileRevision)libraryReturn=null;
  const draftReturn=$('#return-editor-output-draft');
  if(draftReturn)setBooleanIfChanged(draftReturn,'hidden',!inspectingEditorOutputs());
  if(editorSceneResult&&(!same(editorSceneResult.scene,draft)||
@@ -2465,8 +2466,8 @@ function render() {
  const oldRows=focusedDevice?[...document.querySelectorAll('.device-list [data-device-id]')]:[];
  const headingFocused = node === $('#main h1');
  const returnKey = headingFocused?(view==='settings'?settingsFocusReturn:view==='lcd'?lcdFocusReturn:null):null;
- const returnScene = view==='library' ? libraryReturnId : null;
- if(returnScene!==null)libraryReturnId=null;
+ const returnScene=view==='library'&&libraryReturn?.profile===state?.profileRevision?libraryReturn?.id??null:null;
+ if(view==='library')libraryReturn=null;
  settingsFocusReturn = null;
  lcdFocusReturn = null;
  const hiddenNavFocused = node?.closest?.('nav') && !outputPageAvailable(node.dataset.view);
@@ -2852,9 +2853,11 @@ function changeView(next, source, libraryEntryId=null, retryRoute=null) {
  if(previous==='connections'&&next!=='lcd')lcdConnectionReturn=null;
  if(lcdRoute)lcdRouteRetry=null;
  if(next!=='devices'&&next!=='editor')editorOutputInspection=null;
- const returningToEntry=previous==='editor'&&next==='library'&&libraryReturnId!==null;
- if(previous==='library'&&next==='editor')libraryReturnId=libraryEntryId;
- else if(previous==='editor'&&!returningToEntry)libraryReturnId=null;
+ const returningToEntry=previous==='editor'&&next==='library'&&libraryReturn!==null;
+ const checkingOutputs=inspectingEditorOutputs()&&(
+  (previous==='editor'&&next==='devices')||(previous==='devices'&&next==='editor'));
+ if(previous==='library'&&next==='editor')libraryReturn=libraryEntryId===null?null:{id:libraryEntryId,profile:state.profileRevision};
+ else if((previous==='editor'||previous==='devices')&&!returningToEntry&&!checkingOutputs)libraryReturn=null;
  const opener = previous==='settings' && settingsPages.includes(next) && source?.closest('.settings-links')
   ? '#main .settings-links '+focusKey(source)
   : null;
