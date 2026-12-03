@@ -56,6 +56,11 @@ nav button.active,#appearance-toggle[aria-expanded=true]{background:var(--ui-sel
 #placement-size{align-self:center;white-space:nowrap;font-variant-numeric:tabular-nums}
 .placement-actions p{width:100%;font-size:13px;color:var(--ui-muted)}
 .placement-picker{flex:1 1 11rem;min-width:0}
+.device-look{margin-top:12px;padding:12px}
+.device-look summary{cursor:pointer}
+.device-look[open]>div{display:grid;gap:12px;margin-top:12px}
+.device-look-actions{display:flex;flex-wrap:wrap;gap:8px}
+.device-look-actions:empty{display:none}
 #focus-placement{align-self:end}
 .placement-actions [role=status]:empty{display:none}
 @media(max-width:1000px){.editor-layout.placement-editing{grid-template-columns:1fr}}
