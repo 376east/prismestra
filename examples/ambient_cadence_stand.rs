@@ -90,6 +90,7 @@ fn run() -> Result<(), String> {
             },
             noise_palette: NoisePalette::Custom,
             rainbow_width: 10,
+            device_looks: Default::default(),
         };
         let setup = Setup {
             version: 1,

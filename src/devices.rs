@@ -59,7 +59,7 @@ pub struct Device {
     pub enabled: bool,
 }
 
-fn identifier(value: &str) -> bool {
+pub(crate) fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
         && value

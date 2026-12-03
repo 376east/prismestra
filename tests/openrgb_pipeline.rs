@@ -57,6 +57,7 @@ fn document() -> Document {
         },
         noise_palette: scene::NoisePalette::Custom,
         rainbow_width: 10,
+        device_looks: Default::default(),
     };
     Document::from_lighting(Project {
         version: 1,
