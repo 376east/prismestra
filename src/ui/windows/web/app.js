@@ -109,6 +109,7 @@ const outputDetails=new Map([
  ['Нет показаний','No readings'],
 ]);
 const editorErrors=new Map([
+ ['Введите корректное число','Enter a valid number.'],
  ['Выберите устройство','Select an output.'],
  ['Выберите устройство экранной подсветки','Select a screen lighting output.'],
  ['Выберите связь с экраном','Select a screen lighting route.'],
@@ -189,6 +190,7 @@ const ipcMaxMessageBytes = 65_536; // WebView's incoming queue limit per UTF-8 m
 const ipcEncoder = new TextEncoder();
 const connectionSaveTimeoutMs = 5_000;
 let draftFeedback = null, draftAction = null;
+let deviceEnabledApplying = null, deviceEnabledIssue = null;
 let screenOfferInFlight = null, screenBindingIssue = null;
 let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
@@ -361,6 +363,7 @@ function controlDisabled(node) {
  if(code==='retry-startup-discovery')return !state?.startupDiscoveryRetry||busy()||stagedDirty();
  if(code==='revert-document')return !state || !(busy()||state.editor?.dirty||stagedDirty());
  if(code==='retry-document')return !state || !(busy()||error||state.error);
+ if(node.dataset.enableBlocked!==undefined)return true;
  if(code==='retry-lcd-route')return busy()||!lcdRouteRetry||lcdRouteRetry.previous!==view||
   !lcdRouteAvailable(lcdRouteRetry.lcdRoute)||(view==='lcd'&&selectedLcdId()!==lcdRouteRetry.lcdRoute.device);
  if(['insert-palette-color','move-palette-earlier','move-palette-later'].includes(code)){
@@ -392,7 +395,7 @@ function stageText(input) {
   if(!field)return false;
   const entries=[...document.querySelectorAll('[data-lcd-label]')].map(entry=>({key:entry.dataset.lcdLabel,label:entry.value}));
   return stageText({tagName:'INPUT',dataset:{field:field.key},value:serializeLcdReadings(field,entries)});
- }else if(input.dataset?.field&&input.tagName==='INPUT'){
+ }else if(input.dataset?.field&&input.tagName==='INPUT'&&input.type!=='checkbox'){
   const editor=outputPage(view)?renderedOutputEditor:state?.editor;
   const field=editor?.fields.find(field=>field.key===input.dataset.field);if(!field)return false;
   key=stageKey('generic',field.key,editor);baseline=String(field.value??'');record={kind:'generic',page:editor.page,target:fieldTarget(editor),key:field.key,value:input.value};
@@ -820,11 +823,16 @@ function syncControls(keepRetryFocus) {
  const footerApply=$('#footer-apply');
  const command=footerCommand();
  setTextIfChanged(footerApply,ui('Применить','Apply'));
+ const formApply=command&&(view==='devices'?ui('Применить изменения устройств','Apply device changes'):
+  view==='sources'?ui('Применить правки источника','Apply source changes'):null);
+ if(formApply)setAttributeIfChanged(footerApply,'aria-label',formApply);
+ else if(footerApply.hasAttribute('aria-label'))footerApply.removeAttribute('aria-label');
  setAttributeIfChanged(footerApply,'title',command?.op==='apply_document'?ui('Применить раскладку RGB','Apply RGB layout'):
   command?.op==='apply_active_brightness'?ui('Применить яркость активной сцены','Apply active scene brightness'):
   command?.op==='apply_scene'?ui('Применить сцену','Apply scene'):
   ui('Применить изменения в открытом разделе','Apply changes on this page'));
  setBooleanIfChanged(footerApply,'disabled',!command);
+ if(view==='devices')syncDeviceEnabledFeedback();
  const languageStatus=$('#ui-language-status');
  if(view==='settings'&&state&&languageStatus){
   const text=languagePreferenceStatus();
@@ -919,7 +927,8 @@ function syncControls(keepRetryFocus) {
   if(status.textContent!==message)status.textContent=message;
  }
  paintFooterPreview();
- if(state?.error&&!draftAction&&state.error!==draftFeedback?.problem)showRuntimeError(state.error,true);
+ if(state?.error&&!draftAction&&state.error!==draftFeedback?.problem&&
+    !(deviceEnabledApplying&&same(deviceEnabledApplying,deviceEnabledEdit())))showRuntimeError(state.error,true);
 }
 function palette(scene) {
  if(!sceneUsesPalette(scene))return '';
@@ -1619,11 +1628,15 @@ function renderGenericField(field,index) {
  const outputAvailability=view==='devices'&&field.key==='enabled';
  const screenSource=view==='devices'&&field.key==='screen_source';
  const screen=screenBinding();
- const common=`id="${id}" data-field="${esc(field.key)}"${outputAvailability?' aria-describedby="unavailable-output-help"':
+ const common=`id="${id}" data-field="${esc(field.key)}"${outputAvailability?' aria-describedby="unavailable-output-help device-enabled-draft device-enabled-error"':
   screenSource?' aria-describedby="screen-binding-status screen-binding-error"':''}`;
  const needsScreenSource=outputAvailability&&(state.editor?.fields.some(item=>item.key==='screen_source'&&!item.value)||
   (screen&&screen.status!=='applied'));
- const control=field.choices?.length
+ const checked=field.value==='true';
+ const enableBlocked=outputAvailability&&!checked&&(needsScreenSource||!field.choices?.some(choice=>choice.value==='true'));
+ const control=outputAvailability
+  ? `<div class="device-enabled-control"><input type="checkbox" ${common} data-mutation ${checked?'checked':''} ${enableBlocked?'data-enable-blocked disabled':disabled()}></div>`
+  : field.choices?.length
   ? `<select ${common} data-mutation ${disabled()}>${field.choices.map(choice=>{
    const localized=english&&view==='devices'?deviceFieldChoices.get(field.key+':'+choice.value):
     translation&&field.key==='kind'?{sensor:'Sensor',mean:'Average'}[choice.value]:null;
@@ -1634,8 +1647,31 @@ function renderGenericField(field,index) {
  const bindingExplained=screenSource&&['applied','suggested'].includes(screen?.status)&&screenBindingText(screen);
  const hint=bindingExplained?'':translation?.[1]??deviceFieldHint(field);
  const screenHelp=screenSource?'<small id="screen-binding-status" role="status" hidden></small><small id="screen-binding-error" role="alert" hidden></small>':'';
- const help=outputAvailability?'<small id="unavailable-output-help" role="status" hidden></small>'+renderOutputOwnerGuide():'';
- return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${screenHelp}${hint?`<small>${esc(hint)}</small>`:''}${help}</div>`;
+ const help=outputAvailability?'<small id="device-enabled-draft" role="status" hidden></small><small id="device-enabled-error" role="alert" hidden></small><small id="unavailable-output-help" role="status" hidden></small>'+renderOutputOwnerGuide():'';
+ const supplemental=screenHelp+(hint?`<small>${esc(hint)}</small>`:'')+help;
+ return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${view==='devices'?`<div class="field-help">${supplemental}</div>`:supplemental}</div>`;
+}
+function deviceEnabledEdit() {
+ const editor=state?.editor;
+ if(view!=='devices'||editor?.page!=='devices'||!editor.dirty)return null;
+ const applied=state.devices.find(item=>item.id===editor.deviceId);
+ const value=editor.fields.find(field=>field.key==='enabled')?.value;
+ return applied&&['true','false'].includes(value)&&applied.enabled!==(value==='true')
+  ? [state.profileRevision,editor.deviceId,value]:null;
+}
+function syncDeviceEnabledFeedback() {
+ const edit=deviceEnabledEdit(), status=$('#device-enabled-draft'), failure=$('#device-enabled-error');
+ if(status){
+  setTextIfChanged(status,edit?ui('Не применено','Not applied'):'');
+  setBooleanIfChanged(status,'hidden',!edit);
+ }
+ if(failure){
+  const failed=!!edit&&(same(edit,deviceEnabledIssue)||
+   (same(edit,deviceEnabledApplying)&&!!state.error));
+  setTextIfChanged(failure,failed?ui('Не удалось применить состояние выхода. Проверьте подключение и повторите.',
+   'Could not apply the output setting. Check the connection and try again.'):'');
+  setBooleanIfChanged(failure,'hidden',!failed);
+ }
 }
 function lcdReadingField(editor) {
  const fields=editor?.fields??[];
@@ -2197,7 +2233,7 @@ function renderNativeForm(form=nativeFormForView()) {
  const existingSensor=sensorChoice?.choices.some(choice=>String(choice.value)===sensorChoice.value);
  const notes=form.notes.slice(sources?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
  const reading=sources?sourceReadingText(form):'';
- const sourceStatus=sources?`<p id="source-reading-status" class="parameter-note" role="status"${reading?'':' hidden'}>${esc(reading)}</p>`:'';
+ const sourceStatus=sources?`<div class="source-reading-slot"><p id="source-reading-status" class="parameter-note" role="status"${reading?'':' hidden'}>${esc(reading)}</p></div>`:'';
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note">${ui('Кнопка «Применить» сохранит привязку и предложит переключить подключения, если это доступно.','Apply saves the binding and offers to switch connections when available.')}</p>`
   : '';
@@ -2215,7 +2251,7 @@ function renderNativeForm(form=nativeFormForView()) {
   if(sources&&field.kind==='select'&&!field.choices.some(choice=>
    !['','Выберите…','Choose…'].includes(choice.label.trim()))) {
    const emptyChoices=emptySourceChoices(Number(field.id),sourceMode,searching);
-   return `<div class="native-field"><span>${esc(label)}</span><small>${emptyChoices}</small></div>`;
+   return `<div class="native-field"><span>${esc(label)}</span><span></span><div class="field-help"><small>${emptyChoices}</small></div></div>`;
   }
   if(field.kind==='checkbox')return `<label class="native-group" for="${id}"><input type="checkbox" ${common} ${field.value==='true'?'checked':''}>${esc(label)}</label>`;
   const control=field.kind==='select'?`<select ${common}>${!field.choices.some(choice=>String(choice.value)===String(field.value))?`<option value="" disabled selected>${ui('Выберите…','Choose…')}</option>`:''}${field.choices.map(choice=>{
@@ -2224,7 +2260,9 @@ function renderNativeForm(form=nativeFormForView()) {
     : choice.label;
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
   }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}"${fixedSensorName?' readonly':''}${sensorName?' aria-describedby="sensor-name-help"':''}>`;
-  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}${sensorName?`<small id="sensor-name-help"${fixedSensorName||sourceNameRejected?'':' hidden'}>${sourceNameRule()}</small>`:''}</div>`;
+  const supplemental=(help?`<small id="ble-connection-help">${help}</small>`:'')+
+   (sensorName?`<small id="sensor-name-help"${fixedSensorName||sourceNameRejected?'':' hidden'}>${sourceNameRule()}</small>`:'');
+  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${sources?`<div class="field-help">${supplemental}</div>`:supplemental}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${journal}${form.actions.filter(item=>
   !((form.page==='schedule'&&item.id===applySchedule)||(sources&&[saveSensor,1107].includes(item.id))||
     (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}${sources?'':`<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`}</div>${notes}</div></section>`;
@@ -2409,6 +2447,7 @@ function render() {
  lcdFocusReturn = null;
  const hiddenNavFocused = node?.closest?.('nav') && !outputPageAvailable(node.dataset.view);
  renderedOutputEditor = outputPage(view)&&state?.editor?.page===view?state.editor:null;
+ setAttributeIfChanged($('#main'),'data-form-shell',['devices','sources'].includes(view)?view:'');
  const selectedPage = settingsPages.includes(view)?'settings':view;
  const knownIds = new Set(view==='devices' ? [...state?.devices??[],...state?.draftDevices??[]].map(device=>device.id) : []);
  const candidates = view==='devices' ? (state?.deviceCandidates??[]).filter(candidate=>!knownIds.has(candidate.id)) : [];
@@ -3204,6 +3243,11 @@ window.prismestraReceive = message => {
   if(message.kind==='error'){
    if(pendingProfileFile?.request===null)pendingProfileFile=null;
    if(connectionSave!==null){closing=false;showRuntimeError(message.message,true);syncControls();return;}
+   const failedDeviceEnable=message.message!=='Enabled ambient route has no local monitor binding'&&
+    !editorErrors.has(message.message)&&
+    deviceEnabledApplying&&same(deviceEnabledApplying,deviceEnabledEdit());
+   if(failedDeviceEnable)deviceEnabledIssue=deviceEnabledApplying;
+   deviceEnabledApplying=null;
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
    sourceReset=null;
    settingsInFlight=null;
@@ -3219,7 +3263,7 @@ window.prismestraReceive = message => {
     const language=$('#ui-language');
     if(language)language.value=preferenceValue('language')??state.preferredUiLanguage;
     showError(ui('Не удалось сохранить язык приложения.','Could not save the application language.'),true,{detail:message.message,allowRetry:false});
-   }else if(!screenBindingFailure(message.message)&&!captureDraftError(message.message))showRuntimeError(message.message,true);
+   }else if(!screenBindingFailure(message.message)&&!failedDeviceEnable&&!captureDraftError(message.message))showRuntimeError(message.message,true);
    syncControls();if(placementOpen&&!placementDrag)paintPlacement();return;
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
@@ -3237,6 +3281,8 @@ window.prismestraReceive = message => {
    if(bindingSaved)finishConnectionSave(message.connectionBindingSaved);
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
    state=message.state;
+   if(!same(deviceEnabledApplying,deviceEnabledEdit()))deviceEnabledApplying=null;
+   if(!same(deviceEnabledIssue,deviceEnabledEdit()))deviceEnabledIssue=null;
    reconcileScreenBinding();
    if(english&&state.editor&&outputPage(state.editor.page)){
     const editor=state.editor;
@@ -3796,7 +3842,17 @@ document.addEventListener('change',event=>{
   }
   return;
  }
- if(input.dataset.field){if(input.tagName==='INPUT'){stageText(input);return;}return void send({op:'set_field',key:input.dataset.field,value:input.value},true);}
+ if(input.dataset.field){
+  if(input.type==='checkbox'){
+   if(controlDisabled(input))return;
+   const next=String(input.checked);
+   input.checked=state.editor.fields.find(field=>field.key===input.dataset.field)?.value==='true';
+   deviceEnabledIssue=null;
+   return void send({op:'set_field',key:input.dataset.field,value:next},true);
+  }
+  if(input.tagName==='INPUT'){stageText(input);return;}
+  return void send({op:'set_field',key:input.dataset.field,value:input.value},true);
+ }
  if(input.id==='palette-position'){
   const index=Number(input.value);
   if(Number.isInteger(index)&&index>=0&&index<draft.colors.length){palettePosition=index;syncControls();}
@@ -3829,6 +3885,11 @@ function applyFooter() {
   return;
  }
  if(view==='settings'){applySettings();return;}
+ if(command.op==='apply_fields'&&view==='devices'){
+  // The host validates submitted text fields before applying the device draft.
+  deviceEnabledApplying=currentGenericStages().length?null:deviceEnabledEdit();
+  deviceEnabledIssue=null;
+ }
  sendDraftAction(command.op);
 }
 $('#footer-apply').onclick=applyFooter;
