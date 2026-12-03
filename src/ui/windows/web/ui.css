@@ -187,9 +187,17 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 .master-brightness #sun-icon{display:none}
 .master-brightness input{min-width:44px}
 @media (min-width:781px){.master-brightness{width:270px}}
-@media (min-width:1788px){.shell:has(.editor-layout)~.player{padding-inline:calc((100vw - 1600px + 188px)/2 + 24px) calc((100vw - 1600px - 188px)/2 + 24px)}}
+@media (min-width:1788px){.shell:has(.editor-layout,#main:is([data-form-shell=devices],[data-form-shell=sources]))~.player{padding-inline:calc((100vw - 1600px + 188px)/2 + 24px) calc((100vw - 1600px - 188px)/2 + 24px)}}
 @media (min-width:521px) and (max-width:780px){.master-brightness{width:190px}.master-brightness-label{flex-basis:76px}}
 
 #output-owner-guide{color:var(--ui-muted);font-size:12px;line-height:1.5}
 #output-owner-guide summary{padding-block:4px;color:var(--ui-text);cursor:pointer;text-decoration:underline;text-decoration-color:var(--ui-accent);text-underline-offset:2px}
 #output-owner-guide p{margin-block-start:8px}
+
+#main:is([data-form-shell=devices],[data-form-shell=sources]) .native-properties{max-width:none}
+#main:is([data-form-shell=devices],[data-form-shell=sources]) .native-form{gap:6px 20px}
+#main:is([data-form-shell=devices],[data-form-shell=sources]) .native-form>.native-field{grid-row:span 3;grid-template-rows:subgrid;overflow-wrap:anywhere}
+#main:is([data-form-shell=devices],[data-form-shell=sources]) .field-help{display:grid;align-content:start;gap:4px;padding-block-end:10px}
+#main[data-form-shell=sources] .source-reading-slot{block-size:44px;overflow:auto;scrollbar-gutter:stable}
+.device-enabled-control{display:flex;align-items:center;min-block-size:36px}
+.native-field .device-enabled-control input{width:20px;height:20px;margin:0;padding:0;accent-color:var(--ui-accent)}

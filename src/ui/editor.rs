@@ -113,6 +113,20 @@ impl Editor {
         Ok(())
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn select_lcd(&mut self, id: &str) -> Result<(), String> {
+        if self.page != Page::Lcd {
+            return Err("Откройте раздел LCD".into());
+        }
+        self.index = self
+            .document
+            .lcd
+            .iter()
+            .position(|lcd| lcd.device == id)
+            .ok_or("LCD недоступен")?;
+        Ok(())
+    }
+
     fn device_index(document: &Document, id: &str) -> Option<usize> {
         document
             .lighting
@@ -2685,6 +2699,38 @@ mod tests {
         editor.document = next;
         assert!(editor.selected_device_id().is_none());
         assert!(editor.fields().is_empty());
+    }
+
+    #[test]
+    fn lcd_selection_uses_the_logical_id_when_names_match_and_order_changes() {
+        let mut profile = document();
+        let mut other = profile
+            .lighting
+            .setup
+            .devices
+            .iter()
+            .find(|d| d.id == "lcd")
+            .unwrap()
+            .clone();
+        other.id = "second-lcd".into();
+        profile.lighting.setup.devices.push(other);
+        let mut lcd = profile.lcd[0].clone();
+        lcd.device = "second-lcd".into();
+        profile.lcd.insert(0, lcd);
+        let mut editor = Editor {
+            document: profile,
+            page: Page::Lcd,
+            index: 0,
+        };
+        let targets = Editor::targets(&editor.document, Page::Lcd);
+        assert_eq!(targets.len(), 2);
+        editor.select_lcd("lcd").unwrap();
+        assert_eq!(editor.index, 1);
+        assert!(editor.select_lcd("screen").is_err());
+        assert_eq!(editor.selected_output_id(), Some("lcd"));
+        editor.document.lcd.swap(0, 1);
+        editor.select_lcd("lcd").unwrap();
+        assert_eq!(editor.index, 0);
     }
 
     #[test]
