@@ -28,6 +28,8 @@ function showRussian() {
     summary: 'Синхронизируйте подсветку клавиатуры, ПК и светодиодных лент. Выберите готовый эффект или создайте свой.',
     download: 'Скачать для Windows',
     devices: 'Устройства',
+    'nav-download': 'Установщик для Windows',
+    'nav-release': 'Описание релиза',
     platform: 'Windows 10 / 11 (x64)',
     'manual-download': 'Описание релиза',
     'effect-miami': 'Майами',
@@ -63,6 +65,7 @@ function showRussian() {
     link.href = url;
   }
   document.getElementById('home').href = '?lang=ru';
+  document.getElementById('site-navigation').setAttribute('aria-label', 'Проект');
   devices.href = 'devices/?lang=ru';
   document.getElementById('footer-devices').href = 'devices/?lang=ru';
   document.getElementById('footer-links').setAttribute('aria-label', 'Ссылки проекта');
