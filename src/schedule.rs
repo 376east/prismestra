@@ -96,6 +96,42 @@ pub struct Dispatch {
     pub event: Event,
     pub attempt: u8,
 }
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Impact {
+    immediate: Vec<GroupChange>,
+    next: Option<NextImpact>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct GroupChange {
+    group: &'static str,
+    on: bool,
+}
+
+#[cfg(any(windows, test))]
+impl GroupChange {
+    fn new(target: Target, on: bool) -> Self {
+        Self {
+            group: match target {
+                Target::Pc => "pc",
+                Target::Door => "door",
+            },
+            on,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NextImpact {
+    time_local: String,
+    timezone: String,
+    changes: Vec<GroupChange>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Submitted,
@@ -260,6 +296,49 @@ impl Schedule {
         next.ok_or_else(|| "No following schedule event".into())
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn preview_apply(
+        &self,
+        config: Config,
+        now: i64,
+        group_on: impl Fn(Target) -> bool,
+    ) -> Result<Impact, String> {
+        let mut schedule = self.clone();
+        let mut discard = |_: &[u8]| Ok(());
+        schedule.configure(config, &mut discard)?;
+        let immediate = schedule
+            .prepare(now, &mut discard)?
+            .into_iter()
+            .filter(|dispatch| group_on(dispatch.target) != dispatch.event.on)
+            .map(|dispatch| GroupChange::new(dispatch.target, dispatch.event.on))
+            .collect();
+        if !schedule.durable.config.enabled || schedule.durable.config.paused {
+            return Ok(Impact {
+                immediate,
+                next: None,
+            });
+        }
+
+        let at = schedule.next(now)?;
+        let minute = schedule.local_minute(at)?;
+        let mut changes = Vec::new();
+        for target in [Target::Pc, Target::Door] {
+            let event = schedule.latest(at, target)?;
+            if event.occurrence == at {
+                changes.push(GroupChange::new(target, event.on));
+            }
+        }
+        let next = NextImpact {
+            time_local: format!("{:02}:{:02}", minute / 60, minute % 60),
+            timezone: schedule.durable.config.timezone.clone(),
+            changes,
+        };
+        Ok(Impact {
+            immediate,
+            next: Some(next),
+        })
+    }
+
     /// Persist the whole next state successfully before exposing any dispatch.
     /// A persistence error disables further scheduling in this process.
     pub fn prepare(
@@ -422,6 +501,102 @@ mod tests {
     }
     fn store(_: &[u8]) -> Result<(), String> {
         Ok(())
+    }
+
+    #[test]
+    fn schedule_preview_matches_enable_and_resume_without_changing_the_ledger() {
+        let now = at("2026-12-03T03:00:00+03:00");
+        for config in [
+            Config::default(),
+            Config {
+                enabled: true,
+                paused: true,
+                ..Config::default()
+            },
+        ] {
+            let schedule = Schedule::new(config.clone()).unwrap();
+            let ledger = schedule.encoded().unwrap();
+            let proposed = Config {
+                enabled: true,
+                paused: false,
+                ..config.clone()
+            };
+            let preview = schedule
+                .preview_apply(proposed.clone(), now, |_| true)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(preview).unwrap(),
+                serde_json::json!({
+                    "immediate":[{"group":"pc","on":false},{"group":"door","on":false}],
+                    "next":{"timeLocal":"10:00","timezone":"Europe/Moscow","changes":[{"group":"pc","on":true}]},
+                })
+            );
+            let one = schedule
+                .preview_apply(proposed.clone(), now, |target| target == Target::Door)
+                .unwrap();
+            assert_eq!(one.immediate, [GroupChange::new(Target::Door, false)]);
+            let inactive = schedule.preview_apply(config, now, |_| true).unwrap();
+            assert!(inactive.immediate.is_empty() && inactive.next.is_none());
+            assert_eq!(schedule.encoded().unwrap(), ledger);
+            let mut actual = schedule.clone();
+            actual.configure(proposed, &mut store).unwrap();
+            assert_eq!(
+                actual
+                    .prepare(now, &mut store)
+                    .unwrap()
+                    .iter()
+                    .map(|d| GroupChange::new(d.target, d.event.on))
+                    .collect::<Vec<_>>(),
+                [
+                    GroupChange::new(Target::Pc, false),
+                    GroupChange::new(Target::Door, false)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_preview_respects_uncertain_attempts_backoff_and_iana_gaps() {
+        let now = at("2026-12-03T03:00:00+03:00");
+        let mut schedule = enabled();
+        let attempts = schedule.prepare(now, &mut store).unwrap();
+        schedule
+            .finish(attempts[0], now, Outcome::Unknown, "fixture", &mut store)
+            .unwrap();
+        schedule
+            .finish(attempts[1], now, Outcome::Failed, "fixture", &mut store)
+            .unwrap();
+        let ledger = schedule.encoded().unwrap();
+        let config = schedule.durable.config.clone();
+        let during_backoff = schedule
+            .preview_apply(config.clone(), now + 29, |_| true)
+            .unwrap();
+        assert!(during_backoff.immediate.is_empty());
+        let after_backoff = schedule.preview_apply(config, now + 30, |_| true).unwrap();
+        assert_eq!(
+            after_backoff.immediate,
+            [GroupChange::new(Target::Door, false)]
+        );
+        assert_eq!(schedule.encoded().unwrap(), ledger);
+
+        let spring = Config {
+            enabled: true,
+            paused: false,
+            timezone: "Europe/Berlin".into(),
+            times: [120, 150, 180],
+        };
+        let preview = schedule
+            .preview_apply(spring, at("2026-03-29T01:59:00+01:00"), |_| false)
+            .unwrap();
+        let next = preview.next.unwrap();
+        assert_eq!(next.time_local, "03:00");
+        assert_eq!(
+            next.changes,
+            [
+                GroupChange::new(Target::Pc, false),
+                GroupChange::new(Target::Door, false)
+            ]
+        );
     }
     #[test]
     fn moscow_defaults_midnight_and_sleep_coalescing() {

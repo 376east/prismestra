@@ -1981,6 +1981,71 @@ assert.ok(find('nav').innerHTML.includes('data-view="settings" class="active"'))
 console.log('PASS: hidden output links, discovery access, configured offline routes, removal fallback, settings and schedule');
 
 {
+ const timers=new Map(), stubSet=context.setTimeout, stubClear=context.clearTimeout;
+ let timerId=0, clock=Date.parse('2026-12-03T01:59:40+03:00');
+ context.Date=class extends Date {static now(){return clock;}};
+ context.setTimeout=(fn,delay)=>{timers.set(++timerId,{fn,delay});return timerId;};
+ context.clearTimeout=id=>timers.delete(id);
+ const run=delay=>{
+  const [id,{fn}]=[...timers].find(([,timer])=>timer.delay===delay);
+  timers.delete(id);fn();
+ };
+ const form={page:'schedule',dirty:true,notes:[],fields:[
+  {id:403,label:'Primary lighting',kind:'text',value:'10:00',enabled:true,choices:[]},
+ ],actions:[{id:407,label:'Apply',enabled:true}]};
+ const base={...initial,profileRevision:'schedule-fixture',schedulePreview:true,groups:{pc:true,door:true},nativeForm:form};
+ vm.runInContext('view="schedule";pendingView=null;sceneActivation=null;pendingProfileFile=null;formStages.clear()',context);
+ receiveDeviceState('snapshot',base);
+ assert.match(mainMarkup,/id="schedule-impact"/);
+ assert.equal(find('#footer-apply').disabled,true);
+ run(150);
+ const old=commands.at(-1);
+ assert.equal(old.op,'preview_schedule');
+ assert.deepEqual(old.fields,[]);
+ const time=find('#native-field-0');
+ time.value='10:15';events.input({target:time});
+ run(150);
+ const current=commands.at(-1);
+ assert.deepEqual(current,{op:'preview_schedule',request:old.request+1,profileRevision:'schedule-fixture',fields:[{id:403,value:'10:15'}]});
+ const reply=(request,profileRevision='schedule-fixture',immediate=[{group:'pc',on:false},{group:'door',on:false}])=>{
+  context.payload={kind:'schedule_preview',status:'ok',request,profileRevision,immediate,next:{timeLocal:'10:15',timezone:'Europe/Moscow',changes:[{group:'pc',on:true}]}};
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ reply(old.request);reply(current.request,'other-profile');
+ assert.equal(find('#schedule-impact-now').textContent,'');
+ reply(current.request);
+ assert.match(find('#schedule-impact-now').textContent,/выключатся основной и дополнительный свет/);
+ assert.match(find('#schedule-impact-next').textContent,/10:15 \(Europe\/Moscow\)/);
+ assert.equal(find('#footer-apply').disabled,false);
+ const beforeBoundary=commands.length;
+ clock+=80_000;
+ find('#footer-apply').onclick();
+ assert.equal(commands.length,beforeBoundary,'a click after a clock jump only starts a new forecast');
+ assert.equal(find('#schedule-impact-next').textContent,'');
+ run(150);
+ const refreshed=commands.at(-1);
+ assert.equal(refreshed.op,'preview_schedule');
+ reply(current.request);
+ assert.equal(find('#footer-apply').disabled,true);
+ reply(refreshed.request);
+ assert.equal(find('#footer-apply').disabled,false);
+ time.value='10:30';events.input({target:time});
+ assert.equal(find('#schedule-impact-now').textContent,'');
+ run(150);run(4000);
+ reply(commands.at(-1).request);
+ assert.match(find('#schedule-impact-status').textContent,/недоступен/);
+ assert.equal(find('#footer-apply').disabled,false,'a missing preview never prevents an ordinary Apply');
+ find('#footer-apply').onclick();
+ assert.equal(commands.at(-1).op,'native_action');
+ assert.equal(commands.at(-1).id,407);
+ assert.deepEqual(commands.at(-1).fields,[{id:403,value:'10:30'}]);
+ receiveDeviceState('snapshot',{...base,nativeForm:{...form,dirty:false}});
+ assert.equal(find('#schedule-impact').hidden,true);
+ context.setTimeout=stubSet;context.clearTimeout=stubClear;delete context.Date;
+}
+console.log('PASS: schedule forecast correlates staged fields, ignores old replies and restores ordinary Apply if the preview times out');
+
+{
  vm.runInContext('formStages.clear();view="library";pendingView=null',context);
  const lcdOnly=navFixture([navLcd]);
  receiveDeviceState('snapshot',lcdOnly);
