@@ -652,9 +652,9 @@ console.log('PASS: SkyDimo distinguishes monitor binding recovery from shared sc
   choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
  const source={key:'screen_source',label:'Источник',value:'screen-1',
   choices:[{value:'screen-1',label:'screen-1'},{value:'@scene_edges',label:'Края общей сцены'}]};
- const suggested={source:'screen-1',status:'suggested',label:'Example Monitor <1>',offer:'opaque-offer'};
- const snapshot=(screenBinding,{sourceValue='screen-1',enabled='false',dirty=false}={})=>{
-  context.payload={kind:'snapshot',state:{...initial,profileRevision:'monitor-profile',devices:[device],
+ const suggested={source:'screen-1',status:'suggested',label:'Example Monitor <1>',offer:'1'.repeat(64)};
+ const snapshot=(screenBinding,{sourceValue='screen-1',enabled='false',dirty=false,pending=false}={})=>{
+  context.payload={kind:'snapshot',state:{...initial,pending,profileRevision:'monitor-profile',devices:[device],
    editor:{page:'devices',index:0,deviceId:device.id,targets:[device.label],dirty,screenBinding,
     fields:[{...source,value:sourceValue},{...disabledField,value:enabled},{key:'name',label:'Имя',value:device.label}]}}};
   vm.runInContext('window.prismestraReceive(payload)',context);
@@ -667,7 +667,7 @@ console.log('PASS: SkyDimo distinguishes monitor binding recovery from shared sc
  vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
  snapshot(suggested);
  assert.match(status.textContent,/Предлагаемый монитор: Example Monitor <1>/);
- assert.doesNotMatch(mainMarkup,/opaque-offer|Example Monitor <1>/,'neither the opaque token nor an HTML label belongs in markup');
+ assert.doesNotMatch(mainMarkup,/1{64}|Example Monitor <1>/,'neither the opaque token nor an HTML label belongs in markup');
  assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
  assert.equal(footer.disabled,false,'a suggestion can be applied even after a disabled route has already been saved');
  const name=find('#field-2');
@@ -689,11 +689,18 @@ console.log('PASS: SkyDimo distinguishes monitor binding recovery from shared sc
  assert.equal(find('#field-2').value,'Renamed SkyDimo');
  error('Screen monitor suggestion changed. Review the current source and try again.');
  assert.match(fault.textContent,/Предложение монитора изменилось/);
+ assert.deepEqual(commands.at(-1),{op:'snapshot'},'the host needs an explicit refresh after rejecting the old offer');
  snapshot(suggested);
  assert.equal(find('#field-2').value,'Renamed SkyDimo','the stale offer rejection retains the edit');
- const latest={...suggested,label:'Replacement monitor',offer:'next-offer'};
+ const latest={...suggested,label:'Replacement monitor',offer:'2'.repeat(64)};
  snapshot(latest);
  assert.match(status.textContent,/Предлагаемый монитор: Replacement monitor/);
+ footer.onclick();
+ assert.deepEqual(commands.at(-1),{...first,monitorOffer:latest.offer});
+ snapshot(latest,{pending:true});
+ snapshot(latest);
+ assert.equal(find('#field-2').value,'Renamed SkyDimo','canceling the native switch preserves staged input');
+ assert.equal(footer.disabled,false);
  footer.onclick();
  assert.deepEqual(commands.at(-1),{...first,monitorOffer:latest.offer});
  snapshot({source:suggested.source,status:'applied',label:latest.label});

@@ -466,6 +466,22 @@ function reconcileScreenBinding() {
  if(!same(screen?.scope,screenOfferInFlight?.scope)||(screen?.status==='applied'&&!state.pending))screenOfferInFlight=null;
  if(!same(screen?.scope,screenBindingIssue?.scope)||screen?.status==='applied')screenBindingIssue=null;
 }
+function waitingForMonitorSnapshot(nextState) {
+ const attempted=screenOfferInFlight;
+ if(!attempted)return false;
+ const screen=screenBinding(nextState);
+ if(!same(attempted.scope,screen?.scope))return false;
+ if(nextState.pending){
+  attempted.sawPending=true;
+  return true;
+ }
+ if(screen.status==='applied')return false;
+ if(!attempted.sawPending)return true;
+ // A canceled connection switch leaves the old binding and its staged fields.
+ submittedStages=[];
+ screenOfferInFlight=null;
+ return false;
+}
 function screenBindingFailure(message) {
  const attempted=screenOfferInFlight;
  screenOfferInFlight=null;
@@ -480,6 +496,7 @@ function screenBindingFailure(message) {
    'Screen monitor suggestion changed. Review the current source and try again.');
  if(!text)return false;
  screenBindingIssue={scope:attempted.scope,offer:stale?attempted.offer:null,text};
+ if(stale)send({op:'snapshot'});
  return true;
 }
 function screenBindingText(screen) {
@@ -3130,10 +3147,7 @@ window.prismestraReceive = message => {
    if(Object.hasOwn(message,'connectionBindingSaved')&&!bindingSaved)return;
    if(bindingSaved&&performance.now()>=connectionSave.deadline){expireConnectionSave(connectionSave.request);return;}
    const waitingForBinding=connectionSave!==null&&!bindingSaved;
-   const incomingScreen=screenOfferInFlight?screenBinding(message.state):null;
-   const waitingForMonitor=screenOfferInFlight&&same(screenOfferInFlight.scope,incomingScreen?.scope)&&
-    (incomingScreen.status!=='applied'||message.state.pending);
-   const waitingForCommand=waitingForBinding||waitingForMonitor;
+   const waitingForCommand=waitingForBinding||waitingForMonitorSnapshot(message.state);
    const acknowledged=awaitingCommandAck&&!waitingForCommand;
    if(!waitingForCommand){awaitingCommandAck=false;completeStageAck();}
    if(bindingSaved)finishConnectionSave(message.connectionBindingSaved);
@@ -3197,6 +3211,7 @@ window.prismestraReceive = message => {
    if(finishSourceReset())return;
    render();if(!busy())flushPreview();
   } else if(message.kind==='status'&&state) {
+   if(screenOfferInFlight&&message.state.pending)screenOfferInFlight.sawPending=true;
    const searchChanged=(view==='library'||view==='devices')&&Object.hasOwn(message.state,'startupDiscoveryRetry')
     && state.startupDiscoveryRetry!==message.state.startupDiscoveryRetry;
    const scanActiveChanged=view==='devices'&&Object.hasOwn(message.state,'startupStatus')&&
