@@ -27,6 +27,9 @@ pub struct OutputPlan {
     pub rgb: Vec<RgbOutput>,
     pub lcd: Vec<LcdOutput>,
     pub capture: Option<CaptureFactory>,
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub journal_output_tokens: BTreeMap<String, String>,
 }
 impl OutputPlan {
     pub fn validate(&self, document: &Document) -> Result<(), String> {
@@ -252,7 +255,19 @@ impl Runtime {
                 .map(|(id, s)| (id.clone(), s.keys.clone(), s.factory.clone()))
                 .collect(),
             capture: self.capture_factory.clone(),
+            #[cfg(windows)]
+            journal_output_tokens: self.journal_output_tokens.clone(),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn journal_output_tokens(&self) -> &BTreeMap<String, String> {
+        &self.journal_output_tokens
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn register_journal_output_token(&mut self, id: String, token: String) {
+        self.journal_output_tokens.insert(id, token);
     }
     pub fn output_revision(&self) -> u64 {
         self.output_revision
