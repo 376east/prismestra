@@ -374,10 +374,19 @@ class InstallerPackaging(unittest.TestCase):
     def test_startup_changes_on_update_require_a_current_choice(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
         tasks = source.split("[Tasks]", 1)[1].split("[Files]", 1)[0]
-        for name in ("autostart", "disableautostart"):
+        for name, flags in (
+            ("preservestartup", "exclusive"),
+            ("autostart", "exclusive unchecked checkedonce"),
+            ("disableautostart", "exclusive unchecked checkedonce"),
+        ):
             upgrade = [line for line in tasks.splitlines() if f'Name: "{name}";' in line and "Check: IsStartupUpdate" in line]
             self.assertEqual(len(upgrade), 1)
-            self.assertIn("Flags: unchecked checkedonce;", upgrade[0])
+            self.assertIn('GroupDescription: "{cm:SignInStartupGroup}";', upgrade[0])
+            self.assertIn(f"Flags: {flags};", upgrade[0])
+        self.assertIn(
+            "not WizardIsTaskSelected('preservestartup') then\n      WizardSelectTasks('preservestartup');",
+            source,
+        )
         self.assertRegex(tasks, r'Name: "autostart"; Description: "\{cm:StartAtSignIn\}"; Check: IsFreshStartupInstall')
         prepare = source.split("function PrepareToInstall(", 1)[1]
         conflict = "WizardIsTaskSelected('autostart') and WizardIsTaskSelected('disableautostart')"
