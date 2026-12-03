@@ -204,6 +204,9 @@ async function start() {
     el('home').href = '../?lang=ru';
     el('devices').href = './?lang=ru';
     el('devices').textContent = 'Устройства';
+    el('language-options').setAttribute('aria-label', 'Язык');
+    el('language-en').removeAttribute('aria-current');
+    el('language-ru').setAttribute('aria-current', 'page');
   }
   document.documentElement.lang = lang;
   document.title = t.title + ' · Prismestra';
@@ -216,7 +219,6 @@ async function start() {
   const reportMissing = el('report-missing');
   const clearFilters = el('clear-filters');
   const browse = el('browse');
-  const language = el('language');
   const sourceFilter = el('source-filter');
   const research = el('research');
   const clearSource = el('clear-source');
@@ -272,12 +274,10 @@ async function start() {
   let limit = pageSize;
   function render(appendFrom = 0) {
     const currentUrl = new URL(location.href);
-    const otherLang = lang === 'ru' ? 'en' : 'ru';
-    currentUrl.searchParams.set('lang', otherLang);
-    language.href = currentUrl.href;
-    language.hreflang = otherLang;
-    language.lang = otherLang;
-    language.textContent = otherLang === 'ru' ? 'Русский' : 'English';
+    for (const language of ['en', 'ru']) {
+      currentUrl.searchParams.set('lang', language);
+      el('language-' + language).href = currentUrl.href;
+    }
 
     sourceFilter.hidden = !route;
     el('source-label').textContent = t.sourceFilters[route] ?? '';

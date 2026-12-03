@@ -1,5 +1,4 @@
 const params = new URLSearchParams(location.search);
-const language = document.getElementById('language');
 const devices = document.getElementById('devices');
 const russian = params.get('lang') === 'ru';
 
@@ -64,8 +63,7 @@ function showRussian() {
   document.getElementById('site-navigation').setAttribute('aria-label', 'Проект');
   devices.href = 'devices/?lang=ru';
   document.getElementById('footer-links').setAttribute('aria-label', 'Ссылки проекта');
-  language.href = '?lang=en';
-  language.lang = 'en';
-  language.hreflang = 'en';
-  language.textContent = 'English';
+  document.getElementById('language-options').setAttribute('aria-label', 'Язык');
+  document.getElementById('language-en').removeAttribute('aria-current');
+  document.getElementById('language-ru').setAttribute('aria-current', 'page');
 }
