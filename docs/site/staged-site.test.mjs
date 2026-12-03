@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -115,10 +115,8 @@ test('the staged Russian home links the installer guide and release notes', asyn
   assert.equal(ids.get('manual-download').textContent, 'Описание релиза');
   assert.equal(ids.get('guide').textContent, 'Помощь с установкой');
   assert.match(ids.get('guide').href, /windows-installer\.md$/);
-  assert.match(html, /src="shots\/editor\.webp"/);
-  assert.equal(ids.get('editor-caption').textContent, 'Демонстрационная сцена · Открыть в полном размере');
-  assert.equal(ids.get('editor-image-link').href, new URL('shots/editor.webp', publishedSite).href);
-  assert.equal(readFileSync(join(site, 'shots', 'editor.webp')).toString('ascii', 8, 12), 'WEBP');
+  assert.doesNotMatch(html, /shots\/editor\.webp|View full size/);
+  assert.ok(!existsSync(join(site, 'shots', 'editor.webp')));
 });
 
 test('the staged home forwards a lookup and the devices page searches the release-bound catalog', async (t) => {

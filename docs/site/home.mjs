@@ -41,9 +41,6 @@ function showRussian() {
     'browse-home': 'Умный свет',
     'model-label': 'Модель устройства',
     'model-search': 'Найти устройство',
-    'first-scene': 'Редактор сцен',
-    'editor-summary': 'Настройте цвета, скорость и яркость, затем примените сцену к своей подсветке.',
-    'editor-caption': 'Демонстрационная сцена · Открыть в полном размере',
     guide: 'Помощь с установкой',
     contribute: 'Как помочь проекту',
   };
@@ -51,7 +48,6 @@ function showRussian() {
   document.title = 'Prismestra · Подсветка ПК и комнаты';
   for (const [id, text] of Object.entries(copy)) document.getElementById(id).textContent = text;
   document.getElementById('scene-options').setAttribute('aria-label', 'Сцены подсветки');
-  document.getElementById('editor-shot').alt = 'Редактор сцен Prismestra с эффектом Plum dawn, палитрой, настройками скорости и яркости';
   document.getElementById('scene-art').setAttribute('aria-label', 'Prismestra на фоне разных рабочих мест с синхронной подсветкой');
   document.getElementById('model').placeholder = 'Например, Dark Project KD98A';
   document.getElementById('search-language').value = 'ru';

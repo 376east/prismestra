@@ -10,7 +10,7 @@ Historical hosted Windows tests installed and launched both 0.2.4 installers und
 
 ## What the software checks cover
 
-- **Website and device catalog.** Required PR checks stage all four preview images, exercise direct Setup download and lookup from the staged site, and generate a catalog from a synthetic release Sources ZIP. They also check that the tracked catalog matches the pinned OpenRGB revision. The release workflow verifies the deployed download links and catalog for the published tag.
+- **Website and device catalog.** Required PR checks stage the lighting preview, exercise direct Setup download and lookup from the staged site, and generate a catalog from a synthetic release Sources ZIP. They also check that the tracked catalog matches the pinned OpenRGB revision. The release workflow verifies the deployed download links and catalog for the published tag.
 - **First run.** The resident can save an initial map for supported OpenRGB, Surplife E1 and Thermaltake LCD devices. Existing layouts, disabled outputs and manual edits take precedence. Fixtures cover discovery, generated frames, interrupted saves and migration. [Startup coordinator](../src/ui/windows/first_run.rs) · [First-run tests](../src/app/first_run.rs)
 - **Output recovery.** The engine retries individual RGB and LCD outputs and keeps independent outputs running. Managed OpenRGB can defer initial detection on a busy bus. Mid-scan contention can leave the inventory incomplete until a fresh scan. [Managed OpenRGB](managed-openrgb.md)
 - **Setup.** Build checks verify Setup inputs and package receipts. The release verification above records the observed runtime scenarios for the published installers. [Windows installer](windows-installer.md)
