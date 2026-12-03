@@ -284,6 +284,95 @@ fn metadata_scan_is_explicit_validated_and_cancelled_before_reuse() {
 }
 
 #[test]
+fn confirmed_monitor_survives_reopen_and_neighbour_apply_in_existing_workspace() {
+    let mut doc = document();
+    for key in ["auto", "manual"] {
+        doc.ambient.sources.push(crate::app::ambient::Source {
+            key: key.into(),
+            rate_hz: 25,
+            crop: None,
+            stale_after_ms: 1000,
+        });
+    }
+    let path = path();
+    let mut workspace = Workspace::open(&path, &doc).unwrap();
+    workspace
+        .assign_monitor(&doc, "manual", r"\\.\DISPLAY2")
+        .unwrap();
+    workspace.save(&doc).unwrap();
+    let monitor = crate::app::ambient_windows::Binding {
+        source: "auto".into(),
+        device_name: r"\\.\DISPLAY7".into(),
+        fingerprint: Some("a".repeat(64)),
+    };
+    let before = std::fs::read(&path).unwrap();
+    workspace.stage_confirmed_monitor(&doc, &monitor).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    workspace.save(&doc).unwrap();
+
+    let mut reopened = Workspace::open(&path, &doc).unwrap();
+    assert!(reopened.local.monitors.monitors.contains(&monitor));
+    assert_eq!(
+        reopened.local.monitors.monitors[0].device_name,
+        r"\\.\DISPLAY2"
+    );
+    reopened
+        .assign_monitor(&doc, "manual", r"\\.\DISPLAY9")
+        .unwrap();
+    reopened.save(&doc).unwrap();
+    reopened.check_unchanged(&doc).unwrap();
+    let applied = reopened.local.clone();
+    assert!(applied.monitors.monitors.contains(&monitor));
+    assert!(
+        applied
+            .monitors
+            .monitors
+            .iter()
+            .any(|entry| entry.source == "manual" && entry.device_name == r"\\.\DISPLAY9")
+    );
+
+    reopened.remove_monitor("auto");
+    reopened.save(&doc).unwrap();
+    assert!(
+        !Workspace::open_seeded(&path, &doc, Some(&applied))
+            .unwrap()
+            .local
+            .monitors
+            .monitors
+            .contains(&monitor)
+    );
+}
+
+#[test]
+fn confirmed_monitor_never_overwrites_a_manual_or_concurrently_saved_binding() {
+    let mut doc = document();
+    doc.ambient.sources.push(crate::app::ambient::Source {
+        key: "screen".into(),
+        rate_hz: 25,
+        crop: None,
+        stale_after_ms: 1000,
+    });
+    let path = path();
+    let auto = crate::app::ambient_windows::Binding {
+        source: "screen".into(),
+        device_name: r"\\.\DISPLAY7".into(),
+        fingerprint: Some("a".repeat(64)),
+    };
+    let mut offered = Workspace::open(&path, &doc).unwrap();
+    offered.stage_confirmed_monitor(&doc, &auto).unwrap();
+
+    let mut manual = Workspace::open(&path, &doc).unwrap();
+    manual
+        .assign_monitor(&doc, "screen", r"\\.\DISPLAY9")
+        .unwrap();
+    manual.save(&doc).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    assert!(offered.save(&doc).is_err());
+    assert!(manual.stage_confirmed_monitor(&doc, &auto).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+}
+
+#[test]
 fn monitor_replacement_and_removed_source_preserve_the_portable_profile() {
     let mut doc = document();
     doc.ambient.sources.push(crate::app::ambient::Source {
