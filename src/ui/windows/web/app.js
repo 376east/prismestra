@@ -2804,6 +2804,13 @@ function stayInDraft() {
  closeDraftSwitch();
  changeView('editor');
 }
+// The native snapshot may serialize the same scene with a different object key order.
+function sameScenePayload(a,b) {
+ if(a===b)return true;
+ if(!a||!b||typeof a!=='object'||typeof b!=='object'||Array.isArray(a)!==Array.isArray(b))return false;
+ const keys=Object.keys(a);
+ return keys.length===Object.keys(b).length&&keys.every(key=>Object.hasOwn(b,key)&&sameScenePayload(a[key],b[key]));
+}
 function saveDraft(name,id=null,nextId=null,editCreatedFrom=null) {
  const scene=clone(draft);
  if(!send({op:'save_scene',id,name,scene},true))return false;
@@ -2916,7 +2923,7 @@ window.prismestraReceive = message => {
    }
    if(savedSceneRequest){
     const {id,name,scene,ids,nextId,editCreatedFrom}=savedSceneRequest;
-    const saved=state.library.find(item=>(id?item.id===id:!ids.includes(item.id))&&item.name===name&&same(item.scene,scene));
+    const saved=state.library.find(item=>(id?item.id===id:!ids.includes(item.id))&&item.name===name&&sameScenePayload(item.scene,scene));
     if(saved){
      savedSceneRequest=null;
      const savedMessage=ui('Сохранено в библиотеку.','Saved to your library.');
@@ -2925,6 +2932,7 @@ window.prismestraReceive = message => {
       $('#scene-effect')?.focus();
       return;
      }
+     if(sameScenePayload(draft,scene))draft=clone(saved.scene);
      setDraftOrigin({id:saved.id,name:saved.name,scene:saved.scene});
      requestPreview();
      const next=resolveSceneTarget(nextId);
