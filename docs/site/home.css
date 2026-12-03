@@ -129,6 +129,48 @@
   height: .94em;
   filter: brightness(0) invert(1) drop-shadow(0 2px .28em #090b12ce);
 }
+.scene-pause {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.scene-pause:focus-visible { outline-offset: -4px; }
+.scene-pause-icon {
+  position: absolute;
+  right: .6rem;
+  bottom: .6rem;
+  display: grid;
+  place-items: center;
+  width: 1.8rem;
+  height: 1.8rem;
+  border-radius: .45rem;
+  background: #101010d9;
+}
+.scene-pause-icon::before {
+  content: "";
+  width: .56rem;
+  height: .68rem;
+  border-inline: 2px solid currentColor;
+}
+.scene-pause[aria-pressed="true"] .scene-pause-icon::before {
+  width: 0;
+  height: 0;
+  border-block: .34rem solid transparent;
+  border-inline: .5rem solid transparent;
+  border-inline-start-color: currentColor;
+  border-inline-end: 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  .scene-pause-icon { opacity: 0; }
+  .scene-pause:is(:hover, :focus-visible, [aria-pressed="true"]) .scene-pause-icon { opacity: 1; }
+}
 .scene-light::before {
   content: "";
   position: absolute;

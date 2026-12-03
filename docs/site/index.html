@@ -8,9 +8,9 @@
   <title>Prismestra · Lighting for your PC and room</title>
   <link rel="icon" type="image/svg+xml" href="site-icon.svg?v=monochrome" sizes="any">
   <link rel="stylesheet" href="site.css?v=turquoise">
-  <link rel="stylesheet" href="home.css?v=scene-spectrum">
-  <script type="module" src="home.mjs?v=language-paths"></script>
-  <script type="module" src="scene-preview.mjs?v=light-zones"></script>
+  <link rel="stylesheet" href="home.css?v=scene-pause">
+  <script type="module" src="home.mjs?v=scene-pause"></script>
+  <script type="module" src="scene-preview.mjs?v=scene-pause"></script>
 </head>
 <body class="home-page">
   <nav class="site-nav" id="site-navigation" aria-label="Project">
@@ -37,7 +37,7 @@
         <input class="scene-choice" type="radio" name="effect" id="scene-miami" checked>
         <input class="scene-choice" type="radio" name="effect" id="scene-breathing">
         <input class="scene-choice" type="radio" name="effect" id="scene-rainbow">
-        <div class="scene-frame" id="scene-art" role="img" aria-label="Prismestra over a montage of different desks with synchronized lighting">
+        <div class="scene-frame" id="scene-art" role="group" aria-label="Prismestra over a montage of different desks with synchronized lighting">
           <div class="scene-shot is-current" data-shot="1" aria-hidden="true">
             <picture>
               <source media="(min-width: 100rem)" srcset="shots/rooms/room-01-wide.webp">
@@ -47,6 +47,9 @@
           </div>
           <div class="scene-shot" aria-hidden="true"><div class="scene-light"></div></div>
           <div class="scene-wordmark" aria-hidden="true"><img src="favicon.svg" alt="" width="40" height="40">Prismestra</div>
+          <button type="button" class="scene-pause" id="scene-pause" aria-label="Pause scene animation" aria-pressed="false" hidden>
+            <span class="scene-pause-icon" aria-hidden="true"></span>
+          </button>
         </div>
         <figcaption class="scene-controls">
           <div class="scene-options" id="scene-options" role="group" aria-label="Lighting scenes">
