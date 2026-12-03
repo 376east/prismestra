@@ -21,6 +21,14 @@ fn revision(profile: u64, document: u64) -> String {
 }
 
 impl Undo {
+    pub(super) fn discard_deleted(pending: &mut Option<Self>, id: &str) {
+        if pending.as_ref().is_some_and(|undo| {
+            undo.previous_id.as_deref() == Some(id) || undo.applied_id.as_deref() == Some(id)
+        }) {
+            *pending = None;
+        }
+    }
+
     pub(super) fn record(
         app: &App,
         session: &mut Session,
@@ -214,5 +222,49 @@ mod tests {
         let invalid = r#"{"op":"undo_active_scene","request":20,"token":false}"#;
         assert!(serde_json::from_str::<Command>(invalid).is_err());
         assert_eq!(scene_activation_request(None, invalid), Some(20));
+    }
+
+    #[test]
+    fn deleting_the_original_scene_invalidates_undo_even_if_the_id_is_reused() {
+        use crate::ui::catalog::Catalog;
+        let mut runtime = runtime();
+        let original = runtime.project().scene.clone();
+        let applied = Scene {
+            brightness: (original.brightness + 1) % 101,
+            ..original.clone()
+        };
+        let replacement = Scene {
+            brightness: (original.brightness + 2) % 101,
+            ..original.clone()
+        };
+        let path = std::env::temp_dir().join(format!(
+            "prismestra-undo-{}-{}.json",
+            std::process::id(),
+            crate::clock::monotonic_us()
+        ));
+        let mut catalog = Catalog::seeded(&original);
+        let original_id = catalog
+            .save_entry(&path, None, "A".into(), original.clone())
+            .unwrap();
+        let applied_id = catalog
+            .save_entry(&path, None, "B".into(), applied.clone())
+            .unwrap();
+        runtime.set_scene(applied.clone()).unwrap();
+        let mut undo = Some(Undo {
+            previous_id: Some(original_id.clone()),
+            applied_id: Some(applied_id),
+            ..saved(&runtime, original)
+        });
+        Undo::discard_deleted(&mut undo, "unrelated");
+        assert!(undo.is_some());
+        catalog.remove(&path, &original_id).unwrap();
+        Undo::discard_deleted(&mut undo, &original_id);
+        let reused = catalog
+            .save_entry(&path, None, "C".into(), replacement)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(reused, original_id);
+        assert!(undo.is_none());
+        assert_eq!(runtime.project().scene, applied);
     }
 }

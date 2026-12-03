@@ -2030,6 +2030,7 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             s.catalog.remove(&s.catalog_path, &id)?;
             s.catalog_view.remove(&id);
             detach_deleted_brightness_scene(&mut app.active_library_scene, &id);
+            scene_undo::Undo::discard_deleted(&mut s.scene_undo, &id);
         }
         Command::Classic { page: requested } => {
             let (_, id) = page(&requested)?;
