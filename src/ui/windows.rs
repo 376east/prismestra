@@ -51,6 +51,7 @@ mod resident;
 pub(crate) use resident::{Instance, shutdown_installed};
 mod locale;
 mod runtime_client;
+mod screen_binding;
 mod shell_text;
 mod update_schedule;
 mod updates;
@@ -1820,6 +1821,14 @@ impl App {
         );
     }
     fn editor_command(&mut self, id: i32, notice: u16) -> Result<bool, String> {
+        self.editor_command_with_monitor_offer(id, notice, None)
+    }
+    fn editor_command_with_monitor_offer(
+        &mut self,
+        id: i32,
+        notice: u16,
+        monitor_offer: Option<&str>,
+    ) -> Result<bool, String> {
         if self.runtime.pending_configuration() && ![E_RESET, E_RETRY].contains(&id) {
             return Err("Дождитесь применения параметров или нажмите «Сбросить».".into());
         }
@@ -1880,7 +1889,12 @@ impl App {
                     .merged(self.runtime.document())?;
                 let reading_scope = self.prepare_lcd_sensor_scope(&mut next)?;
                 let journal = journal_path(&self.state_dir, self.path.as_deref(), &next);
-                self.apply_editor_document(next, journal)?;
+                if let Some(offer) = monitor_offer {
+                    let local = self.confirm_screen_binding(&next, offer)?;
+                    self.apply_editor_monitor_binding(next, local, journal)?;
+                } else {
+                    self.apply_editor_document(next, journal)?;
+                }
                 if let Some(scope) = reading_scope {
                     self.await_lcd_sensor_scope(scope);
                 }
@@ -3510,6 +3524,14 @@ unsafe fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     {
         let result = unsafe { DefWindowProcW(hwnd, msg, w, l) };
         window_placement::fit_current(hwnd);
+        if msg == WM_DISPLAYCHANGE
+            && let Ok(mut slot) = state.app.try_borrow_mut()
+            && let Some(app) = slot.as_mut()
+            && app.web_mode
+            && matches!(app.page, Page::Devices | Page::Ambient)
+        {
+            app.context_revision = app.context_revision.wrapping_add(1);
+        }
         return result;
     }
     if msg == WM_ERASEBKGND {

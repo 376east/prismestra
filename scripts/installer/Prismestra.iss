@@ -31,6 +31,7 @@ SetupLogging=yes
 LanguageDetectionMethod=uilanguage
 ShowLanguageDialog=no
 UsePreviousLanguage=no
+UsePreviousTasks=no
 #ifndef LifecycleTest
 DisableReadyPage=yes
 #endif
@@ -56,6 +57,26 @@ en.EnableSignInStartup=Turn on
 ru.EnableSignInStartup=Включить
 en.DisableSignInStartup=Turn off
 ru.DisableSignInStartup=Выключить
+en.UpdatePageTitle=Update Prismestra
+ru.UpdatePageTitle=Обновить Prismestra
+en.UpdatePageDescription=Your scenes and settings will be kept.
+ru.UpdatePageDescription=Ваши сцены и настройки сохранятся.
+en.UpdateButton=Update
+ru.UpdateButton=Обновить
+en.ShowUpdateOptions=Change startup and shortcuts
+ru.ShowUpdateOptions=Настроить автозапуск и ярлыки
+en.HideUpdateOptions=Hide startup and shortcut settings
+ru.HideUpdateOptions=Скрыть настройки автозапуска и ярлыков
+en.StartMenuShortcutGroup=Start menu shortcut
+ru.StartMenuShortcutGroup=Ярлык в меню «Пуск»
+en.DesktopShortcutGroup=Desktop shortcut
+ru.DesktopShortcutGroup=Ярлык на рабочем столе
+en.KeepShortcut=Keep as is
+ru.KeepShortcut=Оставить как есть
+en.AddShortcut=Create shortcut
+ru.AddShortcut=Создать ярлык
+en.RemoveShortcut=Remove shortcut
+ru.RemoveShortcut=Удалить ярлык
 en.InstallPawnIO=Enable supported RAM and motherboard lighting (installs PawnIO)
 ru.InstallPawnIO=Включить подсветку поддерживаемых модулей памяти и плат (установить PawnIO)
 en.LaunchAfterSetup=Open Prismestra after installation
@@ -76,6 +97,8 @@ en.DowngradeAdvice=Use Setup for your installed version or a newer release.
 ru.DowngradeAdvice=Запустите установщик текущей или более новой версии.
 en.ConflictingStartupOptions=Select only one sign-in startup option.
 ru.ConflictingStartupOptions=Выберите только один вариант запуска при входе.
+en.ConflictingShortcutOptions=Choose only one action for each shortcut.
+ru.ConflictingShortcutOptions=Выберите по одному действию для каждого ярлыка.
 en.ExistingInstallUnverified=Setup could not verify the existing installation. If an update was interrupted, run the same Setup again. See the Setup log for details.
 ru.ExistingInstallUnverified=Не удалось проверить существующую установку. Если обновление прервалось, снова запустите тот же установщик. Подробности есть в журнале установки.
 en.ManagedUpdateAccount=Open Setup from the ordinary Windows session that owns Prismestra and use the same account for elevation. The existing managed PC installation must be available.
@@ -137,9 +160,14 @@ Name: "autostart"; Description: "{cm:StartAtSignIn}"; Check: IsFreshStartupInsta
 Name: "preservestartup"; Description: "{cm:KeepSignInStartup}"; GroupDescription: "{cm:SignInStartupGroup}"; Flags: exclusive; Check: IsStartupUpdate
 Name: "autostart"; Description: "{cm:EnableSignInStartup}"; GroupDescription: "{cm:SignInStartupGroup}"; Flags: exclusive unchecked checkedonce; Check: IsStartupUpdate
 Name: "disableautostart"; Description: "{cm:DisableSignInStartup}"; GroupDescription: "{cm:SignInStartupGroup}"; Flags: exclusive unchecked checkedonce; Check: IsStartupUpdate
-Name: "startmenuicon"; Description: "{cm:CreateStartMenuShortcut}"
+Name: "startmenuicon"; Description: "{cm:CreateStartMenuShortcut}"; Check: IsFreshStartupInstall
+Name: "keepstartmenu"; Description: "{cm:KeepShortcut}"; GroupDescription: "{cm:StartMenuShortcutGroup}"; Flags: exclusive; Check: IsStartupUpdate
+Name: "startmenuicon"; Description: "{cm:AddShortcut}"; GroupDescription: "{cm:StartMenuShortcutGroup}"; Flags: exclusive unchecked; Check: IsStartupUpdate
+Name: "removestartmenu"; Description: "{cm:RemoveShortcut}"; GroupDescription: "{cm:StartMenuShortcutGroup}"; Flags: exclusive unchecked; Check: IsStartupUpdate
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Check: IsFreshStartupInstall
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked; Check: IsStartupUpdate
+Name: "keepdesktop"; Description: "{cm:KeepShortcut}"; GroupDescription: "{cm:DesktopShortcutGroup}"; Flags: exclusive; Check: IsStartupUpdate
+Name: "desktopicon"; Description: "{cm:AddShortcut}"; GroupDescription: "{cm:DesktopShortcutGroup}"; Flags: exclusive unchecked; Check: IsStartupUpdate
+Name: "removedesktop"; Description: "{cm:RemoveShortcut}"; GroupDescription: "{cm:DesktopShortcutGroup}"; Flags: exclusive unchecked; Check: IsStartupUpdate
 #endif
 #ifdef LifecycleTest
 Name: "launch"; Description: "{cm:LaunchAfterSetup}"
@@ -209,6 +237,7 @@ var
   StartupPreferenceDeferred: Boolean;
   SetupOriginalSID: String;
   StartupUpdate: Boolean;
+  UpdateOptionsButton: TNewButton;
 #endif
 
 function InstallPath: String;
@@ -261,6 +290,55 @@ end;
 function IsFreshStartupInstall: Boolean;
 begin
   Result := not StartupUpdate;
+end;
+
+procedure ToggleUpdateOptions(Sender: TObject);
+begin
+  WizardForm.TasksList.Visible := not WizardForm.TasksList.Visible;
+  if WizardForm.TasksList.Visible then
+    UpdateOptionsButton.Caption := CustomMessage('HideUpdateOptions')
+  else
+    UpdateOptionsButton.Caption := CustomMessage('ShowUpdateOptions');
+end;
+
+procedure InitializeWizard;
+begin
+  if not StartupUpdate then Exit;
+  UpdateOptionsButton := TNewButton.Create(WizardForm);
+  UpdateOptionsButton.Parent := WizardForm.TasksList.Parent;
+  UpdateOptionsButton.Left := WizardForm.TasksList.Left;
+  UpdateOptionsButton.Top := WizardForm.SelectTasksLabel.Top;
+  UpdateOptionsButton.Width := ScaleX(262);
+  UpdateOptionsButton.Height := ScaleY(24);
+  UpdateOptionsButton.TabOrder := WizardForm.TasksList.TabOrder;
+  UpdateOptionsButton.Caption := CustomMessage('ShowUpdateOptions');
+  UpdateOptionsButton.OnClick := @ToggleUpdateOptions;
+  WizardForm.TasksList.Height := WizardForm.TasksList.Height -
+    (UpdateOptionsButton.Top + UpdateOptionsButton.Height + ScaleY(8) - WizardForm.TasksList.Top);
+  WizardForm.TasksList.Top := UpdateOptionsButton.Top + UpdateOptionsButton.Height + ScaleY(8);
+  WizardForm.TasksList.Visible := False;
+  WizardForm.SelectTasksLabel.Visible := False;
+end;
+
+function StartMenuShortcutPath: String;
+begin
+  Result := ExpandConstant('{autoprograms}\{#ShortcutName}.lnk');
+end;
+
+procedure RemoveSelectedShortcuts;
+var
+  Shortcut: String;
+begin
+  if WizardIsTaskSelected('removestartmenu') then begin
+    Shortcut := StartMenuShortcutPath;
+    if FileExists(Shortcut) and not DeleteFile(Shortcut) then
+      Log('Could not remove the previous Prismestra Start menu shortcut.');
+  end;
+  if WizardIsTaskSelected('removedesktop') then begin
+    Shortcut := ExpandConstant('{autodesktop}\{#ShortcutName}.lnk');
+    if FileExists(Shortcut) and not DeleteFile(Shortcut) then
+      Log('Could not remove the previous Prismestra desktop shortcut.');
+  end;
 end;
 #endif
 
@@ -679,6 +757,13 @@ begin
     Log(Result);
     Exit;
   end;
+  if StartupUpdate and
+    ((WizardIsTaskSelected('startmenuicon') and WizardIsTaskSelected('removestartmenu')) or
+     (WizardIsTaskSelected('desktopicon') and WizardIsTaskSelected('removedesktop'))) then begin
+    Result := CustomMessage('ConflictingShortcutOptions');
+    Log(Result);
+    Exit;
+  end;
 
   if not GuardInstall('Check') or not ReadUpdateOwner(UpdateOwner) or
     not RunSetupUpgrade('--inspect-upgrade', UpdateOwner, State) or
@@ -782,7 +867,13 @@ begin
       not WizardIsTaskSelected('disableautostart') and
       not WizardIsTaskSelected('preservestartup') then
       WizardSelectTasks('preservestartup');
-    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+    if StartupUpdate then begin
+      WizardForm.PageDescriptionLabel.Caption := CustomMessage('UpdatePageDescription');
+      WizardForm.PageNameLabel.Caption := CustomMessage('UpdatePageTitle');
+      WizardForm.NextButton.Caption := CustomMessage('UpdateButton');
+      WizardForm.ActiveControl := WizardForm.NextButton;
+    end else
+      WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
   end;
   if CurPageID <> wpFinished then Exit;
   if not UpdateFinalized then begin
@@ -796,7 +887,7 @@ begin
   else if SetupOriginalSID = '' then
     Message := CustomMessage('OpenFromUsualAccount');
   if RebootRequired or (SetupOriginalSID = '') then begin
-    if WizardIsTaskSelected('startmenuicon') then
+    if FileExists(StartMenuShortcutPath) then
       Message := Message + ' ' + CustomMessage('OpenFromStartMenu')
     else
       Message := Message + ' ' +
@@ -817,7 +908,7 @@ var
 #ifdef LifecycleTest
   StartupReady: Boolean;
 #else
-  State, StartMenuShortcut: String;
+  State: String;
 #endif
 begin
   if Step = ssPostInstall then begin
@@ -828,10 +919,7 @@ begin
       RaiseException(UnfinishedUpdateMessage);
     UpdateFinalized := True;
     if not ManagedUpdate then InstallPolicy;
-    StartMenuShortcut := ExpandConstant('{autoprograms}\{#ShortcutName}.lnk');
-    if StartupUpdate and not WizardIsTaskSelected('startmenuicon') and
-      FileExists(StartMenuShortcut) and not DeleteFile(StartMenuShortcut) then
-      Log('Could not remove the previous Prismestra Start menu shortcut.');
+    if StartupUpdate then RemoveSelectedShortcuts;
     SetupOriginalSID := OriginalStartupSID;
     ApplyStartupPreference(SetupOriginalSID);
 #else

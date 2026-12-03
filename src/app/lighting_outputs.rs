@@ -89,7 +89,7 @@ impl Local {
             if !super::ambient::key(&monitor.source) || !seen.insert(&monitor.source) {
                 return Err("Invalid/duplicate monitor draft source".into());
             }
-            crate::capture::validate_name(&monitor.device_name)?;
+            monitor.validate_identity()?;
         }
         let monitors = ambient_windows::Bindings {
             monitors: self

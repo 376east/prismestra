@@ -5,6 +5,7 @@ use crate::{
     clock::monotonic_ms,
     lighting::ambient::{Image, Rect},
 };
+use sha2::{Digest, Sha256};
 use std::{marker::PhantomData, rc::Rc, sync::Arc, time::Instant};
 use windows::{
     Win32::{
@@ -17,7 +18,7 @@ use windows::{
         },
         System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
     },
-    core::{BOOL, Interface},
+    core::{BOOL, Interface, PCWSTR},
 };
 
 fn message(action: &str, error: impl std::fmt::Display) -> String {
@@ -88,7 +89,38 @@ pub fn monitors() -> Result<Vec<Monitor>, String> {
     }
     result
 }
-fn selected_monitor(name: &str) -> Result<Monitor, String> {
+pub(crate) fn monitor_identity(name: &str) -> Option<(String, String)> {
+    validate_name(name).ok()?;
+    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let mut found = None;
+    for index in 0..32 {
+        let mut display = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let flags = windows_sys::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+        if !unsafe { EnumDisplayDevicesW(PCWSTR(name.as_ptr()), index, &mut display, flags) }
+            .as_bool()
+        {
+            return found;
+        }
+        if !display.StateFlags.contains(DISPLAY_DEVICE_ACTIVE) {
+            continue;
+        }
+        let interface = utf16_name(&display.DeviceID).ok()?;
+        if interface.is_empty() || found.is_some() {
+            return None;
+        }
+        let label = utf16_name(&display.DeviceString).ok()?;
+        let fingerprint = Sha256::digest(interface.to_ascii_lowercase())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        found = Some((fingerprint, label));
+    }
+    None
+}
+fn selected_monitor(name: &str, fingerprint: Option<&str>) -> Result<Monitor, String> {
     let mut matching = monitors()?
         .into_iter()
         .filter(|m| m.device_name.eq_ignore_ascii_case(name));
@@ -96,7 +128,16 @@ fn selected_monitor(name: &str) -> Result<Monitor, String> {
     if matching.next().is_some() {
         return Err("Selected display is ambiguous".into());
     }
+    verify_monitor_identity(name, fingerprint)?;
     Ok(selected)
+}
+fn verify_monitor_identity(name: &str, fingerprint: Option<&str>) -> Result<(), String> {
+    if let Some(expected) = fingerprint
+        && !monitor_identity(name).is_some_and(|(current, _)| current == expected)
+    {
+        return Err("Selected display identity changed".into());
+    }
+    Ok(())
 }
 fn desktop_accessible() -> bool {
     let Ok(input) =
@@ -510,6 +551,7 @@ impl Gdi {
 /// Construct/poll/drop on one capture thread. No background thread is implicitly started.
 pub struct Source {
     name: String,
+    fingerprint: Option<String>,
     dxgi: Option<Dxgi>,
     gdi: Gdi,
     retry_at_ms: u64,
@@ -519,9 +561,13 @@ pub struct Source {
 }
 impl Source {
     pub fn new(device_name: String) -> Result<Self, String> {
+        Self::bound(device_name, None)
+    }
+    pub(crate) fn bound(device_name: String, fingerprint: Option<String>) -> Result<Self, String> {
         validate_name(&device_name)?;
         Ok(Self {
             name: device_name,
+            fingerprint,
             dxgi: None,
             gdi: Gdi::default(),
             retry_at_ms: 0,
@@ -548,7 +594,7 @@ impl Source {
         }
         let now = monotonic_ms();
         if self.dxgi.is_none() && now >= self.retry_at_ms {
-            if let Err(e) = selected_monitor(&self.name) {
+            if let Err(e) = selected_monitor(&self.name, self.fingerprint.as_deref()) {
                 self.reset();
                 return Err(e);
             }
@@ -578,7 +624,7 @@ impl Source {
         if self.dxgi.is_none() {
             // Refresh exact identity before every fallback BitBlt: never read
             // a different monitor left behind at the old desktop coordinates.
-            let monitor = match selected_monitor(&self.name) {
+            let monitor = match selected_monitor(&self.name, self.fingerprint.as_deref()) {
                 Ok(m) => m,
                 Err(e) => {
                     self.reset();
@@ -596,6 +642,10 @@ impl Source {
             return Err("Desktop changed during capture; frame discarded".into());
         }
         if let Some((image, new_pixels, backend)) = result {
+            if let Err(error) = verify_monitor_identity(&self.name, self.fingerprint.as_deref()) {
+                self.reset();
+                return Err(error);
+            }
             self.counters.frames = self.counters.frames.saturating_add(1);
             Ok(Some(Frame {
                 image,
