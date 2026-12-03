@@ -45,6 +45,7 @@ pub fn plum_dawn() -> Entry {
             },
             noise_palette: NoisePalette::Custom,
             rainbow_width: 10,
+            device_looks: Default::default(),
         },
     }
 }
@@ -184,6 +185,48 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_device_look_round_trips_without_rewriting_the_original_scene() {
+        use crate::{lighting::scene::Effect, runtime::scene::DeviceLook};
+        let base = plum_dawn().scene;
+        let legacy = serde_json::to_value(&base).unwrap();
+        assert!(legacy.get("device_looks").is_none());
+        assert_eq!(serde_json::from_value::<Scene>(legacy).unwrap(), base);
+        let mut changed = base.clone();
+        changed.device_looks.insert(
+            "board-a".into(),
+            DeviceLook {
+                effect: Some(Effect::Breathing),
+                colors: Some(vec![0x123456]),
+            },
+        );
+        let path = std::env::temp_dir().join(format!(
+            "prismestra-device-look-{}-{}.json",
+            std::process::id(),
+            crate::clock::monotonic_us(),
+        ));
+        let mut catalog = Catalog::seeded(&base);
+        let original = catalog.entries.clone();
+        let id = catalog
+            .save_entry(&path, None, "Device look".into(), changed.clone())
+            .unwrap();
+        let reopened = Catalog::load_saved(&path).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            reopened
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .unwrap()
+                .scene,
+            changed
+        );
+        for entry in original {
+            assert!(reopened.entries.iter().find(|saved| saved.id == entry.id) == Some(&entry));
+        }
+        assert!(base.device_looks.is_empty());
+    }
 
     #[test]
     fn fresh_catalog_has_no_current_placeholder() {

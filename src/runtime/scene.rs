@@ -15,6 +15,7 @@ use crate::{
 };
 pub use reactive_context::Input as ContextInput;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +48,15 @@ impl NoiseSettings {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DeviceLook {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<Effect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colors: Option<Vec<u32>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scene {
     pub effect: Effect,
     /// Portable RRGGBB values, independent of OpenRGB's low-byte red encoding.
@@ -60,7 +70,10 @@ pub struct Scene {
     pub noise: NoiseSettings,
     pub noise_palette: NoisePalette,
     pub rainbow_width: i32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_looks: BTreeMap<String, DeviceLook>,
 }
+
 impl Scene {
     /// Import only the supported native NoiseMap subset, without retaining any
     /// controller identities or changing native speed through percentage controls.
@@ -124,11 +137,29 @@ impl Scene {
                 _ => return Err("Unknown native noise color mode".into()),
             },
             rainbow_width: int(pattern, "Slider2Val")?,
+            device_looks: BTreeMap::new(),
         };
         scene.validate()?;
         Ok(scene)
     }
     pub fn validate(&self) -> Result<(), String> {
+        if self.device_looks.len() > crate::devices::MAX_DEVICES
+            || self.device_looks.iter().any(|(id, look)| {
+                !crate::devices::identifier(id)
+                    || (look.effect.is_none() && look.colors.is_none())
+                    || look
+                        .effect
+                        .is_some_and(|effect| !effect.supports_device_look())
+                    || look.colors.as_ref().is_some_and(|colors| {
+                        colors.is_empty()
+                            || colors.len() > 8
+                            || colors.iter().any(|&color| color > 0xffffff)
+                    })
+            })
+        {
+            return Err("Invalid scene appearance for a logical device".into());
+        }
+
         let (lo, hi) = self.effect.limits();
         if !(lo..=hi).contains(&self.speed)
             || !(1..=144).contains(&self.fps)
@@ -164,6 +195,20 @@ impl Scene {
             NoisePalette::InverseRainbow => Ok(NoiseColors::InverseRainbow),
         }
     }
+    fn resolve_look(&self, look: &DeviceLook) -> Result<Self, String> {
+        let mut scene = self.clone();
+        if let Some(effect) = look.effect.filter(|&effect| effect != self.effect) {
+            let percent = self.effect.normalized_speed(self.speed)?;
+            scene.speed = effect.native_speed(percent)?;
+            scene.effect = effect;
+        }
+        if let Some(colors) = &look.colors {
+            scene.colors.clone_from(colors);
+            scene.noise_palette = NoisePalette::Custom;
+        }
+        Ok(scene)
+    }
+
     fn playback(&self) -> Playback {
         Playback {
             speed: self.speed,
@@ -216,6 +261,7 @@ enum State {
 pub struct Renderer {
     scene: Scene,
     state: State,
+    device_renderers: BTreeMap<String, Renderer>,
 }
 impl Renderer {
     pub fn new(scene: Scene) -> Result<Self, String> {
@@ -241,8 +287,39 @@ impl Renderer {
             },
             _ => State::Procedural(0.0),
         };
-        Ok(Self { scene, state })
+        let device_renderers = Self::configure_devices(&scene, BTreeMap::new())?;
+        Ok(Self {
+            scene,
+            state,
+            device_renderers,
+        })
     }
+
+    fn configure_devices(
+        scene: &Scene,
+        mut previous: BTreeMap<String, Renderer>,
+    ) -> Result<BTreeMap<String, Renderer>, String> {
+        if scene.device_looks.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut base = scene.clone();
+        base.device_looks.clear();
+        scene
+            .device_looks
+            .iter()
+            .map(|(id, look)| {
+                let resolved = base.resolve_look(look)?;
+                let renderer = if let Some(mut renderer) = previous.remove(id) {
+                    renderer.configure(resolved)?;
+                    renderer
+                } else {
+                    Self::new(resolved)?
+                };
+                Ok((id.clone(), renderer))
+            })
+            .collect()
+    }
+
     pub fn scene(&self) -> &Scene {
         &self.scene
     }
@@ -250,13 +327,24 @@ impl Renderer {
         if let State::Audio(audio) = &mut self.state {
             audio.set_frame(frame);
         }
+        for renderer in self.device_renderers.values_mut() {
+            renderer.set_audio(frame);
+        }
     }
     pub fn set_context(&mut self, input: ContextInput) {
         if let State::Context(_, current) = &mut self.state {
             *current = input;
         }
+        for renderer in self.device_renderers.values_mut() {
+            renderer.set_context(input);
+        }
     }
     pub fn set_reactive(&mut self, sample: crate::capture::reactive::Snapshot, now_us: u64) {
+        for renderer in self.device_renderers.values_mut() {
+            if renderer.scene.effect.uses_reactive() {
+                renderer.set_reactive(sample.clone(), now_us);
+            }
+        }
         if let State::Events { input, now, .. } = &mut self.state {
             *input = sample;
             *now = now_us;
@@ -266,6 +354,9 @@ impl Renderer {
     pub(super) fn set_reactive_time(&mut self, now_us: u64) {
         if let State::Events { now, .. } = &mut self.state {
             *now = now_us;
+        }
+        for renderer in self.device_renderers.values_mut() {
+            renderer.set_reactive_time(now_us);
         }
     }
     /// Palette/speed/brightness edits retain progress; structural noise/effect changes restart it.
@@ -280,6 +371,8 @@ impl Renderer {
             {
                 noise.colors = scene.noise_colors()?;
             }
+            self.device_renderers =
+                Self::configure_devices(&scene, std::mem::take(&mut self.device_renderers))?;
             self.scene = scene;
         }
         Ok(())
@@ -324,6 +417,43 @@ impl Renderer {
         {
             return Err("Invalid render canvas".into());
         }
+        let mut colors = self.render_base(canvas, skipped, coordinate_scale)?;
+        if self.device_renderers.is_empty() {
+            return Ok(colors);
+        }
+
+        let mut assigned = BTreeMap::<&str, (Vec<usize>, Vec<crate::devices::Point>)>::new();
+        for (index, point) in canvas.points.iter().enumerate() {
+            if self.device_renderers.contains_key(&point.device) {
+                let (indices, points) = assigned.entry(&point.device).or_default();
+                indices.push(index);
+                points.push(point.clone());
+            }
+        }
+        for (id, (indices, points)) in assigned {
+            let local = Canvas {
+                width: canvas.width,
+                height: canvas.height,
+                points,
+            };
+            let renderer = self
+                .device_renderers
+                .get_mut(id)
+                .expect("known device renderer");
+            let rendered = renderer.render_base(&local, skipped, coordinate_scale)?;
+            for (index, color) in indices.into_iter().zip(rendered) {
+                colors[index] = color;
+            }
+        }
+        Ok(colors)
+    }
+
+    fn render_base(
+        &mut self,
+        canvas: &Canvas,
+        skipped: u64,
+        coordinate_scale: f32,
+    ) -> Result<Vec<Rgb>, String> {
         let p = self.scene.playback();
         match &mut self.state {
             State::Noise(noise) => noise
@@ -398,12 +528,95 @@ pub(crate) fn example() -> Scene {
         },
         noise_palette: NoisePalette::Custom,
         rainbow_width: 10,
+        device_looks: Default::default(),
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::devices::Point;
+
+    #[test]
+    fn device_look_keeps_other_points_on_their_existing_animation() {
+        let canvas = Canvas {
+            width: 20,
+            height: 20,
+            points: ["a", "b"]
+                .into_iter()
+                .map(|device| Point {
+                    device: device.into(),
+                    led: 0,
+                    x: 2,
+                    y: 3,
+                })
+                .collect(),
+        };
+        let mut scene = example();
+        let mut baseline = Renderer::new(scene.clone()).unwrap();
+        let mut edited = Renderer::new(scene.clone()).unwrap();
+        for _ in 0..4 {
+            assert_eq!(
+                edited.step(&canvas).unwrap(),
+                baseline.step(&canvas).unwrap()
+            );
+        }
+
+        scene.device_looks.insert(
+            "a".into(),
+            DeviceLook {
+                effect: Some(Effect::ColorCycle),
+                colors: Some(vec![0]),
+            },
+        );
+        edited.configure(scene.clone()).unwrap();
+        let mut changed = false;
+        for _ in 0..5 {
+            let original = baseline.step(&canvas).unwrap();
+            let frame = edited.step(&canvas).unwrap();
+            assert_eq!(frame[1], original[1]);
+            assert_eq!(frame[0].rrggbb(), 0);
+            changed |= frame[0] != original[0];
+        }
+        assert!(changed);
+
+        scene.device_looks.clear();
+        edited.configure(scene).unwrap();
+        assert_eq!(
+            edited.step(&canvas).unwrap(),
+            baseline.step(&canvas).unwrap()
+        );
+    }
+
+    #[test]
+    fn device_look_rejects_invalid_keys_palettes_and_local_capture() {
+        for (id, effect, colors) in [
+            ("bad id", Some(Effect::Breathing), None),
+            ("a", None, None),
+            ("a", None, Some(vec![])),
+            ("a", None, Some(vec![0; 9])),
+            ("a", None, Some(vec![0x1000000])),
+            ("a", Some(Effect::AudioLevel), None),
+            ("a", Some(Effect::ThermalTint), None),
+        ] {
+            let mut scene = example();
+            scene
+                .device_looks
+                .insert(id.into(), DeviceLook { effect, colors });
+            assert!(Renderer::new(scene).is_err());
+        }
+
+        let mut scene = example();
+        scene.effect = Effect::AudioLevel;
+        scene.device_looks.insert(
+            "a".into(),
+            DeviceLook {
+                effect: None,
+                colors: Some(vec![0x123456]),
+            },
+        );
+        assert!(Renderer::new(scene).is_ok());
+    }
+
     #[test]
     fn one_state_shared_positions_and_invalid_edit_preserves_progress() {
         let canvas = Canvas {

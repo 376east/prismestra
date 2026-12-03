@@ -337,6 +337,7 @@ pub(crate) fn default_scene() -> Scene {
         },
         noise_palette: NoisePalette::Custom,
         rainbow_width: 10,
+        device_looks: Default::default(),
     }
 }
 fn load_project(path: &Path) -> Result<(Project, Option<Document>), String> {
