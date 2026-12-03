@@ -8,7 +8,7 @@ A library scene stores RGB effect settings. Use **Apply scene** to change the ac
 
 To manage a saved scene's Alice light, open its lamp button in the editor or on the library card. The binding stores brightness and can turn on the lamp. For manual color controls on supported lights, open **Alice lights** in **Devices** or **Lamp controls** in **Settings**.
 
-Device topology, output groups, LCD media, screen capture and temperature routes belong to the profile. Open, Save and Export use the existing profile and media handling. Local hardware bindings and credentials remain separate from portable profiles. Applying a connection is an explicit hardware operation; saving its form does not activate it. Source: [profiles](../src/app/document.rs), [connections](../src/ui/windows/connections.rs).
+Device topology, output groups, LCD media, screen capture and temperature routes belong to the profile. Open **Settings → Profile** to open or save a profile, write a separate JSON copy in installed mode, or export the profile and its media as a ZIP. Local hardware bindings and credentials stay separate. Applying a connection is an explicit hardware operation. See [profiles](../src/app/document.rs) and [connections](../src/ui/windows/connections.rs).
 
 **Scene file** opens a composition preview with a copy of the current draft. Add color layers, set their opacity, select a region for one logical LCD and choose the ordered edges for one logical strip. **Open file…** and **Save file…** use a scene JSON file. The preview draws the LCD and strip from the same composed frame. Use the scene library for named RGB effects and the profile for physical outputs. [Scene files](../src/app/scene_file.rs) · [Preview](../src/app/scene_file/preview.rs)
 
