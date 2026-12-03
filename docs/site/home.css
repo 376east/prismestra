@@ -142,11 +142,30 @@
 }
 #scene-miami:checked ~ .scene-frame .scene-light::before {
   background-color: #a76df4;
+  /* One horizontal frame width advances 96.5926cqw along this gradient. */
   background-image: repeating-linear-gradient(105deg,
     #4f317b 0cqw, #813ca1 11cqw, #f560bd 21cqw, #ffa1d6 26cqw,
     #c16aee 35cqw, #634191 47cqw, #425b9d 58cqw, #5cbdfb 66cqw,
     #93d9ff 71cqw, #617cdd 82cqw, #4f317b 96.5926cqw);
 }
+@media (prefers-reduced-motion: no-preference) {
+  .scene-light::before {
+    right: -100%;
+    animation: light-travel 3.2s linear infinite;
+  }
+  #scene-miami:checked ~ .scene-frame .scene-light::before {
+    animation-duration: 2.4s;
+  }
+  #scene-breathing:checked ~ .scene-frame .scene-light::before {
+    right: 0;
+    animation: light-breathing 3.2s ease-in-out infinite;
+  }
+  #scene[data-motion-stopped] .scene-light::before {
+    animation-play-state: paused;
+  }
+}
+@keyframes light-travel { to { transform: translateX(-50%); } }
+@keyframes light-breathing { 50% { opacity: .42; } }
 @media (prefers-reduced-motion: reduce) {
   .scene-frame { --room-fade: 0s; }
   .scene-shot.scene-atlas.is-current { animation: none; }
