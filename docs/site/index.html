@@ -8,8 +8,8 @@
   <title>Prismestra · Lighting for your PC and room</title>
   <link rel="icon" type="image/svg+xml" href="site-icon.svg?v=monochrome" sizes="any">
   <link rel="stylesheet" href="site.css?v=shared-navigation">
-  <link rel="stylesheet" href="home.css?v=studio-footer">
-  <script type="module" src="home.mjs?v=shared-navigation"></script>
+  <link rel="stylesheet" href="home.css?v=single-link">
+  <script type="module" src="home.mjs?v=single-link"></script>
   <script type="module" src="scene-preview.mjs?v=room-transitions"></script>
 </head>
 <body class="home-page">
@@ -17,9 +17,9 @@
     <div class="site-nav-inner site-wrap">
       <a class="wordmark" href="./" id="home" aria-current="page"><img src="favicon.svg" width="22" height="22" alt="">Prismestra</a>
       <div class="site-links">
-        <a class="site-download" id="nav-download" href="https://github.com/376east/prismestra/releases/latest">Get Windows Setup</a>
+        <a class="site-download" id="download" href="https://github.com/376east/prismestra/releases/latest">Get Windows Setup</a>
         <a id="devices" href="devices/">Device catalog</a>
-        <a id="nav-release" href="https://github.com/376east/prismestra/releases/latest">Release notes</a>
+        <a id="manual-download" href="https://github.com/376east/prismestra/releases/latest">Release notes</a>
         <a id="language" href="?lang=ru" hreflang="ru" lang="ru">Русский</a>
       </div>
     </div>
@@ -30,13 +30,8 @@
       <div class="hero-copy">
         <h1 id="title">Get your lights in sync</h1>
         <p id="summary" class="lead">Run the same effect on your keyboard, PC and LED strips. Pick a built-in scene or create your own.</p>
-        <a class="primary-button" id="download" href="https://github.com/376east/prismestra/releases/latest">Download for Windows</a>
         <p class="platform-note" id="platform">Windows 10 / 11 (x64)</p>
         <p id="download-status" class="platform-note" role="status"></p>
-        <div class="download-links">
-          <a class="text-link" id="guide" href="https://github.com/376east/prismestra/blob/master/docs/windows-installer.md">Installation help</a>
-          <a class="text-link" id="manual-download" href="https://github.com/376east/prismestra/releases/latest">Release notes</a>
-        </div>
       </div>
 
       <figure class="scene" id="scene">
@@ -87,7 +82,6 @@
     <div class="site-wrap footer-inner">
       <p class="site-credit">© 2026 <a id="studio" href="https://376east.github.io/">37.6 East Studio</a></p>
       <nav class="site-footer-links" id="footer-links" aria-label="Project links">
-        <a class="text-link" id="footer-devices" href="devices/">Compatibility</a>
         <a class="text-link" id="footer-setup" href="https://github.com/376east/prismestra/blob/master/docs/windows-installer.md">Install guide</a>
         <a class="text-link" id="footer-report" href="https://github.com/376east/prismestra/issues/new/choose">Report a problem</a>
         <a class="text-link" id="contribute" href="https://github.com/376east/prismestra/blob/master/CONTRIBUTING.md">Contribute</a>
