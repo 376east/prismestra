@@ -1130,8 +1130,18 @@ const mapNode = id => {
  return mapNodes.get(id);
 };
 const mapDocument = {
+ get activeElement() { return document.activeElement; },
  getElementById: mapNode,
- createElement: () => Object.assign(new Node(), {style: {}, insertCell: () => new Node()}),
+ createElement: () => {
+  const node = new Node();
+  node.cells = [];
+  node.insertCell = () => {
+   const cell = new Node();
+   node.cells.push(cell);
+   return cell;
+  };
+  return node;
+ },
 };
 const mapDialog = mapNode('output-map');
 mapDialog.addEventListener = (event, handler) => { mapEvents[event] = handler; };
@@ -1154,7 +1164,7 @@ const mapState = {
  mapConnection: {device: 'strip', state: 'ready'},
 };
 const mapRequests = [];
-const mountMap = () => map.mount(mapState, command => !!mapRequests.push(command), () => []);
+const mountMap = (state = mapState) => map.mount(state, command => !!mapRequests.push(command), () => []);
 const reply = (command, extra = {}) => ({
  request: command.request, device: command.device, source: command.source,
  revision: command.revision, availability: 'ready',
@@ -1203,6 +1213,222 @@ assert.notEqual(mapNode('draft-output-map-open'), originalOpener);
 assert.equal(document.activeElement, mapNode('draft-output-map-open'));
 assert.ok(mapRequests.every(command => command.op === 'preview_output' && command.device === 'strip'));
 console.log('PASS: one map output, draft revision, offline draft, return and reconnect, stale replies, focus after remount');
+
+const multiStrip = {...strip, leds: 25};
+const requestPage = () => mapRequests.at(-1);
+const rows = () => mapTable.tBodies[0].rows;
+const position = row => row.cells.slice(0, 3).map(cell => cell.textContent);
+const nextPage = mapNode('output-map-next');
+const replyPage = (command, y) => reply(command, {
+ preview: {
+  device: command.device, label: 'Strip', width: 25, height: 6, total: multiStrip.leds,
+  offset: command.offset,
+  entries: Array.from({length: Math.min(24, multiStrip.leds - command.offset)}, (_, i) => ({
+   led: command.offset + i, x: command.offset + i, y, color: 0xff0000,
+  })),
+ },
+});
+
+// A delayed second draft page must not survive the change to a new geometry.
+{
+ const state = {
+  ...mapState, devices: [other, multiStrip], draftDevices: [other, multiStrip],
+  mapConnection: {device: multiStrip.id, state: 'ready'},
+ };
+ const openDraft = () => {
+  mountMap(state);
+  mapNode('draft-output-map-open').onclick();
+ };
+
+ openDraft();
+ const initial = requestPage();
+ assert.equal(initial.offset, 0);
+ assert.equal(initial.revision, '12');
+ map.receive(replyPage(initial, 0));
+ assert.equal(rows().length, 24);
+ assert.equal(nextPage.disabled, false);
+ nextPage.onclick();
+ const pending = requestPage();
+ assert.equal(pending.offset, 24);
+ assert.equal(pending.revision, '12');
+
+ state.draftMapRevision = '13';
+ map.update(state);
+ assert.equal(mapNode('output-map-refresh').disabled, true);
+ map.receive(replyPage(pending, 0));
+ assert.equal(mapTable.hidden, true, 'the obsolete second page stays hidden');
+ assert.equal(rows().length, 24, 'a stale reply cannot replace the first-page rows');
+
+ mapEvents.cancel({preventDefault() {}});
+ openDraft();
+ const reopened = requestPage();
+ assert.equal(reopened.offset, 0);
+ assert.equal(reopened.revision, '13');
+ assert.notEqual(reopened.request, pending.request);
+ map.receive(replyPage(pending, 0));
+ assert.equal(mapTable.hidden, true, 'the stale page also stays hidden after reopening');
+ map.receive(replyPage(reopened, 5));
+ assert.equal(mapTable.hidden, false);
+ assert.deepEqual(position(rows()[0]), [0, 0, 5]);
+
+ nextPage.onclick();
+ const secondPage = requestPage();
+ assert.equal(secondPage.offset, 24);
+ assert.equal(secondPage.revision, '13');
+ map.receive(replyPage(secondPage, 5));
+ assert.equal(mapTable.hidden, false);
+ assert.equal(rows().length, 1);
+ assert.deepEqual(position(rows()[0]), [24, 24, 5]);
+ assert.equal(nextPage.disabled, true);
+ mapEvents.cancel({preventDefault() {}});
+ console.log('PASS: stale LED page at offset 24 is rejected, reopen loads revision 13 and new coordinates');
+}
+
+// An applied map must not accept page two from before a disconnect.
+{
+ const state = {
+  ...mapState, devices: [other, multiStrip], draftDevices: [other, multiStrip],
+  mapConnection: {device: multiStrip.id, state: 'ready'},
+ };
+
+ mountMap(state);
+ mapNode('output-map-open').onclick();
+ const initial = requestPage();
+ assert.equal(initial.offset, 0);
+ assert.equal(initial.source, 'applied');
+ map.receive(replyPage(initial, 0));
+ assert.equal(rows().length, 24);
+ assert.equal(nextPage.disabled, false);
+ nextPage.onclick();
+ const pending = requestPage();
+ assert.equal(pending.offset, 24);
+ const stale = replyPage(pending, 0);
+
+ const beforeDisconnect = mapRequests.length;
+ state.mapConnection.state = 'offline';
+ map.update(state);
+ assert.equal(mapRequests.length, beforeDisconnect, 'offline must not request a frame');
+ assert.equal(mapNode('output-map-status').textContent, 'Выход отключён.');
+ map.receive(stale);
+ assert.equal(mapTable.hidden, true, 'offline must reject the old second page');
+
+ state.mapConnection.state = 'ready';
+ map.update(state);
+ assert.equal(mapRequests.length, beforeDisconnect + 1);
+ const fresh = requestPage();
+ assert.equal(fresh.device, pending.device);
+ assert.equal(fresh.source, 'applied');
+ assert.equal(fresh.offset, 0);
+ assert.notEqual(fresh.request, pending.request);
+ map.receive(stale);
+ assert.equal(mapTable.hidden, true, 'the old second page stays hidden before the fresh frame');
+ map.receive(replyPage(fresh, 5));
+ assert.equal(mapTable.hidden, false);
+ const firstRows = rows();
+ assert.equal(firstRows.length, 24);
+ assert.deepEqual(position(firstRows[0]), [0, 0, 5]);
+ map.receive(stale);
+ assert.equal(rows(), firstRows, 'the old second page cannot replace the fresh first page');
+
+ nextPage.onclick();
+ const second = requestPage();
+ assert.equal(second.offset, 24);
+ assert.notEqual(second.request, pending.request);
+ map.receive(replyPage(second, 5));
+ assert.equal(mapTable.hidden, false);
+ assert.equal(rows().length, 1);
+ assert.deepEqual(position(rows()[0]), [24, 24, 5]);
+ assert.equal(nextPage.disabled, true);
+ mapEvents.cancel({preventDefault() {}});
+ console.log('PASS: applied LED map rejects old page after reconnect and displays fresh pages');
+}
+
+// Profiles can share a logical output ID while using different LED coordinates.
+{
+ const profileA = {
+  ...mapState, profilePath: 'profile-a',
+  mapConnection: {device: strip.id, state: 'ready'},
+ };
+ const profileB = {...profileA, profilePath: 'profile-b'};
+ const withPosition = (command, x, y) => reply(command, {
+  preview: {
+   device: command.device, label: strip.id, width: 4, height: 6, total: 1, offset: 0,
+   entries: [{led: 0, x, y, color: 0xff0000}],
+  },
+ });
+ const refresh = mapNode('output-map-refresh');
+ const tableBody = mapTable.tBodies[0];
+ mountMap(profileA);
+ mapNode('output-map-open').onclick();
+ const pendingA = mapRequests.at(-1);
+ assert.equal(pendingA.source, 'applied');
+ assert.equal(pendingA.device, strip.id);
+ const staleA = withPosition(pendingA, 0, 0);
+
+ const beforeSwitch = mapRequests.length;
+ map.update(profileB);
+ assert.equal(mapDialog.open, true);
+ assert.equal(mapRequests.length, beforeSwitch, 'switching profiles must not request from an invalidated dialog');
+ assert.equal(refresh.disabled, true, 'profile path invalidates the map even when the output ID is unchanged');
+ assert.equal(mapNode('output-map-back').disabled, true);
+ assert.equal(mapNode('output-map-next').disabled, true);
+ map.receive(staleA);
+ assert.equal(mapTable.hidden, true, 'the old profile reply cannot render in the invalidated dialog');
+
+ mapEvents.cancel({preventDefault() {}});
+ mountMap(profileB);
+ mapNode('output-map-open').onclick();
+ const freshB = mapRequests.at(-1);
+ assert.equal(freshB.device, pendingA.device);
+ assert.equal(freshB.source, 'applied');
+ assert.equal(freshB.offset, 0);
+ assert.notEqual(freshB.request, pendingA.request);
+ map.receive(staleA);
+ assert.equal(mapTable.hidden, true, 'the old profile reply cannot render after reopening');
+ map.receive(withPosition(freshB, 3, 5));
+ assert.equal(mapTable.hidden, false);
+ const freshRows = tableBody.rows;
+ assert.equal(freshRows.length, 1);
+ assert.deepEqual(freshRows[0].cells.slice(0, 3).map(cell => cell.textContent), [0, 3, 5]);
+ map.receive(staleA);
+ assert.equal(tableBody.rows, freshRows, 'the old profile reply cannot replace the fresh row');
+ mapEvents.cancel({preventDefault() {}});
+ console.log('PASS: applied LED map rejects old profile with the same output ID and shows fresh coordinates');
+}
+
+// Invalidating the map must move focus off the newly disabled Refresh button.
+{
+ const profileA = {
+  ...mapState, profilePath: 'profile-a',
+  mapConnection: {device: strip.id, state: 'ready'},
+ };
+ const profileB = {...profileA, profilePath: 'profile-b'};
+ mountMap(profileA);
+ mapNode('output-map-open').onclick();
+ const refresh = mapNode('output-map-refresh');
+ refresh.focus();
+ assert.equal(mapDocument.activeElement, refresh);
+ assert.equal(refresh.disabled, false);
+
+ map.update(profileB);
+ assert.equal(mapDialog.open, true);
+ assert.equal(refresh.disabled, true);
+ assert.equal(mapDocument.activeElement, mapNode('output-map-close'),
+  'invalidated map must move focus from Refresh to Close');
+
+ const targetA = mapNode('native-target');
+ const targetB = new Node();
+ targetB.after = targetA.after;
+ mapNodes.set('native-target', targetB);
+ mountMap(profileB);
+ let cancelled = false;
+ mapEvents.cancel({preventDefault() { cancelled = true; }});
+ assert.equal(cancelled, true);
+ assert.equal(mapDialog.open, false);
+ assert.equal(mapDocument.activeElement, targetB,
+  'Escape must focus the current target after the previous opener was invalidated');
+ console.log('PASS: stale LED map moves focus to Close and Escape returns to the current target');
+}
 context.payload={kind:'status',state:{detail:'RGB: передано кадров 153'}};
 vm.runInContext('window.prismestraReceive(payload)',context);
 assert.equal(find('#native-runtime-detail').textContent,'RGB: передано кадров 153');
