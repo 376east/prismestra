@@ -42,12 +42,14 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [CustomMessages]
 en.StartAtSignIn=Start Prismestra when I sign in
 ru.StartAtSignIn=Запускать Prismestra при входе в Windows
-en.EnableSignInStartup=Turn on sign-in startup for this account
-ru.EnableSignInStartup=Включить автозапуск для этой учётной записи
-en.DisableSignInStartup=Turn off sign-in startup for this account
-ru.DisableSignInStartup=Выключить автозапуск для этой учётной записи
-en.KeepStartupIfUnchanged=Leave both startup options clear to keep the current setting
-ru.KeepStartupIfUnchanged=Оставьте оба пункта пустыми, чтобы сохранить настройку автозапуска
+en.SignInStartupGroup=Start Prismestra when you sign in
+ru.SignInStartupGroup=Автозапуск при входе в Windows
+en.KeepSignInStartup=Keep the current setting
+ru.KeepSignInStartup=Оставить как есть
+en.EnableSignInStartup=Turn on
+ru.EnableSignInStartup=Включить
+en.DisableSignInStartup=Turn off
+ru.DisableSignInStartup=Выключить
 en.InstallPawnIO=Enable supported RAM and motherboard lighting (installs PawnIO)
 ru.InstallPawnIO=Включить подсветку поддерживаемых модулей памяти и плат (установить PawnIO)
 en.LaunchAfterSetup=Open Prismestra after installation
@@ -126,8 +128,9 @@ ru.UninstallPolicyOwnerRemoveFailed=Не удалось удалить запи�
 Name: "autostart"; Description: "{cm:StartAtSignIn}"
 #else
 Name: "autostart"; Description: "{cm:StartAtSignIn}"; Check: IsFreshStartupInstall
-Name: "autostart"; Description: "{cm:EnableSignInStartup}"; GroupDescription: "{cm:KeepStartupIfUnchanged}"; Flags: unchecked checkedonce; Check: IsStartupUpdate
-Name: "disableautostart"; Description: "{cm:DisableSignInStartup}"; GroupDescription: "{cm:KeepStartupIfUnchanged}"; Flags: unchecked checkedonce; Check: IsStartupUpdate
+Name: "preservestartup"; Description: "{cm:KeepSignInStartup}"; GroupDescription: "{cm:SignInStartupGroup}"; Flags: exclusive; Check: IsStartupUpdate
+Name: "autostart"; Description: "{cm:EnableSignInStartup}"; GroupDescription: "{cm:SignInStartupGroup}"; Flags: exclusive unchecked checkedonce; Check: IsStartupUpdate
+Name: "disableautostart"; Description: "{cm:DisableSignInStartup}"; GroupDescription: "{cm:SignInStartupGroup}"; Flags: exclusive unchecked checkedonce; Check: IsStartupUpdate
 Name: "startmenuicon"; Description: "{cm:CreateStartMenuShortcut}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Check: IsFreshStartupInstall
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked; Check: IsStartupUpdate
@@ -767,8 +770,14 @@ procedure CurPageChanged(CurPageID: Integer);
 var
   Message: String;
 begin
-  if CurPageID = wpSelectTasks then
+  if CurPageID = wpSelectTasks then begin
+    { Remembered task selections can leave all three startup options clear. }
+    if StartupUpdate and not WizardIsTaskSelected('autostart') and
+      not WizardIsTaskSelected('disableautostart') and
+      not WizardIsTaskSelected('preservestartup') then
+      WizardSelectTasks('preservestartup');
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+  end;
   if CurPageID <> wpFinished then Exit;
   if not UpdateFinalized then begin
     WizardForm.FinishedLabel.Caption := UnfinishedUpdateMessage;
