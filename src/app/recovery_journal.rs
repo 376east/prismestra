@@ -23,13 +23,16 @@ const FILETIME_EPOCH: u64 = 116_444_736_000_000_000;
 
 pub(crate) type KnownOutputs = BTreeMap<String, String>;
 
-pub(crate) fn output_token(id: &str) -> String {
-    digest(id.as_bytes()).as_str()[..16].to_owned()
+pub(crate) fn output_token(id: &str, binding: &crate::devices::Binding) -> Result<String, String> {
+    let input = serde_json::to_vec(&("prismestra-rgb-journal-v2", id, binding))
+        .map_err(|error| error.to_string())?;
+    Ok(digest(&input).as_str()[..16].to_owned())
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Entry {
+    attribution: &'static str,
     device_id: String,
     occurred_at_utc_ms: u64,
     event: &'static str,
@@ -52,6 +55,9 @@ fn decode(outputs: &KnownOutputs, filetime: u64, message: &str) -> Option<Entry>
         }
     }
     let read = |key| fields.get(key).copied();
+    if read("v") != Some("2") {
+        return None;
+    }
     let hex = |key| u64::from_str_radix(read(key)?, 16).ok();
     let device_id = outputs.get(read("output")?)?.clone();
     let pid: u32 = read("pid")?.parse().ok().filter(|pid| *pid != 0)?;
@@ -84,6 +90,7 @@ fn decode(outputs: &KnownOutputs, filetime: u64, message: &str) -> Option<Entry>
         revision.as_deref().unwrap_or(version)
     );
     Some(Entry {
+        attribution: "verified",
         device_id,
         occurred_at_utc_ms: filetime.checked_sub(FILETIME_EPOCH)? / 10_000,
         event,
@@ -260,15 +267,22 @@ pub(crate) fn read(outputs: &KnownOutputs) -> Result<(Vec<Entry>, bool), LogErro
 mod tests {
     use super::*;
 
+    fn wled(endpoint: &str) -> crate::devices::Binding {
+        crate::devices::Binding::WledDdp {
+            endpoint: endpoint.parse().unwrap(),
+            controller: None,
+        }
+    }
+
     #[test]
     fn recovery_journal_projects_only_paired_events_for_known_outputs() {
-        let output = output_token("fixture-rgb");
+        let output = output_token("fixture-rgb", &wled("127.0.0.1:4048")).unwrap();
         let outputs = KnownOutputs::from([(output.clone(), "fixture-rgb".into())]);
         let first = format!(
-            "event=rgb_frame_lost pid=20 output={output} incident=20 from=2 gen=2 at_us=20 ver=0.2.4 revision=unavailable"
+            "event=rgb_frame_lost pid=20 output={output} incident=20 from=2 gen=2 at_us=20 ver=0.2.4 revision=unavailable v=2"
         );
         let second = format!(
-            "event=rgb_frame_resumed pid=20 output={output} incident=20 from=2 gen=10 at_us=40 ver=0.2.4 revision=unavailable queue_dropped=1"
+            "event=rgb_frame_resumed pid=20 output={output} incident=20 from=2 gen=10 at_us=40 ver=0.2.4 revision=unavailable v=2 queue_dropped=1"
         );
         let lost = decode(&outputs, FILETIME_EPOCH + 100_000, &first).unwrap();
         let resumed = decode(&outputs, FILETIME_EPOCH + 350_000, &second).unwrap();
@@ -283,9 +297,11 @@ mod tests {
         assert!(result.get("pid").is_none());
         assert!(result.get("output").is_none());
         assert!(result["revision"].is_null());
+        assert_eq!(result["attribution"], "verified");
         assert!(decode(&KnownOutputs::new(), FILETIME_EPOCH, &first).is_none());
         for invalid in [
             format!("{first} pid=21"),
+            first.replace(" v=2", ""),
             second.replace("gen=10", "gen=2"),
             first.replace("ver=0.2.4", r"ver=C:\Private\build"),
         ] {
@@ -294,10 +310,44 @@ mod tests {
     }
 
     #[test]
+    fn recovery_journal_never_attributes_same_id_from_a_different_binding() {
+        let id = "rgb";
+        let a = output_token(id, &wled("127.0.0.1:4048")).unwrap();
+        let b = output_token(id, &wled("127.0.0.2:4048")).unwrap();
+        assert_ne!(a, b);
+        let event_a = format!(
+            "event=rgb_frame_lost pid=20 output={a} incident=20 from=2 gen=2 at_us=20 ver=0.2.4 revision=unavailable v=2"
+        );
+        let current = KnownOutputs::from([(b, id.into())]);
+        assert!(decode(&current, FILETIME_EPOCH, &event_a).is_none());
+        let original = KnownOutputs::from([(a, id.into())]);
+        assert_eq!(
+            decode(&original, FILETIME_EPOCH, &event_a)
+                .unwrap()
+                .device_id,
+            id
+        );
+        let legacy = event_a.replace(" v=2", "");
+        assert!(decode(&original, FILETIME_EPOCH, &legacy).is_none());
+
+        // OpenRGB's lease key deliberately ignores the server endpoint. The
+        // diagnostic identity still needs to distinguish those bindings.
+        let openrgb = |endpoint: &str| crate::devices::Binding::OpenRgb {
+            endpoint: endpoint.parse().unwrap(),
+            identity: "1".repeat(64),
+            topology: "2".repeat(64),
+        };
+        let a = openrgb("127.0.0.1:6742");
+        let b = openrgb("127.0.0.2:6742");
+        assert_eq!(a.endpoint_keys(), b.endpoint_keys());
+        assert_ne!(output_token(id, &a).unwrap(), output_token(id, &b).unwrap());
+    }
+
+    #[test]
     #[ignore = "Read-only local Windows Application journal smoke test"]
     fn native_recovery_journal_can_query_an_unknown_output_without_writing_events() {
         let outputs = KnownOutputs::from([(
-            output_token("fixture-no-such-output"),
+            output_token("fixture-no-such-output", &wled("127.0.0.1:4048")).unwrap(),
             "fixture-no-such-output".into(),
         )]);
         let (rows, _) = read(&outputs).expect("Application log query available");

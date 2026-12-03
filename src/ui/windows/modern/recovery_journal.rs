@@ -1,10 +1,11 @@
 use super::{App, State, send};
 use crate::{
-    app::recovery_journal::{self, Entry, KnownOutputs, output_token},
+    app::recovery_journal::{self, Entry, KnownOutputs},
     devices::{Role, Setup},
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     num::NonZeroU32,
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
@@ -35,15 +36,25 @@ pub(super) struct Pending {
     timed_out: bool,
 }
 
-fn known_outputs(setup: &Setup, wanted: Option<&str>) -> Option<KnownOutputs> {
+fn known_outputs(
+    setup: &Setup,
+    tokens: &BTreeMap<String, String>,
+    wanted: Option<&str>,
+) -> Option<KnownOutputs> {
+    let mut matched = false;
     let outputs = setup
         .devices
         .iter()
         .filter(|device| matches!(device.role, Role::Canvas | Role::Ambient))
         .filter(|device| wanted.is_none_or(|id| id == device.id))
-        .map(|device| (output_token(&device.id), device.id.clone()))
+        .filter_map(|device| {
+            matched = true;
+            tokens
+                .get(&device.id)
+                .map(|token| (token.clone(), device.id.clone()))
+        })
         .collect::<KnownOutputs>();
-    (wanted.is_none() || !outputs.is_empty()).then_some(outputs)
+    (wanted.is_none() || matched).then_some(outputs)
 }
 
 fn reply(request: NonZeroU32, status: &str, entries: &[Entry], truncated: bool) -> Value {
@@ -58,8 +69,24 @@ pub(super) fn request(
     let captured = (|| {
         let apps = state.app.try_borrow().ok()?;
         let app = apps.as_ref()?;
-        let outputs = known_outputs(&app.output_runtime().project().setup, wanted);
-        Some((outputs, Scope::current(app)))
+        let output = app.output_runtime();
+        let (outputs, revision) = output.read(|runtime| {
+            (
+                known_outputs(
+                    &runtime.project().setup,
+                    runtime.journal_output_tokens(),
+                    wanted,
+                ),
+                runtime.output_revision(),
+            )
+        });
+        Some((
+            outputs,
+            Scope {
+                context: app.context_revision,
+                outputs: revision,
+            },
+        ))
     })();
     let Some((outputs, scope)) = captured else {
         return send(state, &reply(request, "unavailable", &[], false));
@@ -175,16 +202,25 @@ mod tests {
                 points: vec![],
             },
         };
-        assert_eq!(known_outputs(&setup, None).unwrap().len(), 2);
+        let tokens = BTreeMap::from([
+            ("rgb".into(), "test-rgb".into()),
+            ("strip".into(), "test-strip".into()),
+        ]);
+        assert_eq!(known_outputs(&setup, &tokens, None).unwrap().len(), 2);
         assert_eq!(
-            known_outputs(&setup, device.as_deref())
+            known_outputs(&setup, &tokens, device.as_deref())
                 .unwrap()
-                .get(&output_token("rgb"))
+                .get("test-rgb")
                 .unwrap(),
             "rgb"
         );
-        assert!(known_outputs(&setup, Some("lcd")).is_none());
-        assert!(known_outputs(&setup, Some("removed")).is_none());
+        assert!(known_outputs(&setup, &tokens, Some("lcd")).is_none());
+        assert!(known_outputs(&setup, &tokens, Some("removed")).is_none());
+        assert!(
+            known_outputs(&setup, &BTreeMap::new(), Some("rgb"))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             reply(request, "stale", &[], false),
             json!({"kind":"recovery_journal","request":19,"status":"stale","entries":[],"truncated":false})

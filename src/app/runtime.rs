@@ -314,6 +314,8 @@ pub struct Runtime {
     temperature_due_ms: Option<u64>,
     output_revision: u64,
     rgb_specs: BTreeMap<String, RgbSpec>,
+    #[cfg(windows)]
+    journal_output_tokens: BTreeMap<String, String>,
     lcd_specs: BTreeMap<String, LcdSpec>,
     output_recovery: BTreeMap<String, recovery::Recovery>,
     #[cfg(test)]
@@ -432,6 +434,8 @@ impl Runtime {
             temperature_due_ms: None,
             output_revision: 0,
             rgb_specs: BTreeMap::new(),
+            #[cfg(windows)]
+            journal_output_tokens: BTreeMap::new(),
             lcd_specs: BTreeMap::new(),
             output_recovery: BTreeMap::new(),
             #[cfg(test)]
@@ -1252,6 +1256,10 @@ impl Runtime {
                 if document_only {
                     return Some(id.clone());
                 }
+                #[cfg(windows)]
+                if self.journal_output_tokens.get(id) != outputs.journal_output_tokens.get(id) {
+                    return None;
+                }
                 let previous = self.rgb_specs.get(id)?;
                 let old = self
                     .document
@@ -1643,6 +1651,12 @@ impl Runtime {
                         )
                     })
                     .collect();
+                #[cfg(windows)]
+                {
+                    self.journal_output_tokens = outputs.journal_output_tokens;
+                    self.journal_output_tokens
+                        .retain(|id, _| self.rgb_specs.contains_key(id));
+                }
                 self.lcd_specs = outputs
                     .lcd
                     .into_iter()
@@ -2095,6 +2109,8 @@ impl Runtime {
                 action_required_error: None,
             },
         );
+        #[cfg(windows)]
+        self.journal_output_tokens.remove(id);
         self.reset_output_recovery(id);
         self.bump_view();
         Ok(())
