@@ -75,6 +75,7 @@ const englishRuntimeStatus=new Map([
  ['Расписание применяется к предпросмотру. Устройства не подключены.','The schedule applies to the preview. No devices are connected.'],
  ['Открываю профиль в предпросмотре…','Opening the profile in preview…'],
  ['Ожидаю завершения поиска метаданных устройств…','Waiting for device discovery to finish…'],
+ ['Windows не обнаружила Bluetooth-адаптер.','Windows did not find a Bluetooth adapter.'],
  ['Поданы явно тестовые 40°C; они устареют через 5 секунд.','Using a test reading of 40 °C for five seconds.'],
  ['Настройки локального входа экспортированы.','Local sign-in settings exported.'],
  ['Lighting and LCD output stopped. Prismestra is still running. The LCD may keep its last image. Select Turn lights on to resume.','Lighting and LCD output stopped. Prismestra is still running. The LCD may keep its last image. Select Turn lights on to resume.'],
@@ -83,6 +84,7 @@ const englishRuntimeStatus=new Map([
 ]);
 const russianRuntimeStatus=new Map([
  ['Profile copy saved.','Копия профиля сохранена.'],
+ ['Fixed-target discovery timed out after 8 seconds; disconnected','Поиск указанного BLE-устройства не завершился за 8 секунд. Подключение закрыто.'],
  ['Removed draft bindings for devices and screen sources outside this profile.','Из черновика удалены привязки устройств и источников экрана, которых нет в профиле.'],
 ]);
 const hasCyrillic = text => /[А-Яа-яЁё]/u.test(text);
