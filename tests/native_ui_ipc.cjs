@@ -614,6 +614,77 @@ console.log('PASS: the common Apply uses the active document or native form rath
 }
 console.log('PASS: SkyDimo distinguishes monitor binding recovery from shared scene edges');
 
+{
+ const device={id:'sky',label:'SkyDimo',role:'ambient',enabled:false,leds:77};
+ const disabledField={key:'enabled',label:'Включено',value:'false',
+  choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
+ const source={key:'screen_source',label:'Источник',value:'screen-1',
+  choices:[{value:'screen-1',label:'screen-1'},{value:'@scene_edges',label:'Края общей сцены'}]};
+ const suggested={source:'screen-1',status:'suggested',label:'Example Monitor <1>',offer:'opaque-offer'};
+ const snapshot=(screenBinding,{sourceValue='screen-1',enabled='false',dirty=false}={})=>{
+  context.payload={kind:'snapshot',state:{...initial,profileRevision:'monitor-profile',devices:[device],
+   editor:{page:'devices',index:0,deviceId:device.id,targets:[device.label],dirty,screenBinding,
+    fields:[{...source,value:sourceValue},{...disabledField,value:enabled},{key:'name',label:'Имя',value:device.label}]}}};
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ const error=message=>vm.runInContext(
+  'window.prismestraReceive('+JSON.stringify({kind:'error',message})+')',context);
+ const footer=find('#footer-apply');
+ const status=find('#screen-binding-status');
+ const fault=find('#screen-binding-error');
+ vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
+ snapshot(suggested);
+ assert.match(status.textContent,/Предлагаемый монитор: Example Monitor <1>/);
+ assert.doesNotMatch(mainMarkup,/opaque-offer|Example Monitor <1>/,'neither the opaque token nor an HTML label belongs in markup');
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
+ assert.equal(footer.disabled,false,'a suggestion can be applied even after a disabled route has already been saved');
+ const name=find('#field-2');
+ name.value='Renamed SkyDimo';
+ events.input({target:name});
+ footer.onclick();
+ const first={op:'apply_fields',monitorOffer:suggested.offer,fields:[{key:'name',value:'Renamed SkyDimo'}]};
+ assert.deepEqual(commands.at(-1),first);
+ const beforeStale=commands.length;
+ snapshot(suggested);
+ footer.onclick();
+ assert.equal(commands.length,beforeStale,'an intermediate snapshot cannot send a second Apply');
+ assert.equal(find('#field-2').value,'Renamed SkyDimo');
+ error('Screen monitor suggestion changed. Review the current source and try again.');
+ assert.match(fault.textContent,/Предложение монитора изменилось/);
+ snapshot(suggested);
+ assert.equal(find('#field-2').value,'Renamed SkyDimo','the stale offer rejection retains the edit');
+ const latest={...suggested,label:'Replacement monitor',offer:'next-offer'};
+ snapshot(latest);
+ assert.match(status.textContent,/Предлагаемый монитор: Replacement monitor/);
+ footer.onclick();
+ assert.deepEqual(commands.at(-1),{...first,monitorOffer:latest.offer});
+ snapshot({source:suggested.source,status:'applied',label:latest.label});
+ assert.equal(fault.hidden,true);
+ assert.match(status.textContent,/Активная привязка: Replacement monitor/);
+ assert.doesNotMatch(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
+ assert.equal(footer.disabled,true,'the applied monitor no longer authorizes another binding write');
+ snapshot({source:suggested.source,status:'applied',label:latest.label},{enabled:'true',dirty:true});
+ footer.onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]},'the separate enable uses the normal Apply');
+ snapshot({source:suggested.source,status:'applied',label:latest.label},{enabled:'true'});
+ assert.match(status.textContent,/Активная привязка: Replacement monitor/);
+ for(const [binding,options] of [
+  [{source:suggested.source,status:'unavailable'},{}],
+  [{source:suggested.source,status:'choiceRequired'},{}],
+  [suggested,{sourceValue:'@scene_edges'}],
+  [{...suggested,source:'other-source'},{}],
+  [null,{}],
+  [suggested,{enabled:'true'}],
+ ]) {
+  snapshot(binding,{...options,dirty:true});
+  footer.onclick();
+  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ }
+ snapshot(null);
+ vm.runInContext('view="connections"',context);
+}
+console.log('PASS: proposed monitor applies while off, rejects stale offers, and unlocks normal output Apply after confirmation');
+
 // First-time portable setup uses the existing native action bridge.
 const portableAction={id:1822,label:'Настроить локальный OpenRGB…',enabled:true};
 context.payload={kind:'snapshot',state:{...structuredClone(initial),nativeForm:{page:'connections',fields:[],actions:[portableAction],notes:[]}}};
