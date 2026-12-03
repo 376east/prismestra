@@ -1,7 +1,10 @@
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from capture_console_windows import WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WindowCapture, window_observation
@@ -32,6 +35,56 @@ def trace():
 
 
 class ShellAcceptanceTests(unittest.TestCase):
+    def test_summary_omits_local_trace_data_and_preserves_the_verdict(self):
+        script = Path(__file__).with_name('shell_acceptance.py')
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'private-user-diagnostics.json'
+            command = [sys.executable, '-B', str(script), str(path), '--revision', REVISION,
+                       '--artifact-sha256', ARTIFACT, '--summary']
+            data = trace()
+            data['processes'].append({
+                'id': '6:60', 'parent': '5:50', 'image': r'C:\Users\PrivateUser\pwsh.exe',
+            })
+            data['private'] = {'path': str(path), 'display_name': 'PrivateUser'}
+            path.write_text(json.dumps(data), encoding='utf-8')
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout), {
+                'scenario': 'legacy-migration', 'revision': REVISION, 'artifact_sha256': ARTIFACT,
+                'status': 'fail', 'violation_count': 1, 'gap_count': 0,
+            })
+            self.assertEqual(result.stderr, '')
+
+            data['processes'].pop()
+            for covered, exit_code, status in [(True, 0, 'pass'), (False, 2, 'inconclusive')]:
+                with self.subTest(status=status):
+                    data['controls']['visible_console'] = covered
+                    path.write_text(json.dumps(data), encoding='utf-8')
+                    result = subprocess.run(command, capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, exit_code)
+                    self.assertEqual(json.loads(result.stdout)['status'], status)
+                    self.assertEqual(result.stderr, '')
+
+            data['scenario'] = 'PrivateUser'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (2, '', 'Invalid trace.\n'))
+
+            data['scenario'] = 'legacy-migration'
+            data['controls'] = 'PRIVATE_MARKER'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (2, '', 'Invalid trace.\n'))
+            result = subprocess.run(command + ['--scenario', 'PRIVATE_MARKER'], capture_output=True,
+                                    text=True, check=False)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (2, '', 'Invalid summary arguments.\n'))
+
+            path.unlink()
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (2, '', 'Could not read the trace.\n'))
+
     def test_harness_shell_is_outside_product_even_when_it_starts_the_product(self):
         self.assertEqual(check_trace(trace(), REVISION, ARTIFACT)['status'], 'pass')
 
