@@ -191,7 +191,7 @@ const connectionSaveTimeoutMs = 5_000;
 let draftFeedback = null, draftAction = null;
 let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
-let libraryLimit = libraryPageSize, libraryEffect = '';
+let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturnId = null;
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
 let activeBrightnessDraft = null;
 let consumedSceneUndo = null, sceneUndoNotice = null;
@@ -2157,6 +2157,8 @@ function render() {
  const oldRows=focusedDevice?[...document.querySelectorAll('.device-list [data-device-id]')]:[];
  const headingFocused = node === $('#main h1');
  const returnKey = view==='settings' && headingFocused ? settingsFocusReturn : null;
+ const returnScene = view==='library' ? libraryReturnId : null;
+ if(returnScene!==null)libraryReturnId=null;
  settingsFocusReturn = null;
  const hiddenNavFocused = node?.closest?.('nav') && !outputPageAvailable(node.dataset.view);
  renderedOutputEditor = outputPage(view)&&state?.editor?.page===view?state.editor:null;
@@ -2171,7 +2173,8 @@ function render() {
  stopCardMotion();syncPlacementPreview();syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
  if(placementOpen)paintPlacement();
  if(!focusedDevice||!recoverRemovedDeviceFocus(focusedDevice,oldRows)){
-  if(returnKey)restoreFocus(returnKey,null,true);
+  if(returnScene!==null)restoreLibraryFocus(returnScene);
+  else if(returnKey)restoreFocus(returnKey,null,true);
   else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
   else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
   else restoreFocus(key,selection,view==='devices'&&!!node?.dataset?.deviceId);
@@ -2449,10 +2452,19 @@ function receiveCardFrame(message) {
  }
  cancelCardCallbacks();requestCardFrame();
 }
-function changeView(next, source) {
+function restoreLibraryFocus(id) {
+ const key='#main [data-preview="'+CSS.escape(id)+'"]';
+ if($(key))restoreFocus(key,null,true);
+ else if($('#search'))restoreFocus('#search',null,true);
+ else focusHeading(true);
+}
+function changeView(next, source, libraryEntryId=null) {
  if(!Object.hasOwn(pages,next)||!outputPageAvailable(next)||next===view||closing||pendingView)return;
  if(pageHasEdits()||draftAction){showDraftBlock(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));return;}
  const previous=view;
+ const returningToEntry=previous==='editor'&&next==='library'&&libraryReturnId!==null;
+ if(previous==='library'&&next==='editor')libraryReturnId=libraryEntryId;
+ else if(previous==='editor'&&!returningToEntry)libraryReturnId=null;
  const opener = previous==='settings' && settingsPages.includes(next) && source?.closest('.settings-links')
   ? '#main .settings-links '+focusKey(source)
   : null;
@@ -2462,7 +2474,8 @@ function changeView(next, source) {
  placementPreview=null;
  placementProblem=null;
  placementLastScalable=null;
- view=next;render();focusHeading(true);
+ view=next;render();
+ if(!returningToEntry)focusHeading(true);
  if(!['library','editor'].includes(next)){
   pendingView={previous,next,opener};
   if(!send({op:'page',page:next,device:source?.dataset.connectionDevice})){view=previous;pendingView=null;render();focusHeading(true);}
@@ -2488,17 +2501,17 @@ function checkDraftOrigin() {
  if(entry?.name===draftOrigin.name&&same(entry.scene,draft))setDraftOrigin(entry);
  else if(entry?.name!==draftOrigin.name||!same(entry.scene,draftOrigin.scene))setDraftOrigin({...draftOrigin,id:null});
 }
-function loadEntry(entry, message=null) {
+function loadEntry(entry, message=null, libraryEntryId=null) {
  editorSceneResult=message?{scene:entry.scene,message}:null;
  draft=clone(entry.scene);
  setDraftOrigin({id:entry.builtIn?null:entry.id,name:entry.name,scene:entry.scene},entry.displayName??sceneLabel(entry));
- if(view==='editor')render();else changeView('editor');
+ if(view==='editor')render();else changeView('editor',null,libraryEntryId);
  requestPreview();
  flushPreview();
 }
 function openEntry(entry) {
- if(entry.id===selectedId){changeView('editor');return;}
- if(!unsavedDraft()){loadEntry(entry);return;}
+ if(entry.id===selectedId){changeView('editor',null,entry.id);return;}
+ if(!unsavedDraft()){loadEntry(entry,null,entry.id);return;}
  confirmDraftSwitch(entry.id,entry.name,sceneLabel(entry));
 }
 function activeSceneForEditor() {
@@ -2893,7 +2906,7 @@ window.prismestraReceive = message => {
      setDraftOrigin({id:saved.id,name:saved.name,scene:saved.scene});
      requestPreview();
      const next=resolveSceneTarget(nextId);
-     if(next){loadEntry(next);return;}
+     if(next){loadEntry(next,null,typeof nextId==='string'?nextId:null);return;}
      editorSceneResult={scene:saved.scene,message:savedMessage};
     }
    }
@@ -3418,7 +3431,7 @@ $('#draft-switch').addEventListener('cancel',event=>{event.preventDefault();stay
 $('#draft-discard').onclick=()=>{
  if(busy())return;
  const id=closeDraftSwitch(),entry=resolveSceneTarget(id);
- if(entry)loadEntry(entry);
+ if(entry)loadEntry(entry,null,typeof id==='string'?id:null);
 };
 $('#draft-save').onclick=()=>{
  if(busy())return;
