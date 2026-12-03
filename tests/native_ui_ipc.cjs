@@ -3762,6 +3762,23 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.match(mainMarkup,/role="status">Provider failure &lt;probe&gt;<\/p>[\s\S]*class="native-form"/);
  assert.match(mainMarkup,isEnglish?/No search results. Select Find sensors when available/:/Нет результатов поиска/);
 
+ const sensorForm={...providerForm,actions:[],fields:[
+  {...providerForm.fields[0],value:'0',choices:[{value:'0',label:'Датчики'}]},
+  {...providerForm.fields[1],value:'0',choices:[{value:'0',label:'gpu · v1'}]},
+  {id:1102,label:'Имя датчика',kind:'text',value:'gpu',enabled:true,choices:[]},
+  {id:1120,label:'Идентификатор',kind:'text',value:'GPU',enabled:true,choices:[]},
+ ],notes:['40 °C','Provider details']};
+ receive('snapshot',{...base,nativeForm:sensorForm});
+ assert.match(mainMarkup,/data-native-field="1102"[^>]+value="gpu" readonly aria-describedby="sensor-name-help"/);
+ const sensorMarkup=mainMarkup;
+ receive('status',{nativeForm:{...sensorForm,notes:['42 °C','Provider details']}});
+ assert.equal(find('#source-reading-status').textContent,'42 °C');
+ assert.equal(mainMarkup,sensorMarkup,'reading-only updates do not replace the source form');
+ const newSensor={...sensorForm,fields:sensorForm.fields.map(field=>
+  [1101,1102].includes(field.id)?{...field,value:''}:field)};
+ receive('status',{nativeForm:newSensor});
+ assert.doesNotMatch(mainMarkup,/data-native-field="1102"[^>]+readonly/,'the new sensor name remains editable');
+
  const seeded=[['current','Моя сцена','noise_map'],['noise','Мягкий свет','noise_map'],
   ['rainbow','Радуга','rainbow_wave'],['breathing','Дыхание','breathing']];
  const library=seeded.map(([id,name,effect])=>({id,name,scene:{...scene,effect}}));

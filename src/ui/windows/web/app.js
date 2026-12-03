@@ -378,6 +378,7 @@ function stageText(input) {
  if(!input||closing)return false;
  let key,record,baseline;
  if(input.dataset?.nativeField!==undefined&&['text','secret'].includes(input.dataset.nativeKind)){
+  if(input.readOnly)return true;
   const field=nativeFormForView()?.fields.find(field=>String(field.id)===input.dataset.nativeField);if(!field)return false;
   key=stageKey('native',field.id);baseline=field.kind==='secret'?'':String(field.value??'');record={kind:'native',page:view,id:field.id,value:input.value,secret:field.kind==='secret'};
  }else if(input.dataset?.lcdLabel!==undefined&&view==='lcd'){
@@ -666,6 +667,7 @@ function expireConnectionSave(request) {
  syncControls();
 }
 function syncControls(keepRetryFocus) {
+ if(view==='sources')syncSourceReading();
  if(activeBrightnessDraft&&!sceneActivation?.activeBrightness&&!activeBrightnessMatches(activeBrightnessDraft))activeBrightnessDraft=null;
  syncDraftFeedback();
  const profileStatus=$('#profile-operation-status');
@@ -1633,14 +1635,31 @@ function renderLcdSensorSearch(temperature) {
   </select></label>`:'';
  return `${search}${notice}${pick}`;
 }
-function temperatureNotice(fallback='') {
+function temperatureNoticeText(fallback='') {
  const status=state.temperatureStatus;
- const text=status?.message??({
+ return status?.message??({
   searching:ui('Ищем датчики…','Searching for sensors…'),
   stale:ui('Свежих показаний нет. Проверьте подключение датчика.','No fresh readings. Check the sensor connection.'),
   error:ui('Провайдер температур недоступен. Проверьте подключение или повторите поиск.','The temperature provider is unavailable. Check the connection or try searching again.'),
  })[status?.kind]??fallback;
+}
+function temperatureNotice(fallback='') {
+ const text=temperatureNoticeText(fallback);
  return text?`<p class="parameter-note" role="status">${esc(text)}</p>`:'';
+}
+function sourceSearchActive(form,status) {
+ return status?.kind==='searching'||(!status&&form.actions.some(action=>Number(action.id)===1141&&action.enabled));
+}
+function sourceReadingText(form) {
+ return temperatureNoticeText(form.notes[0]||
+  (sourceSearchActive(form,state.temperatureStatus)?ui('Ищем датчики…','Searching for sensors…'):''));
+}
+function syncSourceReading() {
+ const node=$('#source-reading-status'),form=state?.nativeForm;
+ if(form?.page!=='sources'||!node)return;
+ const text=sourceReadingText(form);
+ setTextIfChanged(node,text);
+ setBooleanIfChanged(node,'hidden',!text);
 }
 const englishSourceFields={
  1100:'Sensor section',1101:'Sensor or search result',1102:'Sensor name',1103:'Family',
@@ -1995,12 +2014,13 @@ function renderNativeForm(form=nativeFormForView()) {
  const notice=form.notice?`<p class="parameter-note" role="status">${esc(form.notice)}</p>`:'';
  const sources=form.page==='sources';
  const sourceMode=sources?String(form.fields.find(field=>Number(field.id)===1100)?.value):null;
- const searching=sources&&(state.temperatureStatus?.kind==='searching'||
-  (!state.temperatureStatus&&form.actions.some(action=>Number(action.id)===1141&&action.enabled)));
- const [sourceNote]=sources?form.notes:[];
- const notes=form.notes.slice(sourceNote?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
- const sourceStatus=sources?temperatureNotice(sourceNote||
-  (searching?ui('Ищем датчики…','Searching for sensors…'):'')):'';
+ const searching=sources&&sourceSearchActive(form,state.temperatureStatus);
+ const sensorChoice=sources&&sourceMode==='0'?form.fields.find(field=>Number(field.id)===1101):null;
+ const existingSensor=sensorChoice?.choices.some(choice=>String(choice.value)===sensorChoice.value);
+ const notes=form.notes.slice(sources?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
+ const reading=sources?sourceReadingText(form):'';
+ const sourceStatus=sources?`<p id="source-reading-status" class="parameter-note" role="status"${reading?'':' hidden'}>${esc(reading)}</p>`:'';
+ const sensorNameHint=ui('Имя можно задать при создании датчика.','Set the name when creating a sensor.');
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note">${ui('Кнопка «Применить» сохранит привязку и предложит переключить подключения, если это доступно.','Apply saves the binding and offers to switch connections when available.')}</p>`
   : '';
@@ -2011,6 +2031,7 @@ function renderNativeForm(form=nativeFormForView()) {
  const journal=journalDevice(connectionDevice?.id)?recoveryJournalButton(connectionDevice.id):'';
  return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
   const help=field.id===connectionEndpointField?bleHelp:'';
+  const fixedSensorName=existingSensor&&Number(field.id)===1102&&field.kind==='text';
   const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''} ${help?'aria-describedby="ble-connection-help"':''}`;
   const label=english&&form.page==='sources'?englishSourceFields[field.id]??field.label:field.label;
   if(sources&&field.kind==='select'&&!field.choices.some(choice=>
@@ -2024,8 +2045,8 @@ function renderNativeForm(form=nativeFormForView()) {
     ? ({1100:['Sensors','Bindings','Discovery'],1108:['Lighting and LCD']}[field.id]?.[choice.value]??choice.label)
     : choice.label;
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
-  }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
-  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}</div>`;
+  }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}"${fixedSensorName?' readonly aria-describedby="sensor-name-help"':''}>`;
+  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}${fixedSensorName?`<small id="sensor-name-help">${sensorNameHint}</small>`:''}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${journal}${form.actions.filter(item=>
   !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
     (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
@@ -3006,9 +3027,14 @@ window.prismestraReceive = message => {
     (Object.hasOwn(message.state,'argbDevice')&&state.argbDevice!==message.state.argbDevice)
    );
    const journalChanged=Object.hasOwn(message.state,'recoveryJournal')&&state.recoveryJournal!==message.state.recoveryJournal;
-   const nativeFormChanged=journalChanged||(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
-   const temperatureChanged=['temperatures','sources'].includes(view)&&Object.hasOwn(message.state,'temperatureStatus')
+   const nextNativeForm=message.state.nativeForm;
+   const sourceReadingOnly=view==='sources'&&state.nativeForm?.page==='sources'&&nextNativeForm?.page==='sources'
+    &&same({...state.nativeForm,notes:state.nativeForm.notes.slice(1)},{...nextNativeForm,notes:nextNativeForm.notes.slice(1)});
+   const nativeFormChanged=journalChanged||(Object.hasOwn(message.state,'nativeForm')&&!sourceReadingOnly&&!same(state.nativeForm,nextNativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
+   const temperatureChanged=view==='temperatures'&&Object.hasOwn(message.state,'temperatureStatus')
     && !same(state.temperatureStatus,message.state.temperatureStatus);
+   const sourceSearchChanged=view==='sources'&&state.nativeForm?.page==='sources'&&Object.hasOwn(message.state,'temperatureStatus')
+    &&sourceSearchActive(state.nativeForm,state.temperatureStatus)!==sourceSearchActive(nextNativeForm??state.nativeForm,message.state.temperatureStatus);
    const lcdTemperatureChanged=view==='lcd'&&Object.hasOwn(message.state,'lcdTemperature')&&
     !same(lcdTemperatureShape(state.lcdTemperature),lcdTemperatureShape(message.state.lcdTemperature));
    const appliedSceneChanged=message.state.scene&&!same(state.scene,message.state.scene);
@@ -3029,7 +3055,7 @@ window.prismestraReceive = message => {
    followActiveScene();
    if(!state.pending&&!nativeAwaitingAck&&!savedSceneRequest)commandPending=false;
    if(editorPreviewVisible&&message.state.preview)frame=message.state.preview;
-   if(nativeFormChanged||foundChanged||searchChanged||scanActiveChanged||firstSetupPendingChanged||temperatureChanged||lcdTemperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
+   if(nativeFormChanged||foundChanged||searchChanged||scanActiveChanged||firstSetupPendingChanged||temperatureChanged||sourceSearchChanged||lcdTemperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
   }
  }catch(e){
   awaitingCommandAck=false;closing=false;commandPending=false;
