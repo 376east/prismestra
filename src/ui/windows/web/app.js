@@ -1936,6 +1936,7 @@ function syncLcdPlacement() {
  const sensor=$('#lcd-placement-sensor');
  if(sensor){
   if(!missing&&sensor.contains(document.activeElement))stage.focus({preventScroll:true});
+  if(!missing&&sensor.open)sensor.open=false;
   setBooleanIfChanged(sensor,'hidden',!missing);
   if(missing)setTextIfChanged($('#lcd-placement-sensor-detail'),
    `${missing.label} · ${ui('Тип не определён','Unknown sensor type')} · ${missing.key}`);
