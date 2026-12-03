@@ -1633,6 +1633,7 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
  vm.runInContext('view="library";draft=null;sceneActivation=null;previewQueued=false;pendingView=null',context);
  receiveDeviceState('snapshot',active);
  assert.equal(find('#master-brightness').value,71);
+ assert.equal(find('#player-name').textContent,'Rainbow');
  assert.equal(find('#footer-apply').disabled,true,'a hidden editor draft does not arm library Apply');
  const before=commands.length;
  const slider=Object.assign(find('#master-brightness'),{id:'master-brightness',value:'60'});
@@ -1656,6 +1657,11 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
  find('#footer-apply').onclick();
  reply(commands.at(-1).request,'applied');
  assert.equal(vm.runInContext('state.scene.brightness',context),60);
+ assert.equal(find('#player-name').textContent,'Rainbow');
+ receiveDeviceState('status',{dirty:true});
+ assert.match(find('#player-status').textContent,/Яркость активной сцены применена.*Сохраните профиль отдельно/);
+ receiveDeviceState('status',{dirty:false});
+ assert.equal(find('#player-status').textContent,'Яркость активной сцены применена.');
  assert.equal(vm.runInContext('state.activeSceneId',context),'rainbow');
  assert.equal(vm.runInContext('draft.effect',context),'breathing');
  assert.equal(vm.runInContext('draft.brightness',context),34);
@@ -1664,6 +1670,8 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
  events.input({target:slider});
  receiveDeviceState('status',{scene:breathing,activeSceneId:'other'});
  assert.equal(find('#master-brightness').value,34);
+ assert.equal(find('#player-name').textContent,'Breathing');
+ assert.doesNotMatch(find('#player-status').textContent,/Яркость активной сцены применена/);
  assert.equal(find('#footer-apply').disabled,true,'a changed active scene invalidates the old edit');
 
  const footerFrame={width:1,height:1,colors:[0]};
@@ -1682,7 +1690,9 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
  assert.deepEqual(pixels,[64,32,16,255],'a staged increase is visible even from confirmed zero');
  assert.equal(undo.textContent,'Отменить правку яркости');
  const noCommand=commands.length;
+ undo.focus();
  undo.onclick();
+ assert.equal(document.activeElement,slider,'keyboard discard returns focus to the brightness slider');
  assert.equal(commands.length,noCommand,'discarding brightness makes no native call');
  assert.equal(slider.value,0);
  assert.deepEqual(pixels,[0,0,0,255]);
