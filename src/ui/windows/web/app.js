@@ -884,6 +884,7 @@ function syncControls(keepRetryFocus) {
   const label=lcdAssignedTemperature(temperature,node.dataset.lcdTemperature);
   if(node.textContent!==label)node.textContent=label;
  });
+ syncLcdPlacement();
  document.querySelectorAll('[data-mutation]').forEach(node=>{
   const disabled=controlDisabled(node) || (view==='lcd'&&node.dataset.field==='add_source'&&invalidLcdReadings());
   // Keep the row focusable across the command acknowledgement and list updates.
@@ -1852,10 +1853,128 @@ function renderLcdFields(editor) {
  const settings=['gauge_style','card_position','font','interval'].map(renderField).join('');
  return `<section class="lcd-section"><h2>${ui('Вывод и фон','Output and background')}</h2><div class="native-form">${background}</div></section>
   <section class="lcd-section"><h2>${ui('Показания температуры','Temperature readings')}</h2><div class="native-form">${renderField('overlay')}
-  ${enabled?`<div class="lcd-reading-controls">${readings}${choice}</div>${settings}`
+  ${enabled?`<div class="lcd-reading-controls">${readings}${choice}</div>${byKey.has('card_position')?renderLcdPlacement():''}${settings}`
   :`${renderLcdSensorSearch(temperature)}<p class="parameter-note">${temperature?.scanAvailable
    ?ui('Включите панель, чтобы настроить оформление показаний.','Enable the panel to customize the appearance of readings.')
    :ui('Включите панель, чтобы добавить показания и настроить их оформление.','Enable the panel to add readings and customize their appearance.')}</p>`}</div></section>`;
+}
+const lcdPlacementSize=480, lcdCardWidth=188, lcdCardHeight=76;
+const lcdDefaultPosition=[146,350];
+let lcdPlacementDrag=null;
+function renderLcdPlacement() {
+ return `<section class="lcd-placement" aria-labelledby="lcd-placement-title">
+  <h3 id="lcd-placement-title">${ui('Размещение на LCD','Placement on LCD')}</h3>
+  <div id="lcd-placement-stage" tabindex="-1" role="group" aria-labelledby="lcd-placement-title">
+   <button id="lcd-placement-card" type="button" aria-label="${ui('Переместить карточку температуры','Move temperature card')}"
+    aria-describedby="lcd-placement-help" hidden><span id="lcd-placement-label"></span><strong id="lcd-placement-value"></strong></button>
+  </div>
+  <p id="lcd-placement-status" role="status" aria-atomic="true"></p>
+  <div class="lcd-placement-sensor-slot"><details id="lcd-placement-sensor" hidden>
+   <summary id="lcd-placement-sensor-trigger">${ui('Проверить датчик','Check sensor')}</summary>
+   <p id="lcd-placement-sensor-detail"></p>
+  </details></div>
+  <p id="lcd-placement-help" class="parameter-note">${ui('Перетащите карточку или переместите стрелками. Shift увеличивает шаг.','Drag the card or use the arrow keys. Hold Shift for a larger step.')}</p>
+ </section>`;
+}
+function lcdPlacementTarget() {
+ const editor=renderedOutputEditor;
+ return view==='lcd'&&state?.editor?.page==='lcd'&&editor?.deviceId&&editor.deviceId===state.editor.deviceId
+  ? [state.profileRevision,editor.deviceId]:null;
+}
+function lcdPlacementPosition(field) {
+ const value=genericValue(field).trim();
+ if(!value)return lcdDefaultPosition;
+ const match=/^(\d+)\s*,\s*(\d+)$/.exec(value);
+ if(!match)return null;
+ const position=match.slice(1).map(Number);
+ return same(position,clampLcdPosition(...position))?position:null;
+}
+function clampLcdPosition(x,y) {
+ return [Math.max(0,Math.min(lcdPlacementSize-lcdCardWidth,Math.round(x))),
+  Math.max(0,Math.min(lcdPlacementSize-lcdCardHeight,Math.round(y)))];
+}
+function paintLcdCardPosition(card,[x,y]) {
+ if(card.style.getPropertyValue('--lcd-card-x')!==String(x))card.style.setProperty('--lcd-card-x',x);
+ if(card.style.getPropertyValue('--lcd-card-y')!==String(y))card.style.setProperty('--lcd-card-y',y);
+}
+function lcdPlacementReadings(editor) {
+ const field=lcdReadingField(editor);
+ const assigned=lcdTemperatureFor(editor)?.assigned??[];
+ const labels=field?parseLcdReadings(field,genericValue(field))??[]:[];
+ return labels.map(({key,label})=>({...assigned.find(reading=>reading.key===key),key,label}));
+}
+function syncLcdPlacement() {
+ if(!lcdPlacementTarget())return;
+ const card=$('#lcd-placement-card'),stage=$('#lcd-placement-stage'),status=$('#lcd-placement-status');
+ if(!stage||!card||!status)return;
+ const editor=renderedOutputEditor;
+ const field=editor.fields.find(field=>field.key==='card_position');
+ if(!field)return;
+ const readings=lcdPlacementReadings(editor);
+ const fresh=readings.find(reading=>Number.isFinite(reading.celsius));
+ const missing=readings.find(reading=>!Number.isFinite(reading.celsius));
+ const position=lcdPlacementPosition(field);
+ if(!fresh){
+  if(lcdPlacementDrag)finishLcdPlacementDrag();
+  if(document.activeElement===card)stage.focus({preventScroll:true});
+ }
+ setBooleanIfChanged(card,'hidden',!fresh);
+ setBooleanIfChanged(card,'disabled',busy());
+ if(fresh){
+  const celsius=Math.round(Math.abs(fresh.celsius));
+  setTextIfChanged($('#lcd-placement-label'),fresh.label);
+  setTextIfChanged($('#lcd-placement-value'),`${fresh.celsius<0&&celsius?'−':''}${celsius}°C`);
+  if(!lcdPlacementDrag&&position)paintLcdCardPosition(card,position);
+ }
+ const message=!position?ui('Проверьте координаты карточки.','Check the card coordinates.'):
+  missing?(lcdTemperatureFor(editor)?.readingState==='starting'
+   ?ui('Ожидаем первое показание.','Waiting for the first reading.')
+   :fresh?ui('Для части датчиков нет свежих показаний.','Some sensors have no fresh readings.'):
+   ui('Нет свежего показания. На LCD остаётся фон.','No fresh reading. The LCD shows the background.')):
+  fresh?'':ui('Выберите датчик, чтобы разместить карточку.','Choose a sensor to place its card.');
+ setTextIfChanged(status,message);
+ const sensor=$('#lcd-placement-sensor');
+ if(sensor){
+  if(!missing&&sensor.contains(document.activeElement))stage.focus({preventScroll:true});
+  setBooleanIfChanged(sensor,'hidden',!missing);
+  if(missing)setTextIfChanged($('#lcd-placement-sensor-detail'),
+   `${missing.label} · ${ui('Тип не определён','Unknown sensor type')} · ${missing.key}`);
+ }
+}
+function commitLcdPlacement(position,target) {
+ if(!target||!same(lcdPlacementTarget(),target)||busy())return;
+ const input=$('[data-field="card_position"]');
+ if(!input||input.disabled)return;
+ const field=renderedOutputEditor.fields.find(field=>field.key==='card_position');
+ if(!field||same(lcdPlacementPosition(field),position))return;
+ input.value=position.join(', ');
+ stageText(input);
+}
+function beginLcdPlacementDrag(event,card) {
+ const target=lcdPlacementTarget();
+ const field=renderedOutputEditor?.fields.find(field=>field.key==='card_position');
+ const origin=field&&lcdPlacementPosition(field);
+ if(event.button!==0||lcdPlacementDrag||!target||!origin||busy()||card.hidden)return;
+ const bounds=card.parentElement.getBoundingClientRect();
+ lcdPlacementDrag={card,target,origin,position:origin,pointer:event.pointerId,x:event.clientX,y:event.clientY,
+  width:bounds.width,height:bounds.height};
+ card.setPointerCapture(event.pointerId);
+}
+function updateLcdPlacementDrag(event) {
+ const drag=lcdPlacementDrag;
+ if(!drag||drag.pointer!==event.pointerId)return;
+ drag.position=clampLcdPosition(drag.origin[0]+(event.clientX-drag.x)*lcdPlacementSize/drag.width,
+  drag.origin[1]+(event.clientY-drag.y)*lcdPlacementSize/drag.height);
+ paintLcdCardPosition(drag.card,drag.position);
+}
+function finishLcdPlacementDrag(event) {
+ const drag=lcdPlacementDrag;
+ if(!drag||(event&&event.pointerId!==drag.pointer))return;
+ if(event?.type==='pointerup')updateLcdPlacementDrag(event);
+ lcdPlacementDrag=null;
+ if(drag.card.hasPointerCapture?.(drag.pointer))drag.card.releasePointerCapture(drag.pointer);
+ if(event?.type==='pointerup'&&!drag.card.hidden)commitLcdPlacement(drag.position,drag.target);
+ else paintLcdCardPosition(drag.card,drag.origin);
 }
 function renderLcdReadings(field) {
  const entries=parseLcdReadings(field,genericValue(field));
@@ -2564,6 +2683,8 @@ function render() {
  if(!focusedDevice||!recoverRemovedDeviceFocus(focusedDevice,oldRows)){
   if(returnScene!==null)restoreLibraryFocus(returnScene);
   else if(returnKey)restoreFocus(returnKey,null,true);
+  else if((key==='#lcd-placement-card'&&$('#lcd-placement-card')?.hidden)||
+    (key==='#lcd-placement-sensor-trigger'&&$('#lcd-placement-sensor')?.hidden))restoreFocus('#lcd-placement-stage');
   else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
   else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
   else restoreFocus(key,selection,view==='devices'&&!!node?.dataset?.deviceId);
@@ -4065,6 +4186,8 @@ const removal=document.createElement('dialog');removal.id='remove-dialog';remova
 $('#cancel-remove').onclick=()=>{removal.close();restoreFocus(dialogReturn);};removal.addEventListener('cancel',()=>restoreFocus(dialogReturn));$('#remove-form').onsubmit=event=>{event.preventDefault();if(send({op:'delete_scene',id:removal.dataset.id},true)){removal.close();restoreFocus(dialogReturn);}};
 document.addEventListener('pointerdown',event=>{
  pointerGesture=true;
+ const lcdCard=event.target?.closest?.('#lcd-placement-card');
+ if(lcdCard){beginLcdPlacementDrag(event,lcdCard);return;}
  const node=event.target?.closest?.('[data-placement-device], #placement-frame, [data-placement-corner]');
  if(!node||event.button!==0||placementDrag||busy()||!state?.draftMapRevision)return;
  if(node.dataset.placementDevice)selectPlacement(node.dataset.placementDevice);
@@ -4082,6 +4205,7 @@ document.addEventListener('pointerdown',event=>{
  node.setPointerCapture(event.pointerId);
 },true);
 document.addEventListener('pointermove',event=>{
+ if(lcdPlacementDrag){updateLcdPlacementDrag(event);return;}
  if(placementDrag?.pointer!==event.pointerId)return;
  const change=placementGesture(placementDrag,event.clientX,event.clientY);
  const {node,cellX,cellY}=placementDrag;
@@ -4107,9 +4231,9 @@ function finishPlacementDrag(event) {
  if(!sent)paintPlacement();
  syncPlacementPreview();
 }
-document.addEventListener('pointerup',event=>{pointerGesture=false;finishPlacementDrag(event);releaseGesture();},true);
-document.addEventListener('pointercancel',event=>{pointerGesture=false;finishPlacementDrag(event);releaseGesture();},true);
-document.addEventListener('lostpointercapture',finishPlacementDrag);
+document.addEventListener('pointerup',event=>{pointerGesture=false;finishLcdPlacementDrag(event);finishPlacementDrag(event);releaseGesture();},true);
+document.addEventListener('pointercancel',event=>{pointerGesture=false;finishLcdPlacementDrag(event);finishPlacementDrag(event);releaseGesture();},true);
+document.addEventListener('lostpointercapture',event=>{finishLcdPlacementDrag(event);finishPlacementDrag(event);});
 document.addEventListener('focusin',event=>{
  const device=event?.target?.dataset?.placementDevice;
  if(device)selectPlacement(device);
@@ -4137,9 +4261,21 @@ document.addEventListener('keydown',event=>{
   return;
  }
  const node=event.target;
+ if(event.key==='Escape'&&lcdPlacementDrag){event.preventDefault();finishLcdPlacementDrag();return;}
+ const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+ if(node?.id==='lcd-placement-card'&&Array.isArray(delta)){
+  event.preventDefault();
+  if(lcdPlacementDrag||event.isComposing||busy())return;
+  const field=renderedOutputEditor?.fields.find(field=>field.key==='card_position');
+  const origin=field&&lcdPlacementPosition(field);
+  if(origin){
+   const step=event.shiftKey?10:1;
+   commitLcdPlacement(clampLcdPosition(origin[0]+delta[0]*step,origin[1]+delta[1]*step),lcdPlacementTarget());
+  }
+  return;
+ }
  const device=node?.dataset?.placementDevice??(node?.id==='placement-frame'?placementSelection:null);
  const corner=node?.dataset?.placementCorner;
- const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
  if((device||corner)&&Array.isArray(delta)){
   event.preventDefault();
   if(placementDrag||event.isComposing||busy())return;
@@ -4157,7 +4293,7 @@ document.addEventListener('keydown',event=>{
 document.addEventListener('keyup',()=>{keyGesture=false;releaseGesture();},true);
 document.addEventListener('compositionstart',()=>{composing=true;},true);
 document.addEventListener('compositionend',()=>{composing=false;releaseGesture();},true);
-window.addEventListener('blur',()=>{stopCardMotion();finishPlacementDrag();pointerGesture=false;keyGesture=false;composing=false;releaseGesture();});
+window.addEventListener('blur',()=>{stopCardMotion();finishLcdPlacementDrag();finishPlacementDrag();pointerGesture=false;keyGesture=false;composing=false;releaseGesture();});
 window.addEventListener('resize',()=>{if(placementOpen&&!placementDrag)paintPlacement();});
 document.addEventListener('toggle',event=>{
  if(event.target.id==='advanced-scene')advancedOpen=event.target.open;

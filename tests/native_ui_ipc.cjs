@@ -3143,6 +3143,40 @@ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[{key:'media',value:'
 console.log('PASS: clearing the LCD background sends an explicit empty field in Apply');
 
 {
+ const displays=['lcd-a','lcd-b'].map(id=>({id,label:id,role:'lcd',driver:{type:'tt_lcd'},enabled:true}));
+ const editor=(deviceId,position='')=>({page:'lcd',deviceId,index:displays.findIndex(d=>d.id===deviceId),targets:displays.map(d=>d.id),dirty:false,
+  fields:[{key:'overlay',label:'Overlay',value:'true',choices:[{value:'true',label:'Yes'}]},
+   {key:'sources_json',label:'Readings',value:'[{"key":"gpu","label":"GPU"}]',choices:[]},
+   {key:'card_position',label:'Position',value:position,choices:[]}]});
+ const displayState=(deviceId,position='')=>({...initial,profileRevision:'lcd-placement',devices:displays,
+  editor:editor(deviceId,position),lcdTemperature:{device:deviceId,availability:'allAdded',choices:[],assigned:[{key:'gpu',celsius:47.5}]}});
+ const position=find('[data-field="card_position"]');
+ position.dataset={field:'card_position'};
+ const styles=new Map();
+ find('#lcd-placement-card').style={getPropertyValue:key=>styles.get(key),setProperty:(key,value)=>styles.set(key,String(value))};
+ find('#lcd-placement-sensor').contains=()=>false;
+ vm.runInContext('view="lcd";pendingView=null;formStages.clear()',context);
+ receiveDeviceState('snapshot',displayState('lcd-a'));
+ const before=commands.length;
+ vm.runInContext('commitLcdPlacement(clampLcdPosition(600,800),lcdPlacementTarget())',context);
+ assert.equal(position.value,'292, 404');
+ assert.equal(styles.get('--lcd-card-x'),'292');
+ vm.runInContext(`stageText({tagName:'INPUT',dataset:{field:'sources_json'},value:'[{"key":"gpu","label":"Edited"}]'})`,context);
+ assert.equal(commands.length,before,'position and caption are local until Apply');
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[
+  {key:'sources_json',value:'[{"key":"gpu","label":"Edited"}]'},{key:'card_position',value:'292, 404'},
+ ]});
+ receiveDeviceState('snapshot',displayState('lcd-a','292, 404'));
+ receiveDeviceState('snapshot',displayState('lcd-b'));
+ assert.equal(styles.get('--lcd-card-x'),'146');
+ vm.runInContext('commitLcdPlacement([0,0],["lcd-placement","lcd-a"])',context);
+ assert.equal(styles.get('--lcd-card-x'),'146','an old placement gesture cannot edit another LCD');
+ assert.equal(find('#footer-apply').disabled,true);
+}
+console.log('PASS: LCD card position and label apply together and stay scoped to the selected LCD');
+
+{
  const library=Array.from({length:100},(_,i)=>({
   id:'search-'+i,name:i===99?'Ёлка 099':`Evening ${i}`,
   scene:{...scene,effect:i===99?'gradient_wave':'breathing'},

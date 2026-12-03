@@ -170,6 +170,19 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 @media(min-width:781px){.lcd-readings{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .lcd-readings input:invalid{border-color:#d47070}
 .lcd-readings small{color:var(--ui-muted)}
+.lcd-placement{grid-column:1/-1;min-width:0}
+.lcd-placement h3{margin:0 0 8px;font-size:14px}
+#lcd-placement-stage{position:relative;container-type:inline-size;width:min(100%,480px);aspect-ratio:1;background:#080808;border-radius:12px;overflow:hidden}
+#lcd-placement-card{position:absolute;left:calc(var(--lcd-card-x, 146)*100%/480);top:calc(var(--lcd-card-y, 350)*100%/480);display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:2%;width:39.1667%;height:15.8333%;padding-inline:3%;text-align:left;background:#191a1c;color:#fff;border:1px solid #6f7376;border-radius:7px;line-height:1.04;touch-action:none;cursor:grab}
+#lcd-placement-card:active{cursor:grabbing}
+#lcd-placement-card span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:calc(100cqw * 20 / 480);font-weight:550}
+#lcd-placement-card strong{font-size:calc(100cqw * 29 / 480);font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+#lcd-placement-status{min-block-size:3em;max-inline-size:480px;padding-block-start:5px;color:var(--ui-muted)}
+.lcd-placement-sensor-slot{min-block-size:26px}
+#lcd-placement-sensor{max-inline-size:480px;margin-block:0 6px;overflow-wrap:anywhere}
+#lcd-placement-sensor summary{width:fit-content;cursor:pointer}
+#lcd-placement-sensor-detail{margin-block:4px;color:var(--ui-muted)}
+#lcd-placement-help{max-inline-size:480px;margin-block:0}
 .settings-links .button,#alice-dialog .button{height:auto;min-height:var(--command-height);max-width:100%;padding-block:6px;white-space:normal}
 #alice-dialog :is(p,label,.native-target){margin-block:8px}
 #alice-dialog p:empty{display:none}
