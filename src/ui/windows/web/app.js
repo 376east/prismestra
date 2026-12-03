@@ -189,6 +189,7 @@ const ipcMaxMessageBytes = 65_536; // WebView's incoming queue limit per UTF-8 m
 const ipcEncoder = new TextEncoder();
 const connectionSaveTimeoutMs = 5_000;
 let draftFeedback = null, draftAction = null;
+let screenOfferInFlight = null, screenBindingIssue = null;
 let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturnId = null;
@@ -441,10 +442,82 @@ function footerCommand() {
  if(view==='library')return null;
  if(view==='editor')return applyNeeded()?{op:'apply_scene'}:null;
  const editor=state.editor;
- if(editor?.page!==view||!(editor.dirty||currentGenericStages().length))return null;
+ const screen=screenBinding();
+ if(screen&&same(screen.scope,screenOfferInFlight?.scope))return null;
+ const offer=screen?.status==='suggested'&&screen.enabled==='false'&&typeof screen.label==='string'&&screen.label&&
+  typeof screen.offer==='string'&&screen.offer&&screen.offer!==screenBindingIssue?.offer?screen.offer:null;
+ if(editor?.page!==view||!(editor.dirty||currentGenericStages().length||offer))return null;
  if(outputPage(view)&&(detachedOutputEdits()||fieldTarget(renderedOutputEditor)!==fieldTarget(editor)))return null;
  if(view==='lcd'&&(!editor.targets.length||invalidLcdReadings()))return null;
- return {op:'apply_fields'};
+ return offer?{op:'apply_fields',monitorOffer:offer}:{op:'apply_fields'};
+}
+function screenBinding(sourceState=state) {
+ const editor=sourceState?.editor;
+ if(view!=='devices'||editor?.page!=='devices'||!editor.deviceId)return null;
+ const binding=editor.screenBinding;
+ const source=editor.fields.find(field=>field.key==='screen_source')?.value;
+ if(!source||source==='@scene_edges'||binding?.source!==source||
+  !['applied','suggested','unavailable','choiceRequired'].includes(binding.status))return null;
+ return {...binding,scope:[sourceState.profileRevision,editor.deviceId,source],
+  enabled:editor.fields.find(field=>field.key==='enabled')?.value};
+}
+function reconcileScreenBinding() {
+ const screen=screenBinding();
+ if(!same(screen?.scope,screenOfferInFlight?.scope)||(screen?.status==='applied'&&!state.pending))screenOfferInFlight=null;
+ if(!same(screen?.scope,screenBindingIssue?.scope)||screen?.status==='applied')screenBindingIssue=null;
+}
+function waitingForMonitorSnapshot(nextState) {
+ const attempted=screenOfferInFlight;
+ if(!attempted)return false;
+ const screen=screenBinding(nextState);
+ if(!same(attempted.scope,screen?.scope))return false;
+ if(nextState.pending){
+  attempted.sawPending=true;
+  return true;
+ }
+ if(screen.status==='applied')return false;
+ if(!attempted.sawPending)return true;
+ // A canceled connection switch leaves the old binding and its staged fields.
+ submittedStages=[];
+ screenOfferInFlight=null;
+ return false;
+}
+function screenBindingFailure(message) {
+ const attempted=screenOfferInFlight;
+ screenOfferInFlight=null;
+ if(!attempted)return false;
+ const stale=message==='Screen monitor suggestion changed. Review the current source and try again.';
+ let text;
+ if(message==='Turn off the screen output before applying a suggested monitor.')text=ui(
+   'Перед применением предложенного монитора выключите экранную подсветку.',
+   'Turn off the screen output before applying a suggested monitor.');
+ if(stale)text=ui(
+   'Предложение монитора изменилось. Проверьте текущий источник и повторите.',
+   'Screen monitor suggestion changed. Review the current source and try again.');
+ if(!text)return false;
+ screenBindingIssue={scope:attempted.scope,offer:stale?attempted.offer:null,text};
+ if(stale)send({op:'snapshot'});
+ return true;
+}
+function screenBindingText(screen) {
+ if(!screen)return '';
+ const label=typeof screen.label==='string'?screen.label:'';
+ if(screen.status==='applied')return label?ui(
+  `Активная привязка: ${label}.`,`Active binding: ${label}.`):
+  ui('Привязка монитора активна.','The monitor binding is active.');
+ if(screen.status==='suggested'&&label){
+  if(screenBindingIssue?.offer===screen.offer)return ui(
+   'Проверьте монитор в «Подключениях» или дождитесь нового предложения.',
+   'Check the monitor in Connections or wait for a new suggestion.');
+  return screen.enabled==='false'?ui(
+   `Предлагаемый монитор: ${label}. Нажмите «Применить», чтобы сохранить привязку. Затем включите подсветку.`,
+   `Suggested monitor: ${label}. Select Apply to save the binding, then enable the screen output.`):ui(
+   `Предлагаемый монитор: ${label}. Выключите подсветку перед применением привязки.`,
+   `Suggested monitor: ${label}. Turn off the screen output before applying the binding.`);
+ }
+ if(screen.status==='choiceRequired')return ui('Выберите монитор вручную в «Подключениях».','Choose a monitor in Connections.');
+ if(screen.status==='unavailable')return ui('Монитор недоступен. Проверьте «Подключения».','The monitor is unavailable. Check Connections.');
+ return '';
 }
 const preferenceValue = key => formStages.get(stageKey('preference',key))?.value;
 function languagePreferenceStatus() {
@@ -687,7 +760,20 @@ function expireConnectionSave(request) {
  syncControls();
 }
 function syncControls(keepRetryFocus) {
- if(view==='sources'){syncSourceReading();syncSourceFeedback();}
+ if(view==='devices'){
+  const screen=screenBinding();
+  const status=$('#screen-binding-status'), issue=$('#screen-binding-error');
+  if(status){
+   const text=screenBindingText(screen);
+   setTextIfChanged(status,text);
+   setBooleanIfChanged(status,'hidden',!text);
+  }
+  if(issue){
+   const text=same(screen?.scope,screenBindingIssue?.scope)?screenBindingIssue?.text??'':'';
+   setTextIfChanged(issue,text);
+   setBooleanIfChanged(issue,'hidden',!text);
+  }
+ }else if(view==='sources'){syncSourceReading();syncSourceFeedback();}
  if(activeBrightnessDraft&&!sceneActivation?.activeBrightness&&!activeBrightnessMatches(activeBrightnessDraft))activeBrightnessDraft=null;
  syncDraftFeedback();
  const profileStatus=$('#profile-operation-status');
@@ -1527,8 +1613,12 @@ function renderGenericField(field,index) {
  const translation=english&&view==='temperatures'?temperatureFields[field.key]:null;
  const label=translation?.[0]??(english&&view==='devices'?deviceFieldLabels.get(field.key)??field.label:field.label);
  const outputAvailability=view==='devices'&&field.key==='enabled';
- const common=`id="${id}" data-field="${esc(field.key)}"${outputAvailability?' aria-describedby="unavailable-output-help"':''}`;
- const needsScreenSource=view==='devices'&&field.key==='enabled'&&state.editor?.fields.some(item=>item.key==='screen_source'&&!item.value);
+ const screenSource=view==='devices'&&field.key==='screen_source';
+ const screen=screenBinding();
+ const common=`id="${id}" data-field="${esc(field.key)}"${outputAvailability?' aria-describedby="unavailable-output-help"':
+  screenSource?' aria-describedby="screen-binding-status screen-binding-error"':''}`;
+ const needsScreenSource=outputAvailability&&(state.editor?.fields.some(item=>item.key==='screen_source'&&!item.value)||
+  (screen&&screen.status!=='applied'));
  const control=field.choices?.length
   ? `<select ${common} data-mutation ${disabled()}>${field.choices.map(choice=>{
    const localized=english&&view==='devices'?deviceFieldChoices.get(field.key+':'+choice.value):
@@ -1537,9 +1627,11 @@ function renderGenericField(field,index) {
    return `<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}${unavailable?' disabled':''}>${esc(localized??choice.label)}</option>`;
   }).join('')}</select>`
   : `<div class="native-field-file"><input ${common} value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>${ui('Выбрать…','Choose…')}</button>`:''}</div>`;
- const hint=translation?.[1]??deviceFieldHint(field);
+ const bindingExplained=screenSource&&['applied','suggested'].includes(screen?.status)&&screenBindingText(screen);
+ const hint=bindingExplained?'':translation?.[1]??deviceFieldHint(field);
+ const screenHelp=screenSource?'<small id="screen-binding-status" role="status" hidden></small><small id="screen-binding-error" role="alert" hidden></small>':'';
  const help=outputAvailability?'<small id="unavailable-output-help" role="status" hidden></small>'+renderOutputOwnerGuide():'';
- return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${hint?`<small>${esc(hint)}</small>`:''}${help}</div>`;
+ return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${screenHelp}${hint?`<small>${esc(hint)}</small>`:''}${help}</div>`;
 }
 function lcdReadingField(editor) {
  const fields=editor?.fields??[];
@@ -3074,7 +3166,7 @@ window.prismestraReceive = message => {
     const language=$('#ui-language');
     if(language)language.value=preferenceValue('language')??state.preferredUiLanguage;
     showError(ui('Не удалось сохранить язык приложения.','Could not save the application language.'),true,{detail:message.message,allowRetry:false});
-   }else if(!captureDraftError(message.message))showRuntimeError(message.message,true);
+   }else if(!screenBindingFailure(message.message)&&!captureDraftError(message.message))showRuntimeError(message.message,true);
    syncControls();if(placementOpen&&!placementDrag)paintPlacement();return;
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
@@ -3084,11 +3176,13 @@ window.prismestraReceive = message => {
    if(Object.hasOwn(message,'connectionBindingSaved')&&!bindingSaved)return;
    if(bindingSaved&&performance.now()>=connectionSave.deadline){expireConnectionSave(connectionSave.request);return;}
    const waitingForBinding=connectionSave!==null&&!bindingSaved;
-   const acknowledged=awaitingCommandAck&&!waitingForBinding;
-   if(!waitingForBinding){awaitingCommandAck=false;completeStageAck();}
+   const waitingForCommand=waitingForBinding||waitingForMonitorSnapshot(message.state);
+   const acknowledged=awaitingCommandAck&&!waitingForCommand;
+   if(!waitingForCommand){awaitingCommandAck=false;completeStageAck();}
    if(bindingSaved)finishConnectionSave(message.connectionBindingSaved);
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
    state=message.state;
+   reconcileScreenBinding();
    if(english&&state.editor&&outputPage(state.editor.page)){
     const editor=state.editor;
     const sceneEdges=editor.page==='ambient'&&editor.fields.some(field=>field.key==='source'&&field.value==='@scene_edges');
@@ -3109,7 +3203,7 @@ window.prismestraReceive = message => {
    reconcileRetryActivity(message.state.deviceActivity);
    window.outputMap?.update(state);
    if(acknowledged&&errorIsCommand&&!state.error){error='';errorIsCommand=false;$('#native-error').hidden=true;$('#native-error').innerHTML='';}
-   if(!waitingForBinding){commandPending=false;nativeAwaitingAck=false;}
+   if(!waitingForCommand){commandPending=false;nativeAwaitingAck=false;}
    if(pendingView){
     if(pendingView.next==='settings')settingsFocusReturn=settingsOpener;
     settingsOpener=pendingView.opener??null;
@@ -3146,6 +3240,7 @@ window.prismestraReceive = message => {
    if(finishSourceReset())return;
    render();if(!busy())flushPreview();
   } else if(message.kind==='status'&&state) {
+   if(screenOfferInFlight&&message.state.pending)screenOfferInFlight.sawPending=true;
    const searchChanged=(view==='library'||view==='devices')&&Object.hasOwn(message.state,'startupDiscoveryRetry')
     && state.startupDiscoveryRetry!==message.state.startupDiscoveryRetry;
    const scanActiveChanged=view==='devices'&&Object.hasOwn(message.state,'startupStatus')&&
@@ -3641,6 +3736,12 @@ $('#play').onclick=()=>{if(!state)return;const on=!(state.groups.pc||state.group
 function applyFooter() {
  const command=footerCommand();
  if(!command)return;
+ if(command.monitorOffer){
+  screenOfferInFlight={scope:screenBinding().scope,offer:command.monitorOffer};
+  screenBindingIssue=null;
+  if(!send(command,true)){screenOfferInFlight=null;syncControls();}
+  return;
+ }
  if(command.op==='apply_active_brightness'){applyActiveBrightness();return;}
  if(command.op==='apply_scene'){applyEditorScene();return;}
  if(command.op==='native_action'){
