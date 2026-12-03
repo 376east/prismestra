@@ -896,6 +896,49 @@ console.log('PASS: candidate identity, applied precedence, metadata replacement,
 console.log('PASS: draft, unbound and bound device states target the correct logical device');
 
 {
+ const legacy={id:'legacy',label:'Лента',role:'canvas',driver:{type:'door_ble'},leds:153,enabled:false};
+ const e1={...legacy,id:'e1',driver:{type:'surplife_e1_pixels'},leds:120};
+ const devices=[legacy,e1];
+ const enabled={key:'enabled',label:'Включено',value:'false',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
+ const showDevice=(deviceBinding,index)=>receiveDeviceState('snapshot',{...initial,
+  devices:deviceBinding==='draftOnly'?[legacy]:devices,draftDevices:devices,
+  editor:{page:'devices',index,deviceId:devices[index].id,targets:devices.map(({label})=>label),
+   fields:[enabled],dirty:deviceBinding==='draftOnly',deviceBinding}
+ });
+ const click=dataset=>events.click({target:{closest:()=>({dataset,hasAttribute:()=>false})}});
+ vm.runInContext('view="devices";pendingView=null',context);
+ showDevice('draftOnly',1);
+ assert.match(mainMarkup,/Surplife BLE, ручной MAC/);
+ assert.match(mainMarkup,/Surplife E1, проверка числа LED/);
+ assert.match(mainMarkup,/Сначала примените добавление[^<]*известный MAC/);
+ assert.doesNotMatch(mainMarkup,/data-connection-device="e1"|option value="true"/);
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ showDevice('unbound',0);
+ assert.match(mainMarkup,/Введите известный MAC-адрес контроллера вручную/);
+ assert.doesNotMatch(mainMarkup,/прочитать число точек/);
+ showDevice('unbound',1);
+ assert.match(mainMarkup,/проверить адрес и прочитать число точек/);
+ click({view:'connections',connectionDevice:e1.id});
+ assert.deepEqual(commands.at(-1),{op:'page',page:'connections',device:e1.id});
+ const showConnection=(value)=>receiveDeviceState('snapshot',{...initial,devices,
+  nativeForm:{page:'connections',fields:[
+   {id:1801,kind:'select',value,label:'Подключение для',enabled:true,choices:[]},
+   {id:1806,kind:'text',value:'',label:'MAC Bluetooth-контроллера',enabled:true}
+  ],actions:[],notes:[]}});
+ showConnection('1');
+ assert.match(mainMarkup,/data-native-field="1806"[^>]*aria-describedby="ble-connection-help"/);
+ assert.match(mainMarkup,/id="ble-connection-help"[^>]*>[^<]*прочитать число точек/);
+ showConnection('0');
+ assert.match(mainMarkup,/id="ble-connection-help"[^>]*>[^<]*вручную/);
+ showConnection('');
+ assert.doesNotMatch(mainMarkup,/ble-connection-help/);
+ showConnection('2');
+ assert.doesNotMatch(mainMarkup,/ble-connection-help/,'monitor targets cannot inherit the BLE hint');
+}
+console.log('PASS: BLE binding guidance distinguishes manual MAC and E1 capability checks using the selected applied device');
+
+{
  const empty = {...foundState, devices: [], deviceCandidates: [], startupDiscoveryRetry: true};
  vm.runInContext('view="library"',context);
  receiveDeviceState('snapshot', empty);
@@ -2309,6 +2352,58 @@ console.log('PASS: LCD source choice preserves staged labels and refreshes the e
  }
 }
 console.log('PASS: structured LCD labels preserve punctuation and use only the advertised IPC field');
+
+{
+ const readings=[{key:'gpu',label:'GPU'},{key:'cpu',label:'CPU'}];
+ const overlay={key:'overlay',label:'Панель температур',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
+ const sources={key:'sources_json',label:'Показания',value:JSON.stringify(readings),choices:[]};
+ const choice={key:'add_source',label:'Добавить показатель',value:'',choices:[{value:'',label:'Выберите источник…'},{value:'ram',label:'RAM'}]};
+ let inputs=[];
+ const selectAll=document.querySelectorAll;
+ document.querySelectorAll=selector=>selector==='[data-lcd-label]'?inputs:selectAll(selector);
+ const snapshot=(entries,dirty,choices=[choice])=>{
+  inputs=entries.map(({key,label})=>Object.assign(new Node(),{dataset:{lcdLabel:key},value:label}));
+  receiveDeviceState('snapshot',navFixture([navLcd],{editor:{...lcdBackground,dirty,fields:[overlay,{...sources,value:JSON.stringify(entries)},...choices]}}));
+ };
+ const select=(key,value)=>events.change({target:Object.assign(new Node(),{tagName:'SELECT',dataset:{lcdReplace:key},value})});
+ const remove=key=>events.click({target:{closest:()=>({dataset:{lcdRemove:key},hasAttribute:()=>true})}});
+ try {
+  vm.runInContext('formStages.clear();view="lcd";pendingView=null',context);
+  snapshot(readings,false);
+  const beforeChanges=commands.length;
+  assert.match(mainMarkup,/data-lcd-replace="cpu"/);
+  inputs[1].value='Память; лаборатория';
+  events.input({target:inputs[1]});
+  select('cpu','ram');
+  const replaced=[readings[0],{key:'ram',label:'Память; лаборатория'}];
+  assert.deepEqual(commands.at(-1),{op:'set_field',key:'sources_json',value:JSON.stringify(replaced),fields:[]});
+  snapshot(replaced,true);
+  assert.match(find('#draft-feedback-message').textContent,/Показания в черновике: GPU, Память; лаборатория/);
+  assert.equal(vm.runInContext('currentGenericStages().length',context),0,'the replacement acknowledges the staged label only once');
+  inputs[0].value='';
+  events.input({target:inputs[0]});
+  remove('gpu');
+  assert.deepEqual(commands.at(-1),{op:'set_field',key:'sources_json',value:JSON.stringify([replaced[1]]),fields:[]});
+  snapshot([replaced[1]],true);
+  remove('ram');
+  assert.deepEqual(commands.at(-1),{op:'set_field',key:'sources_json',value:'[]',fields:[]});
+  snapshot([],true);
+  assert.match(find('#draft-feedback-message').textContent,/Выберите показатель или выключите панель/);
+  assert.equal(find('#draft-feedback-reading').hidden,false);
+  assert.equal(find('#draft-feedback-overlay').hidden,false);
+  assert.ok(commands.slice(beforeChanges).every(command=>command.op==='set_field'),'row edits never apply the LCD or scene');
+  const full=Array.from({length:32},(_,index)=>({key:'sensor-'+index,label:'Reading '+index}));
+  snapshot(full,true,[{...choice,choices:[{value:'',label:'Достигнут предел показателей'}]},
+   {key:'replace_source',label:'Заменить показание',value:'',choices:[{value:'sensor-32',label:'sensor-32'}]}]);
+  assert.doesNotMatch(mainMarkup,/data-field="add_source"/,'the full panel cannot append a reading');
+  assert.match(mainMarkup,/data-lcd-replace="sensor-0"[^>]*>\s*<option[^>]*>Заменить…<\/option>\s*<option value="sensor-32"/);
+  select('sensor-0','sensor-32');
+  assert.deepEqual(commands.at(-1),{op:'set_field',key:'sources_json',value:JSON.stringify([{key:'sensor-32',label:'Reading 0'},...full.slice(1)]),fields:[]});
+ } finally {
+  document.querySelectorAll=selectAll;
+ }
+}
+console.log('PASS: LCD replaces and removes readings through the draft and explains an empty panel before Apply');
 
 async function checkOutputStatusCopy() {
  const [selected,neighbor]=['private-output-id','private-neighbor-id'].map(id=>({

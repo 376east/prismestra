@@ -161,6 +161,7 @@ const settingsPages = ['temperatures','connections','sources','schedule'];
 const devicePresetField = 714;
 const lcdDeviceActions = new Set([711,712]);
 const saveConnectionBinding = 1811, applySavedConnections = 1818;
+const connectionTargetField = 1801, connectionEndpointField = 1806;
 const applySchedule = 407, saveSensor = 1104;
 const glyphs = {
  library:'<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>',
@@ -345,15 +346,7 @@ function stageText(input) {
   const field=lcdReadingField(renderedOutputEditor);
   if(!field)return false;
   const entries=[...document.querySelectorAll('[data-lcd-label]')].map(entry=>({key:entry.dataset.lcdLabel,label:entry.value}));
-  let value;
-  if(field.key==='sources_json'){
-   const original=String(field.value??'');
-   const serialized=JSON.stringify(entries);
-   value=serialized===JSON.stringify(parseLcdReadings(field,original))?original:serialized;
-  }else{
-   value=entries.map(({key,label})=>`${key}=${label}`).join('; ');
-  }
-  return stageText({tagName:'INPUT',dataset:{field:field.key},value});
+  return stageText({tagName:'INPUT',dataset:{field:field.key},value:serializeLcdReadings(field,entries)});
  }else if(input.dataset?.field&&input.tagName==='INPUT'){
   const editor=outputPage(view)?renderedOutputEditor:state?.editor;
   const field=editor?.fields.find(field=>field.key===input.dataset.field);if(!field)return false;
@@ -516,15 +509,17 @@ function syncDraftFeedback() {
  const feedback=draftFeedback, problem=feedback?.problem;
  const layout=feedback?.scope.kind==='layout';
  const missingReading=!layout&&problem===lcdMissingReading;
- const overlayEnabled=missingReading&&lcdOverlayField()?.value==='true';
- const readings=missingReading&&lcdReadingField(state.editor);
- const missing=overlayEnabled&&!(readings&&parseLcdReadings(readings,genericValue(readings))?.length);
+ const lcdEditing=scope?.kind==='lcd'&&(state.editor.dirty||currentPageStaged());
+ const overlayEnabled=lcdOverlayField()?.value==='true';
+ const readings=(lcdEditing||missingReading)&&lcdReadingField(state.editor);
+ const entries=readings&&parseLcdReadings(readings,genericValue(readings));
+ const missing=(missingReading||lcdEditing&&!problem)&&overlayEnabled&&!entries?.length;
  const addReading=missing&&lcdReadingRecovery();
  let text='';
  if(layout)text=problem
   ? ui(problem,'Could not apply or discard the layout. Review the changes and try again.')
   : ui('Раскладка не применена. Нажмите «Применить» внизу или отмените изменения перед переходом.','Layout not applied. Select Apply below or discard the changes before leaving.');
- else if(missingReading)text=missing
+ else if(missingReading||missing)text=missing
   ? (addReading
    ? ui('Выберите показатель или выключите панель температур, чтобы применить остальные настройки LCD.','Choose a reading or turn off the temperature panel to apply the other LCD settings.')
    : ui('Нет доступных показаний. Выключите панель температур, чтобы применить остальные настройки LCD.','No readings are available. Turn off the temperature panel to apply the other LCD settings.'))
@@ -532,10 +527,18 @@ function syncDraftFeedback() {
  else if(feedback)text=problem
   ? ui(problem,editorErrors.get(problem)||'Could not apply or discard the LCD settings.')
   : ui('Примените настройки LCD или отмените изменения перед переходом.','Apply the LCD settings or discard the changes before leaving.');
+ else if(lcdEditing&&overlayEnabled&&entries?.length){
+  const labels=entries.slice(0,2).map(({label,key})=>{
+   const text=[...(label||key)];
+   return text.length>40?text.slice(0,39).join('')+'…':text.join('');
+  }).join(', ');
+  const more=entries.length>2?ui(` и ещё ${entries.length-2}`,` and ${entries.length-2} more`):'';
+  text=ui(`Показания в черновике: ${labels}${more}. Нажмите «Применить».`,`Draft readings: ${labels}${more}. Select Apply.`);
+ }
  const message=$('#draft-feedback-message');
  if(message.textContent!==text)message.textContent=text;
  message.title=english?problem||'':'';
- $('#draft-feedback').hidden=!feedback;
+ $('#draft-feedback').hidden=!text;
  $('#draft-feedback-reading').hidden=!addReading;
  $('#draft-feedback-overlay').hidden=!missing;
  $('#draft-feedback-retry').hidden=!feedback?.retry||!pendingDraftFault()||commandPending;
@@ -544,7 +547,8 @@ function syncDraftFeedback() {
 function send(command, mutation=false) {
  if(closing)return false;
  const outputCommand=['apply_fields','set_field','asset','lcd_add_temperature','lcd_bind_sensor'].includes(command.op);
- if(view==='lcd'&&outputCommand&&invalidLcdReadings())return false;
+ const replacesReadings=view==='lcd'&&command.op==='set_field'&&['sources','sources_json'].includes(command.key);
+ if(view==='lcd'&&outputCommand&&!replacesReadings&&invalidLcdReadings())return false;
  if(outputPage(view)&&outputCommand&&
   (detachedOutputEdits() || fieldTarget(renderedOutputEditor)!==fieldTarget(state?.editor)))return false;
  const nativeCommand=['native_field','native_action'].includes(command.op);
@@ -554,7 +558,12 @@ function send(command, mutation=false) {
   ||(state?.installedProfile&&['save','save_profile_copy'].includes(command.op)&&state.editor?.dirty)){showDraftBlock(ui('Примените или отмените незавершённый ввод перед сохранением профиля.','Apply or discard unfinished input before saving the profile.'));return false;}
  const stagedCommand=outputCommand||nativeCommand;
  const discardNative=nativeCommand&&['408','1812','1819','1107','1141'].includes(String(command.id));
- if(stagedCommand&&!discardNative){if(nativeCommand){command.fields=currentNativeStages();command.editor_fields=state.pending?[]:currentGenericStages().filter(item=>state.editor.fields.find(field=>field.key===item.key)?.enabled!==false);}else command.fields=currentGenericStages();}
+ if(stagedCommand&&!discardNative){
+  if(nativeCommand){
+   command.fields=currentNativeStages();
+   command.editor_fields=state.pending?[]:currentGenericStages().filter(item=>state.editor.fields.find(field=>field.key===item.key)?.enabled!==false);
+  }else command.fields=currentGenericStages().filter(field=>!replacesReadings||field.key!==command.key);
+ }
  if(['apply_scene','open','save','export'].includes(command.op))flushPreview(true);
  if(!window.ipc || typeof window.ipc.postMessage !== 'function') {showError(ui('Нет подключения к приложению Prismestra. Откройте интерфейс из нативного приложения.','Prismestra is disconnected. Open the editor from the application.'));return false;}
  try {
@@ -565,7 +574,17 @@ function send(command, mutation=false) {
   }
   window.ipc.postMessage(payload);
   if(mutation||command.op==='page')awaitingCommandAck=true;
-  if(stagedCommand){const keys=discardNative?[...formStages].filter(([,record])=>record.page===view).map(([key])=>key):nativeCommand?[...(command.fields||[]).map(item=>stageKey('native',item.id)),...(command.editor_fields||[]).map(item=>stageKey('generic',item.key))]:(command.fields||[]).map(item=>stageKey('generic',item.key));submittedStages=keys.filter(key=>formStages.has(key)).map(key=>[key,formStages.get(key).value]);if(nativeCommand&&!discardNative){for(const [key] of submittedStages)if(formStages.get(key)?.secret)formStages.delete(key);document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{if(!formStages.has(stageKey('native',input.dataset.nativeField)))input.value='';});}}
+  if(stagedCommand){
+   const keys=discardNative?[...formStages].filter(([,record])=>record.page===view).map(([key])=>key)
+    :nativeCommand?[...(command.fields||[]).map(item=>stageKey('native',item.id)),...(command.editor_fields||[]).map(item=>stageKey('generic',item.key))]
+    :(command.fields||[]).map(item=>stageKey('generic',item.key));
+   if(replacesReadings)keys.push(stageKey('generic',command.key));
+   submittedStages=keys.filter(key=>formStages.has(key)).map(key=>[key,formStages.get(key).value]);
+   if(nativeCommand&&!discardNative){
+    for(const [key] of submittedStages)if(formStages.get(key)?.secret)formStages.delete(key);
+    document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{if(!formStages.has(stageKey('native',input.dataset.nativeField)))input.value='';});
+   }
+  }
   if(mutation){commandPending=true;nativeAwaitingAck=nativeCommand||stagedCommand;syncControls();}
   return true;
  }catch(e){awaitingCommandAck=false;commandPending=false;showError(e.message);syncControls();return false;}
@@ -1201,11 +1220,8 @@ function nativeProperties() {
  const management=lcdActions.length?`<div class="lcd-device-actions">${lcdActions.map(item=>nativeActionButton(aux,item)).join('')}</div>`:'';
  const remaining=lcdActions.length?{...aux,actions:aux.actions.filter(item=>!lcdDeviceActions.has(Number(item.id)))}:aux;
  const binding=view==='devices'?editor.deviceBinding:null;
- const bindingHint=binding==='draftOnly'
-  ? ui('Сначала примените добавление. Устройство пока выключено. Затем откройте «Подключения» и настройте привязку.','Apply the new device while it is off. Then open Connections to set up its binding.')
-  : binding==='unbound'
-   ? ui('Перед включением откройте «Подключения», найдите устройство и примените привязку.','Before enabling, open Connections, find the device, and apply its binding.')
-   : '';
+ const device=binding?(state.draftDevices??state.devices).find(item=>item.id===editor.deviceId):null;
+ const bindingHint=deviceBindingHelp(binding,device?.driver?.type);
  const argb=view==='devices'&&state.argbDevice
   ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
@@ -1228,6 +1244,23 @@ function nativeProperties() {
   <div class="parameter-panel">${bindingHint?`<p id="device-binding-hint" class="parameter-note" role="status">${bindingHint}</p>`:''}${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
   <div class="native-property-actions">${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
  </section>${remaining&&(view!=='lcd'||remaining.fields.length||remaining.actions.length||remaining.notes.length||remaining.notice)?renderNativeForm(remaining):''}`;
+}
+function bleBindingMethod(driver) {
+ if(driver==='door_ble')return ui('Введите известный MAC-адрес контроллера вручную.','Enter the known controller MAC address manually.');
+ if(driver==='surplife_e1_pixels')return ui(
+  'Введите известный MAC-адрес. Чтобы проверить адрес и прочитать число точек, нажмите «Найти устройства».',
+  'Enter the known MAC address. To check the address and read the LED count, choose Find devices.');
+ return '';
+}
+function deviceBindingHelp(binding,driver) {
+ const ble=bleBindingMethod(driver);
+ if(binding==='draftOnly')return ble
+  ? ui('Сначала примените добавление, пока устройство выключено. Затем в «Подключениях» понадобится известный MAC-адрес контроллера.','Apply the new device while it is off. Then you will need the known controller MAC address in Connections.')
+  : ui('Сначала примените добавление. Устройство пока выключено. Затем откройте «Подключения» и настройте привязку.','Apply the new device while it is off. Then open Connections to set up its binding.');
+ if(binding==='unbound')return ble
+  ? `${ui('Откройте «Подключения».','Open Connections.')} ${ble} ${ui('Примените привязку перед включением устройства.','Apply the binding before enabling the device.')}`
+  : ui('Перед включением откройте «Подключения», найдите устройство и примените привязку.','Before enabling, open Connections, find the device, and apply its binding.');
+ return '';
 }
 function renderDocumentTarget(editor) {
  const devices=view==='devices'?(state.draftDevices??state.devices):state.devices;
@@ -1290,6 +1323,35 @@ function parseLcdReadings(field,value) {
   return {key:part.slice(0,separator).trim(),label:part.slice(separator+1).trim()};
  });
 }
+function serializeLcdReadings(field,entries) {
+ if(field.key!=='sources_json')return entries.map(({key,label})=>`${key}=${label}`).join('; ');
+ const original=String(field.value??'');
+ const serialized=JSON.stringify(entries);
+ return serialized===JSON.stringify(parseLcdReadings(field,original))?original:serialized;
+}
+function lcdReplacementChoices(editor) {
+ const fields=editor?.fields??[];
+ return (fields.find(field=>field.key==='replace_source')??
+  fields.find(field=>field.key==='add_source'))?.choices?.filter(choice=>choice.value)??[];
+}
+function editLcdReading(key,replacement) {
+ if(view!=='lcd'||busy())return false;
+ const field=lcdReadingField(renderedOutputEditor);
+ const entries=field&&parseLcdReadings(field,genericValue(field));
+ const index=entries?.findIndex(entry=>entry.key===key)??-1;
+ if(index<0)return false;
+ if(replacement!==null){
+  if(entries.some(entry=>entry.key===replacement)||!lcdReplacementChoices(renderedOutputEditor).some(choice=>choice.value===replacement))return false;
+  entries[index].key=replacement;
+ }else entries.splice(index,1);
+ const invalid=entries.find(entry=>!entry.label.trim()||(field.key!=='sources_json'&&entry.label.includes(';')));
+ if(invalid){
+  const invalidKey=invalid.key===replacement?key:invalid.key;
+  document.querySelectorAll('[data-lcd-label]').forEach(input=>{if(input.dataset.lcdLabel===invalidKey)input.reportValidity();});
+  return false;
+ }
+ return send({op:'set_field',key:field.key,value:serializeLcdReadings(field,entries)},true);
+}
 function invalidLcdReadings() {
  const legacy=lcdReadingField(renderedOutputEditor)?.key!=='sources_json';
  return [...document.querySelectorAll('[data-lcd-label]')].some(input=>
@@ -1329,9 +1391,17 @@ function renderLcdReadings(field) {
  if(!entries)return `<p class="parameter-note">${ui('Не удалось прочитать список сохранённых показаний.','The saved readings could not be displayed.')}</p>`;
  const legacy=field.key!=='sources_json';
  const temperature=lcdTemperatureFor(state?.editor);
- const rows=entries.map(({key,label},i)=>`<label class="native-field" for="lcd-label-${i}">${ui('Подпись','Label')} · ${esc(key)}${temperature?.assigned?` <small data-lcd-temperature="${esc(key)}">${esc(lcdAssignedTemperature(temperature,key))}</small>`:''}
+ const choices=lcdReplacementChoices(state.editor);
+ const rows=entries.map(({key,label},i)=>`<div class="lcd-reading-row"><label class="native-field" for="lcd-label-${i}">${ui('Подпись','Label')} · ${esc(key)}${temperature?.assigned?` <small data-lcd-temperature="${esc(key)}">${esc(lcdAssignedTemperature(temperature,key))}</small>`:''}
    <input id="lcd-label-${i}" data-lcd-label="${esc(key)}" maxlength="128" ${legacy?'pattern="[^;]*" aria-describedby="lcd-label-help"':''} required value="${esc(label)}" data-mutation ${disabled()}>
-  </label>`).join('');
+  </label><div class="lcd-reading-actions">
+  ${choices.length?`<select id="lcd-replace-${i}" class="native-target" data-lcd-replace="${esc(key)}" aria-label="${ui('Заменить показание','Replace reading')}: ${esc(key)}" data-mutation ${disabled()}>
+   <option value="" selected disabled>${ui('Заменить…','Replace…')}</option>
+   ${choices.map(choice=>`<option value="${esc(choice.value)}">${esc(choice.label)}</option>`).join('')}
+  </select>`:''}
+  <button type="button" class="button" id="lcd-remove-${i}" data-lcd-remove="${esc(key)}" data-mutation ${disabled()}
+   aria-label="${ui('Удалить показание','Remove reading')}: ${esc(key)}">${ui('Удалить','Remove')}</button>
+  </div></div>`).join('');
  return `<div class="lcd-readings"><h3>${ui('Показания и подписи','Readings and labels')}</h3>${rows?
   rows+(legacy?`<small id="lcd-label-help">${ui('Введите непустую подпись без точки с запятой.','Enter a label without semicolons.')}</small>`:''):
   `<p class="muted">${ui('Показаний пока нет.','No readings yet.')}</p>`}${renderFreshLcdReadings(temperature)}${renderLcdSensorSearch(temperature)}</div>`;
@@ -1543,7 +1613,9 @@ function renderDevices(candidates) {
    :d.role==='lcd'?ui('Медиа LCD','LCD media')
    :d.role==='canvas'?ui('Поток RGB','RGB stream')
    :d.role==='ambient'?ui('Экранная подсветка','Screen lighting'):d.role;
-  const description=[transportLabels.get(type)??type,capability].filter(Boolean).join(' · ');
+  const ble=type==='door_ble'?ui('Surplife BLE, ручной MAC','Surplife BLE, manual MAC')
+   :type==='surplife_e1_pixels'?ui('Surplife E1, проверка числа LED','Surplife E1, LED count check'):'';
+  const description=[ble||transportLabels.get(type)||type,capability].filter(Boolean).join(' · ');
   return `<article class="device">
   <div class="device-symbol">${icon('devices')}</div>
   <div class="device-info"><h2>${esc(label)}</h2><p>${esc(description)}</p></div>
@@ -1625,8 +1697,13 @@ function renderNativeForm(form=nativeFormForView()) {
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note">${ui('Кнопка «Применить» сохранит привязку и предложит переключить подключения, если это доступно.','Apply saves the binding and offers to switch connections when available.')}</p>`
   : '';
+ const selected=form.page==='connections'?form.fields.find(field=>field.id===connectionTargetField)?.value:null;
+ // Connections lists applied devices in profile order before any monitor targets.
+ const connectionDevice=typeof selected==='string'&&/^\d+$/.test(selected)?state.devices[Number(selected)]:null;
+ const bleHelp=bleBindingMethod(connectionDevice?.driver?.type);
  return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
-  const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''}`;
+  const help=field.id===connectionEndpointField?bleHelp:'';
+  const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''} ${help?'aria-describedby="ble-connection-help"':''}`;
   const label=english&&form.page==='sources'?englishSourceFields[field.id]??field.label:field.label;
   if(sources&&field.kind==='select'&&!field.choices.some(choice=>
    !['','Выберите…','Choose…'].includes(choice.label.trim()))) {
@@ -1640,7 +1717,7 @@ function renderNativeForm(form=nativeFormForView()) {
     : choice.label;
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
   }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
-  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}</div>`;
+  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.filter(item=>
   !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
     (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
@@ -2580,6 +2657,7 @@ $('#alice-brightness')?.addEventListener('input',aliceSelection);
 document.addEventListener('click',event=>{
  if(event.target.id==='stage')selectPlacementPoint(event);
  const b=event.target.closest('button');if(!b||b.disabled||(busy()&&b.hasAttribute('data-mutation')&&!recoveryAction(b.dataset.action)))return;
+ if(b.dataset.lcdRemove!==undefined){editLcdReading(b.dataset.lcdRemove,null);return;}
  if(b.dataset.placementDevice!==undefined){selectPlacement(b.dataset.placementDevice);return;}
  if(b.id==='library-more'){
   const first=$('.library-grid').children.length;
@@ -2778,6 +2856,12 @@ document.addEventListener('change',event=>{
  if(input.id==='library-effect'){libraryEffect=input.value;libraryLimit=libraryPageSize;render();return;}
  if(input.dataset.nativeField!==undefined){if(['text','secret'].includes(input.dataset.nativeKind)){stageText(input);return;}if(nativeControlDisabled(input))return;send({op:'native_field',id:input.dataset.nativeField,value:input.dataset.nativeKind==='checkbox'?String(input.checked):input.value},true);return;}
  if(busy())return;
+ if(input.dataset.lcdReplace!==undefined){
+  const replacement=input.value;
+  input.value='';
+  if(replacement)editLcdReading(input.dataset.lcdReplace,replacement);
+  return;
+ }
  if(input.id==='lcd-fresh-reading'){
   const selected=input.value;
   input.value='';
