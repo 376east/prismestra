@@ -196,7 +196,7 @@ let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null
 let activeBrightnessDraft = null;
 let consumedSceneUndo = null, sceneUndoNotice = null;
 let acceptedOutputScene = null;
-let deviceInspection = null;
+let deviceInspection = null, deviceRemovalAnnouncement = null;
 let visibleCandidateIds = new Set();
 const outputRetries = new Map();
 let retryRequest = 0;
@@ -1678,8 +1678,20 @@ async function copyOutputStatus(id) {
  }
 }
 function syncDeviceAnnouncement() {
- if(view!=='devices')deviceInspection=null;
+ if(view!=='devices'){
+  deviceInspection=null;
+  deviceRemovalAnnouncement=null;
+ }
  const region=$('#device-status-announcement');
+ if(deviceRemovalAnnouncement){
+  const devices=state.editor?.page==='devices'?(state.draftDevices??state.devices):state.devices;
+  if(devices.some(device=>device.id===deviceRemovalAnnouncement.id))deviceRemovalAnnouncement=null;
+  else {
+   const {text}=deviceRemovalAnnouncement;
+   if(region.textContent!==text)region.textContent=text;
+   return;
+  }
+ }
  const focus=document.activeElement;
  const selected=state?.editor?.page==='devices' && state.draftDevices?.[state.editor.index]?.id;
  const id=deviceInspection?.id;
@@ -1777,11 +1789,13 @@ function renderDevices(candidates) {
  const description=firstSetup
   ? (candidates.length===1?ui('Prismestra добавляет найденное устройство в профиль.','Prismestra is adding the device to this profile.'):ui('Prismestra добавляет найденные устройства в профиль.','Prismestra is adding the devices to this profile.'))
   : ui('Изменения действуют после «Применить». Профиль сохраняется отдельно.','Choose Apply to use your changes. The profile is saved separately.');
+ const editor=state.editor?.page==='devices'?state.editor:null;
+ const inspected=editor?.deviceId??(editor?(state.draftDevices??state.devices)[editor.index]?.id:null);
  return heading(pages.devices,description,shortcuts)
   + startupSearchSummary
   + `<p id="startup-discovery-help" class="device-summary" hidden>${ui('OpenRGB не определил тип одного из устройств. Проверьте, есть ли подходящий тип в «Добавить устройство». После применения можно настроить привязку в «Подключениях».','OpenRGB could not identify a device type. Look for a matching type under Add device. After applying it, configure the binding in Connections.')}</p>`
   + `<div class="device-list">${entries}</div>`
-  + (firstSetup||emptySearch?'':`<div id="device-properties" style="margin-top:24px">${nativeProperties()}</div>`);
+  + (firstSetup||emptySearch?'':`<div id="device-properties"${inspected?` data-inspected-device="${esc(inspected)}"`:''} style="margin-top:24px">${nativeProperties()}</div>`);
 }
 function discoveredArgbRef(controller) {
  return state?.native&&typeof controller?.setupRef==='string'&&controller.setupRef?controller.setupRef:null;
@@ -2108,6 +2122,30 @@ function pageHasEdits() {
   || (state?.editor?.page===view&&state.editor.dirty);
 }
 
+function recoverRemovedDeviceFocus(id,oldRows) {
+ if($(deviceFocusKey(id)))return false;
+ const index=oldRows.findIndex(row=>row.dataset.deviceId===id);
+ if(index<0)return false;
+ const label=oldRows[index].closest('.device')?.querySelector('h2')?.textContent;
+ deviceInspection=null;
+ const text=label
+  ?ui(`${label} больше не в списке устройств.`,`${label} is no longer in the device list.`)
+  :ui('Выход больше не в списке устройств.','The output is no longer in the device list.');
+ deviceRemovalAnnouncement={id,text};
+ const remaining=[...document.querySelectorAll('.device-list [data-device-id]')].filter(row=>!row.disabled);
+ const ids=new Set(remaining.map(row=>row.dataset.deviceId));
+ let neighbor;
+ for(let distance=1;distance<oldRows.length&&!neighbor;distance++){
+  const right=oldRows[index+distance]?.dataset.deviceId;
+  const left=oldRows[index-distance]?.dataset.deviceId;
+  if(ids.has(right))neighbor=right;
+  else if(ids.has(left))neighbor=left;
+ }
+ neighbor??=remaining[Math.min(index,remaining.length-1)]?.dataset.deviceId;
+ if(neighbor)restoreFocus(deviceFocusKey(neighbor),null,true);
+ else focusHeading(true);
+ return true;
+}
 function render() {
  if(deferRender())return;renderQueued=false;
  if(!busy()&&!pendingView&&!pageHasEdits()&&!outputPageAvailable(view)){
@@ -2115,6 +2153,8 @@ function render() {
   return;
  }
  const key=focusKey(),node=document.activeElement,selection=typeof node?.selectionStart==='number'?[node.selectionStart,node.selectionEnd]:null;
+ const focusedDevice=view==='devices'?(node?.dataset?.deviceId??node?.closest?.('#device-properties')?.dataset?.inspectedDevice):null;
+ const oldRows=focusedDevice?[...document.querySelectorAll('.device-list [data-device-id]')]:[];
  const headingFocused = node === $('#main h1');
  const returnKey = view==='settings' && headingFocused ? settingsFocusReturn : null;
  settingsFocusReturn = null;
@@ -2130,10 +2170,12 @@ function render() {
  if(view==='devices')window.outputMap?.mount(state,send,currentGenericStages);
  stopCardMotion();syncPlacementPreview();syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
  if(placementOpen)paintPlacement();
- if(returnKey)restoreFocus(returnKey,null,true);
- else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
- else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
- else restoreFocus(key,selection);
+ if(!focusedDevice||!recoverRemovedDeviceFocus(focusedDevice,oldRows)){
+  if(returnKey)restoreFocus(returnKey,null,true);
+  else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
+  else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
+  else restoreFocus(key,selection,view==='devices'&&!!node?.dataset?.deviceId);
+ }
  syncCardMotion();
  syncEditorPreview();
  announceDeviceDiscovery(candidates);
@@ -3103,6 +3145,7 @@ document.addEventListener('click',event=>{
    const id=b.dataset.deviceId;
    if(selectTarget({op:'select_device',id})){
     deviceInspection={id,status:null};
+    deviceRemovalAnnouncement=null;
     syncDeviceAnnouncement();
    }
   }
@@ -3331,6 +3374,7 @@ document.addEventListener('change',event=>{
  if(input.hasAttribute('data-target')){
   if(input.value!=='' && selectTarget({op:'select_item',index:+input.value},input)){
    deviceInspection=null;
+   deviceRemovalAnnouncement=null;
    syncDeviceAnnouncement();
   }
   return;
