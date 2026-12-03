@@ -113,7 +113,7 @@ test('the staged Russian home keeps one Setup action, release link and installat
   await import(moduleURL(site, html, 'home.mjs').href);
   assert.equal(ids.get('platform').textContent, 'Windows 10 / 11 (x64)');
   assert.equal(ids.get('manual-download').textContent, 'Описание релиза');
-  assert.equal(ids.get('download').textContent, 'Установщик для Windows');
+  assert.equal(ids.get('download').textContent, 'Скачать для Windows');
   assert.equal(ids.get('footer-setup').textContent, 'Установка');
   assert.equal([...html.matchAll(/>Release notes<\/a>/g)].length, 1);
   assert.equal([...html.matchAll(/href="[^\"]*\/windows-installer\.md"/g)].length, 1);
@@ -130,6 +130,11 @@ test('both staged pages use the transparent theme-aware icon and link back to th
   const site = stagedSite(t);
   const home = readFileSync(join(site, 'index.html'), 'utf8');
   const catalog = readFileSync(join(site, 'devices', 'index.html'), 'utf8');
+  assert.doesNotMatch(home.match(/<nav\b[\s\S]*?<\/nav>/)[0], /id="download"/);
+  assert.match(home, /id="summary"[^>]*>[^<]+<\/p>\s*<a[^>]*id="download"[^>]*aria-describedby="platform"[^>]*>Download for Windows<\/a>\s*<p[^>]*id="platform"/);
+  const catalogNavigation = catalog.match(/<nav\b[\s\S]*?<\/nav>/)[0];
+  assert.match(catalogNavigation, /<a id="download" [^>]+>Download for Windows<\/a>/);
+  assert.match(catalogNavigation, /<a id="manual-download" [^>]+>Release notes<\/a>/);
   const icon = readFileSync(join(site, 'site-icon.svg'), 'utf8');
   assert.match(home, /rel="icon"[^>]*href="site-icon\.svg\?v=monochrome"/);
   assert.match(catalog, /rel="icon"[^>]*href="\.\.\/site-icon\.svg\?v=monochrome"/);
