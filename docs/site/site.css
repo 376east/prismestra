@@ -56,14 +56,6 @@ a { color: var(--site-accent); text-underline-offset: .2em; }
 .site-links a, .text-link { font-size: .88rem; font-weight: 550; }
 .site-links a[aria-current="page"] { text-decoration: underline; text-underline-offset: .35em; }
 .wordmark:hover, .site-links a:hover, .text-link:hover { color: var(--site-text); text-decoration: underline; }
-.site-links .site-download {
-  padding-inline: .85rem;
-  border-radius: 10px;
-  background: var(--site-accent);
-  color: var(--site-on-accent);
-  font-weight: 650;
-}
-.site-links .site-download:hover { background: #ddd7ff; color: var(--site-on-accent); text-decoration: none; }
 .text-link { color: var(--site-muted); }
 .site-credit { margin: 0; color: var(--site-muted); font-size: .88rem; }
 .site-credit a { color: var(--site-text); font-weight: 650; }
@@ -78,7 +70,7 @@ a { color: var(--site-accent); text-underline-offset: .2em; }
   .site-nav-inner { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .15rem .35rem; }
   .site-links { display: contents; }
   .site-nav .wordmark { grid-area: 1 / 1 / auto / 4; }
-  .site-links .site-download { grid-area: 1 / 4 / auto / 7; justify-self: end; padding-inline: .5rem; text-align: center; }
-  .site-links a:not(.site-download) { grid-row: 2; grid-column: span 2; }
+  .site-links #download { grid-area: 1 / 4 / auto / 7; justify-self: end; padding-inline: .5rem; text-align: center; }
+  .site-links a:not(#download) { grid-row: 2; grid-column: span 2; }
   .site-links #language { justify-self: end; }
 }

@@ -26,7 +26,7 @@ function showRussian() {
   const copy = {
     title: 'Вся подсветка играет вместе',
     summary: 'Синхронизируйте подсветку клавиатуры, ПК и светодиодных лент. Выберите готовый эффект или создайте свой.',
-    download: 'Установщик для Windows',
+    download: 'Скачать для Windows',
     devices: 'Устройства',
     platform: 'Windows 10 / 11 (x64)',
     'manual-download': 'Описание релиза',
