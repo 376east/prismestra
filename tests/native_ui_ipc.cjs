@@ -1921,6 +1921,20 @@ assert.equal(evaluate('selectedId'),entryB.id);
  assert.equal(evaluate('draftDisplayName'),'B');
  assert.equal(evaluate('selectedId'),null);
  assert.equal(evaluate('unsavedDraft()'),false);
+
+ const editedActive={...entryB.scene,brightness:entryB.scene.brightness-1};
+ restoreDraft({...ready,scene:{...entryB.scene,brightness:17},draftScene:editedActive,draftOrigin:entryB});
+ const reopen=commands.length;
+ openActive();
+ assert.equal(find('#draft-switch').open,false,'reopening the same saved identity keeps its draft even after live brightness changed');
+ assert.equal(evaluate('selectedId'),entryB.id);
+ assert.equal(evaluate('draft.brightness'),editedActive.brightness);
+ assert.ok(commands.slice(reopen).every(command=>['preview_scene','editor_preview_visible'].includes(command.op)));
+
+ restoreDraft({...ready,activeSceneId:null,draftScene:editedActive,draftOrigin:{id:null,name:null,scene:ready.scene}});
+ openActive();
+ assert.equal(find('#draft-switch').open,false,'reopening the same unnamed active copy keeps its draft');
+ assert.equal(evaluate('draft.brightness'),editedActive.brightness);
 }
 console.log('PASS: footer opens the applied scene, protects another draft, and shows its current brightness');
 
