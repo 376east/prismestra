@@ -1891,6 +1891,17 @@ impl Runtime {
         self.authorized_capture = effect.needs_explicit_capture().then_some(effect);
         Ok(())
     }
+    #[cfg(windows)]
+    pub(crate) fn preview_schedule(
+        &self,
+        config: schedule::Config,
+        now: i64,
+    ) -> Result<schedule::Impact, String> {
+        self.usable()?;
+        self.schedule
+            .preview_apply(config, now, |target| self.group_on(target))
+    }
+
     pub fn configure_schedule(&mut self, config: schedule::Config) -> Result<(), String> {
         if self.stopped {
             return Err("Runtime has stopped".into());

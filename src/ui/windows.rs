@@ -2521,13 +2521,7 @@ impl App {
                 };
             }
             APPLY_SCHED => {
-                let mut c = self.runtime.project().schedule.clone();
-                c.enabled = self.checked(SCHED_ON);
-                c.paused = self.checked(SCHED_PAUSE);
-                c.timezone = self.text(TIMEZONE);
-                for (i, id) in [TIME_PC, TIME_DOOR, TIME_OFF].into_iter().enumerate() {
-                    c.times[i] = parse_time(&self.text(id))?;
-                }
+                let c = native_forms::schedule_config(self, &[])?;
                 self.runtime.configure_schedule(c)?;
                 self.dirty = true;
                 self.status = if self.native_lighting.is_some() {

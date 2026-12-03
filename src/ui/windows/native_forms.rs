@@ -489,6 +489,72 @@ pub(super) fn apply_text_fields(app: &mut App, fields: &[(i32, String)]) -> Resu
     Ok(())
 }
 
+const SCHEDULE_TEXT_FIELDS: [i32; 4] = [TIME_PC, TIME_DOOR, TIME_OFF, TIMEZONE];
+
+fn schedule_config_from_values(
+    mut config: schedule::Config,
+    mut current: [String; 4],
+    fields: &[(i32, String)],
+) -> Result<schedule::Config, String> {
+    validate_batch(fields)?;
+    for (id, value) in fields {
+        let index = SCHEDULE_TEXT_FIELDS
+            .iter()
+            .position(|field| field == id)
+            .ok_or("Not a schedule text field")?;
+        current[index].clone_from(value);
+    }
+    let [pc, door, off, timezone] = current;
+    config.times = [parse_time(&pc)?, parse_time(&door)?, parse_time(&off)?];
+    config.timezone = timezone;
+    Ok(config)
+}
+
+pub(super) fn schedule_config(
+    app: &App,
+    fields: &[(i32, String)],
+) -> Result<schedule::Config, String> {
+    if fields.len() > SCHEDULE_TEXT_FIELDS.len() {
+        return Err("Too many schedule text fields".into());
+    }
+    for (id, _) in fields {
+        let (hwnd, kind) = control(app, *id).ok_or("Not a schedule text field")?;
+        if kind != Kind::Text || !enabled(app, *id, hwnd) {
+            return Err("Schedule text field is unavailable".into());
+        }
+    }
+    let mut config = app.runtime.project().schedule.clone();
+    config.enabled = app.checked(SCHED_ON);
+    config.paused = app.checked(SCHED_PAUSE);
+    schedule_config_from_values(config, SCHEDULE_TEXT_FIELDS.map(|id| app.text(id)), fields)
+}
+
+#[test]
+fn schedule_preview_uses_the_same_text_conversion_as_apply() {
+    let current = ["10:00", "17:00", "02:00", "Europe/Moscow"].map(str::to_owned);
+    let config = schedule::Config {
+        enabled: true,
+        paused: true,
+        ..Default::default()
+    };
+    let result = schedule_config_from_values(
+        config.clone(),
+        current.clone(),
+        &[(TIME_PC, " 09:30 ".into())],
+    )
+    .unwrap();
+    assert_eq!(result.times, [570, 1020, 120]);
+    assert_eq!(result.timezone, "Europe/Moscow");
+    assert!(result.enabled && result.paused);
+    for fields in [
+        vec![(SCHED_ON, "false".into())],
+        vec![(TIME_PC, "09:30".into()), (TIME_PC, "09:40".into())],
+        vec![(TIME_OFF, "24:00".into())],
+    ] {
+        assert!(schedule_config_from_values(config.clone(), current.clone(), &fields).is_err());
+    }
+}
+
 fn schedule_values_dirty(
     applied: &schedule::Config,
     enabled: bool,
