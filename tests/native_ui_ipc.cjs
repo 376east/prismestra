@@ -2200,6 +2200,49 @@ console.log('PASS: 80 effect choices in provider order, shared escaped labels an
 console.log('PASS: restored capture is inert and can be explicitly applied without editing the effect');
 
 {
+ const current={...scene,effect:'breathing',brightness:68};
+ const original={...initial,scene:current,draftScene:null,library:[],profileRevision:'scene-check-profile'};
+ vm.runInContext('view="editor";draft=null;pendingView=null;sceneActivation=null;editorSceneResult=null',context);
+ receiveDeviceState('snapshot',original);
+ const status=find('.scene-status'),check=find('#editor-output-devices'),back=find('#return-editor-output-draft');
+ const click=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>true})}});
+ const reply=(request,result,details)=>vm.runInContext(
+  'window.prismestraReceive('+JSON.stringify({kind:'scene_activation',request,status:result,...details})+')',context);
+ vm.runInContext('draft.brightness=71',context);
+ find('#footer-apply').onclick();
+ const rejected=commands.at(-1);
+ assert.equal(rejected.op,'apply_scene');
+ reply(rejected.request,'failed',{message:'Выбранный профиль изменился.'});
+ assert.equal(status.textContent,'Не удалось применить сцену. Выбранный профиль изменился.');
+ assert.equal(check.hidden,true);
+ assert.equal(vm.runInContext('draft.brightness',context),71);
+ find('#footer-apply').onclick();
+ const applied=commands.at(-1);
+ reply(rejected.request,'applied',{output:'no_active_rgb'});
+ assert.equal(check.hidden,true);
+ reply(applied.request,'applied',{output:'no_active_rgb'});
+ assert.equal(check.hidden,false);
+ // Match the source again to exercise the normally auto-following Current scene.
+ vm.runInContext('setDraftOrigin({id:null,name:null,scene:draft})',context);
+ const beforeCheck=commands.length;
+ click('check-editor-outputs');
+ assert.equal(viewNow(),'devices');
+ assert.equal(commands.at(-1).op,'page');
+ assert.equal(commands.at(-1).page,'devices');
+ receiveDeviceState('snapshot',{...original,editor:{page:'devices',fields:[],targets:[],index:0,dirty:false}});
+ receiveDeviceState('status',{scene:{...current,brightness:22}});
+ assert.equal(back.hidden,false);
+ click('return-editor-output-draft');
+ assert.equal(viewNow(),'editor');
+ assert.equal(vm.runInContext('draft.brightness',context),71);
+ assert.equal(document.activeElement,check);
+ assert.ok(commands.slice(beforeCheck).every(command=>['page','preview_scene','editor_preview_visible'].includes(command.op)));
+ receiveDeviceState('snapshot',{...original,profileRevision:'other-profile'});
+ assert.equal(check.hidden,true);
+}
+console.log('PASS: editor scene rejection, matching no-output acknowledgement and exact draft return without writes');
+
+{
  const entry={id:'night',name:'Ночная',scene:{...scene,brightness:37},preview:{width:1,height:1,colors:[0x123456]}};
  const libraryState={...initial,draftScene:null,library:[entry]};
  vm.runInContext('view="library";draft=null;search="";libraryEffect=""',context);

@@ -109,6 +109,9 @@ const outputDetails=new Map([
  ['Нет показаний','No readings'],
 ]);
 const editorErrors=new Map([
+ ['Выбранный профиль изменился.','The selected profile changed.'],
+ ['Примените или сбросьте параметры устройств','Apply or discard device settings first.'],
+ ['Сцена изменилась. Откройте её из библиотеки и примените снова.','The scene changed. Open it from the library and apply it again.'],
  ['Введите корректное число','Enter a valid number.'],
  ['Выберите устройство','Select an output.'],
  ['Выберите устройство экранной подсветки','Select a screen lighting output.'],
@@ -194,8 +197,9 @@ let deviceEnabledApplying = null, deviceEnabledIssue = null;
 let screenOfferInFlight = null, screenBindingIssue = null;
 let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
-let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturnId = null;
+let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturn = null;
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
+let editorOutputInspection = null;
 let activeBrightnessDraft = null, activeBrightnessReceipt = null;
 let activeSceneSnapshotWait = null;
 let sourceNameRejected=false, sourceLeave=null, sourceReset=null;
@@ -993,7 +997,12 @@ function syncControls(keepRetryFocus) {
   masterBrightness.value=brightness;
   setTextIfChanged($('#master-value'),brightness+'%');
  }
- if(editorSceneResult&&!same(editorSceneResult.scene,draft))editorSceneResult=null;
+ if(editorOutputInspection&&!inspectingEditorOutputs())editorOutputInspection=null;
+ if(libraryReturn&&libraryReturn.profile!==state?.profileRevision)libraryReturn=null;
+ const draftReturn=$('#return-editor-output-draft');
+ if(draftReturn)setBooleanIfChanged(draftReturn,'hidden',!inspectingEditorOutputs());
+ if(editorSceneResult&&(!same(editorSceneResult.scene,draft)||
+   (Object.hasOwn(editorSceneResult,'profile')&&editorSceneResult.profile!==state?.profileRevision)))editorSceneResult=null;
  const status=$('.scene-status');
  if(status){
   const message=sceneActivation?.editor&&sceneActivation.pending?ui('Применяем сцену…','Applying the scene…'):
@@ -1001,6 +1010,14 @@ function syncControls(keepRetryFocus) {
    sourceNeedsApply()?ui('Для источника нужно применить сцену','Apply the scene to use this source'):
    ui('Черновик совпадает с активной сценой','Draft matches the active scene'));
   if(status.textContent!==message)status.textContent=message;
+  const check=$('#editor-output-devices');
+  if(check)setBooleanIfChanged(check,'hidden',!state?.native||editorSceneResult?.output!=='no_active_rgb');
+  const details=$('#editor-scene-error-details');
+  if(details){
+   const detail=editorSceneResult?.detail??'';
+   setBooleanIfChanged(details,'hidden',!detail);
+   setTextIfChanged($('#editor-scene-error-text'),detail);
+  }
  }
  paintFooterPreview();
  if(state?.error&&!draftAction&&state.error!==draftFeedback?.problem&&
@@ -1171,7 +1188,14 @@ function renderScene() {
  if(!Object.hasOwn(effects,draft.effect))effectIds.unshift(draft.effect);
  return heading(draftDisplayName,ui('Черновик сцены','Scene draft'),
   action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+more)+`
-  <p class="scene-status" role="status" aria-atomic="true"></p>
+   <div class="scene-result">
+    <p class="scene-status" role="status" aria-atomic="true"></p>
+    ${action(ui('Проверить устройства','Check devices'),'check-editor-outputs',false,'id="editor-output-devices" hidden')}
+    <details id="editor-scene-error-details" hidden>
+     <summary>${ui('Технические подробности','Technical details')}</summary>
+     <p id="editor-scene-error-text"></p>
+    </details>
+   </div>
   <p id="editor-lamp-status" class="scene-activation-status" role="status"></p>
   <div class="editor-layout${placementOpen?' placement-editing':''}">
    <section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}">
@@ -2132,7 +2156,8 @@ function renderDevices(candidates) {
  const add = !firstSetup && !emptySearch && state.nativeAux?.page==='devices' && state.nativeAux.fields.some(field=>field.id===devicePresetField && field.enabled)
   ? action(ui('Добавить устройство','Add device'),'focus-device-setup',true)
   : '';
- const shortcuts = startupDiscoveryAction() + add + pageButton('connections')
+ const shortcuts = action(ui('К черновику сцены','Back to scene draft'),'return-editor-output-draft',false,'id="return-editor-output-draft" hidden')
+  + startupDiscoveryAction() + add + pageButton('connections')
   + action(ui('Лампы Алисы','Alice lights'),'alice-open')
   + (outputPageAvailable('lcd') ? pageButton('lcd',ui('Настроить LCD','Set up LCD')) : '')
   + (outputPageAvailable('ambient') ? pageButton('ambient',ui('Настроить экран','Set up screen lighting')) : '');
@@ -2519,8 +2544,8 @@ function render() {
  const oldRows=focusedDevice?[...document.querySelectorAll('.device-list [data-device-id]')]:[];
  const headingFocused = node === $('#main h1');
  const returnKey = headingFocused?(view==='settings'?settingsFocusReturn:view==='lcd'?lcdFocusReturn:null):null;
- const returnScene = view==='library' ? libraryReturnId : null;
- if(returnScene!==null)libraryReturnId=null;
+ const returnScene=view==='library'&&libraryReturn?.profile===state?.profileRevision?libraryReturn?.id??null:null;
+ if(view==='library')libraryReturn=null;
  settingsFocusReturn = null;
  lcdFocusReturn = null;
  const hiddenNavFocused = node?.closest?.('nav') && !outputPageAvailable(node.dataset.view);
@@ -2905,9 +2930,12 @@ function changeView(next, source, libraryEntryId=null, retryRoute=null) {
  if(retryRoute&&(!lcdRouteAvailable(retryRoute)||(previous==='lcd'&&retryRoute.device!==lcd)))return;
  if(previous==='connections'&&next!=='lcd')lcdConnectionReturn=null;
  if(lcdRoute)lcdRouteRetry=null;
- const returningToEntry=previous==='editor'&&next==='library'&&libraryReturnId!==null;
- if(previous==='library'&&next==='editor')libraryReturnId=libraryEntryId;
- else if(previous==='editor'&&!returningToEntry)libraryReturnId=null;
+ if(next!=='devices'&&next!=='editor')editorOutputInspection=null;
+ const returningToEntry=previous==='editor'&&next==='library'&&libraryReturn!==null;
+ const checkingOutputs=inspectingEditorOutputs()&&(
+  (previous==='editor'&&next==='devices')||(previous==='devices'&&next==='editor'));
+ if(previous==='library'&&next==='editor')libraryReturn=libraryEntryId===null?null:{id:libraryEntryId,profile:state.profileRevision};
+ else if((previous==='editor'||previous==='devices')&&!returningToEntry&&!checkingOutputs)libraryReturn=null;
  const opener = previous==='settings' && settingsPages.includes(next) && source?.closest('.settings-links')
   ? '#main .settings-links '+focusKey(source)
   : null;
@@ -2937,8 +2965,11 @@ function setDraftOrigin(origin,displayName) {
  draftName=origin?origin.name??ui('Текущая сцена','Current scene'):ui('Восстановленный черновик','Recovered draft');
  draftDisplayName=displayName??(origin?.id?sceneLabel(origin):draftName);
 }
+function inspectingEditorOutputs() {
+ return editorOutputInspection!==null&&editorOutputInspection.scene===draft&&editorOutputInspection.profile===state?.profileRevision;
+}
 function followActiveScene() {
- if(!closing&&draftOrigin?.name===null&&!unsavedDraft()&&!same(draft,state.scene)){
+ if(!closing&&!inspectingEditorOutputs()&&draftOrigin?.name===null&&!unsavedDraft()&&!same(draft,state.scene)){
   draft=clone(state.scene);
   setDraftOrigin({id:null,name:null,scene:state.scene});
   requestPreview();
@@ -3152,14 +3183,22 @@ function receiveSceneActivation({request,status,output,message,lamp}) {
   reconcileActiveSceneSnapshot();
  }
  if(sceneActivation.editor){
-  let result;
-  if(status==='failed')result=ui(`Не удалось применить сцену.${message?' '+message:''}`,'Could not apply the scene.');
+   let result,detail;
+   if(status==='failed'){
+    result=ui('Не удалось применить сцену.','Could not apply the scene.');
+    const reason=english?(editorErrors.get(message)??(!/[А-Яа-яЁё]/u.test(message??'')?message:null)):message;
+    if(reason)result+=' '+reason;
+    else detail=message;
+   }
   else if(status==='applied'){
    if(output==='preview_only')result=ui('Применено в предпросмотре.','Applied to preview.');
    else if(output==='no_active_rgb')result=ui('Сцена применена. Нет активных RGB-выходов.','Scene applied. No active RGB outputs.');
    else result=ui('Сцена применена.','Scene applied.');
   }else return;
-  editorSceneResult={scene:sceneActivation.scene,message:result};
+   if(sceneActivation.profileRevision===state.profileRevision){
+    editorSceneResult={scene:sceneActivation.scene,profile:state.profileRevision,message:result,detail,
+     output:status==='applied'?output:null};
+   }
   if(!sceneActivation.id){
    sceneActivation=null;
    syncControls();
@@ -3248,6 +3287,7 @@ function receiveSceneLamp({request,message}) {
 }
 function applyEditorScene() {
  if(!draft||placementDirty()||activeBrightnessDraft)return;
+ editorOutputInspection=null;
  const entry=savedDraft();
  activateScene(draft,state?.native&&entry?.aliceLamp?entry:null,true);
 }
@@ -3773,6 +3813,20 @@ document.addEventListener('click',event=>{
   break;
  }
  case 'focus-device-setup':$(`[data-native-field="${devicePresetField}"]`)?.focus();break;
+ case 'check-editor-outputs':
+  if(view==='editor'&&state.native&&editorSceneResult?.output==='no_active_rgb'){
+   editorOutputInspection={scene:draft,profile:state.profileRevision};
+   changeView('devices',b);
+   if(view!=='devices')editorOutputInspection=null;
+  }
+  break;
+ case 'return-editor-output-draft':
+  if(view==='devices'&&inspectingEditorOutputs()){
+   changeView('editor',b);
+   const check=$('#editor-output-devices');
+   if(view==='editor'&&check&&!check.hidden)check.focus();
+  }
+  break;
  case 'retry-startup-discovery':if(!controlDisabled(b))send({op:'retry_startup_discovery'},true);break;
  case 'new':case 'clone':case 'rename':return nameDialog(b.dataset.action);
  case 'save-scene':return nameDialog('save');
