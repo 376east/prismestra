@@ -3792,7 +3792,7 @@ document.addEventListener('click',event=>{
   break;
  case 'classic':send({op:'classic',page:view},true);break;
  case 'dismiss-error':lcdRouteRetry=null;error='';errorIsCommand=false;$('#native-error').hidden=true;if(state)state.error=null;break;
- case 'scene-file':return window.sceneFile?.open(draft,send,paintPixels);
+ case 'scene-file':return window.sceneFile?.open(draft,draftDisplayName,send,paintPixels);
  case 'open':case 'save':case 'export':requestProfileFile(b.dataset.action);break;
  case 'save-profile-copy':requestProfileFile('save_profile_copy');break;
  case 'export-cs2':case 'export-dota2':case 'export-event-source':

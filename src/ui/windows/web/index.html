@@ -11,8 +11,17 @@
 </aside>
 
 <dialog id="scene-file-dialog" aria-labelledby="scene-file-title">
-  <h2 id="scene-file-title" data-en="Portable scene">Переносимая сцена</h2>
+  <div class="scene-file-header">
+    <h2 id="scene-file-title" data-en="Portable scene">Переносимая сцена</h2>
+    <button class="button" id="scene-file-close" data-en="Close">Закрыть</button>
+  </div>
+  <div class="scene-file-body">
   <p id="scene-file-scope" data-en="The file includes the name, canvas size, layers, and device display and strip assignments. Device data and connections stay in the profile. Opening a file shows a preview.">В файл входят название, размер холста, слои и назначения дисплея и ленты. Привязки и данные устройств остаются в профиле. Открытый файл показывается в предпросмотре.</p>
+  <p id="scene-file-origin" class="parameter-note" hidden></p>
+  <div id="scene-file-origin-actions" class="scene-file-actions" hidden>
+    <button class="button" id="scene-file-continue" hidden></button>
+    <button class="button" id="scene-file-create"></button>
+  </div>
   <div class="scene-file-actions">
     <button class="button" id="scene-file-open" data-en="Open scene file…">Открыть файл сцены…</button>
     <button class="button primary" id="scene-file-save" aria-describedby="scene-file-scope" data-en="Save scene file…">Сохранить файл сцены…</button>
@@ -75,7 +84,7 @@
   </section>
   <div class="dialog-actions">
     <button class="button" id="scene-file-revert" data-en="Discard changes">Отменить правки</button>
-    <button class="button" id="scene-file-close" data-en="Close">Закрыть</button>
+  </div>
   </div>
 </dialog>
 <script src="scene-file.js"></script>
