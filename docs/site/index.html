@@ -8,9 +8,9 @@
   <title>Prismestra · Lighting for your PC and room</title>
   <link rel="icon" type="image/svg+xml" href="site-icon.svg?v=monochrome" sizes="any">
   <link rel="stylesheet" href="site.css?v=primary-download">
-  <link rel="stylesheet" href="home.css?v=scene-hold">
+  <link rel="stylesheet" href="home.css?v=scene-motion">
   <script type="module" src="home.mjs?v=primary-download"></script>
-  <script type="module" src="scene-preview.mjs?v=scene-hold"></script>
+  <script type="module" src="scene-preview.mjs?v=scene-motion"></script>
 </head>
 <body class="home-page">
   <nav class="site-nav" id="site-navigation" aria-label="Project">
@@ -34,7 +34,7 @@
         <p id="download-status" class="platform-note" role="status"></p>
       </div>
 
-      <figure class="scene" id="scene">
+      <figure class="scene" id="scene" data-motion-stopped>
         <input class="scene-choice" type="radio" name="effect" id="scene-miami" checked>
         <input class="scene-choice" type="radio" name="effect" id="scene-breathing">
         <input class="scene-choice" type="radio" name="effect" id="scene-rainbow">

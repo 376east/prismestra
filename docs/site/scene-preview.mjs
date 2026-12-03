@@ -93,6 +93,7 @@ function connectScenePreview() {
 
   function syncMotion() {
     const stopped = !onScreen || document.hidden || reducedMotion.matches;
+    scene.toggleAttribute('data-motion-stopped', stopped);
     if (stopped) {
       clearTimeout(timer);
       timer = undefined;
