@@ -200,6 +200,9 @@ fn attach_with(
     for (id, keys, factory) in plan.rgb {
         if runtime.host().status(&id).is_none() {
             runtime.attach_rgb(&id, keys, factory)?;
+            if let Some(token) = plan.journal_output_tokens.get(&id) {
+                runtime.register_journal_output_token(id, token.clone());
+            }
         }
     }
     for (id, keys, factory) in plan.lcd {
@@ -242,6 +245,10 @@ fn prepare_with(
                 ));
             }
         } else {
+            plan.journal_output_tokens.insert(
+                device.id.clone(),
+                super::recovery_journal::output_token(&device.id, binding)?,
+            );
             plan.rgb.push((
                 device.id.clone(),
                 binding.endpoint_keys(),

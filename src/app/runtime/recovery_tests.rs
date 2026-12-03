@@ -2682,6 +2682,16 @@ fn recovery_reopens_only_failed_output_after_submission_and_restores_current_off
     let b = Arc::new(Link::default());
     runtime.attach_rgb("a", vec![], factory(&a)).unwrap();
     runtime.attach_rgb("b", vec![], factory(&b)).unwrap();
+    #[cfg(windows)]
+    let output_token = {
+        let binding = crate::devices::Binding::WledDdp {
+            endpoint: "127.0.0.1:4048".parse().unwrap(),
+            controller: None,
+        };
+        let token = crate::app::recovery_journal::output_token("a", &binding).unwrap();
+        runtime.register_journal_output_token("a".into(), token.clone());
+        token
+    };
     runtime.enable_registered_output_recovery();
     let mut now = 0;
     working(&mut runtime, "a", &mut now);
@@ -2734,6 +2744,13 @@ fn recovery_reopens_only_failed_output_after_submission_and_restores_current_off
     let resumed = fields(resumed);
     assert_eq!(lost["event"], "rgb_frame_lost");
     assert_eq!(resumed["event"], "rgb_frame_resumed");
+    #[cfg(windows)]
+    {
+        assert_eq!(lost["output"], output_token);
+        assert_eq!(lost["v"], "2");
+        assert_eq!(resumed["v"], "2");
+    }
+    #[cfg(not(windows))]
     assert_eq!(
         lost["output"],
         crate::app::assets::digest(b"a").as_str()[..16]
