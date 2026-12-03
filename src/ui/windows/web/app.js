@@ -161,6 +161,7 @@ const settingsPages = ['temperatures','connections','sources','schedule'];
 const devicePresetField = 714;
 const lcdDeviceActions = new Set([711,712]);
 const saveConnectionBinding = 1811, applySavedConnections = 1818;
+const connectionTargetField = 1801, connectionEndpointField = 1806;
 const applySchedule = 407, saveSensor = 1104;
 const glyphs = {
  library:'<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>',
@@ -1219,11 +1220,8 @@ function nativeProperties() {
  const management=lcdActions.length?`<div class="lcd-device-actions">${lcdActions.map(item=>nativeActionButton(aux,item)).join('')}</div>`:'';
  const remaining=lcdActions.length?{...aux,actions:aux.actions.filter(item=>!lcdDeviceActions.has(Number(item.id)))}:aux;
  const binding=view==='devices'?editor.deviceBinding:null;
- const bindingHint=binding==='draftOnly'
-  ? ui('Сначала примените добавление. Устройство пока выключено. Затем откройте «Подключения» и настройте привязку.','Apply the new device while it is off. Then open Connections to set up its binding.')
-  : binding==='unbound'
-   ? ui('Перед включением откройте «Подключения», найдите устройство и примените привязку.','Before enabling, open Connections, find the device, and apply its binding.')
-   : '';
+ const device=binding?(state.draftDevices??state.devices).find(item=>item.id===editor.deviceId):null;
+ const bindingHint=deviceBindingHelp(binding,device?.driver?.type);
  const argb=view==='devices'&&state.argbDevice
   ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
@@ -1246,6 +1244,23 @@ function nativeProperties() {
   <div class="parameter-panel">${bindingHint?`<p id="device-binding-hint" class="parameter-note" role="status">${bindingHint}</p>`:''}${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
   <div class="native-property-actions">${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
  </section>${remaining&&(view!=='lcd'||remaining.fields.length||remaining.actions.length||remaining.notes.length||remaining.notice)?renderNativeForm(remaining):''}`;
+}
+function bleBindingMethod(driver) {
+ if(driver==='door_ble')return ui('Введите известный MAC-адрес контроллера вручную.','Enter the known controller MAC address manually.');
+ if(driver==='surplife_e1_pixels')return ui(
+  'Введите известный MAC-адрес. Чтобы проверить адрес и прочитать число точек, нажмите «Найти устройства».',
+  'Enter the known MAC address. To check the address and read the LED count, choose Find devices.');
+ return '';
+}
+function deviceBindingHelp(binding,driver) {
+ const ble=bleBindingMethod(driver);
+ if(binding==='draftOnly')return ble
+  ? ui('Сначала примените добавление, пока устройство выключено. Затем в «Подключениях» понадобится известный MAC-адрес контроллера.','Apply the new device while it is off. Then you will need the known controller MAC address in Connections.')
+  : ui('Сначала примените добавление. Устройство пока выключено. Затем откройте «Подключения» и настройте привязку.','Apply the new device while it is off. Then open Connections to set up its binding.');
+ if(binding==='unbound')return ble
+  ? `${ui('Откройте «Подключения».','Open Connections.')} ${ble} ${ui('Примените привязку перед включением устройства.','Apply the binding before enabling the device.')}`
+  : ui('Перед включением откройте «Подключения», найдите устройство и примените привязку.','Before enabling, open Connections, find the device, and apply its binding.');
+ return '';
 }
 function renderDocumentTarget(editor) {
  const devices=view==='devices'?(state.draftDevices??state.devices):state.devices;
@@ -1598,7 +1613,9 @@ function renderDevices(candidates) {
    :d.role==='lcd'?ui('Медиа LCD','LCD media')
    :d.role==='canvas'?ui('Поток RGB','RGB stream')
    :d.role==='ambient'?ui('Экранная подсветка','Screen lighting'):d.role;
-  const description=[transportLabels.get(type)??type,capability].filter(Boolean).join(' · ');
+  const ble=type==='door_ble'?ui('Surplife BLE, ручной MAC','Surplife BLE, manual MAC')
+   :type==='surplife_e1_pixels'?ui('Surplife E1, проверка числа LED','Surplife E1, LED count check'):'';
+  const description=[ble||transportLabels.get(type)||type,capability].filter(Boolean).join(' · ');
   return `<article class="device">
   <div class="device-symbol">${icon('devices')}</div>
   <div class="device-info"><h2>${esc(label)}</h2><p>${esc(description)}</p></div>
@@ -1680,8 +1697,13 @@ function renderNativeForm(form=nativeFormForView()) {
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note">${ui('Кнопка «Применить» сохранит привязку и предложит переключить подключения, если это доступно.','Apply saves the binding and offers to switch connections when available.')}</p>`
   : '';
+ const selected=form.page==='connections'?form.fields.find(field=>field.id===connectionTargetField)?.value:null;
+ // Connections lists applied devices in profile order before any monitor targets.
+ const connectionDevice=typeof selected==='string'&&/^\d+$/.test(selected)?state.devices[Number(selected)]:null;
+ const bleHelp=bleBindingMethod(connectionDevice?.driver?.type);
  return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
-  const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''}`;
+  const help=field.id===connectionEndpointField?bleHelp:'';
+  const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''} ${help?'aria-describedby="ble-connection-help"':''}`;
   const label=english&&form.page==='sources'?englishSourceFields[field.id]??field.label:field.label;
   if(sources&&field.kind==='select'&&!field.choices.some(choice=>
    !['','Выберите…','Choose…'].includes(choice.label.trim()))) {
@@ -1695,7 +1717,7 @@ function renderNativeForm(form=nativeFormForView()) {
     : choice.label;
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
   }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
-  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}</div>`;
+  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.filter(item=>
   !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
     (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;

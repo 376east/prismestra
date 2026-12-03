@@ -1011,6 +1011,130 @@ impl Drop for OwnershipStand {
 
 #[cfg(windows)]
 #[test]
+fn foreign_sdk_blocks_only_its_route_and_leaving_the_output_disabled_persists() {
+    use crate::app::managed_backend::listener_owner;
+    use crate::app::{first_run::openrgb_peer, lighting_outputs::Local};
+    use sha2::{Digest, Sha256};
+    use std::{fs, net::TcpListener};
+
+    for speaks_sdk6 in [true, false] {
+        let sdk = speaks_sdk6.then(|| openrgb_peer::Peer::new(false));
+        let unknown = (!speaks_sdk6).then(|| TcpListener::bind("127.0.0.1:0").unwrap());
+        let mut stand = OwnershipStand::new();
+        stand.endpoint = sdk.as_ref().map_or_else(
+            || unknown.as_ref().unwrap().local_addr().unwrap(),
+            |fixture| fixture.endpoint,
+        );
+        let config_path = stand.state.join("managed-openrgb.json");
+        let fixture_exe = stand.state.join("inert.exe");
+        let image = b"not executable; foreign listener must prevent spawn";
+        fs::write(&fixture_exe, image).unwrap();
+        let pin: String = Sha256::digest(image)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        fs::write(
+            config_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "enabled": true, "executable": fixture_exe,
+                "config_dir": stand.state, "endpoint": stand.endpoint,
+                "expected_executable_sha256": pin,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(stand.state.join("backend-task.json")).unwrap();
+        let (document, local, plan) = stand.candidate(false, true);
+        let mut owner = Runtime::new(document.clone(), None).unwrap();
+        owner
+            .request_startup_outputs_for(&stand.state, None, &local, document.clone(), plan)
+            .unwrap();
+        let mut now = 0;
+        working(&mut owner, "b", &mut now);
+        wait(|| {
+            tick(&mut owner, &mut now);
+            owner
+                .managed_backend_detail()
+                .is_some_and(|detail| detail.contains("foreign listener"))
+                && owner
+                    .host
+                    .status("sdk")
+                    .is_some_and(|status| status.phase == Phase::Failed)
+        });
+        let generation = owner.host.status("b").unwrap().generation;
+        let before = owner.host.status("b").unwrap().submitted;
+        assert_eq!(stand.managed.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            listener_owner(stand.endpoint).unwrap(),
+            Some(std::process::id())
+        );
+        if let Some(sdk) = &sdk {
+            assert!(
+                sdk.calls.lock().unwrap().is_empty(),
+                "managed route must never probe the foreign SDK"
+            );
+        }
+
+        // The supported action today is to disable only the affected output.
+        // Its binding remains available for a deliberate future change.
+        let mut proposed = document.clone();
+        proposed
+            .lighting
+            .setup
+            .devices
+            .iter_mut()
+            .find(|device| device.id == "sdk")
+            .unwrap()
+            .enabled = false;
+        let (_, _, mut proposed_plan) = stand.candidate(false, true);
+        proposed_plan.rgb.retain(|(id, _, _)| id != "sdk");
+        owner
+            .request_startup_outputs_for(
+                &stand.state,
+                Some(&local),
+                &local,
+                proposed.clone(),
+                proposed_plan.clone(),
+            )
+            .unwrap();
+        working(&mut owner, "b", &mut now);
+        wait(|| {
+            tick(&mut owner, &mut now);
+            owner.document() == &proposed && owner.host.status("b").unwrap().submitted > before
+        });
+        assert_eq!(owner.host.status("b").unwrap().generation, generation);
+        assert_eq!(owner.document().lighting.scene, document.lighting.scene);
+        let profile = stand.state.join("profile.json");
+        let bindings = stand.state.join("local.json");
+        owner.document().save(&profile).unwrap();
+        fs::write(&bindings, serde_json::to_vec(&local).unwrap()).unwrap();
+        drain(&mut owner);
+        owner.release_managed_backend();
+
+        let saved = Document::load(&profile).unwrap();
+        let saved_bindings = Local::read(&bindings, &saved).unwrap();
+        assert_eq!(saved_bindings, local);
+        let mut fresh = Runtime::new(saved.clone(), None).unwrap();
+        fresh
+            .request_startup_outputs_for(&stand.state, None, &saved_bindings, saved, proposed_plan)
+            .unwrap();
+        let mut fresh_now = 0;
+        working(&mut fresh, "b", &mut fresh_now);
+        assert!(fresh.host.status("sdk").is_none());
+        assert_eq!(stand.managed.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            listener_owner(stand.endpoint).unwrap(),
+            Some(std::process::id())
+        );
+        if let Some(sdk) = &sdk {
+            assert!(sdk.calls.lock().unwrap().is_empty());
+        }
+        drain(&mut fresh);
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn managed_cold_admission_preserves_reserved_direct_and_independent_outputs() {
     let stand = OwnershipStand::new();
     let (document, _, outputs) = stand.candidate(true, false);
@@ -2345,8 +2469,13 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
     assert_eq!(original.ready_generation, 1);
     let mut document = runtime().document().clone();
     document.lighting.setup.devices[0].driver = Driver::OpenRgb;
+    document.lighting.scene.effect = Effect::ColorCycle;
+    document.lighting.scene.colors = vec![0xff0000];
+    document.lighting.scene.brightness = 100;
     let (document, assets) = arrival_lcd_document(document, "pc-ready-loss", ARRIVAL_LCD_MEDIA);
-    let mut runtime = Runtime::new(document, None).unwrap();
+    let profile = state.join("profile.json");
+    document.save(&profile).unwrap();
+    let mut runtime = Runtime::new(Document::load(&profile).unwrap(), None).unwrap();
     runtime.managed_backend_ids.insert("a".into());
     runtime.managed_backend = Some(backend);
     let lcd_frames = Arc::new(AtomicUsize::new(0));
@@ -2430,6 +2559,11 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
     let mut now = 0;
     working(&mut runtime, "a", &mut now);
     let lan_source = sample_neighbors(&mut runtime, &mut now, [255, 0, 0], "before loss");
+    assert_eq!(
+        link.frames.lock().unwrap().first().map(Vec::as_slice),
+        Some([Rgb::new(255, 0, 0)].as_slice()),
+        "the first frame must come from the saved red scene"
+    );
     assert!(runtime.managed_backend.as_ref().unwrap().snapshot().ready);
     let lan_generation = runtime.host.status("b").unwrap().generation;
     let lcd_generation = runtime.lcd_status("lcd").unwrap().generation;
@@ -2481,6 +2615,9 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
     );
     assert_eq!(runtime.host.status("a").unwrap().generation, exhausted);
     assert_eq!(link.frames.lock().unwrap().len(), before);
+    runtime.document().save(&profile).unwrap();
+    let saved_during_loss = Document::load(&profile).unwrap();
+    assert_eq!(saved_during_loss.lighting.scene.colors, [0x00ff00]);
     deny_acl.store(false, Ordering::SeqCst);
     wait(|| runtime.managed_backend.as_ref().unwrap().snapshot().ready);
     let restored = runtime.managed_backend.as_ref().unwrap().snapshot();
@@ -2494,7 +2631,15 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
     now += 1_000_000;
     working(&mut runtime, "a", &mut now);
     assert_eq!(restored.ready_generation, original.ready_generation + 1);
-    assert!(link.frames.lock().unwrap().len() > before);
+    assert_eq!(
+        link.frames.lock().unwrap().get(before).map(Vec::as_slice),
+        Some([Rgb::new(0, 255, 0)].as_slice()),
+        "the first recovered frame must use the green scene saved during the outage"
+    );
+    assert_eq!(runtime.project().scene, saved_during_loss.lighting.scene);
+    eprintln!(
+        "Restored scene: first reopened RGB frame was [0, 255, 0], matching the re-read profile"
+    );
     assert_eq!(link.calls.load(Ordering::SeqCst), 2);
     let stable = runtime.host.status("a").unwrap().generation;
     assert_eq!(
@@ -2522,6 +2667,7 @@ fn fresh_status_from_same_helper_restores_frames_after_exhausted_retries() {
         "owner-cancel.json",
         "owner-request.json",
         "backend-client.lock",
+        "profile.json",
     ] {
         std::fs::remove_file(state.join(file)).unwrap();
     }
