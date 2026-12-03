@@ -122,7 +122,7 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 
 .output-row input[type=checkbox]:checked,.device-scene-membership input:checked{background:var(--ui-control,var(--ui-accent));border-color:var(--ui-control,var(--ui-accent))}.output-row input[type=checkbox]:checked:after,.device-scene-membership input:checked:after{border-color:var(--ui-on-control,var(--ui-on-accent))}
 
-.preview-toggle{position:absolute;top:16px;right:16px;z-index:2}.scene-status{margin:-8px 0 16px}[role=tabpanel]:focus-visible{outline:2px solid var(--ui-text);outline-offset:4px;border-radius:8px}
+.preview-toggle{position:absolute;top:16px;right:16px;z-index:2}.scene-result{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin:-8px 0 16px}.scene-result .scene-status{margin:0}.scene-result details{color:var(--ui-muted);font-size:12px}.scene-result details p{overflow-wrap:anywhere}[role=tabpanel]:focus-visible{outline:2px solid var(--ui-text);outline-offset:4px;border-radius:8px}
 
 .notice{overflow-wrap:anywhere}.notice .button{height:auto;min-height:36px;padding-block:8px;white-space:normal;text-align:left}
 
