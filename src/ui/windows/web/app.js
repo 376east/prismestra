@@ -196,7 +196,7 @@ let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null
 let activeBrightnessDraft = null;
 let consumedSceneUndo = null, sceneUndoNotice = null;
 let acceptedOutputScene = null;
-let deviceInspection = null, deviceRemovalAnnouncement = '';
+let deviceInspection = null, deviceRemovalAnnouncement = null;
 let visibleCandidateIds = new Set();
 const outputRetries = new Map();
 let retryRequest = 0;
@@ -1675,12 +1675,17 @@ async function copyOutputStatus(id) {
 function syncDeviceAnnouncement() {
  if(view!=='devices'){
   deviceInspection=null;
-  deviceRemovalAnnouncement='';
+  deviceRemovalAnnouncement=null;
  }
  const region=$('#device-status-announcement');
  if(deviceRemovalAnnouncement){
-  if(region.textContent!==deviceRemovalAnnouncement)region.textContent=deviceRemovalAnnouncement;
-  return;
+  const devices=state.editor?.page==='devices'?(state.draftDevices??state.devices):state.devices;
+  if(devices.some(device=>device.id===deviceRemovalAnnouncement.id))deviceRemovalAnnouncement=null;
+  else {
+   const {text}=deviceRemovalAnnouncement;
+   if(region.textContent!==text)region.textContent=text;
+   return;
+  }
  }
  const focus=document.activeElement;
  const selected=state?.editor?.page==='devices' && state.draftDevices?.[state.editor.index]?.id;
@@ -1992,9 +1997,10 @@ function recoverRemovedDeviceFocus(id,oldRows) {
  if(index<0)return false;
  const label=oldRows[index].closest('.device')?.querySelector('h2')?.textContent;
  deviceInspection=null;
- deviceRemovalAnnouncement=label
+ const text=label
   ?ui(`${label} больше не в списке устройств.`,`${label} is no longer in the device list.`)
   :ui('Выход больше не в списке устройств.','The output is no longer in the device list.');
+ deviceRemovalAnnouncement={id,text};
  const remaining=[...document.querySelectorAll('.device-list [data-device-id]')].filter(row=>!row.disabled);
  const ids=new Set(remaining.map(row=>row.dataset.deviceId));
  let neighbor;
@@ -3006,7 +3012,7 @@ document.addEventListener('click',event=>{
    const id=b.dataset.deviceId;
    if(selectTarget({op:'select_device',id})){
     deviceInspection={id,status:null};
-    deviceRemovalAnnouncement='';
+    deviceRemovalAnnouncement=null;
     syncDeviceAnnouncement();
    }
   }
@@ -3223,7 +3229,7 @@ document.addEventListener('change',event=>{
  if(input.hasAttribute('data-target')){
   if(input.value!=='' && selectTarget({op:'select_item',index:+input.value},input)){
    deviceInspection=null;
-   deviceRemovalAnnouncement='';
+   deviceRemovalAnnouncement=null;
    syncDeviceAnnouncement();
   }
   return;

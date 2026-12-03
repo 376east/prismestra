@@ -828,6 +828,17 @@ console.log('PASS: targeted OpenRGB retry, duplicate click suppression, isolated
  updateDeviceStatus('Недоступно','Выключено');
  assert.equal(announcements.length,2,'Status changes outside the inspection stay silent');
  vm.runInContext('deviceInspection=null',context);
+ const removedText='WLED больше не в списке устройств.';
+ context.withoutOutput={...deviceSnapshot,devices:[other],draftDevices:[other]};
+ context.withOutput=deviceSnapshot;
+ context.repeatedRemovalFixture={id:wled.id,text:removedText};
+ for(let i=0;i<2;i++){
+  vm.runInContext('view="devices";state=withoutOutput;deviceRemovalAnnouncement=repeatedRemovalFixture;syncDeviceAnnouncement()',context);
+  assert.equal(announcements.at(-1),removedText);
+  vm.runInContext('state=withOutput;syncDeviceAnnouncement()',context);
+  assert.equal(live.textContent,'','a returning device resets the announcement');
+ }
+ assert.deepEqual(announcements.slice(2),[removedText,removedText]);
  console.log('PASS: selected device status changes only, spoken description, and logical focus return');
 }
 
