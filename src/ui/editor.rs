@@ -1204,6 +1204,14 @@ impl Editor {
             if c.sources.len() < lcd::MAX_SOURCES {
                 add.choices
                     .extend(available.map(|source| (source.key.clone(), source.key.clone())));
+            } else if structured_sources {
+                let mut replace = field("replace_source", "Заменить показание", "", "");
+                replace
+                    .choices
+                    .extend(available.map(|source| (source.key.clone(), source.key.clone())));
+                if !replace.choices.is_empty() {
+                    fields.push(replace);
+                }
             }
             fields.push(add);
         }
@@ -2293,6 +2301,62 @@ mod tests {
         let saved = editor.merged(&current).unwrap().encode().unwrap();
         let reopened = Document::decode(&saved).unwrap();
         assert_eq!(reopened.lcd[0].config.sources, readings);
+    }
+
+    #[test]
+    fn full_lcd_can_replace_a_reading_without_opening_an_add_slot() {
+        let mut current = document();
+        current.temperatures.sources = (0..=lcd::MAX_SOURCES)
+            .map(|index| sensors::Source {
+                key: format!("sensor-{index}"),
+                value: sensors::Value::Sensor {
+                    input: format!("slot-{index}"),
+                },
+            })
+            .collect();
+        current.lcd[0].config.overlay_enabled = true;
+        current.lcd[0].config.sources = current
+            .temperatures
+            .sources
+            .iter()
+            .take(lcd::MAX_SOURCES)
+            .map(|source| lcd::OverlaySource {
+                key: source.key.clone(),
+                label: source.key.clone(),
+            })
+            .collect();
+        let mut editor = Editor {
+            document: current.clone(),
+            page: Page::Lcd,
+            index: 0,
+        };
+        let spare = format!("sensor-{}", lcd::MAX_SOURCES);
+        let web = editor.web_fields();
+        let add = web.iter().find(|field| field.key == "add_source").unwrap();
+        assert!(add.choices.iter().all(|(_, value)| value.is_empty()));
+        let replacement = web
+            .iter()
+            .find(|field| field.key == "replace_source")
+            .unwrap();
+        assert_eq!(replacement.choices, [(spare.clone(), spare.clone())]);
+        assert!(
+            !editor
+                .fields()
+                .iter()
+                .any(|field| field.key == "replace_source")
+        );
+        assert!(editor.set("add_source", &spare).is_err());
+
+        let mut readings = current.lcd[0].config.sources.clone();
+        readings[0].key = spare;
+        editor
+            .set("sources_json", &serde_json::to_string(&readings).unwrap())
+            .unwrap();
+        let saved = editor.merged(&current).unwrap().encode().unwrap();
+        assert_eq!(
+            Document::decode(&saved).unwrap().lcd[0].config.sources,
+            readings
+        );
     }
 
     #[test]
