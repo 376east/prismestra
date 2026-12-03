@@ -262,7 +262,8 @@ function receiveOutputRetry({id,request,scope,status,message}) {
  syncOutputRetries();
 }
 let settingsOpener = null, settingsFocusReturn = null;
-const busy = () => closing || !state || !!state.pending || commandPending || sceneActivation?.pending || savedSceneRequest !== null;
+let profileFileRequest=0, pendingProfileFile=null, profileFileResult=null;
+const busy = () => closing || !state || !!state.pending || commandPending || pendingProfileFile!==null || sceneActivation?.pending || savedSceneRequest !== null;
 const disabled = () => busy() ? 'disabled' : '';
 const changed = () => !!draft && !!state && !same(draft,state.scene);
 const sourceNeedsApply = () => !!state?.native && !!draft
@@ -304,12 +305,21 @@ function focusKey(node=document.activeElement) {
  if(node.dataset?.aliceScene!==undefined)return `[data-alice-scene="${CSS.escape(node.dataset.aliceScene)}"]`;
  return null;
 }
-function restoreFocus(key, selection) {
+function restoreFocus(key, selection, reveal=false) {
  const node = key && $(key);
- if(node && !node.disabled) {node.focus({preventScroll:true}); if(selection && node.setSelectionRange) try{node.setSelectionRange(...selection);}catch{}}
+ if(node && !node.disabled) {
+  node.focus({preventScroll:true});
+  if(reveal)node.scrollIntoView?.({block:'nearest'});
+  if(selection && node.setSelectionRange) try{node.setSelectionRange(...selection);}catch{}
+ }
  else if(key) focusHeading();
 }
-function focusHeading() {const heading=$('h1');if(heading){heading.tabIndex=-1;heading.focus({preventScroll:true});}}
+function focusHeading(resetScroll=false) {
+ const heading=$('h1');
+ if(!heading)return;
+ if(resetScroll)window.scrollTo?.({top:0,behavior:'instant'});
+ heading.tabIndex=-1;heading.focus({preventScroll:true});
+}
 const recoveryOperation = op => ['revert_document','retry_document','classic'].includes(op);
 const recoveryAction = action => ['revert-document','retry-document','classic'].includes(action);
 function controlDisabled(node) {
@@ -611,6 +621,12 @@ function expireConnectionSave(request) {
 function syncControls(keepRetryFocus) {
  if(activeBrightnessDraft&&!sceneActivation?.activeBrightness&&!activeBrightnessMatches(activeBrightnessDraft))activeBrightnessDraft=null;
  syncDraftFeedback();
+ const profileStatus=$('#profile-operation-status');
+ if(profileStatus){
+  const text=profileFileStatus();
+  if(profileStatus.textContent!==text)profileStatus.textContent=text;
+  profileStatus.hidden=!text;
+ }
  const temperature=view==='lcd'?lcdTemperatureFor(state?.editor):null;
  const freshReading=$('#lcd-fresh-reading');
  if(freshReading?.options){
@@ -879,7 +895,7 @@ function renderScene() {
  const lampHint=state.native&&!lamp?`<p class="parameter-note">${ui('Сохраните сцену в библиотеку, чтобы привязать лампу Алисы.','Save the scene to your library to link an Alice light.')}</p>`:'';
  const effectIds=Object.keys(effects);
  if(!Object.hasOwn(effects,draft.effect))effectIds.unshift(draft.effect);
- return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):'')+lamp)+`${lampHint}<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout${placementOpen?' placement-editing':''}"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderDeviceLookPanel()}${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
+ return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию сцены','Make a scene copy'),'clone')+(selectedId?action(ui('Переименовать в библиотеке','Rename in library'),'rename'):'')+lamp)+`${lampHint}<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout${placementOpen?' placement-editing':''}"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderDeviceLookPanel()}${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
 }
 function deviceLabel(device,devices) {
  const ids=[...new Set(devices.filter(item=>item.label===device.label).map(item=>item.id))].sort();
@@ -1823,6 +1839,78 @@ function renderSignInStartup() {
   <p class="parameter-note" id="sign-in-startup-status" role="status">${note}${error?` ${esc(error)}`:''}</p>
   ${error&&enabled===null?`<button class="button" data-action="read-sign-in-startup">${ui('Повторить проверку','Check again')}</button>`:''}</section>`;
 }
+function profileFileName(file) {
+ const format=['json','zip'].includes(file?.format)?file.format.toUpperCase():'';
+ return [file?.name,format].filter(Boolean).join(' · ');
+}
+function profileFileStatus() {
+ if(pendingProfileFile)return ui('Выполняется операция с профилем…','Working on the profile…');
+ const result=profileFileResult;
+ if(!result)return '';
+ if(result.outcome==='cancelled')return ui('Операция отменена.','Operation cancelled.');
+ if(result.outcome==='error'){
+  const message=result.message;
+  if(message&&english&&editorErrors.has(message))return editorErrors.get(message);
+  if(message&&(english?!hasCyrillic(message):hasCyrillic(message)))return message;
+  return ui('Не удалось выполнить операцию с профилем.','Could not complete the profile operation.');
+ }
+ const completed={
+  open:ui('Профиль открыт в предпросмотре.','Profile opened in preview.'),
+  save:ui('Профиль сохранён.','Profile saved.'),
+  save_profile_copy:ui('Копия профиля сохранена.','Profile copy saved.'),
+  export:ui('Профиль и медиа экспортированы.','Profile and media exported.')
+ }[result.action];
+ return [completed,profileFileName(result.file)].filter(Boolean).join(' ');
+}
+function requestProfileFile(action) {
+ if(view!=='settings'||pendingProfileFile||busy())return;
+ profileFileResult=null;
+ const request=state.profileFiles?++profileFileRequest:null;
+ if(send({op:action,...(request===null?{}:{request})},true)){
+  pendingProfileFile={action,request};
+  syncControls();
+ }
+}
+function receiveProfileFile(message) {
+ if(!pendingProfileFile||message.action!==pendingProfileFile.action||message.request!==pendingProfileFile.request)return;
+ if(!['ok','cancelled','error'].includes(message.outcome))return;
+ pendingProfileFile=null;
+ commandPending=false;
+ awaitingCommandAck=false;
+ profileFileResult=message;
+ syncControls();
+}
+function renderProfileSettings() {
+ const installed=state?.installedProfile===true;
+ const path=state?.profilePath;
+ const {edited,output,startup}=state?.profileFiles??{};
+ const file=profileFileName(edited)||path?.split(/[\\/]/).pop()||ui('Без файла','No file');
+ const shownRole=(role,label)=>role&&role.id!==edited?.id
+  ? `<p class="parameter-note">${label} · ${esc(profileFileName(role))}
+   ${role.name===edited?.name?ui('(другой файл с тем же именем)','(a different file with the same name)'):''}</p>`:'';
+ const preview=edited&&edited.id!==output?.id;
+ const exportDescription=ui('При экспорте используется ZIP. Библиотека сцен и локальные привязки хранятся отдельно.',
+  'Export writes a ZIP file. The scene library and local bindings are stored separately.');
+ const saveLabel=installed?ui('Сохранить активный профиль','Save active profile'):ui('Сохранить профиль…','Save profile…');
+ const saveHint=installed?ui('Профиль для следующего запуска','Profile for the next launch'):ui('Файл профиля JSON','JSON profile file');
+ const copyHint=ui('Записывает отдельный файл. Стартовый профиль остаётся прежним.',
+  'Writes a separate file and keeps your startup profile.');
+ return `<section class="parameter-panel" id="profile-settings"><h2>${ui('Профиль','Profile')}</h2>
+  <p class="parameter-note" title="${esc(path||'')}">${ui('Открыт в редакторе','Open in editor')} · ${esc(file)}</p>
+  ${shownRole(output,ui('Управляет выводом','Controls the outputs'))}
+  ${shownRole(startup,ui('При следующем запуске','On next launch'))}
+  ${preview?`<p class="parameter-note">${ui('Открыт предпросмотр. Примените подключения для переключения вывода.','Preview is open. Apply Connections to switch the outputs.')}
+   ${pageButton('connections',ui('К подключениям','Go to Connections'))}</p>`:''}
+  <div class="settings-links">
+   ${action(ui('Открыть профиль…','Open profile…'),'open')}
+   ${action(saveLabel,'save',false,`title="${esc(saveHint)}"`)}
+   ${installed?action(ui('Сохранить копию JSON…','Save a JSON copy…'),'save-profile-copy',false,`title="${esc(copyHint)}"`):''}
+   ${action(ui('Экспортировать профиль и медиа (ZIP)…','Export profile and media (ZIP)…'),'export',false,'aria-describedby="profile-export-scope"')}
+  </div>
+  <p id="profile-export-scope" class="parameter-note">${exportDescription}</p>
+  <p id="profile-operation-status" class="parameter-note" role="status" hidden></p>
+ </section>`;
+}
 function renderSettings() {
  const preference=state.preferredUiLanguage;
  const draftLanguage=preferenceValue('language')??preference;
@@ -1839,7 +1927,7 @@ function renderSettings() {
   ? (state.schedule.paused ? ui('Расписание на паузе','Schedule paused') : ui('Расписание активно','Schedule active'))
   : ui('Расписание выключено','Schedule off');
  return heading(pages.settings,ui('Настройки приложения и профиля.','Application and profile settings.'))
-  + `<div class="settings-sections">${renderSignInStartup()}${language}
+  + `<div class="settings-sections">${renderProfileSettings()}${renderSignInStartup()}${language}
     <button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить изменения настроек','Discard settings changes')}</button>
     <section class="parameter-panel"><h2>${ui('Диагностика','Diagnostics')}</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources',ui('Источники температур','Temperature sources'))}</div></section>
     <section class="parameter-panel"><h2>${ui('Алиса','Alice')}</h2><div class="settings-links"><button class="button" data-action="alice-open">${ui('Управление лампами','Lamp controls')}</button></div></section>
@@ -1871,7 +1959,6 @@ function pageHasEdits() {
 
 function render() {
  if(deferRender())return;renderQueued=false;
- syncProjectActions();
  if(!busy()&&!pendingView&&!pageHasEdits()&&!outputPageAvailable(view)){
   changeView('devices');
   return;
@@ -1887,12 +1974,12 @@ function render() {
  const candidates = view==='devices' ? (state?.deviceCandidates??[]).filter(candidate=>!knownIds.has(candidate.id)) : [];
  $('nav').innerHTML=Object.entries(pages).filter(([key])=>!settingsPages.includes(key)&&outputPageAvailable(key)).map(([key,title])=>`<button data-view="${key}" class="${selectedPage===key?'active':''}" aria-label="${title}" title="${title}" ${selectedPage===key?'aria-current="page"':''}>${icon(key)}<span>${title}</span></button>`).join('');
  if(!state)$('#main').innerHTML=`<div class="native-wait"><h1>${ui('Подключение к Prismestra…','Connecting to Prismestra…')}</h1><p>${ui('Ожидание локального профиля.','Waiting for the local profile.')}</p></div>`;
- else {$('#main').innerHTML=view==='library'?renderLibrary():view==='editor'?renderScene():view==='devices'?renderDevices(candidates):renderProfilePage();$('.project-context').innerHTML=`<span>${ui('Локальный профиль','Local profile')}</span><small title="${esc(state.profilePath||'')}">${esc(state.profilePath?.split(/[\\/]/).pop()||ui('Не сохранён','Not saved'))}</small>`;}
+ else $('#main').innerHTML=view==='library'?renderLibrary():view==='editor'?renderScene():view==='devices'?renderDevices(candidates):renderProfilePage();
  document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{const staged=formStages.get(stageKey('native',input.dataset.nativeField));if(staged)input.value=staged.value;});
  if(view==='devices')window.outputMap?.mount(state,send,currentGenericStages);
  stopCardMotion();syncPlacementPreview();syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
  if(placementOpen)paintPlacement();
- if(returnKey)restoreFocus(returnKey);
+ if(returnKey)restoreFocus(returnKey,null,true);
  else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
  else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
  else restoreFocus(key,selection);
@@ -2174,10 +2261,10 @@ function changeView(next, source) {
  placementPreview=null;
  placementProblem=null;
  placementLastScalable=null;
- view=next;render();focusHeading();
+ view=next;render();focusHeading(true);
  if(!['library','editor'].includes(next)){
   pendingView={previous,next,opener};
-  if(!send({op:'page',page:next,device:source?.dataset.connectionDevice})){view=previous;pendingView=null;render();focusHeading();}
+  if(!send({op:'page',page:next,device:source?.dataset.connectionDevice})){view=previous;pendingView=null;render();focusHeading(true);}
  } else settingsOpener=null;
  if(next==='editor')requestPreview();
 }
@@ -2427,12 +2514,13 @@ function saveDraft(name,id=null,nextId=null,editCreatedFrom=null) {
 }
 function nameDialog(mode) {
  if(!draft||busy())return;
- dialogMode=mode;dialogReturn=focusKey();$('#dialog-title').textContent={new:ui('Новая сцена','New scene'),clone:ui('Создать копию','Make a copy'),rename:ui('Переименовать сцену','Rename scene'),save:ui('Сохранить в библиотеку','Save to library'),'save-switch':ui('Сохранить в библиотеку','Save to library')}[mode];
+ dialogMode=mode;dialogReturn=focusKey();$('#dialog-title').textContent={new:ui('Новая сцена','New scene'),clone:ui('Создать копию сцены','Make a scene copy'),rename:ui('Переименовать сцену','Rename scene'),save:ui('Сохранить в библиотеку','Save to library'),'save-switch':ui('Сохранить в библиотеку','Save to library')}[mode];
  $('#scene-name').value=mode==='new'?'':mode==='clone'?(draftName+ui(' · копия',' · copy')).slice(0,48):draftName;$('#scene-name').setCustomValidity('');$('#name-dialog').showModal();$('#scene-name').focus();$('#scene-name').select();
 }
 window.prismestraReceive = message => {
  try {
   if(typeof message==='string')message=JSON.parse(message);
+  if(message.kind==='profile_file_action'){receiveProfileFile(message);return;}
   if(message.kind==='alice'){
    if(alicePickerStarted&&message.sequence===aliceSequence){
     if(aliceAction==='sign_out'&&!message.error&&clearSceneLamp(sceneActivation?.id))syncControls();
@@ -2467,10 +2555,11 @@ window.prismestraReceive = message => {
    showRuntimeError(message.message,true);syncControls();return;
   }
   if(message.kind==='error'){
+   if(pendingProfileFile?.request===null)pendingProfileFile=null;
    if(connectionSave!==null){closing=false;showRuntimeError(message.message,true);syncControls();return;}
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
    settingsInFlight=null;
-   if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading();}
+   if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading(true);}
    if(message.code==='startupDiscoveryRetry'){
     showError(ui('Не удалось повторить поиск устройств. Попробуйте снова, когда поиск станет доступен.',
      'Could not start device search. Try again when search is available.'),true,{detail:message.message,retrySearch:true});
@@ -2483,6 +2572,7 @@ window.prismestraReceive = message => {
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
   if(message.kind==='snapshot') {
+   if(pendingProfileFile?.request===null&&awaitingCommandAck)pendingProfileFile=null;
    const bindingSaved=connectionSave!==null&&message.connectionBindingSaved===connectionSave.request;
    if(Object.hasOwn(message,'connectionBindingSaved')&&!bindingSaved)return;
    if(bindingSaved&&performance.now()>=connectionSave.deadline){expireConnectionSave(connectionSave.request);return;}
@@ -2904,8 +2994,8 @@ document.addEventListener('click',event=>{
  case 'classic':send({op:'classic',page:view},true);break;
  case 'dismiss-error':error='';errorIsCommand=false;$('#native-error').hidden=true;if(state)state.error=null;break;
  case 'scene-file':return window.sceneFile?.open(draft,send,paintPixels);
- case 'open':case 'save':case 'export':send({op:b.dataset.action},true);break;
- case 'save-profile-copy':send({op:'save_profile_copy'},true);break;
+ case 'open':case 'save':case 'export':requestProfileFile(b.dataset.action);break;
+ case 'save-profile-copy':requestProfileFile('save_profile_copy');break;
  case 'export-cs2':case 'export-dota2':case 'export-event-source':
   if(state?.native)send({op:'export_event_source',format:({'export-cs2':'cs2','export-dota2':'dota2','export-event-source':'connection'})[b.dataset.action]},true);
   break;
@@ -3072,25 +3162,6 @@ $('#cancel-name').onclick=()=>{$('#name-dialog').close();draftSwitchId=null;rest
 $('#name-dialog').addEventListener('cancel',()=>{draftSwitchId=null;restoreFocus(dialogReturn);});
 const removal=document.createElement('dialog');removal.id='remove-dialog';removal.setAttribute('aria-labelledby','remove-title');removal.innerHTML=`<form id="remove-form"><h2 id="remove-title">${ui('Удалить сцену','Delete scene')}</h2><p id="remove-description"></p><div class="dialog-actions"><button type="button" class="button" id="cancel-remove">${ui('Отмена','Cancel')}</button><button type="submit" class="button primary" data-mutation>${ui('Удалить','Delete')}</button></div></form>`;document.body.append(removal);
 $('#cancel-remove').onclick=()=>{removal.close();restoreFocus(dialogReturn);};removal.addEventListener('cancel',()=>restoreFocus(dialogReturn));$('#remove-form').onsubmit=event=>{event.preventDefault();if(send({op:'delete_scene',id:removal.dataset.id},true)){removal.close();restoreFocus(dialogReturn);}};
-const projectActions=document.createElement('div');
-projectActions.className='native-project-actions';
-const exportDescription=ui('Профиль и используемые медиа. «Мои сцены» хранятся отдельно.','The profile and its media. Saved scenes are stored separately.');
-function syncProjectActions() {
- const installed=String(state?.installedProfile===true);
- if(projectActions.dataset.installed===installed)return;
- projectActions.dataset.installed=installed;
- const isInstalled=installed==='true';
- const saveDescription=ui('Этот профиль откроется при следующем запуске Prismestra.','Prismestra opens this profile the next time it starts.');
- const copyDescription=ui('Записывает файл JSON. Активный профиль и локальные привязки остаются на месте.',
-  'Writes a JSON file and keeps the active profile and local bindings in place.');
- projectActions.innerHTML=action(ui('Открыть','Open'),'open')
-  +action(isInstalled?ui('Сохранить активный профиль','Save active profile'):ui('Сохранить','Save'),'save',false,
-   isInstalled?`title="${esc(saveDescription)}"`:'')
-  +(isInstalled?action(ui('Сохранить копию…','Save a copy…'),'save-profile-copy',false,`title="${esc(copyDescription)}"`):'')
-  +action(ui('Экспорт профиля','Export profile'),'export',false,`title="${esc(exportDescription)}" aria-describedby="profile-export-scope"`)
-  +`<span id="profile-export-scope" class="sr-only">${esc(exportDescription)}</span>`;
-}
-$('#save-status').before(projectActions);
 document.addEventListener('pointerdown',event=>{
  pointerGesture=true;
  const node=event.target?.closest?.('[data-placement-device], #placement-frame, [data-placement-corner]');
