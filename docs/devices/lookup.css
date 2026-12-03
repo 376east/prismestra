@@ -1,11 +1,11 @@
 .device-page {
   --catalog-bg: var(--site-bg);
   --catalog-surface: var(--site-surface);
-  --catalog-field: #0b0e16;
+  --catalog-field: var(--site-bg);
   --catalog-text: var(--site-text);
-  --catalog-muted: #b0b3c5;
+  --catalog-muted: var(--site-muted);
   --catalog-line: var(--site-line);
-  --catalog-field-line: #575d72;
+  --catalog-field-line: var(--site-field-line);
   --catalog-accent: var(--site-accent);
   color-scheme: dark;
   margin: 0;

@@ -35,7 +35,7 @@
   cursor: pointer;
   transition: background-color .18s ease, transform .15s ease;
 }
-.hero-download:hover { background: #ddd7ff; }
+.hero-download:hover { text-decoration: underline; }
 .hero-download:active, .search-button:active { transform: scale(.98); }
 .hero .platform-note { margin-block: .8rem .1rem; color: var(--site-muted); font-size: .86rem; }
 .hero .platform-note:empty { display: none; }
@@ -45,7 +45,7 @@
   border: 1px solid var(--site-line);
   border-radius: var(--site-radius-large);
   overflow: hidden;
-  background: #10121a;
+  background: var(--site-surface);
 }
 .scene-frame {
   position: relative;
@@ -179,7 +179,7 @@
   justify-content: flex-start;
   flex-wrap: wrap;
   gap: .3rem .6rem;
-  border-top: 1px solid var(--site-line);
+  border-top: 1px solid color-mix(in srgb, var(--site-accent) 40%, var(--site-surface));
   color: var(--site-muted);
   font-size: .88rem;
 }
@@ -210,14 +210,15 @@
 #scene-rainbow:checked ~ .scene-controls label[for="scene-rainbow"],
 #scene-breathing:checked ~ .scene-controls label[for="scene-breathing"],
 #scene-miami:checked ~ .scene-controls label[for="scene-miami"] {
-  color: var(--site-text);
-  border-color: #726b92;
-  background: #202034;
+  color: var(--site-accent);
+  border-color: var(--site-accent);
+  background: var(--site-surface);
+  font-weight: 650;
 }
 #scene-rainbow:focus-visible ~ .scene-controls label[for="scene-rainbow"],
 #scene-breathing:focus-visible ~ .scene-controls label[for="scene-breathing"],
 #scene-miami:focus-visible ~ .scene-controls label[for="scene-miami"] {
-  outline: 2px solid var(--site-accent);
+  outline: 2px solid var(--site-text);
   outline-offset: 2px;
 }
 .compatibility {
@@ -248,13 +249,13 @@
   min-height: 48px;
   color: var(--site-text);
   background: var(--site-bg);
-  border: 1px solid #626982;
+  border: 1px solid var(--site-field-line);
   border-radius: var(--site-radius);
   padding: .55rem .85rem;
 }
 .model-input input::placeholder { color: var(--site-muted); opacity: 1; }
-.search-button { background: transparent; color: var(--site-text); border-color: #43475a; }
-.search-button:hover { background: #26253a; }
+.search-button { background: transparent; color: var(--site-text); border-color: var(--site-field-line); }
+.search-button:hover { background: color-mix(in srgb, var(--site-text) 10%, var(--site-surface)); }
 .site-footer { border-top: 1px solid var(--site-line); }
 .footer-inner { justify-content: space-between; row-gap: .35rem; padding-block: .9rem; }
 .site-footer .text-link { display: inline-flex; align-items: center; min-height: 44px; }
