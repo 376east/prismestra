@@ -1221,9 +1221,33 @@ function selectScene(id){
  assert.equal(save.op,'save_scene');
  assert.equal(save.id,null);
  assert.deepEqual(save.scene,preview.scene,'the same full scene is saved');
- const saved={id:'device-look',name:'RGB by device',scene:save.scene};
+ const nativeScene=Object.fromEntries(Object.entries(save.scene).sort(([a],[b])=>a.localeCompare(b)));
+ nativeScene.device_looks={
+  b:{colors:[...save.scene.device_looks.b.colors]},
+  a:{colors:[...save.scene.device_looks.a.colors],effect:'breathing'}
+ };
+ assert.notEqual(JSON.stringify(nativeScene),JSON.stringify(save.scene));
+ assert.deepEqual(nativeScene,save.scene);
+ const saved={id:'device-look',name:'RGB by device',scene:nativeScene};
+ receiveDeviceState('snapshot',{...base,library:[{...saved,id:entryA.id},entryB]});
+ assert.equal(evaluate('!!savedSceneRequest'),true,'a pre-existing entry cannot acknowledge a new copy');
+ const wrongPalette={...nativeScene,device_looks:{...nativeScene.device_looks,
+  a:{...nativeScene.device_looks.a,colors:[...nativeScene.device_looks.a.colors].reverse()}}};
+ receiveDeviceState('snapshot',{...base,library:[...base.library,{...saved,scene:wrongPalette}]});
+ assert.equal(evaluate('!!savedSceneRequest'),true,'palette array order is significant');
  receiveDeviceState('snapshot',{...base,library:[...base.library,saved]});
- evaluate('loadEntry(state.library.find(entry=>entry.id==="device-look"))');
+ assert.equal(evaluate('busy()'),false,'a native snapshot with reordered object keys acknowledges the save');
+ assert.equal(evaluate('selectedId'),saved.id);
+ assert.equal(evaluate('unsavedDraft()'),false,'matching acknowledgement settles the draft');
+ assert.equal(commands.filter(command=>command.op==='save_scene'&&command.name===saved.name).length,1);
+ evaluate('changeView("library")');
+ selectScene(entryB.id);
+ assert.equal(evaluate('view'), 'editor');
+ assert.equal(evaluate('selectedId'),entryB.id);
+ assert.equal(find('#draft-switch').open??false,false);
+ evaluate('changeView("library")');
+ selectScene(saved.id);
+ assert.equal(evaluate('selectedId'),saved.id);
  evaluate('placementOpen=true;placementSelection="a";render()');
  assert.match(evaluate('renderDeviceLook()'),/value="breathing" selected/);
  assert.match(evaluate('renderDeviceLook()'),/value="#a12211"/);
