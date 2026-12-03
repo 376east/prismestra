@@ -114,10 +114,13 @@ window.outputMap = (() => {
 
   function update(state) {
     if (!dialog.open || !selectionValid) return;
-    if (state.profilePath !== profile || selectedDevice(state)?.id !== device) {
+    const profileChanged = state.profilePath !== profile;
+    if (profileChanged || selectedDevice(state)?.id !== device) {
       selectionValid = false;
       applied.disabled = true;
-      invalidate(ui('Выбран другой выход. Откройте предпросмотр снова.','The selected output changed. Reopen the preview.'));
+      invalidate(profileChanged
+        ? ui('Профиль изменился. Откройте предпросмотр снова.','The profile changed. Reopen the preview.')
+        : ui('Выбран другой выход. Откройте предпросмотр снова.','The selected output changed. Reopen the preview.'));
       return;
     }
     const nextConnection = connectionFor(state);
