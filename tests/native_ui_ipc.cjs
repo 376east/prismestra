@@ -1654,8 +1654,60 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
  receiveDeviceState('status',{scene:breathing,activeSceneId:'other'});
  assert.equal(find('#master-brightness').value,34);
  assert.equal(find('#footer-apply').disabled,true,'a changed active scene invalidates the old edit');
+
+ const footerFrame={width:1,height:1,colors:[0]};
+ const fullFrame={width:1,height:1,colors:[0x804020]};
+ const restore={token:'undo-fixture',revision:'applied-2',kind:'brightness'};
+ const dimmed={...active,activeSceneId:'rainbow',scene:{...rainbow,brightness:0},footerPreview:footerFrame,footerPreviewFull:fullFrame,sceneUndo:restore};
+ receiveDeviceState('snapshot',dimmed);
+ const undo=find('#scene-undo');
+ const art=find('#player-art');
+ let pixels=[];
+ art.getContext=()=>({createImageData:()=>({data:new Uint8ClampedArray(4)}),
+  putImageData:frame=>{pixels=Array.from(frame.data);}});
+ slider.value='50';
+ events.input({target:slider});
+ assert.equal(find('#player-name').textContent,'Rainbow');
+ assert.deepEqual(pixels,[64,32,16,255],'a staged increase is visible even from confirmed zero');
+ assert.equal(undo.textContent,'Отменить правку яркости');
+ const noCommand=commands.length;
+ undo.onclick();
+ assert.equal(commands.length,noCommand,'discarding brightness makes no native call');
+ assert.equal(slider.value,0);
+ assert.deepEqual(pixels,[0,0,0,255]);
+ assert.equal(undo.textContent,'Вернуть яркость');
+ undo.onclick();
+ const undoRequest=commands.at(-1);
+ assert.deepEqual(undoRequest,{op:'undo_active_scene',request:undoRequest.request,token:'undo-fixture',expectedRevision:'applied-2'});
+ receiveDeviceState('snapshot',dimmed);
+ reply(undoRequest.request+1,'applied');
+ undo.onclick();
+ assert.equal(commands.at(-1).request,undoRequest.request,'an unrelated snapshot or reply does not clear a pending return');
+ reply(undoRequest.request,'failed');
+ assert.match(find('#scene-undo-status').textContent,/Не удалось вернуть/);
+ undo.onclick();
+ const retry=commands.at(-1);
+ assert.equal(retry.request,undoRequest.request+1);
+ reply(undoRequest.request,'applied');
+ assert.equal(undo.hidden,false);
+ reply(retry.request,'applied');
+ assert.equal(undo.hidden,true,'the consumed token stays hidden before the next snapshot');
+ assert.match(find('#scene-undo-status').textContent,/Предыдущая яркость восстановлена/);
+ assert.equal(vm.runInContext('draft.effect',context),'breathing');
+ receiveDeviceState('snapshot',{...active,sceneUndo:{token:'new-scene',revision:'applied-3',kind:'scene'}});
+ assert.equal(undo.hidden,false);
+ assert.equal(undo.textContent,'Вернуть сцену');
+ undo.onclick();
+ const sceneReturn=commands.at(-1);
+ assert.equal(sceneReturn.token,'new-scene');
+ receiveDeviceState('snapshot',{...active,scene:rainbow,activeSceneId:'rainbow',sceneUndo:null});
+ reply(sceneReturn.request,'applied');
+ assert.match(find('#scene-undo-status').textContent,/Предыдущая сцена восстановлена/);
+ assert.equal(vm.runInContext('draft.effect',context),'breathing');
+ art.getContext=Node.prototype.getContext;
 }
 console.log('PASS: library brightness targets the active scene, preserves another draft, and rejects stale replies');
+console.log('PASS: footer previews brightness from zero, discards locally, and restores only with a matching scene request');
 
 {
  const aliceDialog=find('#alice-dialog');
@@ -2805,8 +2857,10 @@ function checkEnglishApplicationLanguage() {
  events.change({target:select});
  events.change({target:select});
  assert.equal(commands.length,beforeLanguage,'changing a preference only stages it');
+ assert.match(find('#ui-language-status').textContent,/Language is not saved yet.*full restart/);
  assert.equal(find('#footer-apply').disabled,false);
  find('#footer-apply').onclick();
+ assert.match(find('#ui-language-status').textContent,/Saving language/);
  assert.deepEqual(commands.slice(beforeLanguage),[{op:'set_ui_language',language:'ru'}]);
  preview.payload={kind:'error',code:'uiLanguage',message:'Write failed'};
  vm.runInContext('window.prismestraReceive(payload)',preview);

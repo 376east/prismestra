@@ -194,6 +194,7 @@ const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '';
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
 let activeBrightnessDraft = null;
+let consumedSceneUndo = null, sceneUndoNotice = null;
 let acceptedOutputScene = null;
 let deviceInspection = null;
 let visibleCandidateIds = new Set();
@@ -407,8 +408,10 @@ function footerCommand() {
   return nativeAction(view==='schedule'?applySchedule:saveSensor);
  }
  if(view==='settings')return settingsCommand();
- if(view==='library')return activeBrightnessDraft?{op:'apply_active_brightness'}:null;
- if(view==='editor')return placementDirty()?{op:'apply_document'}:applyNeeded()?{op:'apply_scene'}:null;
+ if(view==='editor'&&placementDirty())return {op:'apply_document'};
+ if(activeBrightnessAvailable()&&activeBrightnessDraft)return {op:'apply_active_brightness'};
+ if(view==='library')return null;
+ if(view==='editor')return applyNeeded()?{op:'apply_scene'}:null;
  const editor=state.editor;
  if(editor?.page!==view||!(editor.dirty||currentGenericStages().length))return null;
  if(outputPage(view)&&(detachedOutputEdits()||fieldTarget(renderedOutputEditor)!==fieldTarget(editor)))return null;
@@ -416,6 +419,16 @@ function footerCommand() {
  return {op:'apply_fields'};
 }
 const preferenceValue = key => formStages.get(stageKey('preference',key))?.value;
+function languagePreferenceStatus() {
+ if(preferenceValue('language')!==undefined){
+  return settingsInFlight==='set_ui_language'?ui('Сохраняем язык…','Saving language…'):
+   ui('Язык ещё не сохранён. Нажмите «Применить». Интерфейс сменит язык после полного перезапуска.',
+    'Language is not saved yet. Select Apply. The interface will switch after a full restart.');
+ }
+ return state.preferredUiLanguage!==uiLanguage?
+  ui('Язык сохранён. Полностью выйдите из Prismestra и запустите её снова.','Language saved. Exit Prismestra completely and reopen it.'):
+  ui('Текущий язык редактора.','Current editor language.');
+}
 function stagePreference(key,value,confirmed) {
  const stage=stageKey('preference',key);
  if(value===confirmed)formStages.delete(stage);
@@ -652,9 +665,8 @@ function syncControls(keepRetryFocus) {
  const copyOutput=$('[data-copy-output]');if(copyOutput)copyOutput.disabled=closing||!!pendingView||commandPending;
  document.querySelectorAll('[data-local-discard]').forEach(node=>{node.hidden=!currentPageStaged();node.disabled=closing||commandPending;});
  const masterBrightness=$('#master-brightness');
- masterBrightness.disabled=busy()||!draft||!['editor','library'].includes(view)||
-  (view==='library'&&typeof state?.profileRevision!=='string');
- masterBrightness.setAttribute('aria-label',view==='library'?ui('Яркость активной сцены','Active scene brightness'):ui('Яркость сцены (черновик)','Scene brightness (draft)'));
+ masterBrightness.disabled=busy()||!activeBrightnessAvailable()||placementDirty();
+ masterBrightness.setAttribute('aria-label',ui('Яркость активной сцены','Active scene brightness'));
  const footerApply=$('#footer-apply');
  const command=footerCommand();
  footerApply.textContent=ui('Применить','Apply');
@@ -663,11 +675,17 @@ function syncControls(keepRetryFocus) {
   command?.op==='apply_scene'?ui('Применить сцену','Apply scene'):
   ui('Применить изменения в открытом разделе','Apply changes on this page');
  footerApply.disabled=!command;
+ const languageStatus=$('#ui-language-status');
+ if(view==='settings'&&state&&languageStatus){
+  const text=languagePreferenceStatus();
+  if(languageStatus.textContent!==text)languageStatus.textContent=text;
+ }
  const startup=$('#sign-in-startup');
  if(startup&&view==='settings')startup.disabled=busy()||!!settingsInFlight||state?.signInStartup?.pending||typeof state?.signInStartup?.enabled!=='boolean';
  $('#play').disabled=busy();
  const light=!!(state?.groups?.pc||state?.groups?.door);$('#play').textContent=light?ui('Выключить свет','Turn lights off'):ui('Включить свет','Turn lights on');
- $('#player-name').textContent=state?effectLabel(state.scene.effect):'Prismestra';
+ const brightnessScene=activeBrightnessDraft&&state.library.find(entry=>entry.id===state.activeSceneId);
+ $('#player-name').textContent=brightnessScene?sceneLabel(brightnessScene):state?effectLabel(state.scene.effect):'Prismestra';
  const startupStatus=english?englishStartupStatus.get(state?.startupStatus):null;
  const playerStatus=$('#player-status');
  const runtimeStatus=state?.status==='Сцена изменена и ещё не сохранена.'?'':state?.status;
@@ -677,6 +695,8 @@ function syncControls(keepRetryFocus) {
  repairNotice.hidden=!profileRepair;
  playerStatus.textContent=profileRepair?ui('Предпросмотр','Preview'):startupStatus||runtimeStatusText(runtimeStatus)
   ||(state?'':ui('Подключение к приложению…','Connecting to the app…'));
+ const footerActionStatus=syncSceneUndo();
+ if(footerActionStatus)playerStatus.textContent=footerActionStatus;
  playerStatus.title=playerStatus.textContent;
  const runtimeDetail=$('#native-runtime-detail');
  if(runtimeDetail){
@@ -732,7 +752,7 @@ function syncControls(keepRetryFocus) {
   if(emptySearch.textContent!==message)emptySearch.textContent=message;
  }
  $('#save-status').textContent=busy()&&state?ui('Выполняется…','Working…'):state?.dirty?ui('Профиль изменён','Profile modified'):ui('Локальный профиль','Local profile');
- const brightness=view==='library'?(activeBrightnessDraft?.brightness??state?.scene.brightness):draft?.brightness;
+ const brightness=activeBrightnessDraft?.brightness??state?.scene.brightness;
  if(brightness!==undefined){masterBrightness.value=brightness;$('#master-value').textContent=brightness+'%';}
  if(editorSceneResult&&!same(editorSceneResult.scene,draft))editorSceneResult=null;
  const status=$('.scene-status');
@@ -1921,7 +1941,7 @@ function renderSettings() {
     <option value="en" lang="en" ${draftLanguage==='en'?'selected':''}>English</option>
     <option value="ru" lang="ru" ${draftLanguage==='ru'?'selected':''}>Русский</option>
    </select></div>
-   <p id="ui-language-status" class="parameter-note" role="status">${preference!==uiLanguage?ui('Язык сохранён. Полностью выйдите из Prismestra и запустите её снова.','Language saved. Exit Prismestra completely and reopen it.'):ui('Текущий язык редактора.','Current editor language.')}</p>
+   <p id="ui-language-status" class="parameter-note" role="status">${languagePreferenceStatus()}</p>
   </section>` : '';
  const schedule = state.schedule?.enabled
   ? (state.schedule.paused ? ui('Расписание на паузе','Schedule paused') : ui('Расписание активно','Schedule active'))
@@ -2000,20 +2020,28 @@ function flushPreview(force=false) {
 }
 function requestPreview() {if(closing)return;previewQueued=true;clearTimeout(previewTimer);previewTimer=setTimeout(()=>flushPreview(),90);}
 function editDraft() {syncControls();requestPreview();}
-let paintedFooterFrame;
+let paintedFooterFrame, paintedFooterBrightness;
 function paintFooterPreview() {
- const next=state?.footerPreview;
- if(next===paintedFooterFrame)return;
- paintedFooterFrame=next;
+ const full=activeBrightnessDraft&&state.footerPreviewFull;
+ const next=full||state?.footerPreview;
+ const brightness=full?activeBrightnessDraft.brightness/100:1;
+ if(next===paintedFooterFrame&&brightness===paintedFooterBrightness)return;
+ paintedFooterFrame=next;paintedFooterBrightness=brightness;
  const canvas=$('#player-art');
- canvas.hidden=!paintPixels(canvas,next);
+ canvas.hidden=!paintPixels(canvas,next,brightness);
 }
-function paintPixels(canvas,pixelsFrame) {
+function paintPixels(canvas,pixelsFrame,brightness=1) {
  if(!canvas || !pixelsFrame || !Number.isInteger(pixelsFrame.width)||!Number.isInteger(pixelsFrame.height)||pixelsFrame.width<1||pixelsFrame.height<1||pixelsFrame.width*pixelsFrame.height>1048576||!Array.isArray(pixelsFrame.colors)||pixelsFrame.colors.length!==pixelsFrame.width*pixelsFrame.height)return;
  if(canvas.width!==pixelsFrame.width)canvas.width=pixelsFrame.width;
  if(canvas.height!==pixelsFrame.height)canvas.height=pixelsFrame.height;
  const ctx=canvas.getContext('2d'),pixels=ctx.createImageData(pixelsFrame.width,pixelsFrame.height);
- pixelsFrame.colors.forEach((c,i)=>{pixels.data[i*4]=(c>>>16)&255;pixels.data[i*4+1]=(c>>>8)&255;pixels.data[i*4+2]=c&255;pixels.data[i*4+3]=255;});ctx.putImageData(pixels,0,0);
+ pixelsFrame.colors.forEach((c,i)=>{
+  pixels.data[i*4]=((c>>>16)&255)*brightness;
+  pixels.data[i*4+1]=((c>>>8)&255)*brightness;
+  pixels.data[i*4+2]=(c&255)*brightness;
+  pixels.data[i*4+3]=255;
+ });
+ ctx.putImageData(pixels,0,0);
  return true;
 }
 function paintPreview() {paintPixels($('#stage'),frame);}
@@ -2329,6 +2357,7 @@ function confirmDraftSwitch(target, name, displayName) {
 }
 function activateScene(scene,entry=null,editor=false) {
  if(busy())return;
+ sceneUndoNotice=null;
  const request=++sceneActivationRequest;
  const submitted=clone(scene);
  const command={op:'apply_scene',scene:submitted,request};
@@ -2343,6 +2372,9 @@ function activateScene(scene,entry=null,editor=false) {
  if(editor)editorSceneResult=null;
  syncControls();
 }
+function activeBrightnessAvailable() {
+ return ['editor','library'].includes(view)&&typeof state?.profileRevision==='string';
+}
 function activeBrightnessMatches(edit) {
  return state?.profileRevision===edit.profileRevision&&(state.activeSceneId??null)===edit.id&&same(state.scene,edit.base);
 }
@@ -2354,6 +2386,50 @@ function applyActiveBrightness() {
   expected_id:edit.id,profile_revision:edit.profileRevision}))return;
  if(sceneActivation?.id)syncSceneActivation(sceneActivation.id,null);
  sceneActivation={request,pending:true,activeBrightness:true,profileRevision:edit.profileRevision,scene:{...edit.base,brightness:edit.brightness}};
+ syncControls();
+}
+function availableSceneUndo() {
+ const undo=state?.sceneUndo;
+ if(!undo||typeof undo.token!=='string'||!undo.token||typeof undo.revision!=='string'||!undo.revision||
+    !['scene','brightness'].includes(undo.kind))return null;
+ return consumedSceneUndo?.token===undo.token&&consumedSceneUndo.profile===state.profileRevision?null:undo;
+}
+function syncSceneUndo() {
+ const controls=$('#scene-undo');
+ const visible=['editor','library'].includes(view);
+ const undo=availableSceneUndo();
+ const pending=sceneActivation?.undo;
+ const cancel=!!activeBrightnessDraft;
+ controls.hidden=!visible||!(cancel||undo||pending);
+ if(controls.hidden&&document.activeElement===controls)$('#open-active').focus({preventScroll:true});
+ controls.setAttribute('aria-disabled',String(!!busy()));
+ controls.textContent=pending?ui('Возвращаем…','Restoring…'):cancel?ui('Отменить правку яркости','Discard brightness edit'):
+  undo?.kind==='brightness'?ui('Вернуть яркость','Restore brightness'):ui('Вернуть сцену','Restore scene');
+ if(sceneUndoNotice&&(sceneUndoNotice.profile!==state?.profileRevision||
+    state.sceneUndo&&state.sceneUndo.token!==sceneUndoNotice.token))sceneUndoNotice=null;
+ const status=!visible?'':pending?ui('Возвращаем предыдущее состояние…','Restoring the previous state…'):
+  sceneActivation?.activeBrightness?ui('Применяем яркость активной сцены…','Applying active scene brightness…'):
+  cancel?ui('Предпросмотр яркости активной сцены. Изменение ещё не применено.','Active scene brightness preview. The change is not applied.'):
+  sceneUndoNotice?.text??'';
+ const live=$('#scene-undo-status');
+ if(live.textContent!==status)live.textContent=status;
+ return status;
+}
+function undoSceneChange() {
+ if(busy()||!['editor','library'].includes(view))return;
+ if(activeBrightnessDraft){
+  activeBrightnessDraft=null;
+  sceneUndoNotice=null;
+  syncControls();
+  return;
+ }
+ const undo=availableSceneUndo();
+ if(!undo)return;
+ const request=++sceneActivationRequest;
+ if(!send({op:'undo_active_scene',request,token:undo.token,expectedRevision:undo.revision}))return;
+ if(sceneActivation?.id)syncSceneActivation(sceneActivation.id,null);
+ sceneUndoNotice=null;
+ sceneActivation={request,pending:true,undo,profileRevision:state.profileRevision};
  syncControls();
 }
 function sceneActivationMessage(result) {
@@ -2382,6 +2458,21 @@ function syncSceneActivation(id,result) {
 }
 function receiveSceneActivation({request,status,output,message,lamp}) {
  if(!sceneActivation?.pending||request!==sceneActivation.request)return;
+ if(sceneActivation.undo){
+  if(status!=='applied'&&status!=='failed')return;
+  const {undo,profileRevision:profile}=sceneActivation;
+  sceneActivation=null;
+  if(profile===state.profileRevision){
+   const brightness=undo.kind==='brightness';
+   if(status==='applied')consumedSceneUndo={profile,token:undo.token};
+   sceneUndoNotice={profile,token:undo.token,text:status==='failed'
+    ?ui('Не удалось вернуть предыдущее состояние.','Could not restore the previous state.')
+    :brightness?ui('Предыдущая яркость восстановлена.','Previous brightness restored.')
+     :ui('Предыдущая сцена восстановлена.','Previous scene restored.')};
+  }
+  syncControls();
+  return;
+ }
  if(status==='applied'&&['active_rgb','no_active_rgb'].includes(output)&&sceneActivation.profileRevision===state.profileRevision){
   acceptedOutputScene={profile:state.profileRevision,scene:sceneActivation.scene};
  }
@@ -2491,7 +2582,7 @@ function receiveSceneLamp({request,message}) {
  syncControls();
 }
 function applyEditorScene() {
- if(!draft||placementDirty())return;
+ if(!draft||placementDirty()||activeBrightnessDraft)return;
  const entry=savedDraft();
  activateScene(draft,state?.native&&entry?.aliceLamp?entry:null,true);
 }
@@ -2657,7 +2748,10 @@ window.prismestraReceive = message => {
     (Object.hasOwn(message.state,'activeSceneId')&&state.activeSceneId!==message.state.activeSceneId)||
     appliedSceneChanged);
    if(message.state.deviceActivity&&retryScope()!==message.state.deviceActivity.retryScope)outputRetries.clear();
-   if(appliedSceneChanged&&!Object.hasOwn(message.state,'footerPreview'))state.footerPreview=null;
+   if(appliedSceneChanged){
+    if(!Object.hasOwn(message.state,'footerPreview'))state.footerPreview=null;
+    if(!Object.hasOwn(message.state,'footerPreviewFull'))state.footerPreviewFull=null;
+   }
    Object.assign(state,message.state);
    if(pendingDraftFault())captureDraftError(state.error,true);
    reconcileSceneLamp();
@@ -3023,17 +3117,9 @@ document.addEventListener('input',event=>{
  if(input.id==='master-brightness'){
   const brightness=Number(input.value);
   if(!Number.isInteger(brightness)||brightness<0||brightness>100)return;
-  if(view==='library'){
-   if(typeof state.profileRevision!=='string')return;
-   activeBrightnessDraft=brightness===state.scene.brightness?null:{brightness,base:clone(state.scene),id:state.activeSceneId??null,profileRevision:state.profileRevision};
-   syncControls();
-   return;
-  }
-  if(view!=='editor')return;
-  draft.brightness=brightness;
-  const slider=$('[data-param="brightness"]');
-  if(slider){slider.value=brightness;document.getElementById('value-brightness').textContent=brightness+'%';}
-  editDraft();
+  if(busy()||!activeBrightnessAvailable()||placementDirty())return;
+  activeBrightnessDraft=brightness===state.scene.brightness?null:{brightness,base:clone(state.scene),id:state.activeSceneId??null,profileRevision:state.profileRevision};
+  syncControls();
  }
 });
 document.addEventListener('change',event=>{
@@ -3134,6 +3220,7 @@ function applyFooter() {
  sendDraftAction(command.op);
 }
 $('#footer-apply').onclick=applyFooter;
+$('#scene-undo').onclick=undoSceneChange;
 $('#open-active').onclick=openActiveScene;
 $('.brand').onclick=event=>{event.preventDefault();changeView('library');};
 $('#sun-icon').innerHTML=icon('sun');
