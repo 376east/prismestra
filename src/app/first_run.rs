@@ -157,6 +157,22 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub(crate) fn start_fixture_scan(
+        &mut self,
+        probe: impl FnOnce(Cancellation) -> Result<Discovery, String> + Send + 'static,
+    ) {
+        assert!(self.is_idle());
+        let cancel = Cancellation::default();
+        let mut scan = Scan::new(cancel.clone(), false);
+        scan.spawn(OPENRGB_PROBE, move || probe(cancel));
+        self.scan = Some(scan);
+    }
+
+    pub(crate) fn scanning_without_plan(&self) -> bool {
+        self.scan.is_some() && self.task.is_none()
+    }
+
     pub(crate) fn start(
         &mut self,
         endpoint: SocketAddr,
@@ -1687,7 +1703,7 @@ fn save_lcd_media(root: &Path) -> Result<AssetId, String> {
 #[cfg(test)]
 #[path = "../../tests/support/openrgb_peer.rs"]
 #[allow(dead_code)]
-pub(super) mod openrgb_peer;
+pub(crate) mod openrgb_peer;
 
 #[cfg(test)]
 #[path = "first_run/mixed_outputs.rs"]

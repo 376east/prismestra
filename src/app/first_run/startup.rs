@@ -71,7 +71,18 @@ impl CancellationChecks {
             Some(ProfileDirty)
         } else if self.editor_dirty {
             Some(EditorDirty)
-        } else if self.profile_open_pending {
+        } else {
+            self.observation_reason(document_changed, connection_edits)
+        }
+    }
+
+    pub(crate) fn observation_reason(
+        &self,
+        document_changed: impl FnOnce() -> bool,
+        connection_edits: impl FnOnce() -> bool,
+    ) -> Option<CancellationReason> {
+        use CancellationReason::*;
+        if self.profile_open_pending {
             Some(ProfileOpenPending)
         } else if self.path_changed {
             Some(ProfilePathChanged)
