@@ -161,10 +161,22 @@ enum Command {
         pc: bool,
         door: bool,
     },
-    Open,
-    Save,
-    SaveProfileCopy,
-    Export,
+    Open {
+        #[serde(default)]
+        request: Option<u32>,
+    },
+    Save {
+        #[serde(default)]
+        request: Option<u32>,
+    },
+    SaveProfileCopy {
+        #[serde(default)]
+        request: Option<u32>,
+    },
+    Export {
+        #[serde(default)]
+        request: Option<u32>,
+    },
     ExportEventSource {
         format: crate::capture::event_bridge::ExportFormat,
     },
@@ -243,6 +255,7 @@ struct CloseRequest {
     started: Instant,
 }
 
+mod profile_files;
 mod scene_files;
 
 const CARD_FRAME_INTERVAL: Duration = Duration::from_millis(42);
@@ -285,6 +298,7 @@ pub(super) struct Session {
     draft: Option<Draft>,
     draft_path: PathBuf,
     portable_preview: Option<scene_files::Running>,
+    pending_profile_open: Option<profile_files::PendingOpen>,
     lcd_layout_preview: Option<scene_files::Layout>,
     preview: Option<crate::runtime::scene::Renderer>,
     editor_preview_visible: bool,
@@ -346,6 +360,7 @@ impl Session {
             draft,
             draft_path,
             portable_preview: None,
+            pending_profile_open: None,
             lcd_layout_preview: None,
             preview: None,
             editor_preview_visible: false,
@@ -1391,6 +1406,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
     value["state"]["discoveryDiagnostics"] = json!(app.startup_discovery_diagnostics());
     value["state"]["lastSceneApplyRequest"] = json!(session.manual_apply.last());
     value["state"]["profileRevision"] = json!(app.profile_revision.to_string());
+    value["state"]["profileFiles"] = profile_files::snapshot(app);
     let effects = Effect::ALL
         .iter()
         .copied()
@@ -1865,14 +1881,13 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             send(state, &value)?;
             return Ok(false);
         }
-        Command::Open | Command::Save | Command::SaveProfileCopy | Command::Export => {
-            let id = match command {
-                Command::Open => OPEN,
-                Command::Save => SAVE,
-                Command::SaveProfileCopy => SAVE_PROFILE_COPY,
-                _ => EXPORT,
-            };
-            modal_command(hwnd, state, id)?;
+        Command::Open { .. }
+        | Command::Save { .. }
+        | Command::SaveProfileCopy { .. }
+        | Command::Export { .. } => {
+            let (id, action, request) =
+                profile_files::operation(&command).expect("profile file command");
+            profile_files::execute(state, hwnd, id, action, request)?;
         }
         Command::ExportEventSource { format } => {
             use crate::capture::event_bridge::ExportFormat;
@@ -2391,6 +2406,7 @@ pub(super) fn maintain(state: &State) {
     for message in messages {
         let command = serde_json::from_str::<Command>(&message);
         let request = scene_activation_request(command.as_ref().ok(), &message);
+        let profile_operation = command.as_ref().ok().and_then(profile_files::operation);
         let retries_discovery = matches!(&command, Ok(Command::RetryStartupDiscovery));
         let changes_language = matches!(&command, Ok(Command::SetUiLanguage { .. }));
         let binding_save_request = match &command {
@@ -2410,6 +2426,8 @@ pub(super) fn maintain(state: &State) {
                 snapshot_needed = true;
                 let reply = if let Some(request) = request {
                     json!({"kind":"scene_activation","request":request,"status":"failed","message":message})
+                } else if let Some((_, action, Some(request))) = profile_operation {
+                    profile_files::rejection(action, request, &message)
                 } else if let Some(request) = binding_save_request {
                     json!({"kind":"connection_binding_save_failed","request":request,"message":message})
                 } else if changes_language {
@@ -2427,6 +2445,7 @@ pub(super) fn maintain(state: &State) {
     argb_channels::maintain(state);
     argb_channels::save::maintain(state);
     let mut lamp_result = None;
+    let mut profile_reply = None;
     if let (Ok(slot), Ok(mut sessions)) = (
         state.app.try_borrow(),
         state.modern_session.try_borrow_mut(),
@@ -2446,6 +2465,12 @@ pub(super) fn maintain(state: &State) {
         lamp_result = session.take_scene_lamp_result(
             (app.pending_open.is_none() && !app.shutdown.active()).then_some(app.profile_revision),
         );
+        if app.pending_open.is_none()
+            && let Some(open) = session.pending_profile_open.take()
+        {
+            profile_reply =
+                Some(open.finish(app.profile_revision, app.path.as_deref(), &app.status));
+        }
     }
     if snapshot_needed {
         match snapshot(state) {
@@ -2462,6 +2487,9 @@ pub(super) fn maintain(state: &State) {
             state,
             &json!({"kind":"scene_lamp","request":request,"message":message}),
         );
+    }
+    if let Some(reply) = profile_reply {
+        let _ = send(state, &reply);
     }
     let value = (|| -> Result<Option<Value>, String> {
         let mut sessions = state
@@ -2518,6 +2546,7 @@ pub(super) fn maintain(state: &State) {
         session.set_footer_preview(app, &mut value, false);
         if session.last_native_send.elapsed() >= Duration::from_millis(250) {
             session.last_native_send = Instant::now();
+            value["state"]["profileFiles"] = profile_files::snapshot(app);
             value["state"]["deviceCandidates"] = json!(device_candidates(app));
             value["state"]["startupDiscoveryRetry"] = json!(app.can_retry_startup_discovery());
             value["state"]["startupEmptySearchResult"] = json!(app.startup_empty_search_result());

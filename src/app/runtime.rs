@@ -316,6 +316,8 @@ pub struct Runtime {
     rgb_specs: BTreeMap<String, RgbSpec>,
     lcd_specs: BTreeMap<String, LcdSpec>,
     output_recovery: BTreeMap<String, recovery::Recovery>,
+    #[cfg(test)]
+    rgb_frame_receipts: Vec<String>,
     lcd_arrivals: BTreeSet<String>,
     capture_factory: Option<CaptureFactory>,
     samples: Arc<[lcd::Sample]>,
@@ -432,6 +434,8 @@ impl Runtime {
             rgb_specs: BTreeMap::new(),
             lcd_specs: BTreeMap::new(),
             output_recovery: BTreeMap::new(),
+            #[cfg(test)]
+            rgb_frame_receipts: Vec::new(),
             lcd_arrivals: BTreeSet::new(),
             capture_factory: None,
             samples: Arc::from([]),
