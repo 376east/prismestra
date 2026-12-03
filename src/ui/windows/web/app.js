@@ -467,15 +467,16 @@ function screenBindingFailure(message) {
  const attempted=screenOfferInFlight;
  screenOfferInFlight=null;
  if(!attempted)return false;
+ const stale=message==='Screen monitor suggestion changed. Review the current source and try again.';
  let text;
  if(message==='Turn off the screen output before applying a suggested monitor.')text=ui(
    'Перед применением предложенного монитора выключите экранную подсветку.',
    'Turn off the screen output before applying a suggested monitor.');
- if(message==='Screen monitor suggestion changed. Review the current source and try again.')text=ui(
+ if(stale)text=ui(
    'Предложение монитора изменилось. Проверьте текущий источник и повторите.',
    'Screen monitor suggestion changed. Review the current source and try again.');
  if(!text)return false;
- screenBindingIssue={...attempted,text};
+ screenBindingIssue={scope:attempted.scope,offer:stale?attempted.offer:null,text};
  return true;
 }
 function screenBindingText(screen) {

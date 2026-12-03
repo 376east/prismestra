@@ -644,6 +644,12 @@ console.log('PASS: SkyDimo distinguishes monitor binding recovery from shared sc
  footer.onclick();
  const first={op:'apply_fields',monitorOffer:suggested.offer,fields:[{key:'name',value:'Renamed SkyDimo'}]};
  assert.deepEqual(commands.at(-1),first);
+ error('Turn off the screen output before applying a suggested monitor.');
+ assert.match(fault.textContent,/выключите экранную подсветку/);
+ snapshot(suggested);
+ assert.equal(footer.disabled,false,'a fresh disabled output can retry the same valid suggestion');
+ footer.onclick();
+ assert.deepEqual(commands.at(-1),first);
  const beforeStale=commands.length;
  snapshot(suggested);
  footer.onclick();
