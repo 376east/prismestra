@@ -1,16 +1,17 @@
 (() => {
   'use strict';
   const appearanceText = (ru, en) => document.documentElement.lang === 'en' ? en : ru;
-  const key = 'prismestra.dark-study.appearance.v1';
+  const legacyKey = 'prismestra.dark-study.appearance.v1';
+  const key = 'prismestra.dark-study.appearance.v2';
   const turquoise = '#93dfe7';
   const presets = {
-    graphite: {base: '#101010', accent: turquoise},
+    graphite: {base: '#000000', accent: turquoise},
     light: {base: '#ffffff', accent: turquoise}
   };
-  const defaults = {version: 1, ...presets.graphite};
+  const defaults = {version: 2, ...presets.graphite};
   const validHex = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
-  const valid = value => value && typeof value === 'object' && !Array.isArray(value) &&
-    Object.keys(value).length === 3 && value.version === 1 && validHex(value.base) && validHex(value.accent);
+  const valid = (value, version) => value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === 3 && value.version === version && validHex(value.base) && validHex(value.accent);
   const rgb = hex => [1, 3, 5].map(offset => parseInt(hex.slice(offset, offset + 2), 16));
   const mix = (first, second, amount) => '#' + rgb(first).map((channel, index) =>
     Math.round(channel * (1 - amount) + rgb(second)[index] * amount).toString(16).padStart(2, '0')).join('');
@@ -68,17 +69,24 @@
   function migrateAppearance(saved) {
     const base = saved.base.toLowerCase();
     const accent = saved.accent.toLowerCase();
-    if (base === '#0d0e10' && accent === '#c8d6e5') return {...defaults};
-    if (base === '#eeefed' && accent === '#454f61') return {version: 1, ...presets.light};
+    if ((base === '#101010' && accent === turquoise) || (base === '#0d0e10' && accent === '#c8d6e5')) return {...defaults};
+    if (base === '#eeefed' && accent === '#454f61') return {version: defaults.version, ...presets.light};
     if (base === '#101722') return {...defaults, accent: accent === '#b9c5e3' ? defaults.accent : saved.accent};
-    return saved;
+    return {...saved, version: defaults.version};
   }
   try {
     const saved = localStorage.getItem(key);
     if (saved !== null) {
       const parsed = JSON.parse(saved);
-      if (!valid(parsed)) throw Error('Invalid appearance');
-      appearance = migrateAppearance(parsed);
+      if (!valid(parsed, defaults.version)) throw Error('Invalid appearance');
+      appearance = parsed;
+    } else {
+      const legacy = localStorage.getItem(legacyKey);
+      if (legacy !== null) {
+        const parsed = JSON.parse(legacy);
+        if (!valid(parsed, 1)) throw Error('Invalid appearance');
+        appearance = migrateAppearance(parsed);
+      }
     }
   } catch { notice = appearanceText('Настройки недоступны. Используется графитовая тема.', 'Appearance settings are unavailable. Using the default theme.'); }
   function apply() {
@@ -167,7 +175,7 @@
   panel.addEventListener('click', event => {
     const presetButton = event.target.closest('[data-prism-preset]');
     const accentButton = event.target.closest('[data-prism-accent]');
-    if (presetButton) { appearance = {version: 1, ...presets[presetButton.dataset.prismPreset]}; save(); }
+    if (presetButton) { appearance = {version: defaults.version, ...presets[presetButton.dataset.prismPreset]}; save(); }
     if (accentButton) { appearance.accent = accentButton.dataset.prismAccent; save(); }
   });
   baseInput.addEventListener('input', () => { if (validHex(baseInput.value)) { appearance.base = baseInput.value; save(); } });
