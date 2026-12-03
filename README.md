@@ -6,7 +6,7 @@ Run the same lighting effect on your keyboard, LED strips and the lights behind 
 
 Windows 10 / 11 (x64) · [Installation help](docs/windows-installer.md)
 
-If the download doesn't start, open the [latest GitHub release](https://github.com/376east/prismestra/releases/latest) and select `Prismestra-Setup-…-x64.exe` under **Assets**.
+If the download doesn't start, open the [latest GitHub release](https://github.com/376east/prismestra/releases/latest). Under **Assets**, look for the standard installer named `Prismestra-Setup-<version>-x64.exe`.
 
 ## Get started
 

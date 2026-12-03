@@ -6,7 +6,7 @@
 
 Windows 10 / 11 (x64) · [Помощь с установкой](docs/windows-installer.md)
 
-Если скачивание не началось, откройте [последний релиз на GitHub](https://github.com/376east/prismestra/releases/latest) и выберите `Prismestra-Setup-…-x64.exe` в списке **Assets**.
+Если скачивание не началось, откройте [последний релиз на GitHub](https://github.com/376east/prismestra/releases/latest). В списке **Assets** найдите обычный установщик с именем `Prismestra-Setup-<версия>-x64.exe`.
 
 ## Как начать
 
