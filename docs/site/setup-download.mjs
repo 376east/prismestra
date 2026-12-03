@@ -33,8 +33,7 @@ export function renderWindowsDownloads(html, release) {
   }
   const link = `id="download" href="${releases}/latest"`;
   if (!html.includes(link)) throw new Error('Missing Windows Setup link in the site template');
-  return html.replace(link, `id="download" href="${setup.browser_download_url}"`)
-    .replace(`id="nav-download" href="${releases}/latest"`, `id="nav-download" href="${setup.browser_download_url}"`);
+  return html.replace(link, `id="download" href="${setup.browser_download_url}"`);
 }
 
 function assetSnapshot(release, filename) {
@@ -127,7 +126,6 @@ export async function verifyPublishedDownloads(site, setupURL, catalogSHA256, { 
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const html = (await response.text()).replace(/<!--[\s\S]*?-->/g, '');
         const links = [];
-        const navLinks = [];
         for (const [anchor] of html.matchAll(/<a(?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>/gi)) {
           const attributes = [...anchor.matchAll(/\s([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)];
           const attribute = (name) => {
@@ -135,14 +133,10 @@ export async function verifyPublishedDownloads(site, setupURL, catalogSHA256, { 
             return found && (found[2] ?? found[3] ?? found[4]);
           };
           if (attribute('id') === 'download') links.push(attribute('href'));
-          if (attribute('id') === 'nav-download') navLinks.push(attribute('href'));
         }
         if (links.length !== 1 || links[0] !== setupURL) {
           const actual = links.map((link) => link ?? '(missing href)').join(', ') || 'none';
           throw new Error(`Expected Windows Setup link ${setupURL}, found ${actual}`);
-        }
-        if (path === '' && (navLinks.length !== 1 || navLinks[0] !== setupURL)) {
-          throw new Error(`Expected homepage navigation Windows Setup link ${setupURL}`);
         }
         if (path === 'devices/') {
           const actual = publishedCatalogDigest(html);

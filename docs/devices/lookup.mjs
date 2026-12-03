@@ -18,7 +18,7 @@ const copy = {
     title: 'Check your devices', intro: 'Find your model to see what Prismestra can control and how to set it up.',
     download: 'Get Windows Setup', manualDownload: 'Release notes', device: 'Model or device type', filter: 'Category', all: 'Any category',
     browse: 'Browse by category', results: 'Matching devices', more: 'Show more', report: 'Report a device',
-    guide: 'Compatibility guide', catalog: 'About the catalog', upstream: 'OpenRGB development catalog',
+    catalog: 'About the catalog', upstream: 'OpenRGB development catalog',
     placeholder: 'Surplife E1, keyboard, B650 Eagle AX…', loading: 'Loading devices…',
     empty: 'No matches. Try a shorter model name or report your exact model.',
     filteredEmpty: 'No matches with the current filters.',
@@ -53,7 +53,7 @@ const copy = {
     title: 'Проверьте свои устройства', intro: 'Найдите свою модель, чтобы узнать, чем можно управлять и как подключить устройство.',
     download: 'Установщик для Windows', manualDownload: 'Описание релиза', device: 'Модель или тип устройства', filter: 'Категория', all: 'Любая категория',
     browse: 'По категориям', results: 'Найденные устройства', more: 'Показать ещё', report: 'Сообщить об устройстве',
-    guide: 'Справочник совместимости', catalog: 'О каталоге', upstream: 'Каталог новых сборок OpenRGB',
+    catalog: 'О каталоге', upstream: 'Каталог новых сборок OpenRGB',
     placeholder: 'Surplife E1, клавиатура, B650 Eagle AX…', loading: 'Загружаем устройства…',
     empty: 'Совпадений нет. Попробуйте сократить название или сообщите точную модель.',
     filteredEmpty: 'С текущими фильтрами совпадений нет.',
@@ -222,7 +222,7 @@ async function start() {
   const clearSource = el('clear-source');
   for (const [id, value] of Object.entries({
     title: t.title, intro: t.intro, download: t.download, 'manual-download': t.manualDownload, 'query-label': t.device,
-    'filter-label': t.filter, count: t.loading, report: t.report, guide: t.guide,
+    'filter-label': t.filter, count: t.loading,
     'catalog-label': t.catalog, upstream: t.upstream, more: t.more, 'report-missing': t.report,
     setup: t.setup, research: t.showResearch, 'clear-source': t.clearSource, 'clear-filters': t.clearFilters,
     studio: t.studio, 'site-license': t.license,
@@ -298,7 +298,6 @@ async function start() {
     count.hidden = !message;
     clearFilters.hidden = !filtersHideMatches;
     reportMissing.hidden = !trimmed || size > 0 || filtersHideMatches || missing === loads.length;
-    el('report').hidden = filtersHideMatches || !reportMissing.hidden;
     const newRows = filtered.slice(appendFrom, limit).map((card) => deviceRow(card, t, lang, route));
     if (appendFrom) results.append(...newRows);
     else results.replaceChildren(...newRows);

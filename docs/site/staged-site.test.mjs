@@ -104,7 +104,7 @@ test('the staged README download works when the optional preview module fails to
   assert.deepEqual(history.mock.calls.map(({ arguments: args }) => args), [[null, '', '/prismestra/#scene']]);
 });
 
-test('the staged Russian home links the installer guide and release notes', async (t) => {
+test('the staged Russian home keeps one Setup action, release link and installation guide', async (t) => {
   const site = stagedSite(t);
   const html = readFileSync(join(site, 'index.html'), 'utf8');
   assert.match(html, /Windows 10 \/ 11 \(x64\)/);
@@ -113,11 +113,14 @@ test('the staged Russian home links the installer guide and release notes', asyn
   await import(moduleURL(site, html, 'home.mjs').href);
   assert.equal(ids.get('platform').textContent, 'Windows 10 / 11 (x64)');
   assert.equal(ids.get('manual-download').textContent, 'Описание релиза');
-  assert.equal(ids.get('guide').textContent, 'Помощь с установкой');
-  assert.match(ids.get('guide').href, /windows-installer\.md$/);
+  assert.equal(ids.get('download').textContent, 'Установщик для Windows');
+  assert.equal(ids.get('footer-setup').textContent, 'Установка');
+  assert.equal([...html.matchAll(/>Release notes<\/a>/g)].length, 1);
+  assert.equal([...html.matchAll(/href="[^\"]*\/windows-installer\.md"/g)].length, 1);
   assert.equal(ids.get('studio').textContent, 'Студия 37.6 East');
   assert.equal(ids.get('studio').href, 'https://376east.github.io/');
-  assert.equal(ids.get('footer-devices').href, 'devices/?lang=ru');
+  assert.equal(ids.get('devices').href, 'devices/?lang=ru');
+  assert.equal([...html.matchAll(/href="devices\/"/g)].length, 1);
   assert.match(ids.get('site-license').href, /\/LICENSE$/);
   assert.doesNotMatch(html, /shots\/editor\.webp|View full size/);
   assert.ok(!existsSync(join(site, 'shots', 'editor.webp')));
@@ -248,7 +251,7 @@ test('filter recovery keeps the query and language and only offers reporting for
   assert.equal(ids.get('count').textContent, 'С текущими фильтрами совпадений нет.');
   assert.equal(ids.get('clear-filters').hidden, false);
   assert.equal(ids.get('report-missing').hidden, true);
-  assert.equal(ids.get('report').hidden, true);
+  assert.equal(ids.has('report'), false);
   assert.equal(ids.get('research').textContent, 'Показать устройства на проверке');
 
   ids.get('clear-filters').listeners.get('click')();
