@@ -209,6 +209,9 @@ pub(super) fn snapshot(app: &App, language: Language) -> Option<Value> {
     if app.page == Page::Connections {
         form["dirty"] = json!(app.guard_connections_close().is_err());
         form["needsApply"] = json!(app.connections_need_apply());
+        if let Some(search) = app.ble_search_snapshot() {
+            form["bleSearch"] = json!(search);
+        }
     }
     if app.page == Page::Sources {
         form["dirty"] = json!(app.guard_sources_exit().is_err());

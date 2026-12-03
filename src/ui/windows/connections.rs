@@ -18,7 +18,7 @@ pub(super) fn snapshot_scan(state: &State) -> Result<(), String> {
 const TARGET_LABEL: i32 = 1800;
 const TARGET: i32 = 1801;
 const SCAN: i32 = 1802;
-const LIST: i32 = 1803;
+pub(super) const LIST: i32 = 1803;
 const NOTE: i32 = 1804;
 const ENDPOINT_LABEL: i32 = 1805;
 pub(super) const ENDPOINT: i32 = 1806;
@@ -459,6 +459,121 @@ pub(super) fn confirm_connection_apply(hwnd: HWND, state: &State) -> Result<(), 
 pub(super) fn is_control(id: i32) -> bool {
     (TARGET_LABEL..=PORTABLE_HELPER_NOTE).contains(&id)
 }
+
+#[derive(serde::Serialize)]
+pub(super) struct BleSearch {
+    request: u32,
+    device: String,
+    #[serde(skip)]
+    profile_revision: u64,
+    status: BleSearchStatus,
+    count: usize,
+    failed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+#[derive(PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BleSearchStatus {
+    Running,
+    Found,
+    Empty,
+    Error,
+}
+
+impl BleSearch {
+    fn finish(&mut self, result: &Result<discovery::Inventory, String>) {
+        self.status = match result {
+            Ok(inventory) => {
+                self.count = inventory.candidates.len();
+                self.failed = inventory.issues.len();
+                match (self.count, self.failed) {
+                    (0, 0) => BleSearchStatus::Empty,
+                    (0, _) => BleSearchStatus::Error,
+                    _ => BleSearchStatus::Found,
+                }
+            }
+            Err(message) => {
+                self.message = Some(message.clone());
+                BleSearchStatus::Error
+            }
+        };
+    }
+
+    fn allows_selection(&self, request: u32, device: &str, index: usize) -> bool {
+        self.request == request
+            && self.device == device
+            && self.status == BleSearchStatus::Found
+            && index < self.count
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ble_connection_attempt_reports_only_current_results_and_distinguishes_failures() {
+    use serde_json::json;
+    let target = BindingTarget::Device(
+        crate::app::device_setup::preset("surplife-e1")
+            .unwrap()
+            .device("strip")
+            .unwrap(),
+    );
+    let attempt = || BleSearch {
+        request: 21,
+        device: "strip".into(),
+        profile_revision: 1,
+        status: BleSearchStatus::Running,
+        count: 0,
+        failed: 0,
+        message: None,
+    };
+    let mut search = attempt();
+    assert_eq!(
+        json!(search),
+        json!({
+            "request": 21, "device": "strip", "status": "running", "count": 0, "failed": 0
+        })
+    );
+    assert!(!search.allows_selection(21, "strip", 0));
+    search.finish(&Ok(discovery::Inventory::empty(target.clone())));
+    assert_eq!(json!(search)["status"], "empty");
+    assert!(!search.allows_selection(21, "strip", 0));
+
+    let mut search = attempt();
+    search.finish(&Err("fixture: adapter unavailable".into()));
+    assert_eq!(json!(search)["status"], "error");
+    assert_eq!(json!(search)["message"], "fixture: adapter unavailable");
+    let mut inventory = discovery::Inventory::empty(target);
+    inventory.issues.push("No EA81 response".into());
+    let mut search = attempt();
+    search.finish(&Ok(inventory.clone()));
+    assert_eq!(json!(search)["status"], "error");
+    assert_eq!(json!(search)["failed"], 1);
+    for (endpoint, label) in [("020000001234", "First E1"), ("020000011234", "Second E1")] {
+        inventory.candidates.push(discovery::Candidate {
+            wled: None,
+            controller: None,
+            label: label.into(),
+            draft: Draft {
+                endpoint: endpoint.into(),
+                serial: "153".into(),
+                ..Default::default()
+            },
+        });
+    }
+    let mut search = attempt();
+    search.finish(&Ok(inventory));
+    assert_eq!(json!(search)["status"], "found");
+    assert_eq!(json!(search)["count"], 2);
+    assert_eq!(json!(search)["failed"], 1);
+    assert!(search.allows_selection(21, "strip", 0));
+    assert!(search.allows_selection(21, "strip", 1));
+    assert!(!search.allows_selection(20, "strip", 1));
+    assert!(!search.allows_selection(21, "another", 1));
+    assert!(!search.allows_selection(21, "strip", 2));
+}
+
 pub(super) struct Editor {
     activation: Option<Activation>,
     pending: Option<Pending>,
@@ -475,6 +590,7 @@ pub(super) struct Editor {
     targets: Vec<BindingTarget>,
     selected: Option<usize>,
     inventory: Option<discovery::Inventory>,
+    ble_search: Option<BleSearch>,
     scan_endpoint: Option<String>,
     managed_find_guard: Option<crate::runtime::output::SocketGuard>,
     controllers: BTreeMap<String, crate::transport::openrgb::ControllerInfo>,
@@ -518,6 +634,7 @@ impl Editor {
             // Select the first entry when a target list is first available.
             selected: Some(0),
             inventory: None,
+            ble_search: None,
             scan_endpoint: None,
             managed_find_guard: None,
             controllers: BTreeMap::new(),
@@ -557,6 +674,7 @@ impl Editor {
         }
     }
     pub(super) fn cancel_find(&mut self) {
+        self.ble_search = None;
         self.managed_find_guard = None;
         self.scan.cancel();
     }
@@ -1018,6 +1136,157 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn ble_connection_search_available(&self) -> bool {
+        self.connections.factory.is_some() && self.connections.activation.is_some()
+    }
+
+    pub(super) fn ble_search_snapshot(&self) -> Option<&BleSearch> {
+        let search = self.connections.ble_search.as_ref()?;
+        (self.page == Page::Connections
+            && search.profile_revision == self.profile_revision
+            && matches!(self.connections.current(), Some(BindingTarget::Device(device))
+                if device.id == search.device
+                    && self.runtime.document().lighting.setup.devices.contains(device)))
+        .then_some(search)
+    }
+
+    pub(super) fn has_explicit_ble_search(&self) -> bool {
+        self.page == Page::Connections && self.connections.ble_search.is_some()
+    }
+
+    pub(super) fn select_ble_connection(
+        &mut self,
+        request: u32,
+        device: &str,
+        index: usize,
+    ) -> Result<(), String> {
+        if !self
+            .ble_search_snapshot()
+            .is_some_and(|search| search.allows_selection(request, device, index))
+        {
+            return Err(self
+                .language
+                .text(
+                    "Результат поиска устарел. Повторите поиск Bluetooth.",
+                    "This result has expired. Search Bluetooth again.",
+                )
+                .into());
+        }
+        native_forms::set_field(self, LIST, &index.to_string())
+    }
+
+    pub(super) fn find_ble_connection(
+        &mut self,
+        request: u32,
+        device: String,
+    ) -> Result<(), String> {
+        if request == 0
+            || !self.ble_connection_search_available()
+            || !matches!(self.page, Page::Devices | Page::Connections)
+            || !self
+                .runtime
+                .document()
+                .lighting
+                .setup
+                .devices
+                .iter()
+                .any(|output| {
+                    output.id == device && output.driver == crate::devices::Driver::SurplifeE1Pixels
+                })
+        {
+            return Err(self
+                .language
+                .text(
+                    "Поиск доступен для применённого устройства Surplife E1.",
+                    "Search is available for an applied Surplife E1 device.",
+                )
+                .into());
+        }
+        self.guard_connections_exit()?;
+        if !self.connections.scan.is_idle() {
+            return Err(self
+                .language
+                .text(
+                    "Дождитесь завершения текущего поиска.",
+                    "Wait for the current search to finish.",
+                )
+                .into());
+        }
+        if self.page != Page::Connections {
+            self.command(NAV_CONNECTIONS, 0)?;
+        }
+        self.select_connection_device(&device)?;
+        let target = self
+            .connections
+            .current()
+            .cloned()
+            .ok_or("No connection target")?;
+        let factory = self.ble_scan_factory(&device)?;
+        self.start_connection_scan(target, factory)?;
+        self.connections.scan_endpoint = None;
+        self.connections.ble_search = Some(BleSearch {
+            request,
+            device,
+            profile_revision: self.profile_revision,
+            status: BleSearchStatus::Running,
+            count: 0,
+            failed: 0,
+            message: None,
+        });
+        self.refresh_connections();
+        Ok(())
+    }
+
+    fn ble_scan_factory(&self, selected: &str) -> Result<discovery::Factory, String> {
+        if !self
+            .connections
+            .activation
+            .as_ref()
+            .is_some_and(|activation| activation.native)
+        {
+            return self
+                .connections
+                .factory
+                .clone()
+                .ok_or("Device discovery unavailable".into());
+        }
+        let active = self
+            .native_lighting
+            .iter()
+            .flat_map(|local| local.devices.values());
+        let saved = self.connections.workspace.iter().flat_map(|workspace| {
+            workspace
+                .local
+                .devices
+                .iter()
+                .filter(move |(id, _)| id.as_str() != selected)
+                .map(|(_, binding)| binding)
+        });
+        let excluded = active
+            .chain(saved)
+            .filter_map(|binding| match binding {
+                Binding::Ble { address } => Some(*address),
+                _ => None,
+            })
+            .collect();
+        Ok(discovery::surplife_scan_factory(excluded))
+    }
+
+    fn start_connection_scan(
+        &mut self,
+        target: BindingTarget,
+        factory: discovery::Factory,
+    ) -> Result<(), String> {
+        self.connections.scan.start(target, factory)?;
+        self.connections.ble_search = None;
+        self.connections.inventory = None;
+        unsafe {
+            SendMessageW(self.h(LIST), LB_RESETCONTENT, 0, 0);
+            SendMessageW(self.h(LIST), LB_SETHORIZONTALEXTENT, 0, 0);
+        }
+        Ok(())
+    }
+
     fn load_connection_fields(&mut self) {
         let draft = self
             .connections
@@ -1080,6 +1349,7 @@ impl App {
         self.connections.edited = false;
         self.connections.removed = false;
         self.connections.inventory = None;
+        self.connections.ble_search = None;
         unsafe {
             SendMessageW(self.h(LIST), LB_RESETCONTENT, 0, 0);
         }
@@ -1175,6 +1445,17 @@ impl App {
                     "Choose a device or screen source.",
                 )
                 .into()
+        } else if let Some(message) = self
+            .ble_search_snapshot()
+            .and_then(|search| search.message.as_deref())
+        {
+            format!(
+                "{} {message}",
+                language.text(
+                    "Поиск Bluetooth завершился с ошибкой.",
+                    "Bluetooth search failed.",
+                )
+            )
         } else if let Some(inventory) = &self.connections.inventory {
             let count = inventory.candidates.len();
             let issues = inventory.issues.join(" ");
@@ -1183,6 +1464,15 @@ impl App {
                     "Нет доступного выхода ARGB. Для привязки нужен выход с настроенными LED.",
                     "No ARGB output is available. A binding requires an output with configured LEDs.",
                 ).to_owned()
+            } else if count == 0
+                && self
+                    .ble_search_snapshot()
+                    .is_some_and(|search| search.failed > 0)
+            {
+                format!("{} {issues}", language.text(
+                    "Найденные контроллеры не подтвердили число LED. Повторите поиск или введите известный MAC.",
+                    "The detected controllers could not confirm their LED count. Search again or enter a known MAC address.",
+                ))
             } else if count == 0 {
                 let message = language.text(
                     "Подходящие подключения не найдены.",
@@ -1577,15 +1867,10 @@ impl App {
                     self.connections.scan_endpoint = None;
                     factory
                 };
-                self.connections.scan.start(target, factory)?;
+                self.start_connection_scan(target, factory)?;
                 self.connections.managed_find_guard = managed_find_guard;
                 if network {
                     self.connections.edited = false;
-                }
-                self.connections.inventory = None;
-                unsafe {
-                    SendMessageW(self.h(LIST), LB_RESETCONTENT, 0, 0);
-                    SendMessageW(self.h(LIST), LB_SETHORIZONTALEXTENT, 0, 0);
                 }
             }
             LIST if notice == LBN_SELCHANGE as u16 => {
@@ -2333,9 +2618,19 @@ impl App {
             .scan_endpoint
             .take()
             .is_some_and(|endpoint| endpoint != self.text(ENDPOINT));
-        if !editing_connections || changed_endpoint || self.connections.current() != Some(&target) {
+        let stale_ble_search =
+            self.connections.ble_search.is_some() && self.ble_search_snapshot().is_none();
+        if !editing_connections
+            || changed_endpoint
+            || stale_ble_search
+            || self.connections.current() != Some(&target)
+        {
             self.connections.managed_find_guard = None;
+            self.connections.ble_search = None;
             return false;
+        }
+        if let Some(search) = self.connections.ble_search.as_mut() {
+            search.finish(&result);
         }
         match result {
             Ok(inventory) => {
@@ -2355,7 +2650,9 @@ impl App {
                 self.connections.inventory = Some(inventory);
             }
             Err(e) => {
-                self.status = e;
+                if self.connections.ble_search.is_none() {
+                    self.status = e;
+                }
                 self.connections.inventory = None;
                 self.connections.managed_find_guard = None;
             }
