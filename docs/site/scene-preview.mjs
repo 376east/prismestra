@@ -2,6 +2,7 @@ const columns = 4;
 const rows = 3;
 const frameCount = columns * rows;
 const flipMs = 420;
+const sceneHoldMs = 600;
 
 function shuffleFrames(current) {
   const frames = Array.from({ length: frameCount }, (_, index) => index);
@@ -37,6 +38,15 @@ function connectScenePreview() {
   let loading = false;
   let atlas;
   let visible = 0;
+  let holdUntil = 0;
+
+  scene.addEventListener('change', event => {
+    if (!event.target.matches('.scene-choice') || reducedMotion.matches) return;
+    holdUntil = performance.now() + sceneHoldMs;
+    clearTimeout(timer);
+    timer = undefined;
+    syncMotion();
+  });
 
   async function prepareMontage() {
     if (loading) return;
@@ -75,7 +85,6 @@ function connectScenePreview() {
       shot.style.setProperty('--light-mask', `url("${atlas.mask}")`);
       shot.classList.add('scene-atlas');
     }
-    // Both light layers start together and stay in phase across room changes.
     shots[visible].classList.remove('is-current');
     shot.classList.add('is-current');
     visible = next;
@@ -84,14 +93,13 @@ function connectScenePreview() {
 
   function syncMotion() {
     const stopped = !onScreen || document.hidden || reducedMotion.matches;
-    scene.toggleAttribute('data-motion-stopped', stopped);
     if (stopped) {
       clearTimeout(timer);
       timer = undefined;
     } else if (!atlas) {
       void prepareMontage();
     } else if (timer === undefined) {
-      timer = setTimeout(showNext, flipMs);
+      timer = setTimeout(showNext, Math.max(flipMs, holdUntil - performance.now()));
     }
   }
 
