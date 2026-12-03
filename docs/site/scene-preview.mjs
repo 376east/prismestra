@@ -1,6 +1,9 @@
 const roomCount = 12;
 const flipMs = 420;
 const sceneHoldMs = 600;
+const wideStartBuffer = 4;
+const wideLookahead = 6;
+const wideConcurrentPairs = 2;
 const shotMasks = new WeakMap();
 
 function shuffleRooms(current) {
@@ -120,8 +123,10 @@ function connectScenePreview() {
 
     while (queue[0]?.room === null) queue.shift();
     const wideFrames = targetTier === 'wide';
-    const limit = wideFrames ? 4 : playing || queue[0]?.room ? 3 : 1;
+    const limit = wideFrames ? (playing ? wideLookahead : wideStartBuffer) : (playing || queue[0]?.room ? 3 : 1);
+    let loading = queue.filter(entry => entry.room === undefined).length;
     while (queue.length < limit) {
+      if (wideFrames && loading >= wideConcurrentPairs) break;
       if (!rooms.length) {
         if (queue.length || failed.size === roomCount) break;
         rooms = shuffleRooms(current).filter(number => !failed.has(number));
@@ -129,6 +134,7 @@ function connectScenePreview() {
       }
       const entry = { number: rooms.pop(), room: undefined };
       queue.push(entry);
+      loading++;
       void prepareRoom(entry.number, targetTier).then(room => {
         if (!queue.includes(entry)) {
           if (room) URL.revokeObjectURL(room.maskUrl);
@@ -141,7 +147,8 @@ function connectScenePreview() {
     }
     if (!queue[0]?.room) return;
     // Keep the poster moving while the wide montage builds enough of a lead.
-    if (wideFrames && !playing && queue.slice(0, 3).some(entry => entry.room === undefined)) return;
+    if (wideFrames && !playing &&
+        (queue.some(entry => entry.room === undefined) || (queue.length < wideStartBuffer && rooms.length))) return;
     nextAt ??= performance.now() + flipMs;
     timer = setTimeout(() => {
       const { room } = queue.shift();
