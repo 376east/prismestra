@@ -102,6 +102,11 @@ fn decode(outputs: &KnownOutputs, filetime: u64, message: &str) -> Option<Entry>
     })
 }
 
+#[cfg(test)]
+pub(crate) fn decode_fixture(outputs: &KnownOutputs, message: &str) -> Option<Entry> {
+    decode(outputs, FILETIME_EPOCH, message)
+}
+
 struct LogHandle(EVT_HANDLE);
 impl LogHandle {
     fn new(raw: EVT_HANDLE) -> Option<Self> {
