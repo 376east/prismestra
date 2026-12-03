@@ -124,6 +124,7 @@
 .device-source-filter button,
 .device-categories button,
 .device-page #clear-filters,
+.device-page #retry-catalog,
 .device-page #more {
   min-height: 44px;
   padding: .45rem .8rem;
@@ -138,6 +139,7 @@
 .device-source-filter button:hover,
 .device-categories button:hover,
 .device-page #clear-filters:hover,
+.device-page #retry-catalog:hover,
 .device-page #more:hover { border-color: var(--catalog-accent); color: var(--catalog-accent); }
 
 .device-results:not(:empty) { margin-top: 1rem; }
