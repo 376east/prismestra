@@ -1249,6 +1249,8 @@ function renderPlacementObjects() {
   ['ne',ui('Верхний правый угол','Top right corner')],
   ['sw',ui('Нижний левый угол','Bottom left corner')],
   ['se',ui('Нижний правый угол','Bottom right corner')],
+  ['line-start',ui('Начало линии LED','Start of LED line')],
+  ['line-end',ui('Конец линии LED','End of LED line')],
  ].map(([corner,label])=>`<button type="button" class="placement-handle" id="placement-${corner}"
   data-placement-corner="${corner}" aria-label="${label} · ${ui('Масштаб','Scale')}" aria-describedby="placement-help" hidden></button>`).join('');
  return '<canvas id="placement-leds" aria-hidden="true"></canvas>'+markers+
@@ -1503,8 +1505,28 @@ function scaledPlacement(bounds,entries,percent,{width,height}) {
 function placementGesture(drag,clientX,clientY) {
  if(!drag.corner)return placementDelta(drag,clientX,clientY);
  const x=(clientX-drag.x)/drag.cellX,y=(clientY-drag.y)/drag.cellY;
- const percent=Math.max(1,Math.min(800,Math.round(100*(1+(x*drag.vectorX+y*drag.vectorY)/(drag.vectorX**2+drag.vectorY**2)))));
- return {...scaledPlacement(drag.bounds,drag.entries,percent,drag.canvas),percent};
+ const requested=Math.max(1,Math.min(800,Math.round(100*(1+(x*drag.vectorX+y*drag.vectorY)/(drag.vectorX**2+drag.vectorY**2)))));
+ const percent=Math.min(requested,drag.maxScale);
+ const result=scaledPlacement(drag.bounds,drag.entries,percent,drag.canvas);
+ if(result.problem)return {...drag.validScale,problem:result.problem};
+ drag.validScale={...result,percent};
+ return requested>percent?{...drag.validScale,problem:'edge'}:drag.validScale;
+}
+function placementScaleLimit([left,top,right,bottom],{width,height}) {
+ const axis=(low,high,size)=>low===high?800:Math.floor(100*Math.min(low+high,2*(size-1)-low-high)/(high-low));
+ return Math.min(800,axis(left,right,width),axis(top,bottom,height));
+}
+function placementLine([left,top,right,bottom],entries) {
+ const axis=right-left>=bottom-top?'x':'y';
+ let first=entries[0],last=first;
+ for(const point of entries){
+  if(point[axis]<first[axis])first=point;
+  if(point[axis]>last[axis])last=point;
+ }
+ const dx=last.x-first.x,dy=last.y-first.y,span=Math.max(Math.abs(dx),Math.abs(dy));
+ // A rasterized line can deviate by up to half a cell on its minor axis.
+ return span&&entries.every(({x,y})=>2*Math.abs((x-first.x)*dy-(y-first.y)*dx)<=span)
+  ? (dx*dy<0?-1:1):null;
 }
 function sceneParameters() {
  const noise=draft.effect==='noise_map';
@@ -2620,14 +2642,18 @@ function positionPlacementControls(bounds,cellX,cellY,cssWidth,cssHeight,percent
   if(box)Object.assign(box.style,{left:area[0]+'px',top:area[1]+'px',width:(area[2]-area[0])+'px',height:(area[3]-area[1])+'px'});
  }
  const preview=currentPlacementPreview();
- if(placementScalable())placementLastScalable=placementSelection;
+ if(placementScalable()){
+  if(placementLastScalable?.preview!==preview)
+   placementLastScalable={device:placementSelection,preview,line:placementLine(selectedPlacement().bounds,preview.entries)};
+ }
  else if(preview?.availability&&preview.availability!=='pending')placementLastScalable=null;
- const canScale=bounds&&placementLastScalable===placementSelection;
+ const canScale=bounds&&placementLastScalable?.device===placementSelection;
+ const line=canScale?placementLastScalable.line:null;
  const separate=(start,end,length)=>{
   const low=Math.max(14,Math.min(length-42,start));
   return [low,Math.max(low+28,Math.min(length-14,end))];
  };
- const coordinates=canScale?[...separate(area[0],area[2],cssWidth),...separate(area[1],area[3],cssHeight)]:null;
+ const coordinates=canScale&&line===null?[...separate(area[0],area[2],cssWidth),...separate(area[1],area[3],cssHeight)]:null;
  for(const [vertical,horizontal] of ['nw','ne','sw','se']){
   const handle=$('#placement-'+vertical+horizontal);
   if(!handle)continue;
@@ -2636,6 +2662,28 @@ function positionPlacementControls(bounds,cellX,cellY,cssWidth,cssHeight,percent
   if(!coordinates)continue;
   handle.style.left=coordinates[horizontal==='w'?0:1]+'px';
   handle.style.top=coordinates[vertical==='n'?2:3]+'px';
+ }
+ let ends=null;
+ let lineCursor;
+ if(line!==null&&cssWidth>28&&cssHeight>28){
+  const dx=(area[2]-area[0]-cellX)/2,dy=(area[3]-area[1]-cellY)/2*line;
+  const length=Math.hypot(dx,dy),ux=dx/length,uy=dy/length;
+  const half=Math.min(Math.max(14,length),(cssWidth-28)/(2*Math.abs(ux)),(cssHeight-28)/(2*Math.abs(uy)));
+  const x=Math.max(14+Math.abs(ux*half),Math.min(cssWidth-14-Math.abs(ux*half),(area[0]+area[2])/2));
+  const y=Math.max(14+Math.abs(uy*half),Math.min(cssHeight-14-Math.abs(uy*half),(area[1]+area[3])/2));
+  ends=[[x-ux*half,y-uy*half],[x+ux*half,y+uy*half]];
+  lineCursor=Math.abs(uy)<.33?'ew-resize':Math.abs(ux)<.33?'ns-resize':line===1?'nwse-resize':'nesw-resize';
+ }
+ for(const [index,name] of ['line-start','line-end'].entries()){
+  const handle=$('#placement-'+name);
+  if(!handle)continue;
+  handle.hidden=!ends;
+  handle.setAttribute('aria-disabled',String(!placementScalable()||busy()));
+  if(ends){
+   handle.style.cursor=placementScalable()&&!busy()?lineCursor:'default';
+   handle.style.left=ends[index][0]+'px';
+   handle.style.top=ends[index][1]+'px';
+  }
  }
  const size=$('#placement-size');
  if(size){
@@ -2654,7 +2702,7 @@ function paintPlacement(change=null) {
  const {width,height}=state.canvasPlacement;
  ctx.scale(overlay.width/width,overlay.height/height);
  ctx.lineWidth=width/cssWidth;
- const appliedChange=change?.problem?null:change;
+ const appliedChange=change?.problem&&!change.entries?null:change;
  const {dx=0,dy=0,entries:scaled,bounds:scaledBounds,percent}=appliedChange??{};
  const bounds=scaledBounds??object?.bounds?.map((value,index)=>value+(index%2?dy:dx));
  positionPlacementControls(bounds,cssWidth/width,cssHeight/height,cssWidth,cssHeight,percent);
@@ -4073,12 +4121,16 @@ document.addEventListener('pointerdown',event=>{
  const {width,height}=state.canvasPlacement;
  const [left,top,right,bottom]=object.bounds;
  const stage=$('#placement-leds');
+ const line=corner?.startsWith('line-')?placementLastScalable?.line:null;
+ const signX=corner==='line-start'||corner?.includes('w')?-1:1;
+ const signY=line?signX*line:corner?.includes('n')?-1:1;
  showPlacementProblem(null);
  placementDrag={node,device:object.id,pointer:event.pointerId,x:event.clientX,y:event.clientY,
   cellX:stage.clientWidth/width,cellY:stage.clientHeight/height,revision:state.draftMapRevision,
   minX:-left,maxX:width-1-right,minY:-top,maxY:height-1-bottom,corner,
   bounds:object.bounds,entries:currentPlacementPreview()?.entries,canvas:state.canvasPlacement,
-  vectorX:(right-left)/2*(corner?.includes('w')?-1:1),vectorY:(bottom-top)/2*(corner?.includes('n')?-1:1)};
+  vectorX:(right-left)/2*signX,vectorY:(bottom-top)/2*signY,
+  maxScale:placementScaleLimit(object.bounds,state.canvasPlacement),validScale:{bounds:object.bounds,entries:currentPlacementPreview()?.entries,percent:100}};
  node.setPointerCapture(event.pointerId);
 },true);
 document.addEventListener('pointermove',event=>{
