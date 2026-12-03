@@ -29,6 +29,7 @@ function connectScenePreview() {
   const scene = document.getElementById('scene');
   const frame = scene.querySelector('.scene-frame');
   const shots = scene.querySelectorAll('.scene-shot');
+  const lights = frame.querySelectorAll('.scene-light');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   let frames = [];
   let current = 0;
@@ -37,6 +38,33 @@ function connectScenePreview() {
   let loading = false;
   let atlas;
   let visible = 0;
+  let pointerScene = null;
+  let pulses = [];
+
+  function cancelPulse() {
+    for (const pulse of pulses) pulse.cancel();
+    pulses = [];
+  }
+
+  scene.addEventListener('click', event => {
+    const option = event.target.closest('.scene-option');
+    if (option) pointerScene = event.detail > 0 && !option.control.checked ? option.control : null;
+  }, true);
+  scene.addEventListener('keydown', () => { pointerScene = null; });
+  scene.addEventListener('change', event => {
+    if (!event.target.matches('.scene-choice')) return;
+    const pointerChange = pointerScene === event.target;
+    pointerScene = null;
+    cancelPulse();
+    if (!pointerChange || reducedMotion.matches) return;
+    // Keep the same pulse through a room crossfade by lighting both masked layers together.
+    pulses = Array.from(lights, light => {
+      const rest = getComputedStyle(light).opacity;
+      return light.animate([
+        { opacity: rest }, { opacity: 1, offset: .18 }, { opacity: rest },
+      ], { duration: 180, easing: 'cubic-bezier(.23, 1, .32, 1)' });
+    });
+  });
 
   async function prepareMontage() {
     if (loading) return;
@@ -75,7 +103,6 @@ function connectScenePreview() {
       shot.style.setProperty('--light-mask', `url("${atlas.mask}")`);
       shot.classList.add('scene-atlas');
     }
-    // Both light layers start together and stay in phase across room changes.
     shots[visible].classList.remove('is-current');
     shot.classList.add('is-current');
     visible = next;
@@ -84,8 +111,8 @@ function connectScenePreview() {
 
   function syncMotion() {
     const stopped = !onScreen || document.hidden || reducedMotion.matches;
-    scene.toggleAttribute('data-motion-stopped', stopped);
     if (stopped) {
+      cancelPulse();
       clearTimeout(timer);
       timer = undefined;
     } else if (!atlas) {

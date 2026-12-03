@@ -99,6 +99,7 @@
   inset: 0;
   z-index: 2;
   overflow: hidden;
+  opacity: .8;
   -webkit-mask: var(--light-mask) var(--mask-position, center) / var(--mask-size, 100% 100%) no-repeat;
   mask: var(--light-mask) var(--mask-position, center) / var(--mask-size, 100% 100%) no-repeat;
   pointer-events: none;
@@ -130,36 +131,26 @@
 .scene-light::before {
   content: "";
   position: absolute;
-  inset: 0 -100% 0 0;
+  inset: 0;
   background-color: #b477f2;
   background-image: repeating-linear-gradient(90deg,
     #b477f2 0cqw, #f681b1 18cqw, #ffb56f 33cqw, #f66eaa 51cqw,
     #8d87ff 70cqw, #77c8ff 85cqw, #b477f2 100cqw);
-  opacity: .9;
-  animation: light-travel 3.2s linear infinite;
 }
 #scene-breathing:checked ~ .scene-frame .scene-light::before {
-  inset: 0;
   background: #5b9fff;
-  animation: light-breathing 3.2s ease-in-out infinite;
 }
 #scene-miami:checked ~ .scene-frame .scene-light::before {
   background-color: #a76df4;
-  /* At 105deg, moving 100cqw horizontally advances 96.5926cqw along the wave. */
   background-image: repeating-linear-gradient(105deg,
     #4f317b 0cqw, #813ca1 11cqw, #f560bd 21cqw, #ffa1d6 26cqw,
     #c16aee 35cqw, #634191 47cqw, #425b9d 58cqw, #5cbdfb 66cqw,
     #93d9ff 71cqw, #617cdd 82cqw, #4f317b 96.5926cqw);
-  animation-duration: 2.4s;
 }
-#scene[data-motion-stopped] .scene-frame .scene-light::before { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) {
   .scene-frame { --room-fade: 0s; }
   .scene-shot.scene-atlas.is-current { animation: none; }
-  #scene .scene-frame .scene-shot .scene-light::before { animation-name: none; }
 }
-@keyframes light-travel { to { transform: translateX(-50%); } }
-@keyframes light-breathing { 50% { opacity: .34; } }
 .scene-controls {
   min-height: 3.75rem;
   padding: .5rem .85rem .5rem 1.12rem;
