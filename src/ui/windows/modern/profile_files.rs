@@ -1,5 +1,5 @@
 use super::super::modal_profile_command;
-use super::{App, HWND, OPEN, State, send};
+use super::{App, Command, EXPORT, HWND, OPEN, SAVE, SAVE_PROFILE_COPY, State, send};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -76,6 +76,22 @@ fn reply(request: u32, action: &str, result: Result<Option<&Path>, &str>) -> Val
     value
 }
 
+pub(super) fn operation(command: &Command) -> Option<(i32, &'static str, Option<u32>)> {
+    match *command {
+        Command::Open { request } => Some((OPEN, "open", request)),
+        Command::Save { request } => Some((SAVE, "save", request)),
+        Command::SaveProfileCopy { request } => {
+            Some((SAVE_PROFILE_COPY, "save_profile_copy", request))
+        }
+        Command::Export { request } => Some((EXPORT, "export", request)),
+        _ => None,
+    }
+}
+
+pub(super) fn rejection(action: &str, request: u32, message: &str) -> Value {
+    reply(request, action, Err(message))
+}
+
 pub(super) fn execute(
     state: &State,
     hwnd: HWND,
@@ -126,7 +142,22 @@ pub(super) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::windows::modern::Command;
+
+    #[test]
+    fn profile_file_rejection_keeps_the_request_even_before_the_dialog_dispatch() {
+        for action in ["open", "save", "save_profile_copy", "export"] {
+            let command: Command =
+                serde_json::from_value(json!({"op":action,"request":29})).unwrap();
+            let (_, correlated_action, request) = operation(&command).unwrap();
+            let message = "Wait for the current operation to finish";
+            assert_eq!(
+                rejection(correlated_action, request.unwrap(), message),
+                json!({
+                    "kind":"profile_file_action","action":action,"request":29,"outcome":"error","message":message,
+                })
+            );
+        }
+    }
 
     #[test]
     fn profile_file_requests_keep_the_original_command_names() {

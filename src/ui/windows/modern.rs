@@ -1881,16 +1881,12 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
             send(state, &value)?;
             return Ok(false);
         }
-        Command::Open { request }
-        | Command::Save { request }
-        | Command::SaveProfileCopy { request }
-        | Command::Export { request } => {
-            let (id, action) = match command {
-                Command::Open { .. } => (OPEN, "open"),
-                Command::Save { .. } => (SAVE, "save"),
-                Command::SaveProfileCopy { .. } => (SAVE_PROFILE_COPY, "save_profile_copy"),
-                _ => (EXPORT, "export"),
-            };
+        Command::Open { .. }
+        | Command::Save { .. }
+        | Command::SaveProfileCopy { .. }
+        | Command::Export { .. } => {
+            let (id, action, request) =
+                profile_files::operation(&command).expect("profile file command");
             profile_files::execute(state, hwnd, id, action, request)?;
         }
         Command::ExportEventSource { format } => {
@@ -2410,6 +2406,7 @@ pub(super) fn maintain(state: &State) {
     for message in messages {
         let command = serde_json::from_str::<Command>(&message);
         let request = scene_activation_request(command.as_ref().ok(), &message);
+        let profile_operation = command.as_ref().ok().and_then(profile_files::operation);
         let retries_discovery = matches!(&command, Ok(Command::RetryStartupDiscovery));
         let changes_language = matches!(&command, Ok(Command::SetUiLanguage { .. }));
         let binding_save_request = match &command {
@@ -2429,6 +2426,8 @@ pub(super) fn maintain(state: &State) {
                 snapshot_needed = true;
                 let reply = if let Some(request) = request {
                     json!({"kind":"scene_activation","request":request,"status":"failed","message":message})
+                } else if let Some((_, action, Some(request))) = profile_operation {
+                    profile_files::rejection(action, request, &message)
                 } else if let Some(request) = binding_save_request {
                     json!({"kind":"connection_binding_save_failed","request":request,"message":message})
                 } else if changes_language {
