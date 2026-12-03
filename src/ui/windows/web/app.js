@@ -292,6 +292,7 @@ function receiveOutputRetry({id,request,scope,status,message}) {
  syncOutputRetries();
 }
 let settingsOpener = null, settingsFocusReturn = null;
+let lcdConnectionReturn = null, lcdRouteRetry = null, lcdFocusReturn = null;
 let profileFileRequest=0, pendingProfileFile=null, profileFileResult=null;
 const busy = () => closing || !state || !!state.pending || commandPending || pendingProfileFile!==null || sceneActivation?.pending || savedSceneRequest !== null;
 const disabled = () => busy() ? 'disabled' : '';
@@ -363,6 +364,8 @@ function controlDisabled(node) {
  if(code==='revert-document')return !state || !(busy()||state.editor?.dirty||stagedDirty());
  if(code==='retry-document')return !state || !(busy()||error||state.error);
  if(node.dataset.enableBlocked!==undefined)return true;
+ if(code==='retry-lcd-route')return busy()||!lcdRouteRetry||lcdRouteRetry.previous!==view||
+  !lcdRouteAvailable(lcdRouteRetry.lcdRoute)||(view==='lcd'&&selectedLcdId()!==lcdRouteRetry.lcdRoute.device);
  if(['insert-palette-color','move-palette-earlier','move-palette-later'].includes(code)){
   if(busy()||!sceneUsesPalette(draft))return true;
   if(code==='insert-palette-color')return draft.colors.length>=8;
@@ -562,10 +565,11 @@ function reconcileSettings() {
   if(!startup?.error&&preferenceValue('startup')===undefined)applySettings();
  }else if(settingsInFlight==='set_ui_language')settingsInFlight=null;
 }
-function showError(message,fromCommand=false,{detail='',retrySearch=false,allowRetry=true}={}) {
+function showError(message,fromCommand=false,{detail='',retrySearch=false,retryLcdRoute=false,allowRetry=true}={}) {
  errorIsCommand=fromCommand;error=String(message);const box=$('#native-error');box.hidden=false;
  const recovery=retrySearch
   ?action(ui('Повторить поиск','Retry search'),'retry-startup-discovery',false,'id="startup-discovery-retry-error"')
+  :retryLcdRoute?action(ui('Повторить переход','Retry opening'),'retry-lcd-route',false,'id="retry-lcd-route"')
   :allowRetry?'<button class="button" data-action="retry-document" data-mutation>'+ui('Повторить','Retry')+'</button>':'';
  const details=detail?`<details><summary>${ui('Технические подробности','Technical details')}</summary><p>${esc(detail)}</p></details>`:'';
  box.innerHTML=`<button class="icon-button" data-action="dismiss-error" aria-label="${ui('Закрыть сообщение','Dismiss message')}">×</button><p>${esc(error)}</p>${stagedDirty()?`<button class="button" data-action="discard-fields">${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`:''}${recovery}${details}`;
@@ -1536,7 +1540,7 @@ function nativeProperties() {
  const argb=view==='devices'&&state.argbDevice
   ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
-  ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${binding==='unbound'?ui('Настроить привязку','Set up binding'):ui('Открыть подключение устройства','Open device connection')}</button>` : '';
+  ? `<button class="button"${view==='lcd'?' id="lcd-connection-properties"':''} data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${binding==='unbound'?ui('Настроить привязку','Set up binding'):ui('Открыть подключение устройства','Open device connection')}</button>` : '';
  const journal=view==='devices'&&journalDevice(editor.deviceId)?recoveryJournalButton(editor.deviceId):'';
  const copy=view==='devices'&&repair
   ? `<button class="button" data-action="copy-output-status" data-copy-output="${esc(editor.deviceId)}">${ui('Скопировать статус','Copy status')}</button><span id="output-copy-result" class="muted" role="status"></span>` : '';
@@ -2382,12 +2386,18 @@ function renderProfilePage() {
     + `<div class="native-property-actions">${action(ui('Отменить незавершённый ввод','Discard unfinished input'),'discard-page-fields')}</div>`;
   }
   const available = outputPageAvailable(view);
-  const actions = (available ? pageButton('connections',ui('Проверить подключение','Check connection')) : '')
+  const lcd=selectedLcdId();
+  const check=view==='lcd'
+   ?available?`<button id="lcd-connection-heading" class="button" data-view="connections" ${lcd?`data-connection-device="${esc(lcd)}" data-mutation ${disabled()}`:'disabled'}>${ui('Проверить подключение','Check connection')}</button>`:''
+   :available?pageButton('connections',ui('Проверить подключение','Check connection')):'';
+  const actions = check
    + (available && view==='lcd' ? pageButton('temperatures') : '') + pageButton('devices',ui('К устройствам','Back to Devices'));
   return heading(pages[view],available?ui('Настройки локального профиля.','Settings for the local profile.'):ui('В применённом профиле нет такого выхода.','The applied profile has no output of this type.'),actions)
    + nativeProperties();
  }
- return heading(pages[view],ui('Настройки локального профиля.','Settings for the local profile.'),pageButton('settings',ui('К настройкам','Back to Settings')))
+ const back=view==='connections'&&lcdRouteAvailable(lcdConnectionReturn)?pageButton('lcd',ui('К LCD','Back to LCD')):
+  pageButton('settings',ui('К настройкам','Back to Settings'));
+ return heading(pages[view],ui('Настройки локального профиля.','Settings for the local profile.'),back)
   + (advancedPage()?renderNativeForm():nativeProperties());
 }
 
@@ -2430,10 +2440,11 @@ function render() {
  const focusedDevice=view==='devices'?(node?.dataset?.deviceId??node?.closest?.('#device-properties')?.dataset?.inspectedDevice):null;
  const oldRows=focusedDevice?[...document.querySelectorAll('.device-list [data-device-id]')]:[];
  const headingFocused = node === $('#main h1');
- const returnKey = view==='settings' && headingFocused ? settingsFocusReturn : null;
+ const returnKey = headingFocused?(view==='settings'?settingsFocusReturn:view==='lcd'?lcdFocusReturn:null):null;
  const returnScene = view==='library' ? libraryReturnId : null;
  if(returnScene!==null)libraryReturnId=null;
  settingsFocusReturn = null;
+ lcdFocusReturn = null;
  const hiddenNavFocused = node?.closest?.('nav') && !outputPageAvailable(node.dataset.view);
  renderedOutputEditor = outputPage(view)&&state?.editor?.page===view?state.editor:null;
  setAttributeIfChanged($('#main'),'data-form-shell',['devices','sources'].includes(view)?view:'');
@@ -2775,7 +2786,33 @@ function finishSourceReset() {
  discardSourceEdits(next);
  return true;
 }
-function changeView(next, source, libraryEntryId=null) {
+function selectedLcdId() {
+ const editor=state?.editor;
+ if(editor?.page!=='lcd')return null;
+ const id=editor.deviceId;
+ return state.devices.some(device=>device.id===id&&device.role==='lcd')?id:null;
+}
+function lcdRouteAvailable(route,snapshot=state) {
+ return !!route&&!!snapshot&&snapshot.profileRevision===route.profile&&
+  snapshot.devices.some(device=>device.id===route.device&&device.role==='lcd');
+}
+function lcdRouteConfirmed(pending,snapshot) {
+ const route=pending.lcdRoute;
+ if(pending.next==='lcd')return snapshot.editor?.page==='lcd'&&snapshot.editor.deviceId===route.device;
+ const form=snapshot.nativeForm;
+ const selected=form?.fields.find(field=>field.id===connectionTargetField)?.value;
+ // The Connections target list starts with devices in applied profile order.
+ return form?.page==='connections'&&selected===String(snapshot.devices.findIndex(device=>device.id===route.device));
+}
+function showLcdRouteError(pending,detail='') {
+ lcdRouteRetry=lcdRouteAvailable(pending.lcdRoute)?pending:null;
+ showError(pending.next==='connections'
+  ?ui('Не удалось открыть подключение выбранного LCD.','Could not open the selected LCD connection.')
+  :ui('Не удалось вернуться к выбранному LCD.','Could not return to the selected LCD.'),
+  true,{detail,retryLcdRoute:!!lcdRouteRetry,allowRetry:false});
+ if(lcdRouteRetry)$('#retry-lcd-route')?.focus();
+}
+function changeView(next, source, libraryEntryId=null, retryRoute=null) {
  if(!Object.hasOwn(pages,next)||!outputPageAvailable(next)||next===view||closing||pendingView)return;
  if(view==='sources'){
   if(sourceReset||sourceLeave)return;
@@ -2783,6 +2820,13 @@ function changeView(next, source, libraryEntryId=null) {
   sourceNameRejected=false;
  }else if(pageHasEdits()||draftAction){showDraftBlock(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));return;}
  const previous=view;
+ const lcd=previous==='lcd'&&next==='connections'?selectedLcdId():null;
+ if(previous==='lcd'&&next==='connections'&&(!lcd||busy()))return;
+ const lcdRoute=retryRoute??(lcd?{device:lcd,profile:state.profileRevision,focus:focusKey(source)}:
+  previous==='connections'&&next==='lcd'&&lcdRouteAvailable(lcdConnectionReturn)?lcdConnectionReturn:null);
+ if(retryRoute&&(!lcdRouteAvailable(retryRoute)||(previous==='lcd'&&retryRoute.device!==lcd)))return;
+ if(previous==='connections'&&next!=='lcd')lcdConnectionReturn=null;
+ if(lcdRoute)lcdRouteRetry=null;
  const returningToEntry=previous==='editor'&&next==='library'&&libraryReturnId!==null;
  if(previous==='library'&&next==='editor')libraryReturnId=libraryEntryId;
  else if(previous==='editor'&&!returningToEntry)libraryReturnId=null;
@@ -2799,8 +2843,13 @@ function changeView(next, source, libraryEntryId=null) {
  view=next;render();
  if(!returningToEntry)focusHeading(true);
  if(!['library','editor'].includes(next)){
-  pendingView={previous,next,opener};
-  if(!send({op:'page',page:next,device:source?.dataset.connectionDevice})){view=previous;pendingView=null;render();focusHeading(true);}
+  const pending={previous,next,opener,lcdRoute};
+  pendingView=pending;
+  const device=lcdRoute?.device??source?.dataset.connectionDevice;
+  if(!send({op:'page',page:next,device})){
+   view=previous;pendingView=null;render();
+   if(lcdRoute)showLcdRouteError(pending);else focusHeading(true);
+  }
  } else settingsOpener=null;
  if(next==='editor')requestPreview();
 }
@@ -3202,7 +3251,11 @@ window.prismestraReceive = message => {
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
    sourceReset=null;
    settingsInFlight=null;
-   if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading(true);}
+   if(pendingView){
+    const pending=pendingView;
+    view=pending.previous;pendingView=null;render();focusHeading(true);
+    if(pending.lcdRoute){showLcdRouteError(pending,message.message);syncControls();return;}
+   }
    if(message.code==='startupDiscoveryRetry'){
     showError(ui('Не удалось повторить поиск устройств. Попробуйте снова, когда поиск станет доступен.',
      'Could not start device search. Try again when search is available.'),true,{detail:message.message,retrySearch:true});
@@ -3215,6 +3268,8 @@ window.prismestraReceive = message => {
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
   if(message.kind==='snapshot') {
+   if(pendingView?.lcdRoute&&lcdRouteAvailable(pendingView.lcdRoute,message.state)&&
+      !lcdRouteConfirmed(pendingView,message.state))return;
    if(pendingProfileFile?.request===null&&awaitingCommandAck)pendingProfileFile=null;
    const bindingSaved=connectionSave!==null&&message.connectionBindingSaved===connectionSave.request;
    if(Object.hasOwn(message,'connectionBindingSaved')&&!bindingSaved)return;
@@ -3251,9 +3306,23 @@ window.prismestraReceive = message => {
    if(acknowledged&&errorIsCommand&&!state.error){error='';errorIsCommand=false;$('#native-error').hidden=true;$('#native-error').innerHTML='';}
    if(!waitingForCommand){commandPending=false;nativeAwaitingAck=false;}
    if(pendingView){
-    if(pendingView.next==='settings')settingsFocusReturn=settingsOpener;
-    settingsOpener=pendingView.opener??null;
+    const pending=pendingView;
     pendingView=null;
+    if(pending.lcdRoute){
+     if(!lcdRouteAvailable(pending.lcdRoute)){
+      lcdConnectionReturn=null;
+      view=pending.previous;
+      render();
+      showLcdRouteError(pending);
+      return;
+     }
+     if(pending.next==='lcd'){
+      lcdFocusReturn=pending.lcdRoute.focus;
+      lcdConnectionReturn=null;
+     }else lcdConnectionReturn=pending.lcdRoute;
+    }
+    if(pending.next==='settings')settingsFocusReturn=settingsOpener;
+    settingsOpener=pending.opener??null;
    }
    reconcileDraftAction();
    reconcileSettings();
@@ -3664,8 +3733,11 @@ document.addEventListener('click',event=>{
   if(b.id!=='draft-feedback-retry')send({op:'retry_document'},true);
   else if(draftFeedback?.retry&&pendingDraftFault()&&!commandPending)sendDraftAction('retry_document');
   break;
+ case 'retry-lcd-route':
+  if(lcdRouteRetry?.previous===view)changeView(lcdRouteRetry.next,null,null,lcdRouteRetry.lcdRoute);
+  break;
  case 'classic':send({op:'classic',page:view},true);break;
- case 'dismiss-error':error='';errorIsCommand=false;$('#native-error').hidden=true;if(state)state.error=null;break;
+ case 'dismiss-error':lcdRouteRetry=null;error='';errorIsCommand=false;$('#native-error').hidden=true;if(state)state.error=null;break;
  case 'scene-file':return window.sceneFile?.open(draft,send,paintPixels);
  case 'open':case 'save':case 'export':requestProfileFile(b.dataset.action);break;
  case 'save-profile-copy':requestProfileFile('save_profile_copy');break;

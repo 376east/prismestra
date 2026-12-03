@@ -769,6 +769,45 @@ const repairButton=new Node();
 repairButton.dataset={view:'connections',connectionDevice:'selected-lcd'};
 events.click({target:{closest:()=>repairButton}});
 assert.deepEqual(commands.at(-1),{op:'page',page:'connections',device:'selected-lcd'});
+
+{
+ const devices=connectionDevices;
+ const profileRevision='two-lcds';
+ const selected={...connectionEditor,index:1,deviceId:'selected-lcd'};
+ const snapshot=(editor,nativeForm)=>vm.runInContext(
+  'window.prismestraReceive('+JSON.stringify({kind:'snapshot',state:{...initial,profileRevision,devices,editor,nativeForm}})+')',context);
+ const refuse=()=>vm.runInContext('window.prismestraReceive({kind:"error",message:"Busy fixture"})',context);
+ const press=(dataset,id)=>events.click({target:{closest:()=>({dataset,id,hasAttribute:()=>false})}});
+ const form=value=>({page:'connections',fields:[{id:1801,value,kind:'select',enabled:true,label:'Target',choices:[]}],actions:[],notes:[]});
+ vm.runInContext('pendingView=null;formStages.clear();view="lcd"',context);
+ snapshot(selected);
+ for(const origin of ['lcd-connection-heading','lcd-connection-properties']){
+  assert.match(mainMarkup,new RegExp('id="'+origin+'"[^>]*data-connection-device="selected-lcd"'));
+  press({view:'connections',connectionDevice:'selected-lcd'},origin);
+  const outbound={op:'page',page:'connections',device:'selected-lcd'};
+  assert.deepEqual(commands.at(-1),outbound);
+  snapshot(null,form('0'));
+  assert.equal(vm.runInContext('pendingView?.next',context),'connections');
+  refuse();
+  assert.equal(vm.runInContext('view',context),'lcd');
+  assert.match(find('#native-error').innerHTML,/data-action="retry-lcd-route"/);
+  assert.doesNotMatch(find('#native-error').innerHTML,/retry-document/);
+  press({action:'retry-lcd-route'},'retry-lcd-route');
+  assert.deepEqual(commands.at(-1),outbound);
+  snapshot(null,form('1'));
+  assert.match(mainMarkup,/data-view="lcd">К LCD/);
+  press({view:'lcd'});
+  const inbound={op:'page',page:'lcd',device:'selected-lcd'};
+  assert.deepEqual(commands.at(-1),inbound);
+  document.activeElement=find('#main h1');
+  snapshot({...selected,index:0,deviceId:'first-lcd'});
+  assert.equal(vm.runInContext('pendingView?.next',context),'lcd');
+  snapshot(selected);
+  assert.equal(document.activeElement,find('#'+origin),'return restores the exact entry button');
+  assert.equal(vm.runInContext('state.editor.deviceId',context),'selected-lcd');
+ }
+}
+console.log('PASS: both LCD connection entry points retry and return by logical ID, with focus restored after acknowledgement');
 vm.runInContext('window.prismestraReceive({kind:"error",message:"Target unavailable"})',context);
 assert.equal(vm.runInContext('view',context),'lcd','a rejected target restores the source page');
 context.payload.state.editor.deviceId='draft-only';
