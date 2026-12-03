@@ -67,6 +67,7 @@ function setRoom(shot, room) {
 function connectScenePreview() {
   const scene = document.getElementById('scene');
   const frame = scene.querySelector('.scene-frame');
+  const pause = frame.querySelector('.scene-pause');
   const shots = scene.querySelectorAll('.scene-shot');
   const poster = shots[0].querySelector('picture img');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -84,6 +85,7 @@ function connectScenePreview() {
   let timer;
   let nextAt;
   let holdUntil = 0;
+  let pausedByUser = false;
 
   async function fitCurrentRoom() {
     const shot = shots[visible];
@@ -101,7 +103,8 @@ function connectScenePreview() {
   }
 
   function syncMotion() {
-    const stopped = !onScreen || document.hidden || reducedMotion.matches;
+    const stopped = !onScreen || document.hidden || reducedMotion.matches || pausedByUser;
+    pause.hidden = reducedMotion.matches;
     scene.toggleAttribute('data-motion-stopped', stopped);
     clearTimeout(timer);
     const targetTier = tier();
@@ -166,6 +169,11 @@ function connectScenePreview() {
     }, Math.max(0, nextAt - performance.now(), holdUntil - performance.now()));
   }
 
+  pause.addEventListener('click', () => {
+    pausedByUser = !pausedByUser;
+    pause.setAttribute('aria-pressed', String(pausedByUser));
+    syncMotion();
+  });
   scene.addEventListener('change', event => {
     if (!event.target.matches('.scene-choice') || reducedMotion.matches) return;
     holdUntil = performance.now() + sceneHoldMs;
