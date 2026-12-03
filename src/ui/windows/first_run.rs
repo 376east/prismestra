@@ -63,6 +63,7 @@ pub(super) struct Startup {
     unknown_openrgb_controller: bool,
     handover: Option<JoinHandle<Result<(), String>>>,
     worker: Worker,
+    observing_sensor_draft: bool,
     applying: Option<Applying>,
     restoring: Option<u64>,
 }
@@ -85,6 +86,7 @@ impl Startup {
             unknown_openrgb_controller: false,
             handover: None,
             worker: Worker::default(),
+            observing_sensor_draft: false,
             applying: None,
             restoring: None,
         }
@@ -103,13 +105,14 @@ impl Startup {
     }
 
     pub(super) fn profile_open_requested(&mut self, portable: bool) {
-        if self.coordinator.profile_open_requested(portable) {
+        if self.coordinator.profile_open_requested(portable) || self.observing_sensor_draft {
             self.unconfigured_argb.clear();
             self.cancel_work();
         }
     }
 
     fn cancel_work(&mut self) {
+        self.observing_sensor_draft = false;
         self.discovery_diagnostics.clear();
         self.unknown_openrgb_controller = false;
         self.worker.cancel();
@@ -120,6 +123,45 @@ impl Startup {
     }
     pub(super) fn configuring(&self) -> bool {
         self.applying.is_some() || self.restoring.is_some()
+    }
+
+    fn cancel_before_plan(
+        &mut self,
+        reason: CancellationReason,
+        sensor_only: bool,
+        observation_conflict: Option<CancellationReason>,
+    ) {
+        if matches!(
+            reason,
+            CancellationReason::ProfileDirty | CancellationReason::EditorDirty
+        ) && sensor_only
+            && self.worker.scanning_without_plan()
+        {
+            if let Some(conflict) = observation_conflict {
+                self.cancel(conflict);
+            } else {
+                // Discarding the editor draft cannot re-enable writes for this pass.
+                self.coordinator.cancel(reason);
+                self.observing_sensor_draft = true;
+            }
+        } else {
+            self.cancel(reason);
+        }
+    }
+
+    fn poll_sensor_draft_observation(&mut self) -> bool {
+        let inventory = self.worker.poll_inventory();
+        if self.worker.is_idle() {
+            self.observing_sensor_draft = false;
+        }
+        if let Some(inventory) = inventory {
+            self.refresh_argb_preview(
+                &inventory.unconfigured_argb,
+                inventory.openrgb_inventory_complete,
+            );
+            return true;
+        }
+        false
     }
 
     fn needs_report(&self, intent: IntentReceipt) -> bool {
@@ -172,6 +214,18 @@ fn discovery_setup_ref() -> Option<String> {
         write!(reference, "{byte:02x}").expect("writing to a String");
     }
     Some(reference)
+}
+
+fn sensor_only_draft(applied: &Document, editor: Option<&crate::ui::editor::Editor>) -> bool {
+    editor.is_some_and(|editor| {
+        let draft = &editor.document;
+        editor.page == Page::Temperatures
+            && draft.temperatures != applied.temperatures
+            && draft.version == applied.version
+            && draft.lighting == applied.lighting
+            && draft.ambient == applied.ambient
+            && draft.lcd == applied.lcd
+    })
 }
 
 impl App {
@@ -294,12 +348,11 @@ impl App {
         Ok(())
     }
 
-    fn startup_cancel_reason(
+    fn startup_cancellation_checks(
         &self,
         path_changed: bool,
         context_changed: bool,
-        document_changed: impl FnOnce() -> bool,
-    ) -> Option<CancellationReason> {
+    ) -> CancellationChecks {
         CancellationChecks {
             profile_dirty: self.dirty,
             editor_dirty: self.editor_dirty,
@@ -309,26 +362,48 @@ impl App {
             connection_switching: self.connection_switching(),
             connection_scan_active: !self.connections.scan.is_idle(),
         }
-        .reason(document_changed, || self.guard_connections_close().is_err())
     }
 
     fn tracked_startup_cancel_reason(&self) -> Option<CancellationReason> {
         let coordinator = &self.first_run.coordinator;
-        self.startup_cancel_reason(
+        self.startup_cancellation_checks(
             coordinator.path_changed(self.path.as_deref()),
             coordinator.context_changed(self.context_revision),
+        )
+        .reason(
             || coordinator.document_changed(self.runtime.document()),
+            || self.guard_connections_close().is_err(),
         )
     }
 
+    fn tracked_observation_cancel_reason(&self) -> Option<CancellationReason> {
+        let coordinator = &self.first_run.coordinator;
+        self.startup_cancellation_checks(
+            coordinator.path_changed(self.path.as_deref()),
+            coordinator.context_changed(self.context_revision),
+        )
+        .observation_reason(
+            || coordinator.document_changed(self.runtime.document()),
+            || self.guard_connections_close().is_err(),
+        )
+        .or_else(|| {
+            self.runtime
+                .pending_configuration()
+                .then_some(CancellationReason::DocumentChanged)
+        })
+    }
+
     fn pending_plan_cancel_reason(&self, pending: &Applying) -> Option<CancellationReason> {
-        self.startup_cancel_reason(
+        self.startup_cancellation_checks(
             self.path.as_ref() != Some(&pending.path),
             pending.context != self.context_revision,
+        )
+        .reason(
             || {
                 self.runtime.document() != &pending.previous_document
                     && self.runtime.document() != &pending.plan.document
             },
+            || self.guard_connections_close().is_err(),
         )
     }
 
@@ -393,6 +468,23 @@ impl App {
     }
 
     fn advance_first_run(&mut self) -> Result<bool, String> {
+        if self.first_run.observing_sensor_draft {
+            if self.shutdown.active() {
+                self.first_run.cancel(CancellationReason::Shutdown);
+                return Ok(true);
+            }
+            if let Some(reason) = self.tracked_observation_cancel_reason() {
+                self.first_run.cancel(reason);
+                return Ok(true);
+            }
+            if self.editor_dirty
+                && !sensor_only_draft(self.runtime.document(), self.editor.as_ref())
+            {
+                self.first_run.cancel(CancellationReason::ProfileDirty);
+                return Ok(true);
+            }
+            return Ok(self.first_run.poll_sensor_draft_observation());
+        }
         // Always reap cancellation, including when the editor is closed or Stop was selected.
         if !self.first_run.coordinator.active() || self.shutdown.active() {
             self.first_run.worker.cancel();
@@ -536,7 +628,16 @@ impl App {
         if self.first_run.applying.is_none()
             && let Some(reason) = self.tracked_startup_cancel_reason()
         {
-            self.first_run.cancel(reason);
+            let sensor_only = self.editor_dirty
+                && !self.runtime.pending_configuration()
+                && sensor_only_draft(self.runtime.document(), self.editor.as_ref());
+            let conflict = if sensor_only {
+                self.tracked_observation_cancel_reason()
+            } else {
+                None
+            };
+            self.first_run
+                .cancel_before_plan(reason, sensor_only, conflict);
             self.set_first_run_status(
                 "cancelled",
                 "Автонастройка остановлена: сохраняю ваши текущие правки.",
@@ -785,6 +886,128 @@ impl App {
 mod tests {
     use super::*;
     use crate::devices::Driver;
+
+    #[test]
+    fn sensor_draft_keeps_the_running_sdk_read_without_admitting_a_plan() {
+        use crate::app::{
+            device_setup,
+            first_run::{Discovery, openrgb_peer::Peer},
+            lighting_bindings::discovery::{Target, openrgb_autodiscovery_factory},
+            sensors::{Source, Value},
+        };
+        use std::{sync::mpsc, time::Duration};
+
+        let (_fixture, profile, state, _) = crate::app::installed::tests::fresh_profile();
+        let mut applied = Document::load(&profile).unwrap();
+        applied.temperatures.sources.push(Source {
+            key: "old-sensor".into(),
+            value: Value::Sensor {
+                input: "test-input".into(),
+            },
+        });
+        applied.save(&profile).unwrap();
+        let local = state.join("lighting-local.json");
+        let before_profile = std::fs::read(&profile).unwrap();
+        let before_local = std::fs::read(&local).unwrap();
+        let peer = Peer::new(false);
+        let endpoint = peer.endpoint;
+        let (release, waiting) = mpsc::channel();
+        let mut startup = Startup::new(true);
+        startup
+            .coordinator
+            .retry_search(&applied, &profile, 1, Instant::now());
+        startup.coordinator.record_search_started();
+        startup.worker.start_fixture_scan(move |cancel| {
+            waiting.recv().map_err(|error| error.to_string())?;
+            let target =
+                Target::Device(device_setup::preset("openrgb-controller")?.device("fixture")?);
+            let inventory = openrgb_autodiscovery_factory(endpoint)(target, cancel)?;
+            assert_eq!(inventory.candidates.len(), 1);
+            let discovery = Discovery::from(inventory);
+            assert!(discovery.openrgb_inventory_complete);
+            Ok(discovery)
+        });
+
+        let mut editor = crate::ui::editor::Editor {
+            document: applied.clone(),
+            page: Page::Temperatures,
+            index: 0,
+        };
+        editor.set("key", "new-sensor").unwrap();
+        let sensor_only = sensor_only_draft(&applied, Some(&editor));
+        assert!(sensor_only);
+        editor.document.lighting.scene.brightness = (applied.lighting.scene.brightness + 1) % 101;
+        assert!(!sensor_only_draft(&applied, Some(&editor)));
+        editor.document.lighting.scene.brightness = applied.lighting.scene.brightness;
+        startup.cancel_before_plan(CancellationReason::ProfileDirty, sensor_only, None);
+        assert!(startup.observing_sensor_draft);
+        assert_eq!(startup.coordinator.phase(), Phase::Cancelled);
+        assert!(!startup.coordinator.active());
+        assert!(!startup.configuring());
+        release.send(()).unwrap();
+
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if startup.poll_sensor_draft_observation() {
+                break;
+            }
+            assert!(
+                startup.observing_sensor_draft && Instant::now() < until,
+                "SDK6 read did not return"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(startup.drained());
+        assert!(!startup.observing_sensor_draft);
+        assert!(!startup.coordinator.active());
+        assert!(startup.worker.poll().is_none());
+        assert!(startup.applying.is_none());
+        assert_eq!(editor.document.temperatures.sources[0].key, "new-sensor");
+        let calls = peer.calls.lock().unwrap();
+        assert!(calls.iter().any(|call| call.1 == 1));
+        assert!(calls.iter().all(|call| matches!(call.1, 0 | 1 | 40 | 52)));
+        assert_eq!(std::fs::read(&profile).unwrap(), before_profile);
+        assert_eq!(std::fs::read(&local).unwrap(), before_local);
+    }
+
+    #[test]
+    fn sensor_draft_does_not_keep_observation_for_stale_or_conflicting_context() {
+        let (_fixture, profile, _, _) = crate::app::installed::tests::fresh_profile();
+        let applied = Document::load(&profile).unwrap();
+        for (context_changed, connection_edits, expected) in [
+            (true, false, CancellationReason::ContextChanged),
+            (false, true, CancellationReason::ConnectionEdits),
+        ] {
+            let checks = CancellationChecks {
+                profile_dirty: true,
+                editor_dirty: true,
+                profile_open_pending: false,
+                path_changed: false,
+                context_changed,
+                connection_switching: false,
+                connection_scan_active: false,
+            };
+            assert_eq!(
+                checks.reason(|| false, || connection_edits),
+                Some(CancellationReason::ProfileDirty)
+            );
+            let conflict = checks.observation_reason(|| false, || connection_edits);
+            assert_eq!(conflict, Some(expected));
+            let mut startup = Startup::new(true);
+            startup
+                .coordinator
+                .retry_search(&applied, &profile, 1, Instant::now());
+            startup
+                .worker
+                .start_fixture_scan(|_| Ok(Default::default()));
+            startup.cancel_before_plan(CancellationReason::ProfileDirty, true, conflict);
+            assert!(!startup.observing_sensor_draft);
+            assert_eq!(startup.coordinator.phase(), Phase::Cancelled);
+            assert_eq!(startup.coordinator.cancellation_reason(), Some(expected));
+            assert!(startup.worker.poll_inventory().is_none());
+            assert!(startup.worker.poll().is_none());
+        }
+    }
 
     #[test]
     fn cancelled_startup_reports_new_intent_without_losing_the_first_reason() {
