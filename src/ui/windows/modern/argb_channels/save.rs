@@ -23,7 +23,16 @@ struct Offer {
 
 struct PendingSave {
     request: Request,
+    context: u64,
+    target: Target,
     worker: JoinHandle<Result<ConfirmedZoneSize, String>>,
+}
+
+struct DiscoveryReadback {
+    device: String,
+    context: u64,
+    target: Target,
+    topology: String,
 }
 
 #[derive(Default)]
@@ -31,6 +40,7 @@ pub(in super::super) struct Session {
     revision: u64,
     offer: Option<Offer>,
     pending: Option<PendingSave>,
+    discovery_readback: Option<DiscoveryReadback>,
 }
 
 impl Session {
@@ -51,16 +61,27 @@ impl Session {
         inventory: ChannelInventory,
         writer: Option<ZoneSizeWriter>,
     ) -> Value {
-        let reason =
-            if !valid_hash(&inventory.topology) || !target.accepts_topology(&inventory.topology) {
-                Some("inventoryChanged")
-            } else if writer.is_none() {
-                Some("backendUnavailable")
-            } else if !inventory.channels.iter().any(ZoneChannel::can_save) {
-                Some("unsupportedTopology")
-            } else {
-                None
-            };
+        // A setupRef can outlive a protected Save. Only its own confirmed map
+        // can supersede the discovery snapshot, and it still requires this SDK read.
+        let accepted = self
+            .discovery_readback
+            .as_ref()
+            .filter(|saved| {
+                saved.device == device && saved.context == context && saved.target == target
+            })
+            .map_or_else(
+                || target.accepts_topology(&inventory.topology),
+                |saved| saved.topology == inventory.topology,
+            );
+        let reason = if !valid_hash(&inventory.topology) || !accepted {
+            Some("inventoryChanged")
+        } else if writer.is_none() {
+            Some("backendUnavailable")
+        } else if !inventory.channels.iter().any(ZoneChannel::can_save) {
+            Some("unsupportedTopology")
+        } else {
+            None
+        };
         let writable = reason.is_none();
         let mut channels = json!(inventory.channels);
         if let Some(items) = channels.as_array_mut() {
@@ -124,6 +145,28 @@ impl Session {
         };
         Ok((operation, self.offer.take().unwrap().writer))
     }
+
+    fn finish(
+        &mut self,
+        request: &Request,
+        context: u64,
+        target: Target,
+        result: Result<ConfirmedZoneSize, String>,
+    ) -> Value {
+        if matches!(target, Target::Discovered { .. })
+            && let Ok(confirmed) = &result
+            && confirms_request(request, confirmed)
+            && confirmed.controller == target.identity()
+        {
+            self.discovery_readback = Some(DiscoveryReadback {
+                device: request.device.clone(),
+                context,
+                target,
+                topology: confirmed.topology.clone(),
+            });
+        }
+        reply(request, result)
+    }
 }
 
 fn apply(writer: ZoneSizeWriter, operation: ZoneSizeRequest) -> Result<ConfirmedZoneSize, String> {
@@ -136,12 +179,15 @@ fn apply(writer: ZoneSizeWriter, operation: ZoneSizeRequest) -> Result<Confirmed
     Ok(confirmed)
 }
 
+fn confirms_request(request: &Request, confirmed: &ConfirmedZoneSize) -> bool {
+    confirmed.zone == request.zone
+        && confirmed.leds == request.leds
+        && valid_hash(&confirmed.topology)
+}
+
 fn reply(request: &Request, result: Result<ConfirmedZoneSize, String>) -> Value {
     let result = result.and_then(|confirmed| {
-        if confirmed.zone == request.zone
-            && confirmed.leds == request.leds
-            && valid_hash(&confirmed.topology)
-        {
+        if confirms_request(request, &confirmed) {
             Ok(confirmed)
         } else {
             Err("OpenRGB не подтвердил новый размер выбранного канала.".into())
@@ -184,11 +230,11 @@ pub(in super::super) fn request(state: &State, request: Request) -> Result<(), S
             .try_borrow_mut()
             .map_err(|_| "Интерфейс занят")?;
         let session = slot.as_mut().ok_or("Нет интерфейса")?;
-        session
-            .argb_save
-            .admit(&request, app.context_revision, &current)
+        let context = app.context_revision;
+        let (operation, writer) = session.argb_save.admit(&request, context, &current)?;
+        Ok((operation, writer, context, current))
     })();
-    let (operation, writer) = match result {
+    let (operation, writer, context, target) = match result {
         Ok(value) => value,
         Err(message) => return send(state, &reply(&request, Err(message))),
     };
@@ -198,7 +244,12 @@ pub(in super::super) fn request(state: &State, request: Request) -> Result<(), S
     match worker {
         Ok(worker) => {
             let mut slot = state.modern_session.borrow_mut();
-            slot.as_mut().unwrap().argb_save.pending = Some(PendingSave { request, worker });
+            slot.as_mut().unwrap().argb_save.pending = Some(PendingSave {
+                request,
+                context,
+                target,
+                worker,
+            });
             Ok(())
         }
         Err(_) => send(
@@ -227,11 +278,23 @@ pub(in super::super) fn maintain(state: &State) {
         }
         session.argb_save.pending.take().unwrap()
     };
+    let PendingSave {
+        request,
+        context,
+        target,
+        worker,
+    } = worker;
     let result = worker
-        .worker
         .join()
         .unwrap_or_else(|_| Err("Сохранение прервано. Проверьте текущий размер канала.".into()));
-    let _ = send(state, &reply(&worker.request, result));
+    let response = {
+        let mut slot = state.modern_session.borrow_mut();
+        let Some(session) = slot.as_mut() else {
+            return;
+        };
+        session.argb_save.finish(&request, context, target, result)
+    };
+    let _ = send(state, &response);
 }
 
 #[cfg(test)]
@@ -352,6 +415,127 @@ mod tests {
         assert_eq!(changed["channels"][0]["leds"], 27);
         assert_eq!(changed["channels"][0]["canSave"], false);
         assert!(changed["revision"].is_null());
+    }
+
+    #[test]
+    fn reopen_discovered_argb_accepts_only_the_same_confirmed_readback_with_a_fresh_writer() {
+        let reference = "argb-discovery:fixture";
+        let target = Target::Discovered {
+            identity: "a".repeat(64),
+            topology: "c".repeat(64),
+        };
+        let before = || {
+            let mut snapshot = inventory();
+            snapshot.channels[1].leds = 0;
+            snapshot.channels[1].empty_manual = true;
+            snapshot
+        };
+        let after = || {
+            let mut snapshot = before();
+            snapshot.topology = "d".repeat(64);
+            snapshot.channels[0].leds = 8;
+            snapshot.channels[0].empty_manual = false;
+            snapshot
+        };
+        let writer: ZoneSizeWriter = Arc::new(|message| {
+            Ok(ConfirmedZoneSize {
+                controller: message.controller,
+                topology: "d".repeat(64),
+                zone: message.zone,
+                leds: message.leds,
+            })
+        });
+        let mut session = Session::default();
+        let ready = session.inventory(
+            reference.into(),
+            16,
+            9,
+            target.clone(),
+            before(),
+            Some(writer.clone()),
+        );
+        let old = Request {
+            device: reference.into(),
+            request: 17,
+            revision: ready["revision"].as_str().unwrap().into(),
+            zone: 0,
+            leds: 8,
+        };
+        let (operation, authorized_writer) = session.admit(&old, 9, &target).unwrap();
+        let confirmed = apply(authorized_writer, operation).unwrap();
+        let failed_readback = ConfirmedZoneSize {
+            controller: confirmed.controller.clone(),
+            topology: confirmed.topology.clone(),
+            zone: confirmed.zone,
+            leds: 7,
+        };
+        assert_eq!(
+            session.finish(&old, 9, target.clone(), Ok(failed_readback))["status"],
+            "failed"
+        );
+        let unconfirmed = session.inventory(
+            reference.into(),
+            18,
+            9,
+            target.clone(),
+            after(),
+            Some(writer.clone()),
+        );
+        assert_eq!(unconfirmed["reason"], "inventoryChanged");
+        assert_eq!(
+            session.finish(&old, 9, target.clone(), Ok(confirmed))["status"],
+            "saved"
+        );
+
+        let missing_writer =
+            session.inventory(reference.into(), 18, 9, target.clone(), after(), None);
+        assert_eq!(missing_writer["reason"], "backendUnavailable");
+        for (reference, context, current) in [
+            (reference, 10, after()),
+            ("argb-discovery:another", 9, after()),
+            (reference, 9, before()),
+        ] {
+            let stale = session.inventory(
+                reference.into(),
+                19,
+                context,
+                target.clone(),
+                current,
+                Some(writer.clone()),
+            );
+            assert_eq!(stale["reason"], "inventoryChanged");
+            assert!(stale["revision"].is_null());
+        }
+        let mut mismatched = after();
+        mismatched.topology = "e".repeat(64);
+        let stale = session.inventory(
+            reference.into(),
+            20,
+            9,
+            target.clone(),
+            mismatched,
+            Some(writer.clone()),
+        );
+        assert_eq!(stale["reason"], "inventoryChanged");
+        let reread = session.inventory(
+            reference.into(),
+            21,
+            9,
+            target.clone(),
+            after(),
+            Some(writer),
+        );
+        assert_eq!(reread["writable"], true);
+        assert_eq!(reread["channels"][0]["canSave"], false);
+        assert_eq!(reread["channels"][1]["canSave"], true);
+        assert!(session.admit(&old, 9, &target).is_err());
+        let next = Request {
+            zone: 1,
+            revision: reread["revision"].as_str().unwrap().into(),
+            ..old
+        };
+        let (operation, _) = session.admit(&next, 9, &target).unwrap();
+        assert_eq!(operation.expected_topology, "d".repeat(64));
     }
 
     #[test]
