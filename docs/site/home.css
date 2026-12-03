@@ -133,13 +133,17 @@
   content: "";
   position: absolute;
   inset: 0;
-  background-color: #b477f2;
+  background-color: #ff343d;
+  /* Fit the spectrum across a light zone, including in the still poster. */
   background-image: repeating-linear-gradient(90deg,
-    #b477f2 0cqw, #f681b1 18cqw, #ffb56f 33cqw, #f66eaa 51cqw,
-    #8d87ff 70cqw, #77c8ff 85cqw, #b477f2 100cqw);
+    #ff343d 0cqw, #ff8a24 4.75cqw, #ffe439 9.5cqw, #5bf23b 14.25cqw,
+    var(--site-accent) 19cqw, #416bff 23.75cqw, #a04fff 28.5cqw, #ff343d 34cqw);
+}
+#scene-rainbow:checked ~ .scene-frame .scene-light::before {
+  --light-travel: -34cqw;
 }
 #scene-breathing:checked ~ .scene-frame .scene-light::before {
-  background: #5b9fff;
+  background: var(--site-accent);
 }
 #scene-miami:checked ~ .scene-frame .scene-light::before {
   background-color: #a76df4;
@@ -147,7 +151,7 @@
   background-image: repeating-linear-gradient(105deg,
     #4f317b 0cqw, #813ca1 11cqw, #f560bd 21cqw, #ffa1d6 26cqw,
     #c16aee 35cqw, #634191 47cqw, #425b9d 58cqw, #5cbdfb 66cqw,
-    #93d9ff 71cqw, #617cdd 82cqw, #4f317b 96.5926cqw);
+    var(--site-accent) 71cqw, #617cdd 82cqw, #4f317b 96.5926cqw);
 }
 @media (prefers-reduced-motion: no-preference) {
   .scene-light::before {
@@ -165,7 +169,7 @@
     animation-play-state: paused;
   }
 }
-@keyframes light-travel { to { transform: translateX(-50%); } }
+@keyframes light-travel { to { transform: translateX(var(--light-travel, -50%)); } }
 @keyframes light-breathing { 50% { opacity: .42; } }
 @media (prefers-reduced-motion: reduce) {
   .scene-frame { --room-fade: 0s; }
