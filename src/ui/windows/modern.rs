@@ -310,7 +310,7 @@ pub(super) struct Session {
     lcd_layout_preview: Option<scene_files::Layout>,
     preview: Option<crate::runtime::scene::Renderer>,
     editor_preview_visible: bool,
-    footer_preview: Option<(Scene, Value)>,
+    footer_preview: Option<(Scene, FooterFrames)>,
     footer_canvas: crate::devices::Canvas,
     canvas: crate::devices::Canvas,
     detailed_canvas: crate::devices::Canvas,
@@ -671,21 +671,65 @@ fn render_scene_poster(
 }
 fn sync_preview_inputs(app: &App, renderer: &mut crate::runtime::scene::Renderer) {
     let effect = renderer.scene().effect;
-    if effect.uses_audio() {
-        renderer.set_audio(app.runtime.read(|runtime| runtime.audio_input()));
+    sample_preview_inputs(app, effect)(renderer);
+}
+
+fn sample_preview_inputs(
+    app: &App,
+    effect: crate::lighting::scene::Effect,
+) -> impl Fn(&mut crate::runtime::scene::Renderer) {
+    let (audio, reactive, context) = (
+        effect.uses_audio(),
+        effect.uses_reactive(),
+        effect.uses_context(),
+    );
+    let now = crate::clock::monotonic_us();
+    let sampled = (audio || reactive || context).then(|| {
+        app.runtime.read(|runtime| {
+            (
+                audio.then(|| runtime.audio_input()),
+                reactive.then(|| runtime.reactive_input()),
+                context.then(|| runtime.scene_context(effect, now, super::wall())),
+            )
+        })
+    });
+    move |renderer| {
+        if let Some((audio, reactive, context)) = &sampled {
+            if let Some(input) = audio {
+                renderer.set_audio(*input);
+            }
+            if let Some(input) = reactive {
+                renderer.set_reactive(input.clone(), now);
+            }
+            if let Some(input) = context {
+                renderer.set_context(*input);
+            }
+        }
     }
-    if effect.uses_reactive() {
-        renderer.set_reactive(
-            app.runtime.read(|runtime| runtime.reactive_input()),
-            crate::clock::monotonic_us(),
-        );
-    }
-    if effect.uses_context() {
-        let input = app.runtime.read(|runtime| {
-            runtime.scene_context(effect, crate::clock::monotonic_us(), super::wall())
-        });
-        renderer.set_context(input);
-    }
+}
+
+#[derive(PartialEq)]
+struct FooterFrames {
+    applied: Value,
+    full: Value,
+}
+
+fn render_footer_frames(
+    scene: &Scene,
+    canvas: &crate::devices::Canvas,
+    prepare: impl Fn(&mut crate::runtime::scene::Renderer),
+) -> FooterFrames {
+    let applied = render_scene_poster(scene, canvas, 1.0, &prepare).unwrap_or(Value::Null);
+    let full = if scene.brightness == 100 {
+        applied.clone()
+    } else {
+        let full = Scene {
+            brightness: 100,
+            ..scene.clone()
+        };
+        render_scene_poster(&full, canvas, 1.0, prepare).unwrap_or(Value::Null)
+    };
+    FooterFrames { applied, full }
 }
 
 impl Session {
@@ -701,10 +745,11 @@ impl Session {
         if scene_changed
             || refresh_inputs && self.last_native_send.elapsed() >= Duration::from_millis(250)
         {
-            let frame = render_scene_poster(scene, &self.footer_canvas, 1.0, |renderer| {
-                sync_preview_inputs(app, renderer);
-            })
-            .unwrap_or(Value::Null);
+            let frame = render_footer_frames(
+                scene,
+                &self.footer_canvas,
+                sample_preview_inputs(app, effect),
+            );
             frame_changed = scene_changed
                 || self
                     .footer_preview
@@ -715,7 +760,8 @@ impl Session {
         if (snapshot || frame_changed)
             && let Some((_, frame)) = &self.footer_preview
         {
-            value["state"]["footerPreview"] = frame.clone();
+            value["state"]["footerPreview"] = frame.applied.clone();
+            value["state"]["footerPreviewFull"] = frame.full.clone();
         }
     }
 }
@@ -2675,7 +2721,11 @@ mod tests {
         let breathing = render_scene_poster(&scene, &canvas, 1.0, |_| {}).unwrap();
         assert_ne!(rainbow, breathing);
         scene.brightness = 0;
-        let dark = render_scene_poster(&scene, &canvas, 1.0, |_| {}).unwrap();
+        let unchanged = scene.clone();
+        let FooterFrames {
+            applied: dark,
+            full,
+        } = render_footer_frames(&scene, &canvas, |_| {});
         assert_ne!(breathing, dark);
         assert!(
             dark["colors"]
@@ -2684,6 +2734,21 @@ mod tests {
                 .iter()
                 .all(|pixel| pixel.as_u64() == Some(0))
         );
+        assert_eq!(scene, unchanged);
+        assert_eq!(full["width"], dark["width"]);
+        assert_eq!(full["height"], dark["height"]);
+        assert!(
+            full["colors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|pixel| pixel.as_u64().unwrap() > 0)
+        );
+
+        scene.brightness = 100;
+        let full_brightness = render_footer_frames(&scene, &canvas, |_| {});
+        assert_eq!(full_brightness.applied, full);
+        assert_eq!(full_brightness.full, full);
     }
 
     #[test]
