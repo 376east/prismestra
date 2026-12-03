@@ -2903,10 +2903,6 @@ document.addEventListener('change',event=>{
  if(input.id==='library-effect'){libraryEffect=input.value;libraryLimit=libraryPageSize;render();return;}
  if(input.dataset.nativeField!==undefined){if(['text','secret'].includes(input.dataset.nativeKind)){stageText(input);return;}if(nativeControlDisabled(input))return;send({op:'native_field',id:input.dataset.nativeField,value:input.dataset.nativeKind==='checkbox'?String(input.checked):input.value},true);return;}
  if(busy())return;
- if(input.id==='device-look-effect'){
-  if(!input.value||deviceLookEffectOptions().some(effect=>effect.id===input.value))setDeviceLook({effect:input.value||null});
-  return;
- }
  if(input.id==='lcd-fresh-reading'){
   const selected=input.value;
   input.value='';
@@ -2933,6 +2929,10 @@ document.addEventListener('change',event=>{
   $('#scene-parameters').innerHTML=sceneParameters();
   refreshDeviceLook();
   editDraft();
+  return;
+ }
+ if(input.id==='device-look-effect'){
+  if(!input.value||deviceLookEffectOptions().some(effect=>effect.id===input.value))setDeviceLook({effect:input.value||null});
   return;
  }
  if(input.dataset.group){send({op:'groups',...state.groups,[input.dataset.group]:input.checked},true);return;}
