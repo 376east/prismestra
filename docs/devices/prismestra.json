@@ -220,6 +220,8 @@
       "source": "https://github.com/376east/prismestra/blob/550017bb09f933a653ef113290c55137b469cf78/docs/validation/surplife-153.json",
       "route": "Pre-integration E104 probe",
       "status": "verified",
+      "note": "The hardware check confirmed one LED position.",
+      "noteRu": "Физическая проверка подтвердила одну позицию светодиода.",
       "detail": "In a hardware check, a test frame lit the first LED on a 153-LED, single-segment strip. The check covered one position.",
       "detailRu": "В тесте на ленте из 153 светодиодов загорелся первый светодиод. Проверили одну позицию."
     },

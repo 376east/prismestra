@@ -144,6 +144,7 @@
 
 .device-results:not(:empty) { margin-top: 1rem; }
 .device-page #count { padding-block: .5rem 1rem; color: var(--catalog-muted); overflow-wrap: anywhere; }
+.device-page #report-missing-info { color: var(--catalog-muted); max-width: 60ch; }
 .device-page #report-missing,
 .device-help-links a {
   display: inline-flex;

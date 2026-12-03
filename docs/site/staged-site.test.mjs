@@ -102,6 +102,8 @@ for (const lang of ['en', 'ru']) {
     assert.equal(retry.hidden, false);
     assert.match(count.textContent, partial);
     assert.equal(ids.get('report-missing').hidden, false);
+    assert.equal(ids.get('report-missing-info').hidden, false);
+    assert.match(ids.get('report-missing-info').textContent, lang === 'ru' ? /публичным.*GitHub.*английской форме/ : /public.*GitHub account/);
     await ids.get('filters').listeners.get('submit')({ preventDefault() {} });
     assert.equal(retry.hidden, false, 'another failure remains retryable');
     assert.match(count.textContent, partial);
@@ -109,6 +111,7 @@ for (const lang of ['en', 'ru']) {
     assert.equal(retry.hidden, true);
     assert.doesNotMatch(count.textContent, partial);
     assert.equal(ids.get('report-missing').hidden, true);
+    assert.equal(ids.get('report-missing-info').hidden, true);
     assert.equal(ids.get('results').childNodes[0].childNodes[0].textContent, 'Fixture X741 Keyboard');
     assert.equal(ids.get('query').value, 'X741');
     assert.equal(history.mock.calls.at(-1).arguments.at(-1).search, '?q=X741');
