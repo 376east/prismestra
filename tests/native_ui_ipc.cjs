@@ -2565,6 +2565,78 @@ async function checkOutputStatusCopy() {
  console.log('PASS: selected runtime status copies only allowlisted text and its validated counter, with local clipboard feedback');
 
 {
+ const target={id:'journal-one',label:'Fixture <RGB>',role:'canvas',driver:{type:'open_rgb'},enabled:true};
+ const other={...target,id:'journal-two',label:'Other fixture'};
+ const lcd={...target,id:'journal-lcd',role:'lcd'};
+ const devices=[target,other,lcd];
+ const editor={page:'devices',deviceId:target.id,index:0,targets:devices.map(device=>device.label),fields:[],dirty:false};
+ const fixture=navFixture(devices,{recoveryJournal:true,profileRevision:'journal-A',editor});
+ evaluate('formStages.clear();view="devices";pendingView=null;commandPending=false');
+ receiveDeviceState('snapshot',{...fixture,recoveryJournal:false});
+ assert.doesNotMatch(mainMarkup,/open-recovery-journal/);
+ receiveDeviceState('status',{recoveryJournal:true});
+ assert.match(mainMarkup,/data-journal-device="journal-one"/);
+ const click=(action,node)=>{
+  const button=node??new Node();
+  button.dataset.action=action;
+  events.click({target:{closest:()=>button}});
+ };
+ const opener=new Node();
+ opener.isConnected=true;
+ opener.dataset={journalDevice:target.id};
+ click('recovery-journal',opener);
+ const first=commands.at(-1);
+ assert.deepEqual(first,{op:'recovery_journal',request:first.request,device:target.id});
+ assert.equal(find('#recovery-journal-dialog').open,true);
+ function response(request,status,entries=[],truncated=false){
+  evaluate('window.prismestraReceive('+JSON.stringify({kind:'recovery_journal',request,status,entries,truncated})+')');
+ }
+ const lost={deviceId:target.id,event:'frame_lost',occurredAtUtcMs:1735689600000,incidentId:'shared',
+  fromGeneration:'7',generation:'7',buildVersion:'<0.2.4>',revision:'d'.repeat(40),raw:'private fixture text'};
+ const resumed={...lost,event:'frame_resumed',occurredAtUtcMs:1735689601000,generation:'8'};
+ response(first.request,'ok',[resumed,lost,{...resumed,deviceId:other.id}],true);
+ const entries=find('#journal-entries');
+ assert.match(entries.innerHTML,/Fixture &lt;RGB&gt;.*OpenRGB · <code>journal-one<\/code>/s);
+ assert.match(entries.innerHTML,/Передача возобновилась.*Передача прервалась/s);
+ assert.match(entries.innerHTML,/&lt;0\.2\.4&gt; · dddddddd/);
+ assert.doesNotMatch(entries.innerHTML,/private fixture text|Other fixture|Парного события/);
+ assert.match(find('#journal-status').textContent,/последняя доступная часть/);
+ click('recovery-journal-refresh');
+ const refreshing=commands.at(-1);
+ click('recovery-journal-refresh');
+ assert.equal(commands.at(-1).request,refreshing.request,'only one read per refresh');
+ click('recovery-journal-all');
+ const all=commands.at(-1);
+ assert.deepEqual(all,{op:'recovery_journal',request:all.request});
+ response(refreshing.request,'invalid_device');
+ assert.match(find('#journal-status').textContent,/Читаем журнал/);
+ response(all.request,'ok',[resumed,lost,{...resumed,deviceId:other.id}]);
+ assert.match(entries.innerHTML,/Other fixture.*Парного события/s);
+ assert.equal((entries.innerHTML.match(/class="journal-incident"/g)||[]).length,2);
+ click('recovery-journal-refresh');
+ response(commands.at(-1).request,'busy');
+ assert.match(find('#journal-status').textContent,/Журнал занят/);
+ click('recovery-journal-refresh');
+ response(commands.at(-1).request,'ok');
+ assert.match(find('#journal-status').textContent,/не найдено/);
+ click('recovery-journal-refresh');
+ const old=commands.at(-1);
+ receiveDeviceState('status',{profileRevision:'journal-B'});
+ assert.equal(find('#recovery-journal-dialog').open,false);
+ assert.equal(document.activeElement,opener);
+ response(old.request,'ok',[lost]);
+ assert.equal(entries.innerHTML,'');
+ evaluate('view="settings";render()');
+ assert.match(mainMarkup,/Диагностика.*id="open-recovery-journal"/s);
+ evaluate('view="connections";render()');
+ receiveDeviceState('snapshot',{...fixture,nativeForm:{page:'connections',fields:[{id:1801,value:'1',kind:'select',
+  label:'Device',choices:[],enabled:true}],actions:[],notes:[]}});
+ assert.match(mainMarkup,/data-journal-device="journal-two"/);
+ receiveDeviceState('snapshot',navFixture());
+ console.log('PASS: recovery journal scopes reads, pairs events, handles empty and busy results, and ignores stale profiles');
+}
+
+{
  const canvasPlacement={width:13,height:11,objects:[{id:'strip',label:'Strip <1>',bounds:[1,1,2,1]}]};
  restoreDraft({...draftState,canvasPlacement});
  evaluate('view="editor";pendingView=null;commandPending=false;awaitingCommandAck=false;openPlacement()');
