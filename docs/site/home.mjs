@@ -52,7 +52,9 @@ function showRussian() {
   for (const [id, text] of Object.entries(copy)) document.getElementById(id).textContent = text;
   document.getElementById('scene-options').setAttribute('aria-label', 'Сцены подсветки');
   document.getElementById('scene-art').setAttribute('aria-label', 'Prismestra на фоне разных рабочих мест с синхронной подсветкой');
-  document.getElementById('scene-pause').setAttribute('aria-label', 'Пауза анимации сцены');
+  document.getElementById('scene-previous').setAttribute('aria-label', 'Предыдущая комната');
+  document.getElementById('scene-pause').setAttribute('aria-label', 'Пауза автосмены комнат');
+  document.getElementById('scene-next').setAttribute('aria-label', 'Следующая комната');
   document.getElementById('model').placeholder = 'Например, Dark Project KD98A';
   document.getElementById('model-form').action = catalog;
   document.getElementById('browse-types').setAttribute('aria-label', 'Каталог по типу устройства');
