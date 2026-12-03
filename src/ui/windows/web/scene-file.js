@@ -12,6 +12,11 @@ window.sceneFile = (() => {
   const copy = value => structuredClone(value);
   let file = null;
   let baseline = null;
+  let fileName = '';
+  let documentSourceName = '';
+  let sourceDraft = null;
+  let sourceName = '';
+  let choosingOrigin = false;
   let pending = null;
   let leaveAction = null;
   let previewRequest = null;
@@ -45,12 +50,27 @@ window.sceneFile = (() => {
 
   function syncButtons() {
     const locked = pending !== null || leaveAction !== null;
-    controls.disabled = !file || locked;
+    controls.hidden = !file || choosingOrigin;
+    controls.disabled = controls.hidden || locked;
     byId('open').disabled = locked;
-    byId('save').disabled = !file || locked || !validDraft();
+    byId('save').disabled = controls.disabled || !validDraft();
     byId('close').disabled = locked;
+    byId('revert').hidden = controls.hidden;
     byId('revert').disabled = locked || !hasUnsaved();
     byId('add-color').disabled = !file || file.layers.length >= 8;
+    const origin = byId('origin');
+    origin.hidden = !file;
+    if (file) {
+      const name = fileName || documentSourceName || baseline.name;
+      origin.textContent = fileName ? ui(`Открытый файл: ${name}`,`Open file: ${name}`)
+        : ui(`Документ из сцены «${name}»`,`Document from “${name}”`);
+      byId('continue').textContent = ui(`Продолжить работу с «${name}»`,`Continue with “${name}”`);
+    }
+    byId('origin-actions').hidden = !file;
+    byId('continue').hidden = !choosingOrigin;
+    byId('continue').disabled = locked;
+    byId('create').disabled = locked;
+    byId('create').textContent = ui(`Создать файл из сцены «${sourceName}»`,`Create a file from “${sourceName}”`);
   }
 
   function validDraft() {
@@ -160,7 +180,7 @@ window.sceneFile = (() => {
 
   function refresh() {
     clearTimeout(previewTimer);
-    if (!dialog.open || pending || !file || !validDraft()) return;
+    if (!dialog.open || pending || choosingOrigin || !file || !validDraft()) return;
     previewRequest = send('preview',{file});
   }
 
@@ -201,7 +221,9 @@ window.sceneFile = (() => {
     leaveAction = action;
     byId('decision-message').textContent = action==='open'
       ? ui('Сохранить правки перед открытием другого файла сцены?','Save changes before opening another scene file?')
-      : ui('Сохранить правки перед закрытием файла сцены?','Save changes before closing the scene file?');
+      : action==='from_effect'
+        ? ui('Сохранить правки текущего файла перед созданием нового?','Save the current file changes before creating a new file?')
+        : ui('Сохранить правки перед закрытием файла сцены?','Save changes before closing the scene file?');
     byId('decision-save').disabled = !validDraft();
     decision.hidden = false;
     syncButtons();
@@ -217,6 +239,10 @@ window.sceneFile = (() => {
   function leave(action) {
     if (action==='open') {
       requestFile('open');
+      return;
+    }
+    if (action==='from_effect') {
+      if (requestFile(action,{scene:sourceDraft})) previewRequest = null;
       return;
     }
     clearTimeout(previewTimer);
@@ -244,19 +270,23 @@ window.sceneFile = (() => {
     if (message.request === pending?.request) {
       const {type,afterSave} = pending;
       pending = null;
-      const fileName = data?.file?.name ? ' '+data.file.name+(data.file.format==='json'?' · JSON':'') : '';
+      const receiptName = data?.file?.name ? ' '+data.file.name+(data.file.format==='json'?' · JSON':'') : '';
       if (message.error) showFileError(status,'Could not complete the scene file operation.',message.error);
       else if (data?.document) {
         stopLcdLayout();
         file = data.document;
         baseline = copy(file);
+        fileName = type==='open' ? data?.file?.name || baseline.name : '';
+        documentSourceName = type==='from_effect' ? sourceName : '';
+        choosingOrigin = false;
         previewRequest = message.request;
         showDocument();
         showFrame(data.frame);
-        if (type==='open') status.textContent = ui('Файл сцены открыт в предпросмотре.','Scene file opened in preview.')+fileName;
+        if (type==='open') status.textContent = ui('Файл сцены открыт в предпросмотре.','Scene file opened in preview.')+receiptName;
       } else if (data?.saved) {
         baseline = copy(file);
-        status.textContent = ui('Файл сцены сохранён.','Scene file saved.')+fileName;
+        fileName = data?.file?.name || fileName;
+        status.textContent = ui('Файл сцены сохранён.','Scene file saved.')+receiptName;
         if (afterSave) {
           leave(afterSave);
           return;
@@ -266,6 +296,7 @@ window.sceneFile = (() => {
       }
       syncButtons();
       if (type==='open'||type==='save') byId(type).focus({preventScroll:true});
+      else if (type==='from_effect') byId(data?.document?'name':choosingOrigin?'continue':file?'create':'open').focus({preventScroll:true});
       if (previewRequest === null) refresh();
     } else if (message.request === previewRequest) {
       if (message.error) showFileError(status,'Could not complete the scene file operation.',message.error);
@@ -273,16 +304,19 @@ window.sceneFile = (() => {
     }
   }
 
-  function open(draft, sendCommand, renderPixels) {
+  function open(draft, name, sendCommand, renderPixels) {
     if (!draft || dialog.open) return;
     dispatch = sendCommand;
     paint = renderPixels;
+    sourceDraft = copy(draft);
+    sourceName = name;
+    choosingOrigin = file !== null;
+    status.textContent = '';
+    status.title = '';
+    syncButtons();
     dialog.showModal();
-    if (file) {
-      showDocument();
-      refresh();
-    }
-    else requestFile('from_effect',{scene:draft});
+    if (choosingOrigin) byId('continue').focus();
+    else leave('from_effect');
   }
 
   function stopLcdLayout(notify = true) {
@@ -369,12 +403,19 @@ window.sceneFile = (() => {
   lcdCard.onlostpointercapture = event => finishCardDrag(event,true);
 
   byId('open').onclick = () => requestLeave('open');
+  byId('continue').onclick = () => {
+    choosingOrigin = false;
+    showDocument();
+    refresh();
+    byId('name').focus({preventScroll:true});
+  };
+  byId('create').onclick = () => requestLeave('from_effect');
   byId('save').onclick = () => { if (file && validDraft()) requestFile('save',{file}); };
   byId('close').onclick = () => requestLeave('close');
   byId('decision-stay').onclick = () => {
     const action = leaveAction;
     clearDecision();
-    if (action) byId(action).focus({preventScroll:true});
+    if (action) byId(action==='from_effect'?'create':action).focus({preventScroll:true});
   };
   byId('decision-save').onclick = () => {
     if (leaveAction && validDraft() && requestFile('save',{file},leaveAction)) clearDecision();
