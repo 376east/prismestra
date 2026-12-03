@@ -2253,7 +2253,10 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
                     }
                     if let Some(device) = device.as_deref() {
                         if next == Page::Lcd {
-                            a.editor.as_mut().ok_or("Нет параметров")?.select_lcd(device)?;
+                            a.editor
+                                .as_mut()
+                                .ok_or("Нет параметров")?
+                                .select_lcd(device)?;
                             a.refresh_editor(true);
                         } else {
                             a.select_connection_device(device)?;
