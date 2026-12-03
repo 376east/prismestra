@@ -7,17 +7,19 @@
   <meta name="description" content="Use Prismestra to run one lighting scene across compatible PC hardware and room lights on Windows.">
   <title>Prismestra · Lighting for your PC and room</title>
   <link rel="icon" type="image/svg+xml" href="site-icon.svg?v=monochrome" sizes="any">
-  <link rel="stylesheet" href="site.css?v=studio-footer">
+  <link rel="stylesheet" href="site.css?v=shared-navigation">
   <link rel="stylesheet" href="home.css?v=studio-footer">
-  <script type="module" src="home.mjs?v=studio-footer"></script>
+  <script type="module" src="home.mjs?v=shared-navigation"></script>
   <script type="module" src="scene-preview.mjs?v=room-transitions"></script>
 </head>
 <body class="home-page">
-  <nav class="site-nav" aria-label="Main navigation">
+  <nav class="site-nav" id="site-navigation" aria-label="Project">
     <div class="site-nav-inner site-wrap">
-      <a class="wordmark" href="./" id="home"><img src="favicon.svg" width="22" height="22" alt="">Prismestra</a>
+      <a class="wordmark" href="./" id="home" aria-current="page"><img src="favicon.svg" width="22" height="22" alt="">Prismestra</a>
       <div class="site-links">
+        <a class="site-download" id="nav-download" href="https://github.com/376east/prismestra/releases/latest">Get Windows Setup</a>
         <a id="devices" href="devices/">Device catalog</a>
+        <a id="nav-release" href="https://github.com/376east/prismestra/releases/latest">Release notes</a>
         <a id="language" href="?lang=ru" hreflang="ru" lang="ru">Русский</a>
       </div>
     </div>

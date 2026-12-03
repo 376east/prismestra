@@ -36,6 +36,7 @@ test('links directly to the regular Setup and keeps other assets in Release file
       assert.ok(html.includes(`id="manual-download" href="${releases}/latest"`));
       assert.ok(!html.includes(offline.browser_download_url));
     }
+    assert.ok(renderWindowsDownloads(pages[0], { tag_name, assets }).includes(`id="nav-download" href="${primary.browser_download_url}"`));
   }
 });
 
@@ -103,6 +104,11 @@ test('verifies both served Setup links and the inline catalog bytes with bounded
   ]);
   assert.ok(requests.every(({ key, cache }) => key && cache === 'no-cache'));
   assert.equal(new Set(requests.map(({ key }) => key)).size, requests.length);
+
+  served.set(homePath, [home.replace(`id="nav-download" href="${light.browser_download_url}"`, `id="nav-download" href="${releases}/latest"`)]);
+  await assert.rejects(verifyPublishedDownloads(site, light.browser_download_url, catalogSHA256, { attempts: 1 }),
+    /Expected homepage navigation Windows Setup link/);
+  served.set(homePath, [home]);
 
   served.set(devicesPath, [staleCatalog]);
   await assert.rejects(

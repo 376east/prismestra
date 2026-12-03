@@ -199,8 +199,12 @@ async function start() {
   const params = new URLSearchParams(location.search);
   const lang = params.get('lang') === 'ru' ? 'ru' : 'en';
   const t = copy[lang];
-  el('device-nav').setAttribute('aria-label', t.nav);
-  if (lang === 'ru') el('home').href = '../?lang=ru';
+  el('site-navigation').setAttribute('aria-label', t.nav);
+  if (lang === 'ru') {
+    el('home').href = '../?lang=ru';
+    el('devices').href = './?lang=ru';
+    el('devices').textContent = 'Устройства';
+  }
   document.documentElement.lang = lang;
   document.title = t.title + ' · Prismestra';
 
