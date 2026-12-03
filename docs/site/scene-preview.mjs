@@ -74,9 +74,12 @@ function connectScenePreview() {
   let visible = 0;
   let onScreen = false;
   let posterReady = false;
-  let next;
+  const queue = [];
+  const failed = new Set();
+  let queueTier;
+  let playing = false;
   let timer;
-  let generation = 0;
+  let nextAt;
   let holdUntil = 0;
 
   async function fitCurrentRoom() {
@@ -97,36 +100,63 @@ function connectScenePreview() {
   function syncMotion() {
     const stopped = !onScreen || document.hidden || reducedMotion.matches;
     scene.toggleAttribute('data-motion-stopped', stopped);
-    const revision = ++generation;
     clearTimeout(timer);
-    if (stopped || !posterReady) return;
-
     const targetTier = tier();
-    if (!next || next.tier !== targetTier) {
-      if (!next && !rooms.length) rooms = shuffleRooms(current);
-      const number = next?.number ?? rooms.pop();
-      void next?.prepared.then(room => {
+    if (queueTier !== targetTier) {
+      rooms.push(...queue.map(({ number }) => number).reverse());
+      for (const { room } of queue) {
         if (room) URL.revokeObjectURL(room.maskUrl);
-      });
-      next = { number, tier: targetTier, prepared: prepareRoom(number, targetTier) };
-    }
-    const candidate = next;
-    timer = setTimeout(async () => {
-      const room = await candidate.prepared;
-      if (revision !== generation || document.hidden || reducedMotion.matches) return;
-      next = null;
-      if (room) {
-        const other = 1 - visible;
-        const shot = shots[other];
-        shot.querySelector('picture')?.remove();
-        setRoom(shot, room);
-        shots[visible].classList.remove('is-current');
-        shot.classList.add('is-current');
-        visible = other;
-        current = room.number;
       }
+      queue.length = 0;
+      failed.clear();
+      queueTier = targetTier;
+      playing = false;
+      nextAt = undefined;
+    }
+    if (stopped || !posterReady) {
+      nextAt = undefined;
+      return;
+    }
+
+    while (queue[0]?.room === null) queue.shift();
+    const wideFrames = targetTier === 'wide';
+    const limit = wideFrames ? 4 : playing || queue[0]?.room ? 3 : 1;
+    while (queue.length < limit) {
+      if (!rooms.length) {
+        if (queue.length || failed.size === roomCount) break;
+        rooms = shuffleRooms(current).filter(number => !failed.has(number));
+        if (rooms.length === 1 && rooms[0] === current) break;
+      }
+      const entry = { number: rooms.pop(), room: undefined };
+      queue.push(entry);
+      void prepareRoom(entry.number, targetTier).then(room => {
+        if (!queue.includes(entry)) {
+          if (room) URL.revokeObjectURL(room.maskUrl);
+          return;
+        }
+        entry.room = room;
+        if (!room) failed.add(entry.number);
+        syncMotion();
+      });
+    }
+    if (!queue[0]?.room) return;
+    // Keep the poster moving while the wide montage builds enough of a lead.
+    if (wideFrames && !playing && queue.slice(0, 3).some(entry => entry.room === undefined)) return;
+    nextAt ??= performance.now() + flipMs;
+    timer = setTimeout(() => {
+      const { room } = queue.shift();
+      const other = 1 - visible;
+      const shot = shots[other];
+      shot.querySelector('picture')?.remove();
+      setRoom(shot, room);
+      shots[visible].classList.remove('is-current');
+      shot.classList.add('is-current');
+      visible = other;
+      current = room.number;
+      playing = true;
+      nextAt = performance.now() + flipMs;
       syncMotion();
-    }, Math.max(flipMs, holdUntil - performance.now()));
+    }, Math.max(0, nextAt - performance.now(), holdUntil - performance.now()));
   }
 
   scene.addEventListener('change', event => {
