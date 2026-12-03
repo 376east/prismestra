@@ -6,6 +6,8 @@ The editor loads resources embedded in Prismestra. WebView2 renders the window. 
 
 A library scene stores RGB effect settings. Use **Apply scene** to change the active lighting. The preview and library thumbnails use the engine's renderer on a sample grid. Your device layout belongs to the profile. [Scene renderer](../src/runtime/scene.rs) · [Scene library](../src/ui/catalog.rs)
 
+To change one mapped RGB device, open **Set up RGB devices** in the scene editor, select the device, and expand **Device appearance**. Its LED points preview the selected effect and palette. **Use scene appearance** restores inheritance. Save a copy in the library to keep both versions.
+
 To manage a saved scene's Alice light, open its lamp button in the editor or on the library card. The binding stores brightness and can turn on the lamp. For manual color controls on supported lights, open **Alice lights** in **Devices** or **Lamp controls** in **Settings**.
 
 Device topology, output groups, LCD media, screen capture and temperature routes belong to the profile. Open **Settings → Profile** to open or save a profile, write a separate JSON copy in installed mode, or export the profile and its media as a ZIP. Local hardware bindings and credentials stay separate. Applying a connection is an explicit hardware operation. See [profiles](../src/app/document.rs) and [connections](../src/ui/windows/connections.rs).
