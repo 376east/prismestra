@@ -70,6 +70,16 @@ class ShellAcceptanceTests(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual((result.returncode, result.stdout, result.stderr), (2, '', 'Invalid trace.\n'))
 
+            data['scenario'] = 'legacy-migration'
+            data['controls'] = 'PRIVATE_MARKER'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (2, '', 'Invalid trace.\n'))
+            result = subprocess.run(command + ['--scenario', 'PRIVATE_MARKER'], capture_output=True,
+                                    text=True, check=False)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (2, '', 'Invalid summary arguments.\n'))
+
             path.unlink()
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual((result.returncode, result.stdout, result.stderr),

@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+import sys
 from bisect import bisect_right
 from pathlib import Path, PureWindowsPath
 
@@ -94,8 +95,11 @@ def check_trace(trace, revision, artifact, expected_scenario=None):
         gaps.append('One or more harness process roots were not captured')
     if product_roots & harness_roots:
         raise ValueError('Product and harness root sets overlap')
+    controls = trace['controls']
+    if not isinstance(controls, dict):
+        raise ValueError('Trace controls must be an object')
     for control in ('process_start_stop', 'visible_console', 'full_scenario'):
-        if trace['controls'].get(control) is not True:
+        if controls.get(control) is not True:
             gaps.append(f'Missing capture control: {control}')
 
     def attribute(identity):
@@ -110,7 +114,14 @@ def check_trace(trace, revision, artifact, expected_scenario=None):
             elif owner != 'harness':
                 gaps.append(f'Unattributed shell {image} ({identity})')
     for window in trace['windows']:
-        if window.get('visible') is not True or window['class'].casefold() not in CONSOLE_CLASSES:
+        if not isinstance(window, dict):
+            raise ValueError('Each window observation must be an object')
+        if window.get('visible') is not True:
+            continue
+        window_class = window['class']
+        if not isinstance(window_class, str):
+            raise ValueError('Window class must be a string')
+        if window_class.casefold() not in CONSOLE_CLASSES:
             continue
         identity = window['process']
         owner = attribute(identity)
@@ -129,8 +140,15 @@ def check_trace(trace, revision, artifact, expected_scenario=None):
     }
 
 
+class TraceArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        if any(arg.startswith('--su') and '--summary'.startswith(arg) for arg in sys.argv[1:]):
+            self.exit(2, 'Invalid summary arguments.\n')
+        super().error(message)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = TraceArgumentParser(description=__doc__)
     parser.add_argument('trace', type=Path)
     parser.add_argument('--revision', required=True)
     parser.add_argument('--artifact-sha256', required=True)
