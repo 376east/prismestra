@@ -907,6 +907,42 @@ console.log('PASS: candidate identity, applied precedence, metadata replacement,
 console.log('PASS: draft, unbound and bound device states target the correct logical device');
 
 {
+ const target={id:'blocked-sdk',label:'OpenRGB fixture',role:'canvas',driver:{type:'open_rgb'},enabled:true};
+ const neighbor={...target,id:'neighbor-sdk',label:'Independent fixture'};
+ const devices=[target,neighbor];
+ const fields=[{key:'enabled',label:'Включено',value:'true',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]}];
+ const snapshot=(index=0,draftEnabled=true,deviceBinding='bound')=>receiveDeviceState('snapshot',{...initial,
+  devices,draftDevices:devices.map((device,i)=>i===index?{...device,enabled:draftEnabled}:device),
+  deviceActivity:{labels:{[target.id]:'Недоступно',[neighbor.id]:'Кадры отправлены'}},
+  editor:{page:'devices',index,deviceId:devices[index].id,targets:devices.map(d=>d.label),
+   fields:[{...fields[0],value:String(draftEnabled)}],dirty:!draftEnabled,deviceBinding},
+ });
+ const help=find('#unavailable-output-help');
+ const status=(label,reason)=>receiveDeviceState('status',{deviceActivity:{
+  labels:{[target.id]:label,[neighbor.id]:'Кадры отправлены'},
+  reasons:reason?{[target.id]:reason}:{},
+ }});
+ vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
+ snapshot();
+ assert.match(mainMarkup,/data-field="enabled" aria-describedby="unavailable-output-help"/);
+ assert.equal(help.hidden,false);
+ assert.match(help.textContent,/^Если этим выходом управляет другая программа, .*Привязка сохранится\.$/);
+ status('Ожидает повтора','endpointLeaseBusy');
+ assert.equal(help.hidden,true);
+ status('Ожидает повтора');
+ assert.equal(help.hidden,false);
+ status('Кадры отправлены');
+ assert.equal(help.hidden,true);
+ snapshot(1);
+ assert.equal(help.hidden,true);
+ snapshot(0,false);
+ assert.equal(help.hidden,true);
+ snapshot(0,true,'unbound');
+ assert.equal(help.hidden,true);
+}
+console.log('PASS: conditional occupancy guidance follows only the selected enabled OpenRGB output');
+
+{
  const legacy={id:'legacy',label:'Лента',role:'canvas',driver:{type:'door_ble'},leds:153,enabled:false};
  const e1={...legacy,id:'e1',driver:{type:'surplife_e1_pixels'},leds:120};
  const devices=[legacy,e1];

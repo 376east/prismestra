@@ -228,6 +228,25 @@ function syncOutputStatuses() {
   if(node.textContent!==status)node.textContent=status;
  });
 }
+function syncUnavailableOutputHelp() {
+ const help=$('#unavailable-output-help');
+ if(!help)return;
+ const editor=state?.editor;
+ if(editor?.page!=='devices')return;
+ const id=editor.deviceId;
+ const device=state.devices.find(item=>item.id===id);
+ const status=state.deviceActivity?.labels?.[id];
+ const enabled=editor.fields?.find(field=>field.key==='enabled')?.value==='true';
+ // The host exposes per-output availability, but no external owner identity.
+ const visible=state.native&&editor.deviceBinding==='bound'&&device?.enabled&&enabled&&
+  device.driver?.type==='open_rgb'&&!state.deviceActivity?.reasons?.[id]&&
+  (status==='Недоступно'||status==='Ожидает повтора');
+ const text=visible?ui(
+  'Если этим выходом управляет другая программа, выберите «Нет» в поле «Включено» и нажмите «Применить». Привязка сохранится.',
+  'If another app controls this output, set Enabled to No and choose Apply. Its binding will be kept.'):'';
+ if(help.textContent!==text)help.textContent=text;
+ help.hidden=!text;
+}
 function syncOutputRetries(keepFocus) {
  document.querySelectorAll('[data-output-retry]').forEach(button=>{
   const id=button.dataset.outputRetry, retry=outputRetries.get(id), ticket=outputRetryTicket(id);
@@ -737,6 +756,7 @@ function syncControls(keepRetryFocus) {
    hints[kind]??'';
  }
  syncOutputStatuses();
+ syncUnavailableOutputHelp();
  syncOutputRetries(keepRetryFocus);
  const discoveryHelp=$('#startup-discovery-help');
  if(discoveryHelp)discoveryHelp.hidden=state?.startupDiscoveryUnknownController!==true||searchingEmptyProfile();
@@ -1412,7 +1432,8 @@ function renderGenericField(field,index) {
  const id='field-'+index;
  const translation=english&&view==='temperatures'?temperatureFields[field.key]:null;
  const label=translation?.[0]??(english&&view==='devices'?deviceFieldLabels.get(field.key)??field.label:field.label);
- const common=`id="${id}" data-field="${esc(field.key)}"`;
+ const outputAvailability=view==='devices'&&field.key==='enabled';
+ const common=`id="${id}" data-field="${esc(field.key)}"${outputAvailability?' aria-describedby="unavailable-output-help"':''}`;
  const needsScreenSource=view==='devices'&&field.key==='enabled'&&state.editor?.fields.some(item=>item.key==='screen_source'&&!item.value);
  const control=field.choices?.length
   ? `<select ${common} data-mutation ${disabled()}>${field.choices.map(choice=>{
@@ -1423,7 +1444,8 @@ function renderGenericField(field,index) {
   }).join('')}</select>`
   : `<div class="native-field-file"><input ${common} value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>${ui('Выбрать…','Choose…')}</button>`:''}</div>`;
  const hint=translation?.[1]??deviceFieldHint(field);
- return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${hint?`<small>${esc(hint)}</small>`:''}</div>`;
+ const help=outputAvailability?'<small id="unavailable-output-help" role="status" hidden></small>':'';
+ return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${hint?`<small>${esc(hint)}</small>`:''}${help}</div>`;
 }
 function lcdReadingField(editor) {
  const fields=editor?.fields??[];
