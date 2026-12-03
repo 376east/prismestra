@@ -221,6 +221,13 @@ enum Command {
         request: std::num::NonZeroU32,
         device: Option<String>,
     },
+    PreviewSchedule {
+        request: std::num::NonZeroU32,
+        #[serde(rename = "profileRevision")]
+        profile_revision: String,
+        #[serde(default)]
+        fields: Vec<NativeValue>,
+    },
     LcdFindSensors {
         device: String,
     },
@@ -1532,6 +1539,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
     value["state"]["unconfiguredArgb"] = json!(app.startup_unconfigured_argb());
     let schedule = &app.runtime.project().schedule;
     value["state"]["schedule"] = json!({"enabled":schedule.enabled,"paused":schedule.paused});
+    value["state"]["schedulePreview"] = json!(true);
     Ok(value)
 }
 fn send(state: &State, value: &Value) -> Result<(), String> {
@@ -1629,6 +1637,43 @@ fn stage_native(app: &mut App, fields: &[NativeValue]) -> Result<(), String> {
         .collect::<Vec<_>>();
     native_forms::apply_text_fields(app, &fields)
 }
+
+fn schedule_preview_reply(
+    state: &State,
+    request: std::num::NonZeroU32,
+    profile_revision: &str,
+    fields: Vec<NativeValue>,
+) -> Value {
+    let impact = (|| {
+        let slot = state.app.try_borrow().map_err(|_| "unavailable")?;
+        let app = slot.as_ref().ok_or("unavailable")?;
+        if app.page != Page::Schedule
+            || busy(app)
+            || app.profile_revision.to_string() != profile_revision
+        {
+            return Err("unavailable");
+        }
+        let fields = fields
+            .into_iter()
+            .map(|field| (field.id, field.value))
+            .collect::<Vec<_>>();
+        let config = native_forms::schedule_config(app, &fields).map_err(|_| "invalid")?;
+        schedule::Schedule::new(config.clone()).map_err(|_| "invalid")?;
+        app.runtime
+            .read(|runtime| runtime.preview_schedule(config, wall()))
+            .map_err(|_| "unavailable")
+    })();
+    let (status, mut value) = match impact {
+        Ok(impact) => ("ok", json!(impact)),
+        Err(status) => (status, json!({"immediate":[],"next":null})),
+    };
+    value["kind"] = json!("schedule_preview");
+    value["request"] = json!(request);
+    value["profileRevision"] = json!(profile_revision);
+    value["status"] = json!(status);
+    value
+}
+
 fn execute(state: &State, command: Command) -> Result<bool, String> {
     let hwnd = state.editor_window.get();
     if let Command::ArgbChannels { request, device } = command {
@@ -1670,6 +1715,18 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
     }
     if let Command::RecoveryJournal { request, device } = command {
         recovery_journal::request(state, request, device.as_deref())?;
+        return Ok(false);
+    }
+    if let Command::PreviewSchedule {
+        request,
+        profile_revision,
+        fields,
+    } = command
+    {
+        send(
+            state,
+            &schedule_preview_reply(state, request, &profile_revision, fields),
+        )?;
         return Ok(false);
     }
     if !matches!(
@@ -2756,6 +2813,21 @@ pub(super) fn return_to_editor(state: &State) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn schedule_preview_accepts_only_a_positive_correlated_request() {
+        use super::Command;
+        let payload = r#"{"op":"preview_schedule","request":7,"profileRevision":"12","fields":[{"id":403,"value":"09:30"}]}"#;
+        let command = serde_json::from_str::<Command>(payload).unwrap();
+        assert!(
+            matches!(command, Command::PreviewSchedule { request, profile_revision, fields }
+            if request.get() == 7 && profile_revision == "12" && fields[0].id == 403 && fields[0].value == "09:30")
+        );
+        assert!(
+            serde_json::from_str::<Command>(&payload.replace("\"request\":7", "\"request\":0"))
+                .is_err()
+        );
+    }
+
     #[test]
     fn screen_binding_offer_is_optional_and_supported_by_both_apply_paths() {
         use super::Command;
