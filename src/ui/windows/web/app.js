@@ -383,6 +383,69 @@ function genericValue(field) {return formStages.get(stageKey('generic',field.key
 function nativeValue(field) {return formStages.get(stageKey('native',field.id))?.value??String(field.value??'');}
 function currentGenericStages() {return (state?.editor?.page===view?state.editor.fields:[]).filter(field=>!field.choices?.length&&formStages.has(stageKey('generic',field.key))).map(field=>({key:field.key,value:genericValue(field)}));}
 function currentNativeStages() {return (nativeFormForView()?.page===view?nativeFormForView().fields:[]).filter(field=>field.enabled&&['text','secret'].includes(field.kind)&&formStages.has(stageKey('native',field.id))).map(field=>({id:field.id,value:nativeValue(field)}));}
+let scheduleForecast=null, scheduleForecastRequest=0, scheduleForecastTimer=null;
+function syncScheduleForecast() {
+ const form=state?.nativeForm;
+ const available=view==='schedule'&&form?.page===view&&state.schedulePreview===true&&typeof state.profileRevision==='string';
+ const fields=available?currentNativeStages().filter(({id})=>[403,404,405,406].includes(id)):[];
+ const scope=available&&!busy()&&(form.dirty||fields.length)?JSON.stringify([
+  state.profileRevision,state.groups?.pc,state.groups?.door,form.fields.map(field=>[field.id,nativeValue(field)]),
+ ]):null;
+ if(scope!==(scheduleForecast?.scope??null)){
+  clearTimeout(scheduleForecastTimer);
+  scheduleForecast=null;
+  if(scope!==null){
+   const request=scheduleForecastRequest=scheduleForecastRequest%0xffffffff+1;
+   const profileRevision=state.profileRevision;
+   scheduleForecast={scope,request,profileRevision,result:null};
+   scheduleForecastTimer=setTimeout(()=>{
+    if(scheduleForecast?.request!==request)return;
+    if(!send({op:'preview_schedule',request,profileRevision,fields})){
+     finishScheduleForecast({request,profileRevision,status:'unavailable'});
+     return;
+    }
+    scheduleForecastTimer=setTimeout(()=>finishScheduleForecast({request,profileRevision,status:'unavailable'}),4000);
+   },150);
+  }
+ }
+ if(view!=='schedule')return;
+ const panel=$('#schedule-impact');
+ if(!panel)return;
+ setBooleanIfChanged(panel,'hidden',!scheduleForecast);
+ if(!scheduleForecast)return;
+ const result=scheduleForecast.result;
+ const now=result?.status==='ok'?scheduleImpactGroups(result.immediate):'';
+ const next=result?.status==='ok'?result.next:null;
+ const message=!result?ui('Проверяем действие расписания…','Checking what the schedule will do…'):
+  result.status==='invalid'?ui('Проверьте время и часовой пояс.','Check the times and time zone.'):
+  result.status==='unavailable'?ui('Предпросмотр расписания недоступен.','Schedule preview is unavailable.'):
+  !next&&!now?ui('Нет запланированных действий.','No actions are scheduled.'):'';
+ setTextIfChanged($('#schedule-impact-status'),message);
+ setTextIfChanged($('#schedule-impact-now'),now?ui(`При применении: ${now}.`,`On Apply: ${now}.`):'');
+ setTextIfChanged($('#schedule-impact-next'),next?ui(
+  `Следующее событие: ${next.timeLocal} (${next.timezone}) · ${scheduleImpactGroups(next.changes)}.`,
+  `Next event: ${next.timeLocal} (${next.timezone}) · ${scheduleImpactGroups(next.changes)}.`):'');
+}
+function scheduleImpactGroups(changes) {
+ return [false,true].map(on=>{
+  const primary=changes?.some(change=>change.group==='pc'&&change.on===on);
+  const secondary=changes?.some(change=>change.group==='door'&&change.on===on);
+  if(!primary&&!secondary)return '';
+  const both=primary&&secondary;
+  const groups=both?ui('основной и дополнительный свет','primary and secondary lighting'):
+   primary?ui('основной свет','primary lighting'):ui('дополнительный свет','secondary lighting');
+  const action=on?ui(both?'включатся':'включится','turn on'):ui(both?'выключатся':'выключится','turn off');
+  return `${action} ${groups}`;
+ }).filter(Boolean).join(', ');
+}
+function finishScheduleForecast(message) {
+ if(!scheduleForecast||scheduleForecast.result||message.request!==scheduleForecast.request||
+  message.profileRevision!==scheduleForecast.profileRevision||message.profileRevision!==state?.profileRevision||
+  !['ok','invalid','unavailable'].includes(message.status))return;
+ clearTimeout(scheduleForecastTimer);
+ scheduleForecast.result=message;
+ syncControls();
+}
 function stageText(input) {
  if(!input||closing)return false;
  let key,record,baseline;
@@ -440,6 +503,7 @@ function footerCommand() {
  if(busy()||draftAction||sourceReset)return null;
  if(view==='schedule'||view==='sources'){
   if(form?.page!==view||!(form.dirty||currentNativeStages().length))return null;
+  if(view==='schedule'&&scheduleForecast&&!scheduleForecast.result)return null;
   return nativeAction(view==='schedule'?applySchedule:saveSensor);
  }
  if(view==='settings')return settingsCommand();
@@ -767,6 +831,7 @@ function expireConnectionSave(request) {
  syncControls();
 }
 function syncControls(keepRetryFocus) {
+ syncScheduleForecast();
  if(view==='devices'){
   const screen=screenBinding();
   const status=$('#screen-binding-status'), issue=$('#screen-binding-error');
@@ -2226,6 +2291,8 @@ function nativeActionButton(form,item) {
 function renderNativeForm(form=nativeFormForView()) {
  if(!form||form.page!==view)return `<div class="native-wait" role="status">${ui('Загрузка настроек…','Loading settings…')}</div>`;
  const notice=form.notice?`<p class="parameter-note" role="status">${esc(form.notice)}</p>`:'';
+ const scheduleImpact=form.page==='schedule'&&state.schedulePreview===true?
+  '<div id="schedule-impact" class="parameter-note" role="status" aria-atomic="true" hidden><div id="schedule-impact-status"></div><div id="schedule-impact-now"></div><div id="schedule-impact-next"></div></div>':'';
  const sources=form.page==='sources';
  const sourceMode=sources?String(form.fields.find(field=>Number(field.id)===1100)?.value):null;
  const searching=sources&&sourceSearchActive(form,state.temperatureStatus);
@@ -2263,7 +2330,7 @@ function renderNativeForm(form=nativeFormForView()) {
   const supplemental=(help?`<small id="ble-connection-help">${help}</small>`:'')+
    (sensorName?`<small id="sensor-name-help"${fixedSensorName||sourceNameRejected?'':' hidden'}>${sourceNameRule()}</small>`:'');
   return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${sources?`<div class="field-help">${supplemental}</div>`:supplemental}</div>`;
- }).join('')}</div>${bindingHelp}<div class="native-property-actions">${journal}${form.actions.filter(item=>
+ }).join('')}</div>${bindingHelp}${scheduleImpact}<div class="native-property-actions">${journal}${form.actions.filter(item=>
   !((form.page==='schedule'&&item.id===applySchedule)||(sources&&[saveSensor,1107].includes(item.id))||
     (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}${sources?'':`<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`}</div>${notes}</div></section>`;
 }
@@ -3221,6 +3288,7 @@ window.prismestraReceive = message => {
   if(message.kind==='output_retry'){receiveOutputRetry(message);return;}
   if(message.kind==='recovery_journal'){receiveRecoveryJournal(message);return;}
   if(message.kind==='scene_activation'){receiveSceneActivation(message);return;}
+  if(message.kind==='schedule_preview'){finishScheduleForecast(message);return;}
   if(message.kind==='card_preview'){
    if(message.poster===true)receiveCardPoster(message);
    else receiveCardFrame(message);
