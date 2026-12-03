@@ -716,13 +716,16 @@ function syncControls(keepRetryFocus) {
  syncOutputStatuses();
  syncOutputRetries(keepRetryFocus);
  const discoveryHelp=$('#startup-discovery-help');
- if(discoveryHelp)discoveryHelp.hidden=state?.startupDiscoveryUnknownController!==true;
+ if(discoveryHelp)discoveryHelp.hidden=state?.startupDiscoveryUnknownController!==true||searchingEmptyProfile();
  const emptySearch=$('#startup-empty-search');
  if(emptySearch){
   const result=!state?.devices.length&&!state?.deviceCandidates?.length ? state?.startupEmptySearchResult : null;
-  const message=result==='continuing'?ui('Поддерживаемые устройства пока не найдены. Автопоиск продолжится в фоне.','No supported devices found yet. Automatic discovery will continue in the background.')
+  const message=searchingEmptyProfile()
+   ? ui('Ищем поддерживаемые устройства. Подходящее устройство настроится автоматически.',
+     'Looking for supported devices. Eligible devices will be set up automatically.')
+   :result==='continuing'?ui('Поддерживаемые устройства пока не найдены. Автопоиск продолжится в фоне.','No supported devices found yet. Automatic discovery will continue in the background.')
    :result==='complete'?ui('Автопоиск завершён. Поддерживаемые устройства не найдены.','Automatic discovery finished. No supported devices found.')
-   :view==='devices'&&['searching','searchingMore'].includes(state?.startupStatus)
+   :view==='devices'&&startupSearching(state?.startupStatus)&&!state?.deviceCandidates?.length
     ?ui('Ищем поддерживаемые устройства…','Looking for supported devices…')
     :view==='devices'&&state?.startupStatus==='noNewDevices'
      ?ui('Новых устройств не найдено.','No new devices found.'):'';
@@ -1695,8 +1698,12 @@ function startupDiscoveryAction() {
  return state.startupDiscoveryRetry ? action(ui('Найти устройства','Find devices'),'retry-startup-discovery',!state.devices.length) : '';
 }
 const startupSearchSummary='<p id="startup-empty-search" class="device-summary" role="status" aria-atomic="true" hidden></p>';
+const startupSearching=status=>status==='searching'||status==='searchingMore';
+const searchingEmptyProfile=()=>startupSearching(state?.startupStatus)&&
+ !state.devices.length&&!state.draftDevices?.length&&!state.deviceCandidates?.length&&!state.unconfiguredArgb?.length;
 
 function renderDevices(candidates) {
+ const emptySearch=searchingEmptyProfile()&&!pageHasEdits();
  const firstSetup=state.pending===true && !state.devices.length && candidates.length>0 && !pageHasEdits();
  const draft=state.editor?.page==='devices'?(state.draftDevices??state.devices):state.devices;
  const devices=draft.map(d=>{
@@ -1736,8 +1743,8 @@ function renderDevices(candidates) {
   <button id="preview-argb-${index}" class="button" data-action="preview-argb" data-argb-index="${index}" aria-label="${argbLabel}: ${esc(controller.label)}">${argbLabel}</button>
  </article>`;
  });
- const entries=[...devices,...found,...unconfigured].join('')||`<div class="empty"><h2>${ui('В профиле нет устройств','No devices in this profile')}</h2><p>${state.startupDiscoveryRetry?ui('Подключите устройство и запустите поиск.','Connect a device and start a search.'):ui('Добавьте устройство в свойствах профиля.','You can add a device in the profile properties.')}</p></div>`;
- const add = !firstSetup && state.nativeAux?.page==='devices' && state.nativeAux.fields.some(field=>field.id===devicePresetField && field.enabled)
+ const entries=[...devices,...found,...unconfigured].join('')||(emptySearch?'':`<div class="empty"><h2>${ui('В профиле нет устройств','No devices in this profile')}</h2><p>${state.startupDiscoveryRetry?ui('Подключите устройство и запустите поиск.','Connect a device and start a search.'):ui('Добавьте устройство в свойствах профиля.','You can add a device in the profile properties.')}</p></div>`);
+ const add = !firstSetup && !emptySearch && state.nativeAux?.page==='devices' && state.nativeAux.fields.some(field=>field.id===devicePresetField && field.enabled)
   ? action(ui('Добавить устройство','Add device'),'focus-device-setup',true)
   : '';
  const shortcuts = startupDiscoveryAction() + add + pageButton('connections')
@@ -1751,7 +1758,7 @@ function renderDevices(candidates) {
   + startupSearchSummary
   + `<p id="startup-discovery-help" class="device-summary" hidden>${ui('OpenRGB не определил тип одного из устройств. Проверьте, есть ли подходящий тип в «Добавить устройство». После применения можно настроить привязку в «Подключениях».','OpenRGB could not identify a device type. Look for a matching type under Add device. After applying it, configure the binding in Connections.')}</p>`
   + `<div class="device-list">${entries}</div>`
-  + (firstSetup?'':`<div id="device-properties" style="margin-top:24px">${nativeProperties()}</div>`);
+  + (firstSetup||emptySearch?'':`<div id="device-properties" style="margin-top:24px">${nativeProperties()}</div>`);
 }
 function discoveredArgbRef(controller) {
  return state?.native&&typeof controller?.setupRef==='string'&&controller.setupRef?controller.setupRef:null;
@@ -2745,6 +2752,8 @@ window.prismestraReceive = message => {
   } else if(message.kind==='status'&&state) {
    const searchChanged=(view==='library'||view==='devices')&&Object.hasOwn(message.state,'startupDiscoveryRetry')
     && state.startupDiscoveryRetry!==message.state.startupDiscoveryRetry;
+   const scanActiveChanged=view==='devices'&&Object.hasOwn(message.state,'startupStatus')&&
+    startupSearching(state.startupStatus)!==startupSearching(message.state.startupStatus);
    const firstSetupPendingChanged=view==='devices'&&!state.devices.length&&state.deviceCandidates?.length>0
     && Object.hasOwn(message.state,'pending')&&state.pending!==message.state.pending;
    const foundChanged=view==='devices'&&(
@@ -2773,7 +2782,7 @@ window.prismestraReceive = message => {
    followActiveScene();
    if(!state.pending&&!nativeAwaitingAck&&!savedSceneRequest)commandPending=false;
    if(editorPreviewVisible&&message.state.preview)frame=message.state.preview;
-   if(nativeFormChanged||foundChanged||searchChanged||firstSetupPendingChanged||temperatureChanged||lcdTemperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
+   if(nativeFormChanged||foundChanged||searchChanged||scanActiveChanged||firstSetupPendingChanged||temperatureChanged||lcdTemperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
   }
  }catch(e){
   awaitingCommandAck=false;closing=false;commandPending=false;

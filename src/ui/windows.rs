@@ -527,9 +527,10 @@ impl Drop for Bitmap {
         }
     }
 }
+#[derive(Clone)]
 enum ActiveSceneSelection {
     Saved(String),
-    BrightnessAdjusted { id: Option<String>, scene: Scene },
+    AppliedSnapshot { id: Option<String>, scene: Scene },
 }
 
 struct App {
@@ -2376,11 +2377,14 @@ impl App {
         } else {
             self.runtime.set_scene(scene)?;
         }
+        self.mark_scene_edited();
+        Ok(())
+    }
+    fn mark_scene_edited(&mut self) {
         self.active_library_scene = None;
         self.dirty = true;
         self.status = "Сцена изменена и ещё не сохранена.".into();
         self.sync();
-        Ok(())
     }
     fn changed_scene(&mut self, scene: Scene) -> Result<(), String> {
         self.update_scene(scene, false)

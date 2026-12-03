@@ -994,8 +994,14 @@ console.log('PASS: BLE binding guidance distinguishes manual MAC and E1 capabili
  receiveDeviceState('status',{startupDiscoveryRetry:false});
  assert.equal(summary.hidden,false,'a later scan keeps the first result visible');
  vm.runInContext('view="devices";pendingView=null',context);
- receiveDeviceState('snapshot',{...empty,startupStatus:'searching',startupEmptySearchResult:null});
- assert.equal(summary.textContent,'Ищем поддерживаемые устройства…');
+ receiveDeviceState('snapshot',{...empty,startupStatus:'searching',startupEmptySearchResult:'continuing'});
+ assert.match(summary.textContent,/Ищем поддерживаемые устройства.*автоматически/);
+ assert.doesNotMatch(mainMarkup,/Добавьте устройство в свойствах профиля|id="device-properties"/);
+ receiveDeviceState('status',{startupStatus:'searchingMore'});
+ assert.match(summary.textContent,/Ищем поддерживаемые устройства.*автоматически/);
+ receiveDeviceState('status',{startupStatus:'applying',pending:true,deviceCandidates:[foundRgb]});
+ assert.equal(summary.hidden,true);
+ assert.match(mainMarkup,/Настраивается автоматически/);
  receiveDeviceState('snapshot',{...empty,startupEmptySearchResult:'continuing'});
  assert.equal(summary.hidden,false);
  receiveDeviceState('status',{deviceCandidates:[foundLcd],pending:true});
