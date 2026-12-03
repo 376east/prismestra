@@ -6,11 +6,10 @@
   <meta name="theme-color" content="#080a0f">
   <meta name="description" content="Use Prismestra to run one lighting scene across compatible PC hardware and room lights on Windows.">
   <title>Prismestra · Lighting for your PC and room</title>
-  <link rel="icon" type="image/png" sizes="32x32" href="site-icon.png">
-  <link rel="icon" type="image/svg+xml" href="site-icon.svg" sizes="any">
-  <link rel="stylesheet" href="site.css?v=adaptive-width">
-  <link rel="stylesheet" href="home.css?v=adaptive-width">
-  <script type="module" src="home.mjs?v=wide-layout"></script>
+  <link rel="icon" type="image/svg+xml" href="site-icon.svg?v=monochrome" sizes="any">
+  <link rel="stylesheet" href="site.css?v=studio-footer">
+  <link rel="stylesheet" href="home.css?v=studio-footer">
+  <script type="module" src="home.mjs?v=studio-footer"></script>
   <script type="module" src="scene-preview.mjs?v=room-transitions"></script>
 </head>
 <body class="home-page">
@@ -84,8 +83,15 @@
 
   <footer class="site-footer">
     <div class="site-wrap footer-inner">
-      <a class="text-link" id="contribute" href="https://github.com/376east/prismestra/blob/master/CONTRIBUTING.md">Contribute</a>
-      <a class="text-link" href="https://github.com/376east/prismestra">GitHub</a>
+      <p class="site-credit">© 2026 <a id="studio" href="https://376east.github.io/">37.6 East Studio</a></p>
+      <nav class="site-footer-links" id="footer-links" aria-label="Project links">
+        <a class="text-link" id="footer-devices" href="devices/">Compatibility</a>
+        <a class="text-link" id="footer-setup" href="https://github.com/376east/prismestra/blob/master/docs/windows-installer.md">Install guide</a>
+        <a class="text-link" id="footer-report" href="https://github.com/376east/prismestra/issues/new/choose">Report a problem</a>
+        <a class="text-link" id="contribute" href="https://github.com/376east/prismestra/blob/master/CONTRIBUTING.md">Contribute</a>
+        <a class="text-link" href="https://github.com/376east/prismestra">GitHub</a>
+        <a class="text-link" id="site-license" href="https://github.com/376east/prismestra/blob/master/LICENSE">License</a>
+      </nav>
     </div>
   </footer>
 </body>

@@ -279,6 +279,7 @@
 
 .device-help-links { display: flex; flex-wrap: wrap; column-gap: 1.25rem; }
 .device-footer details p { margin-bottom: .5rem; }
+.device-footer .site-credit { margin-top: .75rem; }
 
 @media (min-width: 80rem) {
   .device-page #results { grid-template-columns: repeat(auto-fill, minmax(34rem, 1fr)); align-items: start; }

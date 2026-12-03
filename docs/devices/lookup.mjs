@@ -44,6 +44,7 @@ const copy = {
     },
     noDirect: 'The OpenRGB driver lacks Direct mode.',
     setup: 'Setup guide', modesSource: 'Driver modes', modelSource: 'Model reference',
+    studio: '37.6 East Studio', license: 'License',
     scopes: { family: 'Compatible models', protocol: 'Protocol support', pilot: 'Pilot', 'external-openrgb': 'Requires a separate OpenRGB server' },
     connect: 'How to connect',
   },
@@ -78,6 +79,7 @@ const copy = {
     },
     noDirect: 'Драйвер OpenRGB не поддерживает режим Direct.',
     setup: 'Инструкция по установке', modesSource: 'Режимы драйвера', modelSource: 'Сведения о модели',
+    studio: 'Студия 37.6 East', license: 'Лицензия',
     scopes: { family: 'Совместимые модели', protocol: 'Поддержка протокола', pilot: 'Пилот', 'external-openrgb': 'Нужен отдельный сервер OpenRGB' },
     connect: 'Как подключить',
   },
@@ -219,6 +221,7 @@ async function start() {
     'filter-label': t.filter, count: t.loading, report: t.report, guide: t.guide,
     'catalog-label': t.catalog, upstream: t.upstream, more: t.more, 'report-missing': t.report,
     setup: t.setup, research: t.showResearch, 'clear-source': t.clearSource, 'clear-filters': t.clearFilters,
+    studio: t.studio, 'site-license': t.license,
   })) el(id).textContent = value;
   results.setAttribute('aria-label', t.results);
   query.placeholder = t.placeholder;
