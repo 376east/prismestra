@@ -322,6 +322,7 @@ for (const [lang, releaseNotes, supported, alias, unsupported, separateServer, p
     }
     const status = (nodes) => nodes.find((node) => node.className === 'feature-status').textContent;
     assert.equal(ids.get('manual-download').textContent, releaseNotes);
+    assert.equal(ids.get('manual-download').href, 'https://github.com/376east/prismestra/releases/latest');
     for (const model of ['AULA F98', 'Dark Project KD98A']) {
       const nodes = search(model);
       assert.equal(nodes[2].className, 'device-alias');

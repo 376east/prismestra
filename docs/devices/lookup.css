@@ -66,6 +66,7 @@
 }
 
 .device-nav #language { padding-inline: .5rem; }
+.device-nav #manual-download:hover,
 .device-nav #language:hover,
 .device-nav .device-brand:hover { text-decoration: underline; }
 .device-nav .device-download:hover { background: #d3cbff; }
