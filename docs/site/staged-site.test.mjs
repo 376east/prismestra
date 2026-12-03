@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -102,6 +102,22 @@ test('the staged README download works when the optional preview module fails to
   await import(moduleURL(site, html, 'home.mjs').href);
   assert.deepEqual(assigned.mock.calls.map(({ arguments: args }) => args), [[download]]);
   assert.deepEqual(history.mock.calls.map(({ arguments: args }) => args), [[null, '', '/prismestra/#scene']]);
+});
+
+test('the staged homepage includes both sizes of all twelve room and mask pairs', (t) => {
+  const site = stagedSite(t);
+  const html = readFileSync(join(site, 'index.html'), 'utf8');
+  assert.match(html, /srcset="shots\/rooms\/room-01-wide\.webp"/);
+  assert.match(html, /src="shots\/rooms\/room-01-phone\.webp"/);
+
+  const expected = [];
+  for (let room = 1; room <= 12; room++) {
+    const number = String(room).padStart(2, '0');
+    for (const tier of ['phone', 'wide']) {
+      expected.push(`room-${number}-${tier}.webp`, `room-${number}-mask-${tier}.webp`);
+    }
+  }
+  assert.deepEqual(readdirSync(join(site, 'shots', 'rooms')).sort(), expected.sort());
 });
 
 test('the staged Russian home keeps one Setup action, release link and installation guide', async (t) => {
