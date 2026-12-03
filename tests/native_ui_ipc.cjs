@@ -3531,7 +3531,8 @@ async function checkOutputStatusCopy() {
  assert.equal(commands.length,beforeClick,'selecting a cached device sends no request');
  assert.match(evaluate('renderPlacementObjects()'),/id="placement-strip"[^>]*aria-pressed="true"/);
  assert.match(evaluate('renderPlacementControls(placementDevices())'),/id="placement-grow"[^>]*>Увеличить масштаб/);
- assert.equal((evaluate('renderPlacementObjects()').match(/data-placement-corner=/g)||[]).length,4);
+ assert.equal((evaluate('renderPlacementObjects()').match(/data-placement-corner="[ns][ew]"/g)||[]).length,4);
+ assert.equal((evaluate('renderPlacementObjects()').match(/data-placement-corner="line-(?:start|end)"/g)||[]).length,2);
  evaluate('placementPreview=null;syncPlacementPreview()');
  const page1=commands.at(-1),first24=Array.from({length:24},(_,led)=>({x:1+led%6,y:1+Math.floor(led/6),color:led,led}));
  reply(page1,first24,25);
@@ -3546,6 +3547,15 @@ async function checkOutputStatusCopy() {
  assert.deepEqual(scale(points,200,[2,2,5,2]).entries.map(({x,led,color})=>[x,led,color]),[[1,2,8],[3,0,9],[7,1,10]],'half-cell rounding matches Rust and keeps LED order');
  assert.equal(scale(points,10,[2,2,5,2]).problem,'overlap');
  assert.equal(scale([{x:0,y:0},{x:3,y:0}],101,[0,0,3,0]).problem,'edge','native rejects outside before rounding');
+ assert.equal(evaluate('placementLine([1,1,5,3],[{x:1,y:3},{x:2,y:3},{x:3,y:2},{x:4,y:2},{x:5,y:1}])'),-1);
+ assert.equal(evaluate('placementLine([1,1,5,3],[{x:1,y:1},{x:5,y:1},{x:1,y:3},{x:5,y:3}])'),null);
+ const dragAt=x=>JSON.parse(evaluate(`JSON.stringify(placementGesture({corner:"line-end",x:20,y:20,cellX:1,cellY:1,
+  vectorX:3,vectorY:0,bounds:[5,2,11,2],entries:[{x:5,y:2},{x:11,y:2}],canvas:{width:13,height:11},
+  maxScale:placementScaleLimit([5,2,11,2],{width:13,height:11})},${x},20))`));
+ const overEdge=dragAt(40);
+ assert.equal(overEdge.problem,'edge');
+ assert.deepEqual(overEdge.bounds,[4,2,12,2]);
+ assert.deepEqual(dragAt(20).bounds,[5,2,11,2]);
  evaluate('clearTimeout(placementTimer);placementPreview.pending=null');
  canvas.clientWidth=0;
  const delta=(x,y)=>JSON.parse(evaluate(`JSON.stringify(placementDelta({x:100,y:100,cellX:10,cellY:20,minX:-1,maxX:3,minY:-2,maxY:1},${x},${y}))`));
