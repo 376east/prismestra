@@ -24,7 +24,7 @@
 .device-page :focus-visible { outline: 2px solid var(--catalog-accent); outline-offset: 3px; }
 
 .device-shell {
-  width: min(100% - clamp(2rem, 8vw, 6rem), 64rem);
+  width: min(100% - clamp(2rem, 8vw, 6rem), clamp(64rem, 40vw + 36rem, 76rem));
   margin-inline: auto;
 }
 
@@ -280,6 +280,13 @@
 .device-help-links { display: flex; flex-wrap: wrap; column-gap: 1.25rem; }
 .device-footer details p { margin-bottom: .5rem; }
 
+@media (min-width: 80rem) {
+  .device-page #results { grid-template-columns: repeat(auto-fill, minmax(34rem, 1fr)); align-items: start; }
+}
+@media (min-width: 100rem) {
+  .device-shell { width: var(--site-wide-width); }
+  .device-page #filters { max-width: 76rem; grid-template-columns: minmax(0, 2fr) minmax(12rem, 1fr); }
+}
 @media (max-width: 37rem) {
   .device-page #filters { grid-template-columns: minmax(0, 1fr); }
   .device-search-panel:has(#browse:not([hidden])) .device-category-field { display: none; }

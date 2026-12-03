@@ -25,6 +25,10 @@ a { color: var(--site-accent); text-underline-offset: .2em; }
   outline-offset: 4px;
 }
 .site-wrap { width: min(100% - 3.25rem, 76rem); margin-inline: auto; }
+@media (min-width: 100rem) {
+  :root { --site-wide-width: min(76vw, max(138rem, calc(60vw - 6rem))); }
+  .site-wrap { width: var(--site-wide-width); }
+}
 .site-nav {
   position: sticky;
   top: 0;
