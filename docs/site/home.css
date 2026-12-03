@@ -20,7 +20,7 @@
   font-size: clamp(1.02rem, 1.6vw, 1.23rem);
   line-height: 1.5;
 }
-.search-button {
+.hero-download, .search-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -35,7 +35,8 @@
   cursor: pointer;
   transition: background-color .18s ease, transform .15s ease;
 }
-.search-button:active { transform: scale(.98); }
+.hero-download:hover { background: #ddd7ff; }
+.hero-download:active, .search-button:active { transform: scale(.98); }
 .hero .platform-note { margin-block: .8rem .1rem; color: var(--site-muted); font-size: .86rem; }
 .hero .platform-note:empty { display: none; }
 .scene {
@@ -260,10 +261,11 @@
   .compatibility { grid-template-columns: 1fr; }
 }
 @media (max-width: 40rem) {
+  .hero-download { width: 100%; }
   .scene-controls { padding-inline: .5rem; }
   .scene-option { padding-inline: .3rem; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .search-button { transition: none; }
-  .search-button:active { transform: none; }
+  .hero-download, .search-button { transition: none; }
+  .hero-download:active, .search-button:active { transform: none; }
 }

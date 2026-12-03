@@ -16,7 +16,7 @@ const copy = {
   en: {
     nav: 'Project',
     title: 'Check your devices', intro: 'Find your model to see what Prismestra can control and how to set it up.',
-    download: 'Get Windows Setup', manualDownload: 'Release notes', device: 'Model or device type', filter: 'Category', all: 'Any category',
+    download: 'Download for Windows', manualDownload: 'Release notes', device: 'Model or device type', filter: 'Category', all: 'Any category',
     browse: 'Browse by category', results: 'Matching devices', more: 'Show more', report: 'Report a device',
     catalog: 'About the catalog', upstream: 'OpenRGB development catalog',
     placeholder: 'Surplife E1, keyboard, B650 Eagle AX…', loading: 'Loading devices…',
@@ -51,7 +51,7 @@ const copy = {
   ru: {
     nav: 'Проект',
     title: 'Проверьте свои устройства', intro: 'Найдите свою модель, чтобы узнать, чем можно управлять и как подключить устройство.',
-    download: 'Установщик для Windows', manualDownload: 'Описание релиза', device: 'Модель или тип устройства', filter: 'Категория', all: 'Любая категория',
+    download: 'Скачать для Windows', manualDownload: 'Описание релиза', device: 'Модель или тип устройства', filter: 'Категория', all: 'Любая категория',
     browse: 'По категориям', results: 'Найденные устройства', more: 'Показать ещё', report: 'Сообщить об устройстве',
     catalog: 'О каталоге', upstream: 'Каталог новых сборок OpenRGB',
     placeholder: 'Surplife E1, клавиатура, B650 Eagle AX…', loading: 'Загружаем устройства…',
