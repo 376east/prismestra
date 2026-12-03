@@ -200,7 +200,7 @@
   </div>
   <button class="player-scene" id="open-active" title="Открыть запущенную сцену" data-en-title="Open the active scene"><canvas id="player-art" width="32" height="24" hidden aria-hidden="true"></canvas><span><strong id="player-name"></strong><small id="player-status"></small></span></button>
   <div class="transport"><button class="button" id="play" data-en="Turn lights off">Выключить свет</button></div>
-  <label class="master-brightness"><span id="sun-icon"></span><input id="master-brightness" type="range" min="0" max="100" aria-label="Яркость активной сцены" data-en-aria-label="Active scene brightness"><output id="master-value"></output></label>
+  <label class="master-brightness"><span id="sun-icon" aria-hidden="true"></span><span class="master-brightness-label" data-en="Active scene brightness">Яркость активной сцены</span><input id="master-brightness" type="range" min="0" max="100" aria-label="Яркость активной сцены" data-en-aria-label="Active scene brightness"><output id="master-value"></output></label>
   <div class="footer-actions">
     <button class="button" id="scene-undo" aria-describedby="scene-undo-status" hidden>Вернуть сцену</button>
     <button class="button primary" id="footer-apply" aria-describedby="draft-feedback-message scene-undo-status" disabled data-en="Apply">Применить</button>
