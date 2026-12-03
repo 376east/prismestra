@@ -173,3 +173,7 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 #alice-dialog #alice-color{width:54px;margin:0;padding:4px}
 
 .footer-actions{display:flex;align-items:center;gap:8px}.footer-actions button[aria-disabled=true]{opacity:.45;cursor:default}
+
+#output-owner-guide{color:var(--ui-muted);font-size:12px;line-height:1.5}
+#output-owner-guide summary{padding-block:4px;color:var(--ui-accent);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+#output-owner-guide p{margin-block-start:8px}
