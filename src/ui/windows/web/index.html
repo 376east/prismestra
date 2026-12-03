@@ -176,6 +176,18 @@
   </form>
 </dialog>
 <script src="argb-channel.js"></script>
+<dialog id="recovery-journal-dialog" aria-labelledby="journal-title" aria-describedby="journal-scope">
+  <h2 id="journal-title" tabindex="-1" data-en="Recovery journal">Журнал восстановления</h2>
+  <p id="journal-scope" class="muted"></p>
+  <div class="dialog-actions">
+    <button class="button" type="button" id="journal-all" data-action="recovery-journal-all" data-en="All outputs" hidden>Все выходы</button>
+    <button class="button" type="button" id="journal-refresh" data-action="recovery-journal-refresh" data-en="Refresh">Обновить</button>
+    <button class="button" type="button" data-action="recovery-journal-close" data-en="Close">Закрыть</button>
+  </div>
+  <p id="journal-status" class="parameter-note" role="status" aria-atomic="true"></p>
+  <p class="parameter-note" data-en="Older records without a verified output binding are omitted.">Старые записи без подтверждённой привязки пропускаются.</p>
+  <ul id="journal-entries" role="list"></ul>
+</dialog>
 <footer class="player" aria-label="Воспроизведение сцены" data-en-aria-label="Scene playback">
   <div id="draft-feedback" class="notice" hidden>
     <p id="draft-feedback-message" role="status" aria-atomic="true"></p>
