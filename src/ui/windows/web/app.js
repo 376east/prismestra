@@ -3011,8 +3011,11 @@ function openActiveScene() {
   return;
  }
  const entry=activeSceneForEditor();
- if(same(draft,entry.scene)&&entry.id===selectedId){changeView('editor');return;}
- if(!unsavedDraft()){loadEntry(entry);return;}
+ const editing=unsavedDraft();
+ const sameSavedScene=selectedId!==null&&(selectedId===entry.id||selectedId===state.activeSceneId);
+ const sameActiveCopy=entry.id===null&&draftOrigin?.name===null&&same(draftOrigin.scene,entry.scene);
+ if((editing&&(sameSavedScene||sameActiveCopy))||(same(draft,entry.scene)&&entry.id===selectedId)){changeView('editor');return;}
+ if(!editing){loadEntry(entry);return;}
  confirmDraftSwitch(activeSceneTarget,entry.name??entry.displayName,entry.displayName??sceneLabel(entry));
 }
 function confirmDraftSwitch(target, name, displayName) {
