@@ -189,3 +189,7 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 @media (min-width:781px){.master-brightness{width:270px}}
 @media (min-width:1788px){.shell:has(.editor-layout)~.player{padding-inline:calc((100vw - 1600px + 188px)/2 + 24px) calc((100vw - 1600px - 188px)/2 + 24px)}}
 @media (min-width:521px) and (max-width:780px){.master-brightness{width:190px}.master-brightness-label{flex-basis:76px}}
+
+#output-owner-guide{color:var(--ui-muted);font-size:12px;line-height:1.5}
+#output-owner-guide summary{padding-block:4px;color:var(--ui-accent);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+#output-owner-guide p{margin-block-start:8px}
