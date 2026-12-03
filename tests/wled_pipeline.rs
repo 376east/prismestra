@@ -28,6 +28,7 @@ fn scene() -> scene::Scene {
         },
         noise_palette: scene::NoisePalette::Custom,
         rainbow_width: 10,
+        device_looks: Default::default(),
     }
 }
 fn setup() -> Setup {

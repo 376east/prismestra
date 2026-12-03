@@ -145,6 +145,9 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 .lcd-reading-controls{grid-column:1/-1;display:grid;gap:10px;justify-items:stretch}
 .lcd-readings{display:grid;gap:8px}
 .lcd-readings h3{margin:0;font-size:14px}
+.lcd-reading-row{display:grid;align-content:start;gap:6px;min-width:0}
+.lcd-reading-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.lcd-reading-actions select{min-width:0;max-width:100%;flex:1}
 .lcd-readings :is(h3,p,small){grid-column:1/-1}
 @media(min-width:781px){.lcd-readings{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .lcd-readings input:invalid{border-color:#d47070}

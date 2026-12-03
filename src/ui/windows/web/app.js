@@ -349,15 +349,7 @@ function stageText(input) {
   const field=lcdReadingField(renderedOutputEditor);
   if(!field)return false;
   const entries=[...document.querySelectorAll('[data-lcd-label]')].map(entry=>({key:entry.dataset.lcdLabel,label:entry.value}));
-  let value;
-  if(field.key==='sources_json'){
-   const original=String(field.value??'');
-   const serialized=JSON.stringify(entries);
-   value=serialized===JSON.stringify(parseLcdReadings(field,original))?original:serialized;
-  }else{
-   value=entries.map(({key,label})=>`${key}=${label}`).join('; ');
-  }
-  return stageText({tagName:'INPUT',dataset:{field:field.key},value});
+  return stageText({tagName:'INPUT',dataset:{field:field.key},value:serializeLcdReadings(field,entries)});
  }else if(input.dataset?.field&&input.tagName==='INPUT'){
   const editor=outputPage(view)?renderedOutputEditor:state?.editor;
   const field=editor?.fields.find(field=>field.key===input.dataset.field);if(!field)return false;
@@ -520,15 +512,17 @@ function syncDraftFeedback() {
  const feedback=draftFeedback, problem=feedback?.problem;
  const layout=feedback?.scope.kind==='layout';
  const missingReading=!layout&&problem===lcdMissingReading;
- const overlayEnabled=missingReading&&lcdOverlayField()?.value==='true';
- const readings=missingReading&&lcdReadingField(state.editor);
- const missing=overlayEnabled&&!(readings&&parseLcdReadings(readings,genericValue(readings))?.length);
+ const lcdEditing=scope?.kind==='lcd'&&(state.editor.dirty||currentPageStaged());
+ const overlayEnabled=lcdOverlayField()?.value==='true';
+ const readings=(lcdEditing||missingReading)&&lcdReadingField(state.editor);
+ const entries=readings&&parseLcdReadings(readings,genericValue(readings));
+ const missing=(missingReading||lcdEditing&&!problem)&&overlayEnabled&&!entries?.length;
  const addReading=missing&&lcdReadingRecovery();
  let text='';
  if(layout)text=problem
   ? ui(problem,'Could not apply or discard the layout. Review the changes and try again.')
   : ui('Раскладка не применена. Нажмите «Применить» внизу или отмените изменения перед переходом.','Layout not applied. Select Apply below or discard the changes before leaving.');
- else if(missingReading)text=missing
+ else if(missingReading||missing)text=missing
   ? (addReading
    ? ui('Выберите показатель или выключите панель температур, чтобы применить остальные настройки LCD.','Choose a reading or turn off the temperature panel to apply the other LCD settings.')
    : ui('Нет доступных показаний. Выключите панель температур, чтобы применить остальные настройки LCD.','No readings are available. Turn off the temperature panel to apply the other LCD settings.'))
@@ -536,10 +530,18 @@ function syncDraftFeedback() {
  else if(feedback)text=problem
   ? ui(problem,editorErrors.get(problem)||'Could not apply or discard the LCD settings.')
   : ui('Примените настройки LCD или отмените изменения перед переходом.','Apply the LCD settings or discard the changes before leaving.');
+ else if(lcdEditing&&overlayEnabled&&entries?.length){
+  const labels=entries.slice(0,2).map(({label,key})=>{
+   const text=[...(label||key)];
+   return text.length>40?text.slice(0,39).join('')+'…':text.join('');
+  }).join(', ');
+  const more=entries.length>2?ui(` и ещё ${entries.length-2}`,` and ${entries.length-2} more`):'';
+  text=ui(`Показания в черновике: ${labels}${more}. Нажмите «Применить».`,`Draft readings: ${labels}${more}. Select Apply.`);
+ }
  const message=$('#draft-feedback-message');
  if(message.textContent!==text)message.textContent=text;
  message.title=english?problem||'':'';
- $('#draft-feedback').hidden=!feedback;
+ $('#draft-feedback').hidden=!text;
  $('#draft-feedback-reading').hidden=!addReading;
  $('#draft-feedback-overlay').hidden=!missing;
  $('#draft-feedback-retry').hidden=!feedback?.retry||!pendingDraftFault()||commandPending;
@@ -548,7 +550,8 @@ function syncDraftFeedback() {
 function send(command, mutation=false) {
  if(closing)return false;
  const outputCommand=['apply_fields','set_field','asset','lcd_add_temperature','lcd_bind_sensor'].includes(command.op);
- if(view==='lcd'&&outputCommand&&invalidLcdReadings())return false;
+ const replacesReadings=view==='lcd'&&command.op==='set_field'&&['sources','sources_json'].includes(command.key);
+ if(view==='lcd'&&outputCommand&&!replacesReadings&&invalidLcdReadings())return false;
  if(outputPage(view)&&outputCommand&&
   (detachedOutputEdits() || fieldTarget(renderedOutputEditor)!==fieldTarget(state?.editor)))return false;
  const nativeCommand=['native_field','native_action'].includes(command.op);
@@ -558,7 +561,12 @@ function send(command, mutation=false) {
   ||(state?.installedProfile&&['save','save_profile_copy'].includes(command.op)&&state.editor?.dirty)){showDraftBlock(ui('Примените или отмените незавершённый ввод перед сохранением профиля.','Apply or discard unfinished input before saving the profile.'));return false;}
  const stagedCommand=outputCommand||nativeCommand;
  const discardNative=nativeCommand&&['408','1812','1819','1107','1141'].includes(String(command.id));
- if(stagedCommand&&!discardNative){if(nativeCommand){command.fields=currentNativeStages();command.editor_fields=state.pending?[]:currentGenericStages().filter(item=>state.editor.fields.find(field=>field.key===item.key)?.enabled!==false);}else command.fields=currentGenericStages();}
+ if(stagedCommand&&!discardNative){
+  if(nativeCommand){
+   command.fields=currentNativeStages();
+   command.editor_fields=state.pending?[]:currentGenericStages().filter(item=>state.editor.fields.find(field=>field.key===item.key)?.enabled!==false);
+  }else command.fields=currentGenericStages().filter(field=>!replacesReadings||field.key!==command.key);
+ }
  if(['apply_scene','open','save','export'].includes(command.op))flushPreview(true);
  if(!window.ipc || typeof window.ipc.postMessage !== 'function') {showError(ui('Нет подключения к приложению Prismestra. Откройте интерфейс из нативного приложения.','Prismestra is disconnected. Open the editor from the application.'));return false;}
  try {
@@ -569,7 +577,17 @@ function send(command, mutation=false) {
   }
   window.ipc.postMessage(payload);
   if(mutation||command.op==='page')awaitingCommandAck=true;
-  if(stagedCommand){const keys=discardNative?[...formStages].filter(([,record])=>record.page===view).map(([key])=>key):nativeCommand?[...(command.fields||[]).map(item=>stageKey('native',item.id)),...(command.editor_fields||[]).map(item=>stageKey('generic',item.key))]:(command.fields||[]).map(item=>stageKey('generic',item.key));submittedStages=keys.filter(key=>formStages.has(key)).map(key=>[key,formStages.get(key).value]);if(nativeCommand&&!discardNative){for(const [key] of submittedStages)if(formStages.get(key)?.secret)formStages.delete(key);document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{if(!formStages.has(stageKey('native',input.dataset.nativeField)))input.value='';});}}
+  if(stagedCommand){
+   const keys=discardNative?[...formStages].filter(([,record])=>record.page===view).map(([key])=>key)
+    :nativeCommand?[...(command.fields||[]).map(item=>stageKey('native',item.id)),...(command.editor_fields||[]).map(item=>stageKey('generic',item.key))]
+    :(command.fields||[]).map(item=>stageKey('generic',item.key));
+   if(replacesReadings)keys.push(stageKey('generic',command.key));
+   submittedStages=keys.filter(key=>formStages.has(key)).map(key=>[key,formStages.get(key).value]);
+   if(nativeCommand&&!discardNative){
+    for(const [key] of submittedStages)if(formStages.get(key)?.secret)formStages.delete(key);
+    document.querySelectorAll('[data-native-kind="secret"]').forEach(input=>{if(!formStages.has(stageKey('native',input.dataset.nativeField)))input.value='';});
+   }
+  }
   if(mutation){commandPending=true;nativeAwaitingAck=nativeCommand||stagedCommand;syncControls();}
   return true;
  }catch(e){awaitingCommandAck=false;commandPending=false;showError(e.message);syncControls();return false;}
@@ -1384,6 +1402,35 @@ function parseLcdReadings(field,value) {
   return {key:part.slice(0,separator).trim(),label:part.slice(separator+1).trim()};
  });
 }
+function serializeLcdReadings(field,entries) {
+ if(field.key!=='sources_json')return entries.map(({key,label})=>`${key}=${label}`).join('; ');
+ const original=String(field.value??'');
+ const serialized=JSON.stringify(entries);
+ return serialized===JSON.stringify(parseLcdReadings(field,original))?original:serialized;
+}
+function lcdReplacementChoices(editor) {
+ const fields=editor?.fields??[];
+ return (fields.find(field=>field.key==='replace_source')??
+  fields.find(field=>field.key==='add_source'))?.choices?.filter(choice=>choice.value)??[];
+}
+function editLcdReading(key,replacement) {
+ if(view!=='lcd'||busy())return false;
+ const field=lcdReadingField(renderedOutputEditor);
+ const entries=field&&parseLcdReadings(field,genericValue(field));
+ const index=entries?.findIndex(entry=>entry.key===key)??-1;
+ if(index<0)return false;
+ if(replacement!==null){
+  if(entries.some(entry=>entry.key===replacement)||!lcdReplacementChoices(renderedOutputEditor).some(choice=>choice.value===replacement))return false;
+  entries[index].key=replacement;
+ }else entries.splice(index,1);
+ const invalid=entries.find(entry=>!entry.label.trim()||(field.key!=='sources_json'&&entry.label.includes(';')));
+ if(invalid){
+  const invalidKey=invalid.key===replacement?key:invalid.key;
+  document.querySelectorAll('[data-lcd-label]').forEach(input=>{if(input.dataset.lcdLabel===invalidKey)input.reportValidity();});
+  return false;
+ }
+ return send({op:'set_field',key:field.key,value:serializeLcdReadings(field,entries)},true);
+}
 function invalidLcdReadings() {
  const legacy=lcdReadingField(renderedOutputEditor)?.key!=='sources_json';
  return [...document.querySelectorAll('[data-lcd-label]')].some(input=>
@@ -1423,9 +1470,17 @@ function renderLcdReadings(field) {
  if(!entries)return `<p class="parameter-note">${ui('Не удалось прочитать список сохранённых показаний.','The saved readings could not be displayed.')}</p>`;
  const legacy=field.key!=='sources_json';
  const temperature=lcdTemperatureFor(state?.editor);
- const rows=entries.map(({key,label},i)=>`<label class="native-field" for="lcd-label-${i}">${ui('Подпись','Label')} · ${esc(key)}${temperature?.assigned?` <small data-lcd-temperature="${esc(key)}">${esc(lcdAssignedTemperature(temperature,key))}</small>`:''}
+ const choices=lcdReplacementChoices(state.editor);
+ const rows=entries.map(({key,label},i)=>`<div class="lcd-reading-row"><label class="native-field" for="lcd-label-${i}">${ui('Подпись','Label')} · ${esc(key)}${temperature?.assigned?` <small data-lcd-temperature="${esc(key)}">${esc(lcdAssignedTemperature(temperature,key))}</small>`:''}
    <input id="lcd-label-${i}" data-lcd-label="${esc(key)}" maxlength="128" ${legacy?'pattern="[^;]*" aria-describedby="lcd-label-help"':''} required value="${esc(label)}" data-mutation ${disabled()}>
-  </label>`).join('');
+  </label><div class="lcd-reading-actions">
+  ${choices.length?`<select id="lcd-replace-${i}" class="native-target" data-lcd-replace="${esc(key)}" aria-label="${ui('Заменить показание','Replace reading')}: ${esc(key)}" data-mutation ${disabled()}>
+   <option value="" selected disabled>${ui('Заменить…','Replace…')}</option>
+   ${choices.map(choice=>`<option value="${esc(choice.value)}">${esc(choice.label)}</option>`).join('')}
+  </select>`:''}
+  <button type="button" class="button" id="lcd-remove-${i}" data-lcd-remove="${esc(key)}" data-mutation ${disabled()}
+   aria-label="${ui('Удалить показание','Remove reading')}: ${esc(key)}">${ui('Удалить','Remove')}</button>
+  </div></div>`).join('');
  return `<div class="lcd-readings"><h3>${ui('Показания и подписи','Readings and labels')}</h3>${rows?
   rows+(legacy?`<small id="lcd-label-help">${ui('Введите непустую подпись без точки с запятой.','Enter a label without semicolons.')}</small>`:''):
   `<p class="muted">${ui('Показаний пока нет.','No readings yet.')}</p>`}${renderFreshLcdReadings(temperature)}${renderLcdSensorSearch(temperature)}</div>`;
@@ -2682,6 +2737,7 @@ $('#alice-brightness')?.addEventListener('input',aliceSelection);
 document.addEventListener('click',event=>{
  if(event.target.id==='stage')selectPlacementPoint(event);
  const b=event.target.closest('button');if(!b||b.disabled||(busy()&&b.hasAttribute('data-mutation')&&!recoveryAction(b.dataset.action)))return;
+ if(b.dataset.lcdRemove!==undefined){editLcdReading(b.dataset.lcdRemove,null);return;}
  if(b.dataset.placementDevice!==undefined){selectPlacement(b.dataset.placementDevice);return;}
  if(b.id==='library-more'){
   const first=$('.library-grid').children.length;
@@ -2903,6 +2959,12 @@ document.addEventListener('change',event=>{
  if(input.id==='library-effect'){libraryEffect=input.value;libraryLimit=libraryPageSize;render();return;}
  if(input.dataset.nativeField!==undefined){if(['text','secret'].includes(input.dataset.nativeKind)){stageText(input);return;}if(nativeControlDisabled(input))return;send({op:'native_field',id:input.dataset.nativeField,value:input.dataset.nativeKind==='checkbox'?String(input.checked):input.value},true);return;}
  if(busy())return;
+ if(input.dataset.lcdReplace!==undefined){
+  const replacement=input.value;
+  input.value='';
+  if(replacement)editLcdReading(input.dataset.lcdReplace,replacement);
+  return;
+ }
  if(input.id==='lcd-fresh-reading'){
   const selected=input.value;
   input.value='';

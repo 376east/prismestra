@@ -63,6 +63,7 @@ fn scene() -> Scene {
         },
         noise_palette: NoisePalette::Custom,
         rainbow_width: 10,
+        device_looks: Default::default(),
     }
 }
 #[test]

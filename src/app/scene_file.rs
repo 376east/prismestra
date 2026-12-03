@@ -103,7 +103,8 @@ fn target_valid(target: &str) -> bool {
 }
 
 impl SceneFile {
-    pub fn from_effect(settings: Scene, width: u32, height: u32) -> Result<Self, String> {
+    pub fn from_effect(mut settings: Scene, width: u32, height: u32) -> Result<Self, String> {
+        settings.device_looks.clear();
         let file = Self {
             format: "prismestra-scene".into(),
             version: 1,
@@ -138,7 +139,12 @@ impl SceneFile {
                 return Err("Непрозрачность слоя должна быть от 0 до 100.".into());
             }
             match &layer.content {
-                Content::Effect { settings } => settings.validate()?,
+                Content::Effect { settings } => {
+                    if !settings.device_looks.is_empty() {
+                        return Err("Файл сцены не может ссылаться на локальные устройства.".into());
+                    }
+                    settings.validate()?;
+                }
                 Content::Color { rgb } if *rgb > 0xff_ffff => {
                     return Err("Допустимы только 24-битные цвета RGB.".into());
                 }
@@ -203,7 +209,30 @@ impl SceneFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::scene::example;
+    use crate::runtime::scene::{DeviceLook, example};
+
+    #[test]
+    fn portable_layers_do_not_carry_local_device_looks() {
+        let mut settings = example();
+        settings.device_looks.insert(
+            "local-keyboard".into(),
+            DeviceLook {
+                effect: None,
+                colors: Some(vec![0x121314]),
+            },
+        );
+        let mut portable = SceneFile::from_effect(settings.clone(), 20, 20).unwrap();
+        assert_eq!(
+            portable.layers[0].content,
+            Content::Effect {
+                settings: example()
+            }
+        );
+        let json = serde_json::to_string(&portable).unwrap();
+        assert!(!json.contains("local-keyboard"));
+        portable.layers[0].content = Content::Effect { settings };
+        assert!(portable.validate().is_err());
+    }
 
     #[test]
     fn portable_file_preserves_layers_and_logical_assignments_without_bindings() {
