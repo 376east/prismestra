@@ -2688,11 +2688,14 @@ fn recovery_reopens_only_failed_output_after_submission_and_restores_current_off
     working(&mut runtime, "b", &mut now);
     let healthy_generation = runtime.host.status("b").unwrap().generation;
     let failed_generation = runtime.host.status("a").unwrap().generation;
+    assert!(runtime.rgb_frame_receipts.is_empty());
     disconnected(&mut runtime, &a, "a", &mut now);
+    assert_eq!(runtime.rgb_frame_receipts.len(), 1);
     runtime.set_group(Target::Pc, false).unwrap();
     a.fail.store(false, Ordering::SeqCst);
     tick(&mut runtime, &mut now);
     assert_eq!(a.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.rgb_frame_receipts.len(), 1);
     now += 1_000_000;
     working(&mut runtime, "a", &mut now);
     assert_ne!(
@@ -2709,6 +2712,50 @@ fn recovery_reopens_only_failed_output_after_submission_and_restores_current_off
         a.frames.lock().unwrap().last().unwrap(),
         &vec![Rgb::default()]
     );
+
+    let [lost, resumed] = runtime.rgb_frame_receipts.as_slice() else {
+        panic!("expected one lost frame receipt and one resume receipt");
+    };
+    eprintln!("{lost}\n{resumed}");
+    assert!(
+        [lost, resumed]
+            .iter()
+            .all(|line| line.len() + " queue_dropped=18446744073709551615".len() <= 256)
+    );
+    let fields = |line: &str| {
+        line.split_ascii_whitespace()
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap();
+                (key.to_owned(), value.to_owned())
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let lost = fields(lost);
+    let resumed = fields(resumed);
+    assert_eq!(lost["event"], "rgb_frame_lost");
+    assert_eq!(resumed["event"], "rgb_frame_resumed");
+    assert_eq!(
+        lost["output"],
+        crate::app::assets::digest(b"a").as_str()[..16]
+    );
+    for key in ["output", "pid", "incident", "from", "ver", "revision"] {
+        assert_eq!(lost[key], resumed[key]);
+    }
+    assert_eq!(lost["from"], format!("{failed_generation:x}"));
+    assert_eq!(lost["gen"], lost["from"]);
+    assert_eq!(
+        resumed["gen"],
+        format!("{:x}", runtime.host.status("a").unwrap().generation)
+    );
+    assert!(
+        u64::from_str_radix(&lost["at_us"], 16).unwrap()
+            < u64::from_str_radix(&resumed["at_us"], 16).unwrap()
+    );
+    assert_eq!(resumed["ver"], env!("CARGO_PKG_VERSION"));
+    assert!(resumed["revision"] == "unavailable" || resumed["revision"].len() == 40);
+    if let Some(revision) = option_env!("PRISMESTRA_BUILD_SHA") {
+        assert_eq!(resumed["revision"], revision);
+    }
     drain(&mut runtime);
 }
 

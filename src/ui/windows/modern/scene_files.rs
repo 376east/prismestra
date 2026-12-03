@@ -86,7 +86,9 @@ pub(super) fn execute(
                 else {
                     return Ok(json!({"cancelled":true}));
                 };
-                prepare(state, request, SceneFile::load(&path)?, true)
+                let mut data = prepare(state, request, SceneFile::load(&path)?, true)?;
+                data["file"] = super::profile_files::selected(&path);
+                Ok(data)
             }
             Operation::Save { file } => {
                 file.validate()?;
@@ -96,7 +98,7 @@ pub(super) fn execute(
                     return Ok(json!({"cancelled":true}));
                 };
                 file.save(&path)?;
-                Ok(json!({"saved":true}))
+                Ok(json!({"saved":true,"file":super::profile_files::selected(&path)}))
             }
             Operation::Preview { file } => prepare(state, request, file, false),
             Operation::LcdLayout { x, y } => {
