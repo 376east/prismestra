@@ -24,11 +24,14 @@ function stagedSite(t) {
 // changes to the markup as well as to the modules.
 function page(t, url, html) {
   let focused;
+  const base = /<base href="([^"]+)">/.exec(html)?.[1];
+  const baseURI = new URL(base ?? url, url).href;
   const element = (tagName) => ({
-    tagName, childNodes: [], dataset: {}, listeners: new Map(), textContent: '',
+    tagName, childNodes: [], dataset: {}, listeners: new Map(), attributes: new Map(), textContent: '',
     append(...children) { this.childNodes.push(...children); },
     replaceChildren(...children) { this.childNodes = children; },
-    setAttribute() {},
+    setAttribute(key, value) { this.attributes.set(key, value); },
+    removeAttribute(key) { this.attributes.delete(key); },
     focus() { focused = this; },
     addEventListener(event, listener) { this.listeners.set(event, listener); },
   });
@@ -36,7 +39,8 @@ function page(t, url, html) {
   for (const [, tagName, attributes, id] of html.matchAll(/<(\w+)([^>]*\bid="([^"]+)"[^>]*)>/g)) {
     const el = element(tagName);
     const href = /\bhref="([^"]+)"/.exec(attributes)?.[1];
-    if (href) el.href = new URL(href, url).href;
+    if (href) el.href = new URL(href, baseURI).href;
+    if (attributes.includes('aria-current="page"')) el.setAttribute('aria-current', 'page');
     if (tagName === 'select') el.options = [element('option')];
     ids.set(id, el);
   }
@@ -49,7 +53,7 @@ function page(t, url, html) {
     address.href = new URL(destination, address).href;
   });
   const browser = {
-    document: { baseURI: url, documentElement: {}, getElementById: (id) => ids.get(id), createElement: element, querySelectorAll: () => [] },
+    document: { baseURI, documentElement: { lang: /<html lang="([^"]+)">/.exec(html)?.[1] }, getElementById: (id) => ids.get(id), createElement: element, querySelectorAll: () => [] },
     location: Object.assign(address, { assign: assigned, replace: replaced }),
     window: { location: address },
     history: { replaceState: history },
@@ -70,10 +74,12 @@ function moduleURL(directory, html, basename) {
   return new URL(source, pathToFileURL(`${directory}/`));
 }
 
-async function lookup(t, parameters) {
-  const devices = join(stagedSite(t), 'devices');
-  const html = readFileSync(join(devices, 'index.html'), 'utf8');
-  const browser = page(t, new URL(`devices/${parameters}`, publishedSite).href, html);
+async function lookup(t, parameters, lang = 'en') {
+  const site = stagedSite(t);
+  const devices = join(site, 'devices');
+  const route = lang === 'ru' ? 'ru/devices/' : 'devices/';
+  const html = readFileSync(join(site, route, 'index.html'), 'utf8');
+  const browser = page(t, new URL(route + parameters, publishedSite).href, html);
   t.mock.method(globalThis, 'fetch', async (path) => new Response(readFileSync(join(devices, path))));
   await import(moduleURL(devices, html, 'lookup.mjs').href);
   await new Promise((resolve) => setImmediate(resolve));
@@ -122,20 +128,25 @@ test('the staged homepage includes both sizes of all twelve room and mask pairs'
 
 test('the staged Russian home keeps one Setup action, release link and installation guide', async (t) => {
   const site = stagedSite(t);
-  const html = readFileSync(join(site, 'index.html'), 'utf8');
+  const html = readFileSync(join(site, 'ru/index.html'), 'utf8');
   assert.match(html, /Windows 10 \/ 11 \(x64\)/);
   assert.match(html, />Release notes<\/a>/);
-  const { ids } = page(t, new URL('?lang=ru', publishedSite).href, html);
+  const { ids } = page(t, new URL('ru/', publishedSite).href, html);
   await import(moduleURL(site, html, 'home.mjs').href);
   assert.equal(ids.get('platform').textContent, 'Windows 10 / 11 (x64)');
   assert.equal(ids.get('manual-download').textContent, 'Описание релиза');
+  assert.equal(ids.get('language-en').attributes.has('aria-current'), false);
+  assert.equal(ids.get('language-ru').attributes.get('aria-current'), 'page');
   assert.equal(ids.get('download').textContent, 'Скачать для Windows');
   assert.equal(ids.get('footer-setup').textContent, 'Установка');
   assert.equal([...html.matchAll(/>Release notes<\/a>/g)].length, 1);
   assert.equal([...html.matchAll(/href="[^\"]*\/windows-installer\.md"/g)].length, 1);
   assert.equal(ids.get('studio').textContent, 'Студия 37.6 East');
   assert.equal(ids.get('studio').href, 'https://376east.github.io/');
-  assert.equal(ids.get('devices').href, 'devices/?lang=ru');
+  assert.equal(ids.get('devices').href, 'ru/devices/');
+  assert.equal(ids.get('model-form').action, 'ru/devices/');
+  assert.equal(ids.get('language-en').href, publishedSite);
+  assert.equal(ids.get('language-ru').href, new URL('ru/', publishedSite).href);
   assert.equal([...html.matchAll(/href="devices\/"/g)].length, 1);
   assert.match(ids.get('site-license').href, /\/LICENSE$/);
   assert.doesNotMatch(html, /shots\/editor\.webp|View full size/);
@@ -158,10 +169,25 @@ test('both staged pages use the transparent theme-aware icon and link back to th
   assert.doesNotMatch(icon, /<rect\b|\bstroke=/);
   assert.ok(!existsSync(join(site, 'site-icon.png')));
   assert.ok(!existsSync(join(site, 'favicon.ico')));
-  const { ids } = await lookup(t, '?lang=ru');
+  const { ids } = await lookup(t, '', 'ru');
   assert.equal(ids.get('studio').href, 'https://376east.github.io/');
   assert.equal(ids.get('studio').textContent, 'Студия 37.6 East');
   assert.equal(ids.get('site-license').textContent, 'Лицензия');
+});
+
+test('changing the catalog language preserves the live search and filters', async (t) => {
+  const { ids } = await lookup(t, '?q=Skydimo&category=displays&route=research', 'ru');
+  assert.equal(ids.get('language-en').attributes.has('aria-current'), false);
+  assert.equal(ids.get('language-ru').attributes.get('aria-current'), 'page');
+  ids.get('query').value = 'Kraken';
+  ids.get('query').listeners.get('input')();
+  for (const language of ['en', 'ru']) {
+    const url = new URL(ids.get('language-' + language).href);
+    assert.equal(url.pathname, language === 'ru' ? '/prismestra/ru/devices/' : '/prismestra/devices/');
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      q: 'Kraken', category: 'displays', route: 'research',
+    });
+  }
 });
 
 test('the staged home forwards a lookup and the devices page searches the release-bound catalog', async (t) => {
@@ -267,7 +293,7 @@ test('source links keep their own hints and capabilities', async (t) => {
 });
 
 test('filter recovery keeps the query and language and only offers reporting for an unlisted model', async (t) => {
-  const browser = await lookup(t, '?q=VK-99&category=home&route=research&lang=ru');
+  const browser = await lookup(t, '?q=VK-99&category=home&route=research', 'ru');
   const { ids, history } = browser;
   assert.equal(ids.get('count').textContent, 'С текущими фильтрами совпадений нет.');
   assert.equal(ids.get('clear-filters').hidden, false);
@@ -277,7 +303,8 @@ test('filter recovery keeps the query and language and only offers reporting for
 
   ids.get('clear-filters').listeners.get('click')();
   const updated = new URL(history.mock.calls.at(-1).arguments[2]);
-  assert.deepEqual([...updated.searchParams], [['q', 'VK-99'], ['lang', 'ru']]);
+  assert.equal(updated.pathname, '/prismestra/ru/devices/');
+  assert.deepEqual([...updated.searchParams], [['q', 'VK-99']]);
   assert.equal(browser.focused, ids.get('query'));
   assert.equal(ids.get('clear-filters').hidden, true);
   rowNodes(ids, 'Valkyrie VK99');
@@ -317,7 +344,7 @@ for (const [lang, unavailable, conditional, exactModel] of [
   ['ru', 'Недоступен через OpenRGB', 'Зависит от светильника в Home Assistant', /конкретной модели/],
 ]) {
   test(`LCD limits and conditional Home Assistant routes retain their sources in ${lang}`, async (t) => {
-    const { ids } = await lookup(t, `?lang=${lang}`);
+    const { ids } = await lookup(t, '', lang);
     const query = ids.get('query');
     function search(model) {
       query.value = model;
@@ -356,7 +383,7 @@ for (const [lang, releaseNotes, supported, alias, unsupported, separateServer, p
     'Сцены недоступны', 'Нужен отдельный сервер OpenRGB', 'Поддержка протокола', 'Пилот', 'Совместимые модели', 'Пока не поддерживается'],
 ]) {
   test(`the staged catalog preserves compatibility distinctions in ${lang}`, async (t) => {
-    const { ids } = await lookup(t, `?lang=${lang}`);
+    const { ids } = await lookup(t, '', lang);
     const query = ids.get('query');
     function search(value, model = value) {
       query.value = value;
@@ -393,7 +420,7 @@ for (const [lang, notice] of [
   ['ru', /Prismestra 0\.2\.4 и новее.*CH340.*вместе со встроенным OpenRGB.*администратор отключит два детектора OpenRGB/],
 ]) {
   test(`native Skydimo serial cards explain version-specific coexistence in ${lang}`, async (t) => {
-    const { ids } = await lookup(t, `?q=Skydimo&lang=${lang}`);
+    const { ids } = await lookup(t, '?q=Skydimo', lang);
     for (const model of ['Skydimo SK0121', 'Skydimo SK0402']) {
       const hint = rowNodes(ids, model).find((node) => node.className === 'connection-hint' && notice.test(node.textContent));
       assert.ok(hint, model);

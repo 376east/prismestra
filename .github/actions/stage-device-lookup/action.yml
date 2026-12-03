@@ -27,6 +27,7 @@ runs:
         cp docs/site/site-icon.svg _site/
         cp src/ui/windows/web/assets/favicon.svg _site/
         cp docs/devices/{index.html,lookup.css,lookup.mjs,catalog.mjs,openrgb-coverage.mjs,openrgb.json,prismestra.json} _site/devices/
+        node docs/site/setup-download.mjs stage-ru _site
     - name: Exercise staged download and device lookup
       shell: bash
       run: node --test docs/site/staged-site.test.mjs
