@@ -187,7 +187,7 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 .master-brightness #sun-icon{display:none}
 .master-brightness input{min-width:44px}
 @media (min-width:781px){.master-brightness{width:270px}}
-@media (min-width:1788px){.shell:has(.editor-layout,#main:is([data-form-shell=devices],[data-form-shell=sources]))~.player{padding-inline:calc((100vw - 1600px + 188px)/2 + 24px) calc((100vw - 1600px - 188px)/2 + 24px)}}
+@media (min-width:1788px){.player{padding-inline:calc((100vw - 1600px + 188px)/2 + 24px) calc((100vw - 1600px - 188px)/2 + 24px)}}
 @media (min-width:521px) and (max-width:780px){.master-brightness{width:190px}.master-brightness-label{flex-basis:76px}}
 
 #output-owner-guide{color:var(--ui-muted);font-size:12px;line-height:1.5}
@@ -201,3 +201,18 @@ html{scroll-padding-block:16px 100px}main :is(button,input,select,a){scroll-marg
 #main[data-form-shell=sources] .source-reading-slot{block-size:44px;overflow:auto;scrollbar-gutter:stable}
 .device-enabled-control{display:flex;align-items:center;min-block-size:36px}
 .native-field .device-enabled-control input{width:20px;height:20px;margin:0;padding:0;accent-color:var(--ui-accent)}
+.native-field .device-enabled-control input[role=switch]{appearance:none;display:inline-grid;align-items:center;width:34px;border-radius:20px;padding:2px;cursor:pointer}
+.native-field .device-enabled-control input[role=switch]::before{content:"";width:14px;height:14px;border-radius:50%;background:var(--ui-muted)}
+.native-field .device-enabled-control input[role=switch]:checked{background:var(--ui-accent);border-color:var(--ui-accent)}
+.native-field .device-enabled-control input[role=switch]:checked::before{justify-self:end;background:var(--ui-on-accent)}
+.native-field .device-enabled-control input[role=switch]:disabled{cursor:default;opacity:.5}
+@media (forced-colors:active){
+ .native-field .device-enabled-control input[role=switch]{appearance:auto;width:20px}
+ .native-field .device-enabled-control input[role=switch]::before{content:none}
+}
+.lcd-section .field-help{display:grid;align-content:start;gap:4px}
+@media (min-width:781px){
+ .native-properties .lcd-section .native-form{row-gap:6px}
+ .lcd-section .native-form>.native-field{grid-row:span 3;grid-template-rows:subgrid}
+ .lcd-section .native-form>.native-field>.field-help{padding-block-end:6px}
+}

@@ -682,7 +682,7 @@ const lcdMissingReading = 'Выберите хотя бы один показа�
 const lcdOverlayField = () => state?.editor?.fields?.find(field=>field.key==='overlay');
 function draftScope() {
  const editor=state?.editor, profile=state?.profileRevision;
- if(view==='lcd'&&editor?.page==='lcd')return {kind:'lcd',profile,target:fieldTarget(editor)};
+ if(outputPage(view)&&editor?.page===view)return {kind:view,profile,target:fieldTarget(editor)};
  if(view==='editor'&&placementOpen&&editor?.page==='devices')return {kind:'layout',profile};
  return null;
 }
@@ -718,6 +718,7 @@ function reconcileDraftAction() {
   if(!pageHasEdits()){
    draftFeedback=null;
    if(draftAction.kind==='layout')showPlacementProblem(null);
+   else if(outputPage(draftAction.kind))outputSwitchFailure=null;
   }
   draftAction=null;
  }
@@ -739,7 +740,8 @@ function syncDraftFeedback() {
   (!draftAction&&!state.pending&&!draftFeedback.problem&&!pageHasEdits())))draftFeedback=null;
  const feedback=draftFeedback, problem=feedback?.problem;
  const layout=feedback?.scope.kind==='layout';
- const missingReading=!layout&&problem===lcdMissingReading;
+ const ambient=feedback?.scope.kind==='ambient';
+ const missingReading=!layout&&!ambient&&problem===lcdMissingReading;
  const lcdEditing=scope?.kind==='lcd'&&(state.editor.dirty||currentPageStaged());
  const overlayEnabled=lcdOverlayField()?.value==='true';
  const readings=(lcdEditing||missingReading)&&lcdReadingField(state.editor);
@@ -750,6 +752,8 @@ function syncDraftFeedback() {
  if(layout)text=problem
   ? ui(problem,'Could not apply or discard the layout. Review the changes and try again.')
   : ui('Раскладка не применена. Нажмите «Применить» внизу или отмените изменения перед переходом.','Layout not applied. Select Apply below or discard the changes before leaving.');
+ else if(ambient)text=problem?outputSwitchProblem(problem):
+  ui('Примените настройки экрана или отмените изменения перед переходом.','Apply the screen settings or discard the changes before leaving.');
  else if(missingReading||missing)text=missing
   ? (addReading
    ? ui('Выберите показатель или выключите панель температур, чтобы применить остальные настройки LCD.','Choose a reading or turn off the temperature panel to apply the other LCD settings.')
@@ -863,6 +867,7 @@ function syncControls(keepRetryFocus) {
  }else if(view==='sources'){syncSourceReading();syncSourceFeedback();}
  if(activeBrightnessDraft&&!sceneActivation?.activeBrightness&&!activeBrightnessMatches(activeBrightnessDraft))activeBrightnessDraft=null;
  syncDraftFeedback();
+ syncOutputSwitches();
  const profileStatus=$('#profile-operation-status');
  if(profileStatus){
   const text=profileFileStatus();
@@ -1637,7 +1642,7 @@ function nativeProperties() {
  const binding=view==='devices'?editor.deviceBinding:null;
  const device=binding?(state.draftDevices??state.devices).find(item=>item.id===editor.deviceId):null;
  const bindingHint=deviceBindingHelp(binding,device?.driver?.type);
- const argb=view==='devices'&&state.argbDevice
+ const argb=view==='devices'&&state.argbDevice&&state.argbDevice===selectedDevicePropertiesId()
   ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
   ? `<button class="button"${view==='lcd'?' id="lcd-connection-properties"':''} data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${binding==='unbound'?ui('Настроить привязку','Set up binding'):ui('Открыть подключение устройства','Open device connection')}</button>` : '';
@@ -1656,7 +1661,7 @@ function nativeProperties() {
   ? `<details id="native-runtime-diagnostics" ${state.detail?'':'hidden'}><summary>Technical details</summary><p id="native-runtime-detail">${esc(outputDetail(state.detail||''))}</p></details>`
   : `<p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(outputDetail(state.detail||''))}</p>`;
  const empty=view==='temperatures'?'' : `<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`;
- return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}${journal}${management}</div>
+ return `<section class="native-properties"><div class="native-inline">${argb?argb+repair+target:target+repair}${copy}${journal}${management}</div>
   <div class="parameter-panel">${bindingHint?`<p id="device-binding-hint" class="parameter-note" role="status">${bindingHint}</p>`:''}${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
   <div class="native-property-actions">${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
  </section>${remaining&&(view!=='lcd'||remaining.fields.length||remaining.actions.length||remaining.notes.length||remaining.notice)?renderNativeForm(remaining):''}`;
@@ -1701,6 +1706,38 @@ const temperatureFields={
  input:['Reading input','The input must be connected to a provider to receive readings.'],
  members:['Sensors to average','Enter direct sensor names separated by commas. The average requires every reading to be fresh.'],
 };
+const outputSwitchKeys={lcd:['enabled','overlay'],ambient:['enabled','reverse','borders']};
+let outputSwitchDraft=null, outputSwitchPending=null, outputSwitchFailure=null;
+function outputSwitchProblem(problem) {
+ if(problem==='Enabled ambient route has no local monitor binding')return ui(
+  'У источника нет привязки монитора. Откройте «Подключения» и примените привязку перед включением.',
+  'This source has no monitor binding. Open Connections and apply a binding before enabling the output.');
+ return ui(problem,editorErrors.get(problem)||(hasCyrillic(problem)?'Could not apply the output settings.':problem));
+}
+function syncOutputSwitches() {
+ const keys=outputSwitchKeys[view];
+ const scope=keys?draftScope():null;
+ if(!scope||!same(scope,outputSwitchDraft?.scope)||!state.editor.dirty)outputSwitchDraft=null;
+ if(!scope||!same(scope,outputSwitchFailure?.scope))outputSwitchFailure=null;
+ if(!scope)return;
+ for(const key of keys){
+  const field=state.editor.fields.find(field=>field.key===key);
+  const applied=state.editor.appliedSwitches?.[key];
+  const original=typeof applied==='boolean'?String(applied):outputSwitchDraft?.original.get(key);
+  const changed=state.editor.dirty&&original!==undefined&&original!==field?.value;
+  const feedback=$(`#output-switch-${key}-status`), fault=$(`#output-switch-${key}-error`);
+  if(feedback){
+   setTextIfChanged(feedback,changed?ui('Не применено','Not applied'):'');
+   setBooleanIfChanged(feedback,'hidden',!changed);
+  }
+  if(fault){
+   const problem=outputSwitchFailure?.key===key?outputSwitchFailure.problem:
+    changed&&same(scope,draftFeedback?.scope)?draftFeedback.problem:null;
+   setTextIfChanged(fault,problem?outputSwitchProblem(problem):'');
+   setBooleanIfChanged(fault,'hidden',!problem);
+  }
+ }
+}
 function renderOutputOwnerGuide() {
  return `<details id="output-owner-guide" hidden>
   <summary>${ui('Управление подсветкой из другой программы','Lighting control from another app')}</summary>
@@ -1726,16 +1763,19 @@ function renderGenericField(field,index) {
  const translation=english&&view==='temperatures'?temperatureFields[field.key]:null;
  const label=translation?.[0]??(english&&view==='devices'?deviceFieldLabels.get(field.key)??field.label:field.label);
  const outputAvailability=view==='devices'&&field.key==='enabled';
+ const outputSwitch=outputSwitchKeys[view]?.includes(field.key);
  const screenSource=view==='devices'&&field.key==='screen_source';
  const screen=screenBinding();
  const common=`id="${id}" data-field="${esc(field.key)}"${outputAvailability?' aria-describedby="unavailable-output-help device-enabled-draft device-enabled-error"':
+  outputSwitch?` aria-describedby="output-switch-${field.key}-status output-switch-${field.key}-error"`:
   screenSource?' aria-describedby="screen-binding-status screen-binding-error"':''}`;
  const needsScreenSource=outputAvailability&&(state.editor?.fields.some(item=>item.key==='screen_source'&&!item.value)||
   (screen&&screen.status!=='applied'));
  const checked=field.value==='true';
- const enableBlocked=outputAvailability&&!checked&&(needsScreenSource||!field.choices?.some(choice=>choice.value==='true'));
- const control=outputAvailability
-  ? `<div class="device-enabled-control"><input type="checkbox" ${common} data-mutation ${checked?'checked':''} ${enableBlocked?'data-enable-blocked disabled':disabled()}></div>`
+ const enableBlocked=outputSwitch?!field.choices?.some(choice=>choice.value===String(!checked)):
+  outputAvailability&&!checked&&(needsScreenSource||!field.choices?.some(choice=>choice.value==='true'));
+ const control=outputAvailability||outputSwitch
+  ? `<div class="device-enabled-control"><input type="checkbox"${outputSwitch?' role="switch"':''} ${common} data-mutation ${checked?'checked':''} ${enableBlocked?'data-enable-blocked disabled':disabled()}></div>`
   : field.choices?.length
   ? `<select ${common} data-mutation ${disabled()}>${field.choices.map(choice=>{
    const localized=english&&view==='devices'?deviceFieldChoices.get(field.key+':'+choice.value):
@@ -1748,8 +1788,9 @@ function renderGenericField(field,index) {
  const hint=bindingExplained?'':translation?.[1]??deviceFieldHint(field);
  const screenHelp=screenSource?'<small id="screen-binding-status" role="status" hidden></small><small id="screen-binding-error" role="alert" hidden></small>':'';
  const help=outputAvailability?'<small id="device-enabled-draft" role="status" hidden></small><small id="device-enabled-error" role="alert" hidden></small><small id="unavailable-output-help" role="status" hidden></small>'+renderOutputOwnerGuide():'';
- const supplemental=screenHelp+(hint?`<small>${esc(hint)}</small>`:'')+help;
- return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${view==='devices'?`<div class="field-help">${supplemental}</div>`:supplemental}</div>`;
+ const switchHelp=outputSwitch?`<small id="output-switch-${field.key}-status" role="status" hidden></small><small id="output-switch-${field.key}-error" role="alert" hidden></small>`:'';
+ const supplemental=screenHelp+(hint?`<small>${esc(hint)}</small>`:'')+help+switchHelp;
+ return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${(view==='devices'||view==='lcd'||outputSwitch)?`<div class="field-help">${supplemental}</div>`:supplemental}</div>`;
 }
 function deviceEnabledEdit() {
  const editor=state?.editor;
@@ -2051,6 +2092,11 @@ async function copyOutputStatus(id) {
   feedback.textContent=ui('Не удалось скопировать статус','Could not copy status');
  }
 }
+function selectedDevicePropertiesId() {
+ const editor=state?.editor;
+ if(editor?.page!=='devices')return null;
+ return editor.deviceId??(state.draftDevices??state.devices)[editor.index]?.id??null;
+}
 function syncDeviceAnnouncement() {
  if(view!=='devices'){
   deviceInspection=null;
@@ -2067,7 +2113,7 @@ function syncDeviceAnnouncement() {
   }
  }
  const focus=document.activeElement;
- const selected=state?.editor?.page==='devices' && state.draftDevices?.[state.editor.index]?.id;
+ const selected=selectedDevicePropertiesId();
  const id=deviceInspection?.id;
  const device=id && selected===id &&
   (focus?.dataset?.deviceId===id || focus?.closest?.('#device-properties')) &&
@@ -2164,13 +2210,16 @@ function renderDevices(candidates) {
  const description=firstSetup
   ? (candidates.length===1?ui('Prismestra добавляет найденное устройство в профиль.','Prismestra is adding the device to this profile.'):ui('Prismestra добавляет найденные устройства в профиль.','Prismestra is adding the devices to this profile.'))
   : ui('Изменения действуют после «Применить». Профиль сохраняется отдельно.','Choose Apply to use your changes. The profile is saved separately.');
- const editor=state.editor?.page==='devices'?state.editor:null;
- const inspected=editor?.deviceId??(editor?(state.draftDevices??state.devices)[editor.index]?.id:null);
+ const inspected=selectedDevicePropertiesId();
+ const selected=draft.find(device=>device.id===inspected);
+ const propertiesHeading=selected
+  ? `<h2 id="device-properties-heading" tabindex="-1">${ui('Свойства','Properties')}: ${esc(deviceLabel(selected,draft))}</h2>`
+  : '';
  return heading(pages.devices,description,shortcuts)
   + startupSearchSummary
   + `<p id="startup-discovery-help" class="device-summary" hidden>${ui('OpenRGB не определил тип одного из устройств. Проверьте, есть ли подходящий тип в «Добавить устройство». После применения можно настроить привязку в «Подключениях».','OpenRGB could not identify a device type. Look for a matching type under Add device. After applying it, configure the binding in Connections.')}</p>`
   + `<div class="device-list">${entries}</div>`
-  + (firstSetup||emptySearch?'':`<div id="device-properties"${inspected?` data-inspected-device="${esc(inspected)}"`:''} style="margin-top:24px">${nativeProperties()}</div>`);
+  + (firstSetup||emptySearch?'':`<section id="device-properties"${selected?` data-inspected-device="${esc(inspected)}" aria-labelledby="device-properties-heading"`:''} style="margin-top:24px">${propertiesHeading}${nativeProperties()}</section>`);
 }
 function discoveredArgbRef(controller) {
  return state?.native&&typeof controller?.setupRef==='string'&&controller.setupRef?controller.setupRef:null;
@@ -2566,6 +2615,17 @@ function render() {
   else if(returnKey)restoreFocus(returnKey,null,true);
   else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
   else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
+  else if(view==='devices'&&deviceInspection?.focusPending&&deviceInspection.id===selectedDevicePropertiesId()){
+   deviceInspection.focusPending=false;
+   const propertiesHeading=$('#device-properties-heading');
+   if(propertiesHeading&&state.argbDevice===deviceInspection.id&&node?.dataset?.deviceId===deviceInspection.id){
+    propertiesHeading.focus({preventScroll:true});
+    propertiesHeading.scrollIntoView({block:'start'});
+   }else restoreFocus(key,selection,!!node?.dataset?.deviceId);
+  }
+  else if(view==='devices'&&focusedDevice&&node?.closest?.('#device-properties')&&focusedDevice!==selectedDevicePropertiesId()){
+   restoreFocus(deviceFocusKey(focusedDevice),null,true);
+  }
   else restoreFocus(key,selection,view==='devices'&&!!node?.dataset?.deviceId);
  }
  syncCardMotion();
@@ -3362,11 +3422,15 @@ window.prismestraReceive = message => {
   if(message.kind==='error'){
    if(pendingProfileFile?.request===null)pendingProfileFile=null;
    if(connectionSave!==null){closing=false;showRuntimeError(message.message,true);syncControls();return;}
+   const failedOutputSwitch=outputSwitchPending&&same(outputSwitchPending.scope,draftScope());
+   if(failedOutputSwitch)outputSwitchFailure={...outputSwitchPending,problem:message.message};
+   outputSwitchPending=null;
    const failedDeviceEnable=message.message!=='Enabled ambient route has no local monitor binding'&&
     !editorErrors.has(message.message)&&
     deviceEnabledApplying&&same(deviceEnabledApplying,deviceEnabledEdit());
    if(failedDeviceEnable)deviceEnabledIssue=deviceEnabledApplying;
    deviceEnabledApplying=null;
+   if(deviceInspection)deviceInspection.focusPending=false;
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
    sourceReset=null;
    settingsInFlight=null;
@@ -3382,7 +3446,7 @@ window.prismestraReceive = message => {
     const language=$('#ui-language');
     if(language)language.value=preferenceValue('language')??state.preferredUiLanguage;
     showError(ui('Не удалось сохранить язык приложения.','Could not save the application language.'),true,{detail:message.message,allowRetry:false});
-   }else if(!screenBindingFailure(message.message)&&!failedDeviceEnable&&!captureDraftError(message.message))showRuntimeError(message.message,true);
+   }else if(!screenBindingFailure(message.message)&&!failedDeviceEnable&&!failedOutputSwitch&&!captureDraftError(message.message))showRuntimeError(message.message,true);
    syncControls();if(placementOpen&&!placementDrag)paintPlacement();return;
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
@@ -3396,6 +3460,7 @@ window.prismestraReceive = message => {
    const waitingForBinding=connectionSave!==null&&!bindingSaved;
    const waitingForCommand=waitingForBinding||waitingForMonitorSnapshot(message.state);
    const acknowledged=awaitingCommandAck&&!waitingForCommand;
+   if(acknowledged)outputSwitchPending=null;
    if(!waitingForCommand){awaitingCommandAck=false;completeStageAck();}
    if(bindingSaved)finishConnectionSave(message.connectionBindingSaved);
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
@@ -3723,7 +3788,7 @@ document.addEventListener('click',event=>{
   if(!pendingView && !renderQueued && view==='devices' && state?.editor?.page==='devices'){
    const id=b.dataset.deviceId;
    if(selectTarget({op:'select_device',id})){
-    deviceInspection={id,status:null};
+    deviceInspection={id,status:null,focusPending:true};
     deviceRemovalAnnouncement=null;
     syncDeviceAnnouncement();
    }
@@ -3809,7 +3874,12 @@ document.addEventListener('click',event=>{
  }
  case 'open-argb': {
   const device=state?.devices.find(item=>item.id===state.argbDevice);
-  if(device&&view==='devices')openArgbChannels(device.id,device.label,()=>restoreFocus('#open-argb'));
+  if(device&&view==='devices'&&device.id===selectedDevicePropertiesId()){
+   openArgbChannels(device.id,device.label,()=>{
+    restoreFocus(view==='devices'&&device.id===selectedDevicePropertiesId()&&$('#open-argb')
+     ? '#open-argb' : deviceFocusKey(device.id),null,true);
+   });
+  }
   break;
  }
  case 'focus-device-setup':$(`[data-native-field="${devicePresetField}"]`)?.focus();break;
@@ -3979,9 +4049,22 @@ document.addEventListener('change',event=>{
   if(input.type==='checkbox'){
    if(controlDisabled(input))return;
    const next=String(input.checked);
-   input.checked=state.editor.fields.find(field=>field.key===input.dataset.field)?.value==='true';
+   const key=input.dataset.field;
+   const value=state.editor.fields.find(field=>field.key===key)?.value;
+   input.checked=value==='true';
    deviceEnabledIssue=null;
-   return void send({op:'set_field',key:input.dataset.field,value:next},true);
+   if(outputSwitchKeys[view]?.includes(key)){
+    const scope=draftScope();
+    if(!scope)return;
+    const edit=same(scope,outputSwitchDraft?.scope)?outputSwitchDraft:{scope,original:new Map()};
+    if(!edit.original.has(key))edit.original.set(key,value);
+    outputSwitchFailure=null;
+    outputSwitchPending={scope,key};
+    if(send({op:'set_field',key,value:next},true))outputSwitchDraft=edit;
+    else outputSwitchPending=null;
+    return;
+   }
+   return void send({op:'set_field',key,value:next},true);
   }
   if(input.tagName==='INPUT'){stageText(input);return;}
   return void send({op:'set_field',key:input.dataset.field,value:input.value},true);
@@ -4152,7 +4235,7 @@ document.addEventListener('keydown',event=>{
  if(event.key!=='Escape'||event.defaultPrevented||event.isComposing||!deviceInspection||
   view!=='devices'||!event.target.closest('#device-properties'))return;
  event.preventDefault();
- restoreFocus(deviceFocusKey(deviceInspection.id));
+ restoreFocus(deviceFocusKey(deviceInspection.id),null,true);
 },true);
 document.addEventListener('keyup',()=>{keyGesture=false;releaseGesture();},true);
 document.addEventListener('compositionstart',()=>{composing=true;},true);

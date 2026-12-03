@@ -3143,6 +3143,31 @@ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[{key:'media',value:'
 console.log('PASS: clearing the LCD background sends an explicit empty field in Apply');
 
 {
+ const lcd={id:'fixture-switch-lcd',label:'Fixture LCD',role:'lcd',driver:{type:'tt_lcd'},enabled:true};
+ const choices=[{value:'true',label:'Да'},{value:'false',label:'Нет'}];
+ const snapshot=(dirty,enabled,applied)=>receiveDeviceState('snapshot',{...initial,profileRevision:'switch-test',devices:[lcd],
+  editor:{page:'lcd',index:0,deviceId:lcd.id,targets:[lcd.label],dirty,appliedSwitches:{enabled:applied,overlay:false},
+   fields:[{key:'enabled',label:'Вывод',value:enabled,choices},{key:'overlay',label:'Панель',value:'false',choices}]}});
+ vm.runInContext('view="lcd";pendingView=null;formStages.clear();sceneActivation=null',context);
+ snapshot(true,'false',true);
+ assert.match(mainMarkup,/type="checkbox" role="switch"[^>]*data-field="enabled"/);
+ assert.equal(find('#output-switch-enabled-status').textContent,'Не применено');
+ assert.equal(find('#output-switch-overlay-status').hidden,true);
+ const toggle=Object.assign(new Node(),{type:'checkbox',dataset:{field:'enabled'},checked:true});
+ events.change({target:toggle});
+ assert.equal(toggle.checked,false,'keep the native draft value until the host answers');
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'enabled',value:'true',fields:[]});
+ vm.runInContext('window.prismestraReceive({kind:"error",message:"Введите корректное число"})',context);
+ assert.equal(find('#output-switch-enabled-error').textContent,'Введите корректное число');
+ find('#footer-apply').onclick();
+ assert.equal(commands.at(-1).op,'apply_fields');
+ snapshot(false,'false',false);
+ assert.equal(find('#output-switch-enabled-status').hidden,true);
+ assert.equal(find('#output-switch-enabled-error').hidden,true);
+}
+console.log('PASS: output switches show native draft differences and keep a scoped refusal until confirmed Apply');
+
+{
  const library=Array.from({length:100},(_,i)=>({
   id:'search-'+i,name:i===99?'Ёлка 099':`Evening ${i}`,
   scene:{...scene,effect:i===99?'gradient_wave':'breathing'},
