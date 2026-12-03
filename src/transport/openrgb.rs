@@ -85,6 +85,8 @@ pub(crate) struct InventoryEntry {
     identity: InventoryIdentity,
     pub(crate) description: OpenRgbResult<ControllerInfo>,
     pub(crate) unconfigured_argb: Option<UnconfiguredArgb>,
+    #[cfg(windows)]
+    pub(crate) motherboard_channels: Option<Vec<ZoneChannel>>,
 }
 
 impl InventoryEntry {
@@ -439,6 +441,15 @@ impl OpenRgbSession {
         deadline: Instant,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Vec<InventoryEntry>, Error> {
+        self.scan_inventory_with_receipt(deadline, cancelled, false)
+    }
+
+    pub(crate) fn scan_inventory_with_receipt(
+        &mut self,
+        deadline: Instant,
+        cancelled: &impl Fn() -> bool,
+        _observe_motherboards: bool,
+    ) -> Result<Vec<InventoryEntry>, Error> {
         let result = {
             let client = self.client.as_ref().ok_or("OpenRGB connection discarded")?;
             self.runtime.block_on(bounded(
@@ -455,11 +466,24 @@ impl OpenRgbSession {
                                         description.as_ref().ok().and_then(|info| {
                                             channels::unconfigured_argb(&controller, info)
                                         });
+                                    #[cfg(windows)]
+                                    let motherboard_channels = description
+                                        .as_ref()
+                                        .ok()
+                                        .filter(|info| {
+                                            _observe_motherboards && info.kind == "Motherboard"
+                                        })
+                                        .and_then(|info| {
+                                            channels::describe_channels(&controller, info).ok()
+                                        })
+                                        .map(|report| report.channels);
                                     InventoryEntry {
                                         id: controller.id(),
                                         identity,
                                         description,
                                         unconfigured_argb,
+                                        #[cfg(windows)]
+                                        motherboard_channels,
                                     }
                                 }
                                 ControllerInventoryEntry::Unavailable { id, error, .. } => {
@@ -468,6 +492,8 @@ impl OpenRgbSession {
                                         identity,
                                         description: Err(error),
                                         unconfigured_argb: None,
+                                        #[cfg(windows)]
+                                        motherboard_channels: None,
                                     }
                                 }
                             }
@@ -602,4 +628,4 @@ fn select_controller(
 
 #[cfg(test)]
 #[path = "openrgb_tests.rs"]
-mod tests;
+pub(crate) mod tests;

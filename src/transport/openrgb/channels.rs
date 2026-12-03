@@ -237,7 +237,7 @@ pub(super) fn unconfigured_argb(
     })
 }
 
-fn describe_channels(
+pub(super) fn describe_channels(
     controller: &Controller,
     info: &ControllerInfo,
 ) -> OpenRgbResult<ChannelInventory> {

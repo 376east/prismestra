@@ -12,6 +12,8 @@ use crate::app::{
 use crate::devices::{Device, Role};
 use std::thread::JoinHandle;
 
+mod inventory_receipt;
+
 pub(super) use crate::app::first_run::startup::CancellationReason;
 
 #[derive(serde::Serialize)]
@@ -61,6 +63,7 @@ pub(super) struct Startup {
     discovery_diagnostics: Vec<DiscoveryDiagnostic>,
     unconfigured_argb: Vec<crate::transport::openrgb::UnconfiguredArgb>,
     unknown_openrgb_controller: bool,
+    inventory_receipt: inventory_receipt::Receipt,
     handover: Option<JoinHandle<Result<(), String>>>,
     worker: Worker,
     observing_sensor_draft: bool,
@@ -84,6 +87,7 @@ impl Startup {
             discovery_diagnostics: Vec::new(),
             unconfigured_argb: Vec::new(),
             unknown_openrgb_controller: false,
+            inventory_receipt: inventory_receipt::Receipt::new(enabled),
             handover: None,
             worker: Worker::default(),
             observing_sensor_draft: false,
@@ -149,19 +153,37 @@ impl Startup {
         }
     }
 
-    fn poll_sensor_draft_observation(&mut self) -> bool {
+    fn poll_sensor_draft_observation(&mut self, context: u64) -> bool {
         let inventory = self.worker.poll_inventory();
         if self.worker.is_idle() {
             self.observing_sensor_draft = false;
         }
         if let Some(inventory) = inventory {
-            self.refresh_argb_preview(
-                &inventory.unconfigured_argb,
-                inventory.openrgb_inventory_complete,
-            );
+            self.observe_inventory(&inventory, context);
             return true;
         }
         false
+    }
+
+    fn observe_inventory(&mut self, inventory: &first_run::Discovery, context: u64) {
+        self.refresh_argb_preview(
+            &inventory.unconfigured_argb,
+            inventory.openrgb_inventory_complete,
+        );
+        if let Some(metadata) = &inventory.sdk_metadata {
+            self.inventory_receipt.observe(
+                inventory_receipt::Context {
+                    revision: context,
+                    attempt: self.coordinator.attempts(),
+                    phase: self.coordinator.phase(),
+                    cancellation_reason: self.coordinator.cancellation_reason(),
+                    utc_seconds: wall(),
+                },
+                metadata,
+                inventory.openrgb_inventory_complete,
+                &self.unconfigured_argb,
+            );
+        }
     }
 
     fn needs_report(&self, intent: IntentReceipt) -> bool {
@@ -440,6 +462,7 @@ impl App {
                 "version": 1, "phase": self.first_run.coordinator.phase(),
                 "process_id": std::process::id(),
                 "process_creation_filetime": self.first_run.process_creation_filetime,
+                "sdk_inventory_run": self.first_run.inventory_receipt.run(),
                 "cancellation_reason": self.first_run.coordinator.cancellation_reason(),
                 "intent": intent,
                 "attempt": self.first_run.coordinator.attempts(),
@@ -464,6 +487,7 @@ impl App {
                 self.first_run.reported_intent = Some(intent);
             }
         }
+        self.first_run.inventory_receipt.persist(&self.state_dir);
         changed
     }
 
@@ -483,7 +507,9 @@ impl App {
                 self.first_run.cancel(CancellationReason::ProfileDirty);
                 return Ok(true);
             }
-            return Ok(self.first_run.poll_sensor_draft_observation());
+            return Ok(self
+                .first_run
+                .poll_sensor_draft_observation(self.context_revision));
         }
         // Always reap cancellation, including when the editor is closed or Stop was selected.
         if !self.first_run.coordinator.active() || self.shutdown.active() {
@@ -797,10 +823,8 @@ impl App {
         }
         let endpoint = crate::app::installed::BUNDLED_ENDPOINT;
         if let Some(inventory) = self.first_run.worker.poll_inventory() {
-            self.first_run.refresh_argb_preview(
-                &inventory.unconfigured_argb,
-                inventory.openrgb_inventory_complete,
-            );
+            self.first_run
+                .observe_inventory(&inventory, self.context_revision);
             let local = self
                 .native_lighting
                 .clone()
@@ -888,6 +912,96 @@ mod tests {
     use crate::devices::Driver;
 
     #[test]
+    fn sdk_receipt_separates_a_partial_board_read_from_a_complete_absence() {
+        use crate::app::{
+            device_setup,
+            lighting_bindings::discovery::{Target, openrgb_autodiscovery_factory},
+        };
+
+        let (_fixture, profile, state, _) = crate::app::installed::tests::fresh_profile();
+        let document = Document::load(&profile).unwrap();
+        let (endpoint, calls, server) =
+            crate::transport::openrgb::tests::motherboard_receipt_fixture();
+        let target = Target::Device(
+            device_setup::preset("openrgb-controller")
+                .unwrap()
+                .device("fixture")
+                .unwrap(),
+        );
+        let read = openrgb_autodiscovery_factory(endpoint);
+        let mut startup = Startup::new(true);
+        startup
+            .coordinator
+            .retry_search(&document, &profile, 1, Instant::now());
+
+        let mut original_reference = None;
+        for expected_complete in [true, false, true, true] {
+            let inventory =
+                first_run::Discovery::from(read(target.clone(), Default::default()).unwrap());
+            assert_eq!(inventory.openrgb_inventory_complete, expected_complete);
+            startup.observe_inventory(&inventory, 1);
+            if original_reference.is_none() {
+                original_reference = startup.unconfigured_argb[0].setup_ref.clone();
+            }
+            if !expected_complete {
+                assert_eq!(startup.unconfigured_argb[0].setup_ref, original_reference);
+                startup.observe_inventory(&inventory, 1); // A later probe can share this SDK snapshot.
+            }
+        }
+        server.join().unwrap();
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| matches!(call.1, 0 | 1 | 40 | 52))
+        );
+        startup.inventory_receipt.persist(&state);
+        let bytes = std::fs::read(state.join(inventory_receipt::FILE_NAME)).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for private in [
+            "PRIVATE-",
+            "OTHER-",
+            "Fixture",
+            "Header A",
+            "setupRef",
+            "identity",
+            "topology",
+            "127.0.0.1",
+        ] {
+            assert!(!text.contains(private), "receipt contains {private}");
+        }
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let snapshots = value["snapshots"].as_array().unwrap();
+        assert_eq!(snapshots.len(), 4);
+        assert_eq!(
+            snapshots[0]["motherboards"][0]["channels"],
+            serde_json::json!([
+                {"zone":1,"leds":0,"manual":true,"led_c":false},
+                {"zone":2,"leds":8,"manual":true,"led_c":false},
+                {"zone":3,"leds":1,"manual":false,"led_c":true},
+            ])
+        );
+        assert_eq!(snapshots[1]["complete"], false);
+        assert_eq!(snapshots[1]["unreadable"], 1);
+        assert_eq!(snapshots[1]["motherboards"], serde_json::json!([]));
+        assert_eq!(
+            snapshots[1]["visible_motherboards"],
+            snapshots[0]["visible_motherboards"]
+        );
+        assert_eq!(
+            snapshots[2]["motherboards"][0]["alias"],
+            snapshots[0]["motherboards"][0]["alias"]
+        );
+        assert_eq!(snapshots[2]["motherboards"][0]["map_revision"], 2);
+        assert_eq!(snapshots[2]["argb_preview_count"], 0);
+        assert_eq!(snapshots[3]["complete"], true);
+        assert_eq!(snapshots[3]["unreadable"], 0);
+        assert_eq!(snapshots[3]["motherboards"], serde_json::json!([]));
+        assert_eq!(value["provider_continuity"], "unknown");
+    }
+
+    #[test]
     fn sensor_draft_keeps_the_running_sdk_read_without_admitting_a_plan() {
         use crate::app::{
             device_setup,
@@ -948,7 +1062,7 @@ mod tests {
 
         let until = Instant::now() + Duration::from_secs(3);
         loop {
-            if startup.poll_sensor_draft_observation() {
+            if startup.poll_sensor_draft_observation(1) {
                 break;
             }
             assert!(
