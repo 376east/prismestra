@@ -12,6 +12,22 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Binding {
     pub source: String,
     pub device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+impl Binding {
+    pub fn validate_identity(&self) -> Result<(), String> {
+        capture::validate_name(&self.device_name)?;
+        if self.fingerprint.as_ref().is_some_and(|id| {
+            id.len() != 64
+                || !id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return Err("Invalid local monitor identity".into());
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +53,7 @@ impl Bindings {
             if !keys.insert(&m.source) || !config.sources.iter().any(|s| s.key == m.source) {
                 return Err("Unknown/duplicate monitor source binding".into());
             }
-            capture::validate_name(&m.device_name)?;
+            m.validate_identity()?;
         }
         Ok(())
     }
@@ -51,7 +67,12 @@ impl Native {
         let sources = bindings
             .monitors
             .iter()
-            .map(|m| Ok((m.source.clone(), Source::new(m.device_name.clone())?)))
+            .map(|m| {
+                Ok((
+                    m.source.clone(),
+                    Source::bound(m.device_name.clone(), m.fingerprint.clone())?,
+                ))
+            })
             .collect::<Result<_, String>>()?;
         Ok(Self { sources })
     }
@@ -94,6 +115,7 @@ mod tests {
             monitors: vec![Binding {
                 source: "main".into(),
                 device_name: r"\\.\DISPLAY1".into(),
+                fingerprint: None,
             }],
         };
         b.validate(&config).unwrap();

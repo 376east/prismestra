@@ -153,6 +153,7 @@ impl Previous {
 enum SwitchKind {
     Apply,
     Revert,
+    EditorMonitor,
     DeviceRemoval { reuse_applied: bool },
 }
 struct Pending {
@@ -483,6 +484,21 @@ pub(super) struct Editor {
     syncing: bool,
 }
 impl Editor {
+    pub(super) fn monitor_draft_blocks_offer(&self, document: &Document, source: &str) -> bool {
+        let contains = |workspace: &Workspace| {
+            workspace
+                .local
+                .monitors
+                .monitors
+                .iter()
+                .any(|monitor| monitor.source == source)
+        };
+        self.workspace.as_ref().is_some_and(contains)
+            || Workspace::open(&self.path, document)
+                .as_ref()
+                .map_or(true, contains)
+    }
+
     pub(super) fn new(path: PathBuf, factory: Option<discovery::Factory>) -> Self {
         Self {
             activation: None,
@@ -938,10 +954,20 @@ impl App {
         }
         let path = &self.connections.path;
         let document = self.runtime.document();
-        self.connections.workspace = Some(match &self.saved_pair {
-            Some(saved) => Workspace::open_seeded(path, document, saved.local.as_ref())?,
-            None => Workspace::open(path, document)?,
+        let saved = self
+            .saved_pair
+            .as_ref()
+            .and_then(|saved| saved.local.as_ref());
+        let applied = self.native_lighting.as_ref().filter(|local| {
+            self.installed_profile_root.is_some()
+                && local
+                    .monitors
+                    .monitors
+                    .iter()
+                    .any(|monitor| monitor.fingerprint.is_some())
         });
+        self.connections.workspace =
+            Some(Workspace::open_seeded(path, document, applied.or(saved))?);
         let targets = self
             .runtime
             .document()
@@ -2018,6 +2044,25 @@ impl App {
         self.connections.pending.is_some()
     }
 
+    pub(super) fn apply_editor_monitor_binding(
+        &mut self,
+        document: Document,
+        local: Local,
+        journal: PathBuf,
+    ) -> Result<(), String> {
+        if self.connection_switching() {
+            return Err("Wait for the connection change to finish.".into());
+        }
+        let plan = local.prepare(&document, &self.asset_root)?;
+        self.queue_connection_switch(
+            document,
+            plan,
+            Some(local),
+            journal,
+            SwitchKind::EditorMonitor,
+        )
+    }
+
     pub(super) fn accept_connection_switch(&mut self) {
         if let Some(previous) = &mut self.connections.previous
             && previous.applies_to(self.runtime.document(), self.runtime.output_revision())
@@ -2049,7 +2094,12 @@ impl App {
         if switched_profile || self.runtime.document() != &pending.previous.document {
             self.dirty = true;
             self.context_revision = self.context_revision.wrapping_add(1);
-            self.reset_editor(0);
+            if matches!(pending.kind, SwitchKind::EditorMonitor) {
+                let index = self.editor.as_ref().map_or(0, |editor| editor.index);
+                self.reset_editor_preserving_device(index);
+            } else {
+                self.reset_editor(0);
+            }
         }
         self.native_lighting = pending.local;
         let mut restored_location = None;
@@ -2339,6 +2389,31 @@ pub(super) fn stand_factory() -> discovery::Factory {
 #[cfg(test)]
 mod activation_tests {
     use super::*;
+
+    #[test]
+    fn screen_binding_offer_respects_a_saved_monitor_draft_before_connections_open() {
+        let (_fixture, profile, state, _) = crate::app::installed::tests::fresh_profile();
+        let mut document = Document::load(&profile).unwrap();
+        document.ambient.sources.push(crate::app::ambient::Source {
+            key: "screen-1".into(),
+            rate_hz: 30,
+            crop: None,
+            stale_after_ms: 1000,
+        });
+        let path = state.join("monitor-workspace-fixture.json");
+        let editor = Editor::new(path.clone(), None);
+        assert!(!editor.monitor_draft_blocks_offer(&document, "screen-1"));
+        let mut workspace = Workspace::open(&path, &document).unwrap();
+        workspace
+            .assign_monitor(&document, "screen-1", r"\\.\DISPLAY9")
+            .unwrap();
+        workspace.save(&document).unwrap();
+        assert!(editor.monitor_draft_blocks_offer(&document, "screen-1"));
+        assert!(!editor.monitor_draft_blocks_offer(&document, "another-source"));
+        std::fs::write(&path, b"unfinished draft").unwrap();
+        assert!(editor.monitor_draft_blocks_offer(&document, "screen-1"));
+    }
+
     fn lcd(id: &str) -> BindingTarget {
         BindingTarget::Device(
             crate::app::device_setup::preset("tt-lcd")

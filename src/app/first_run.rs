@@ -3712,6 +3712,7 @@ mod tests {
         local.monitors.monitors.push(ambient_windows::Binding {
             source: "saved-source".into(),
             device_name: r"\\.\DISPLAY2".into(),
+            fingerprint: None,
         });
         let mut row = controller("Skydimo SK0132");
         row.vendor = "Skydimo".into();

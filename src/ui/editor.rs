@@ -1780,6 +1780,7 @@ mod tests {
             .push(crate::app::ambient_windows::Binding {
                 source: "main".into(),
                 device_name: r"\\.\DISPLAY1".into(),
+                fingerprint: None,
             });
         let restored = Document::decode(&next.encode().unwrap()).unwrap();
         local.validate(&restored).unwrap();

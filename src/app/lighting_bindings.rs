@@ -346,6 +346,7 @@ impl Workspace {
             .push(super::ambient_windows::Binding {
                 source: source.into(),
                 device_name: name.into(),
+                fingerprint: None,
             });
         next.validate_draft(document)?;
         self.local = next;
