@@ -197,12 +197,12 @@ function deviceRow(card, t, lang, route) {
 async function start() {
   const el = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
-  const lang = params.get('lang') === 'ru' ? 'ru' : 'en';
+  const lang = document.documentElement.lang === 'ru' ? 'ru' : 'en';
   const t = copy[lang];
   el('site-navigation').setAttribute('aria-label', t.nav);
   if (lang === 'ru') {
-    el('home').href = '../?lang=ru';
-    el('devices').href = './?lang=ru';
+    el('home').href = '../ru/';
+    el('devices').href = '../ru/devices/';
     el('devices').textContent = 'Устройства';
     el('language-options').setAttribute('aria-label', 'Язык');
     el('language-en').removeAttribute('aria-current');
@@ -271,12 +271,14 @@ async function start() {
     if (source) el('provenance').append(' ', source);
   }
 
+  const languageLinks = ['language-en', 'language-ru'].map(el);
   let limit = pageSize;
   function render(appendFrom = 0) {
-    const currentUrl = new URL(location.href);
-    for (const language of ['en', 'ru']) {
-      currentUrl.searchParams.set('lang', language);
-      el('language-' + language).href = currentUrl.href;
+    for (const link of languageLinks) {
+      const target = new URL(link.href);
+      target.search = location.search;
+      target.hash = location.hash;
+      link.href = target.href;
     }
 
     sourceFilter.hidden = !route;

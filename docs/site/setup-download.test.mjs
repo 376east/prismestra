@@ -39,7 +39,7 @@ test('links directly to the regular Setup and keeps other assets in Release file
   }
 });
 
-test('embeds the exact UTF-8 catalog in the staged devices page and retains the local fallback', (t) => {
+test('embeds the exact UTF-8 catalog on both language paths and retains the local fallback', (t) => {
   const site = mkdtempSync(join(tmpdir(), 'prismestra-pages-test-'));
   t.after(() => rmSync(site, { recursive: true, force: true }));
   const devices = join(site, 'devices');
@@ -47,6 +47,7 @@ test('embeds the exact UTF-8 catalog in the staged devices page and retains the 
   const index = join(devices, 'index.html');
   const catalog = join(devices, 'openrgb.json');
   const bytes = Buffer.from(catalogJSON);
+  writeFileSync(join(site, 'index.html'), pages[0]);
   writeFileSync(index, pages[1]);
   writeFileSync(catalog, bytes);
   const tool = fileURLToPath(new URL('./setup-download.mjs', import.meta.url));
@@ -57,9 +58,12 @@ test('embeds the exact UTF-8 catalog in the staged devices page and retains the 
   assert.deepEqual(readdirSync(devices).sort(), ['index.html', 'openrgb.json']);
   assert.ok(pages[1].includes(catalogMarker));
   assert.equal(readFileSync(index, 'utf8'), pages[1].replace(catalogMarker, () => catalogTemplate));
+  const russian = readFileSync(join(site, 'ru/devices/index.html'), 'utf8');
+  assert.ok(russian.includes(catalogTemplate));
+  assert.match(russian, /<html lang="ru">\s*<head>\s*<base href="\.\.\/\.\.\/devices\/">/);
 });
 
-test('verifies both served Setup links and the inline catalog bytes with bounded retries', async (t) => {
+test('verifies Setup links and inline catalog bytes on both languages with bounded retries', async (t) => {
   const tag_name = 'v0.3.0';
   const light = setupAsset(tag_name);
   const offline = setupAsset(tag_name, 'Offline-');
@@ -73,12 +77,16 @@ test('verifies both served Setup links and the inline catalog bytes with bounded
   const requests = [];
   const homePath = '/prismestra/';
   const devicesPath = '/prismestra/devices/';
+  const ruHomePath = '/prismestra/ru/';
+  const ruDevicesPath = '/prismestra/ru/devices/';
   const reorderedDevices = devices.replace(
     `id="download" href="${light.browser_download_url}"`, `HREF='${light.browser_download_url}' id = download`,
   );
   const served = new Map([
     [homePath, [staleHome, home]],
     [devicesPath, [wrongDevices, fallbackDevices, staleCatalog, reorderedDevices]],
+    [ruHomePath, [home]],
+    [ruDevicesPath, [reorderedDevices]],
   ]);
   const server = createServer((request, response) => {
     const { pathname, searchParams } = new URL(request.url, 'http://localhost');
@@ -99,7 +107,7 @@ test('verifies both served Setup links and the inline catalog bytes with bounded
     homePath, devicesPath,
     homePath, devicesPath,
     homePath, devicesPath,
-    homePath, devicesPath,
+    homePath, devicesPath, ruHomePath, ruDevicesPath,
   ]);
   assert.ok(requests.every(({ key, cache }) => key && cache === 'no-cache'));
   assert.equal(new Set(requests.map(({ key }) => key)).size, requests.length);

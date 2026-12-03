@@ -9,7 +9,7 @@
   <link rel="icon" type="image/svg+xml" href="site-icon.svg?v=monochrome" sizes="any">
   <link rel="stylesheet" href="site.css?v=language-options">
   <link rel="stylesheet" href="home.css?v=scene-motion">
-  <script type="module" src="home.mjs?v=language-options"></script>
+  <script type="module" src="home.mjs?v=language-paths"></script>
   <script type="module" src="scene-preview.mjs?v=scene-motion"></script>
 </head>
 <body class="home-page">
@@ -66,13 +66,12 @@
           <li><a id="browse-home" href="devices/?category=home">Smart lights</a></li>
         </ul>
       </div>
-      <form class="model-form" action="devices/" method="get" role="search">
+      <form class="model-form" id="model-form" action="devices/" method="get" role="search">
         <label id="model-label" for="model">Device model</label>
         <div class="model-input">
           <input type="search" id="model" name="q" placeholder="e.g. Dark Project KD98A" required>
           <button type="submit" class="search-button" id="model-search">Find device</button>
         </div>
-        <input type="hidden" name="lang" id="search-language" value="en">
       </form>
     </section>
   </main>
@@ -88,8 +87,8 @@
         <a class="text-link" id="site-license" href="https://github.com/376east/prismestra/blob/master/LICENSE">License</a>
       </nav>
       <nav class="language-options" id="language-options" aria-label="Language">
-        <a id="language-en" href="?lang=en" lang="en" hreflang="en" aria-current="page" aria-label="English">EN</a>
-        <a id="language-ru" href="?lang=ru" lang="ru" hreflang="ru" aria-label="Русский">RU</a>
+        <a id="language-en" href="./" lang="en" hreflang="en" aria-current="page" aria-label="English">EN</a>
+        <a id="language-ru" href="ru/" lang="ru" hreflang="ru" aria-label="Русский">RU</a>
       </nav>
     </div>
   </footer>
