@@ -792,7 +792,7 @@ impl Runtime {
         // A recovered server renews only its own output retries. Other RGB,
         // BLE, LCD, capture and sensor workers keep their current generations.
         for id in self.managed_backend_ids.clone() {
-            self.reset_output_recovery(&id);
+            self.renew_managed_output_recovery(&id);
         }
     }
 }
