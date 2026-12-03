@@ -819,6 +819,48 @@ fn matrix_server_sessions(
     matrix_server_with_controllers(&[7], sessions)
 }
 
+#[cfg(windows)]
+pub(crate) fn motherboard_receipt_fixture() -> (SocketAddr, Captured, thread::JoinHandle<()>) {
+    let board = |first| {
+        let mut payload = controller_layout_at(
+            ("PRIVATE-SERIAL", "USB:PRIVATE-LOCATION"),
+            false,
+            (&[None, None, None], None),
+            false,
+            Some(&[("Header A", first), ("Header B", 8), ("LED_C", 1)]),
+            "Direct",
+            &[(0, 256), (1, 256)],
+        );
+        payload[4..8].copy_from_slice(&0u32.to_le_bytes());
+        payload
+    };
+    let other = |serial| {
+        controller_layout_at(
+            (serial, "USB:OTHER-LOCATION"),
+            false,
+            (&[None], None),
+            false,
+            None,
+            "Direct",
+            &[],
+        )
+    };
+    let mut broken = board(0);
+    // Keep the advertised controller and identity prefix, but truncate the SDK6 tail.
+    broken.truncate(broken.len() - 10);
+    let size = broken.len() as u32;
+    broken[..4].copy_from_slice(&size.to_le_bytes());
+    matrix_server_with_controllers(
+        &[7, 19],
+        vec![
+            vec![board(0), other("OTHER-A")],
+            vec![broken, other("OTHER-A")],
+            vec![board(8), other("OTHER-A")],
+            vec![other("OTHER-B"), other("OTHER-A")],
+        ],
+    )
+}
+
 fn matrix_server_with_controllers(
     controller_ids: &'static [u32],
     sessions: Vec<Vec<Vec<u8>>>,

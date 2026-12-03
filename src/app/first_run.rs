@@ -10,7 +10,8 @@ use super::{
     document::{Document, Lcd},
     lcd,
     lighting_bindings::discovery::{
-        DiscoveryReason, Inventory, Target, native_factory, openrgb_autodiscovery_factory,
+        DiscoveryReason, Inventory, SdkMetadata, Target, native_factory,
+        openrgb_autodiscovery_factory,
     },
     lighting_outputs::Local,
 };
@@ -97,6 +98,9 @@ impl Scan {
             Ok(thread) => self.probes.push((name, thread)),
             Err(error) => {
                 self.inventory.issues.push(format!("{name}: {error}"));
+                if name == OPENRGB_PROBE {
+                    self.rgb_inventory.sdk_metadata = Some(Arc::default());
+                }
                 self.updated = true;
             }
         }
@@ -123,6 +127,7 @@ impl Scan {
                 .unwrap_or_else(|_| Err("поиск завершился с ошибкой.".into()));
             let inventory = result.unwrap_or_else(|error| Discovery {
                 issues: vec![format!("{name}: {error}")],
+                sdk_metadata: (name == OPENRGB_PROBE).then(Arc::default),
                 ..Default::default()
             });
             if name == OPENRGB_PROBE {
@@ -291,6 +296,7 @@ pub(crate) struct Discovery {
     controllers: Vec<ControllerInfo>,
     pub(crate) unconfigured_argb: Vec<crate::transport::openrgb::UnconfiguredArgb>,
     pub(crate) openrgb_inventory_complete: bool,
+    pub(crate) sdk_metadata: Option<Arc<SdkMetadata>>,
     lcd_paths: Vec<String>,
     ble_pixels: Vec<(u64, usize)>,
     issues: Vec<String>,
@@ -306,6 +312,9 @@ impl Discovery {
         self.controllers.extend(other.controllers);
         self.unconfigured_argb.extend(other.unconfigured_argb);
         self.openrgb_inventory_complete |= other.openrgb_inventory_complete;
+        if other.sdk_metadata.is_some() {
+            self.sdk_metadata = other.sdk_metadata;
+        }
         self.lcd_paths.extend(other.lcd_paths);
         self.ble_pixels.extend(other.ble_pixels);
         self.issues.extend(other.issues);
@@ -323,6 +332,7 @@ impl From<Inventory> for Discovery {
                 .collect(),
             issues: inventory.issues,
             unconfigured_argb: inventory.unconfigured_argb,
+            sdk_metadata: inventory.sdk_metadata,
             openrgb_inventory_complete: !inventory.diagnostics.iter().any(|entry| {
                 matches!(
                     entry.reason,
@@ -491,6 +501,7 @@ fn settle_openrgb_inventory(
             first
                 .issues
                 .push(format!("Повторное чтение списка OpenRGB: {error}"));
+            first.sdk_metadata = Some(Arc::default());
             Ok(first)
         }
     }
