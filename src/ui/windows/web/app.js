@@ -189,11 +189,14 @@ const ipcMaxMessageBytes = 65_536; // WebView's incoming queue limit per UTF-8 m
 const ipcEncoder = new TextEncoder();
 const connectionSaveTimeoutMs = 5_000;
 let draftFeedback = null, draftAction = null;
+let screenOfferInFlight = null, screenBindingIssue = null;
 let connectionSave = null, connectionSaveSequence = 0, settingsInFlight = null;
 const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturnId = null;
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
 let activeBrightnessDraft = null, activeBrightnessReceipt = null;
+let activeSceneSnapshotWait = null;
+let sourceNameRejected=false, sourceLeave=null, sourceReset=null;
 let consumedSceneUndo = null, sceneUndoNotice = null;
 let acceptedOutputScene = null;
 let deviceInspection = null, deviceRemovalAnnouncement = null;
@@ -249,7 +252,8 @@ function syncUnavailableOutputHelp() {
   ' To keep it off after a restart, open Settings → Profile and choose Save active profile.'):'';
  const text=visible?disableHelp+saveHelp:'';
  if(help.textContent!==text)help.textContent=text;
- help.hidden=!text;
+ setBooleanIfChanged(help,'hidden',!text);
+ setBooleanIfChanged($('#output-owner-guide'),'hidden',!text);
 }
 function syncOutputRetries(keepFocus) {
  document.querySelectorAll('[data-output-retry]').forEach(button=>{
@@ -296,7 +300,7 @@ const sourceNeedsApply = () => !!state?.native && !!draft
 const savedDraft = () => selectedId && state?.library.find(item=>item.id===selectedId && same(item.scene,draft));
 const applyNeeded = () => changed() || sourceNeedsApply() || Boolean(state?.native && savedDraft()?.aliceLamp);
 let placementOpen=false, placementDrag=null, placementSelection=null;
-let deviceLookOpen=false;
+let deviceLookOpen=true, sceneMoreOpen=false;
 let placementProblem=null, placementLastScalable=null;
 let placementPreview=null, placementRequest=0, placementTimer=null;
 const placementCanPreview=()=>state?.canvasPlacement?.devicePreview===true||state?.cardPreviewIntervalMs>0;
@@ -377,6 +381,7 @@ function stageText(input) {
  if(!input||closing)return false;
  let key,record,baseline;
  if(input.dataset?.nativeField!==undefined&&['text','secret'].includes(input.dataset.nativeKind)){
+  if(input.readOnly)return true;
   const field=nativeFormForView()?.fields.find(field=>String(field.id)===input.dataset.nativeField);if(!field)return false;
   key=stageKey('native',field.id);baseline=field.kind==='secret'?'':String(field.value??'');record={kind:'native',page:view,id:field.id,value:input.value,secret:field.kind==='secret'};
  }else if(input.dataset?.lcdLabel!==undefined&&view==='lcd'){
@@ -406,6 +411,7 @@ function selectTarget(command,input=null) {if(stagedDirty()){if(input)input.valu
 function deferRender() {if(pointerGesture||keyGesture||composing){renderQueued=true;return true;}return false;}
 function releaseGesture() {requestAnimationFrame(()=>{if(renderQueued&&!pointerGesture&&!keyGesture&&!composing){renderQueued=false;render();}});}
 function nativeControlDisabled(node) {
+ if(view==='sources'&&sourceReset)return true;
  const form=nativeFormForView();
  const items=node.dataset.nativeAction!==undefined?form?.actions:form?.fields;
  const id=node.dataset.nativeAction??node.dataset.nativeField;
@@ -425,7 +431,7 @@ function footerCommand() {
   if(bindingDraft)return busy()?null:nativeAction(saveConnectionBinding);
   return form.needsApply!==false?nativeAction(applySavedConnections):null;
  }
- if(busy()||draftAction)return null;
+ if(busy()||draftAction||sourceReset)return null;
  if(view==='schedule'||view==='sources'){
   if(form?.page!==view||!(form.dirty||currentNativeStages().length))return null;
   return nativeAction(view==='schedule'?applySchedule:saveSensor);
@@ -436,10 +442,82 @@ function footerCommand() {
  if(view==='library')return null;
  if(view==='editor')return applyNeeded()?{op:'apply_scene'}:null;
  const editor=state.editor;
- if(editor?.page!==view||!(editor.dirty||currentGenericStages().length))return null;
+ const screen=screenBinding();
+ if(screen&&same(screen.scope,screenOfferInFlight?.scope))return null;
+ const offer=screen?.status==='suggested'&&screen.enabled==='false'&&typeof screen.label==='string'&&screen.label&&
+  typeof screen.offer==='string'&&screen.offer&&screen.offer!==screenBindingIssue?.offer?screen.offer:null;
+ if(editor?.page!==view||!(editor.dirty||currentGenericStages().length||offer))return null;
  if(outputPage(view)&&(detachedOutputEdits()||fieldTarget(renderedOutputEditor)!==fieldTarget(editor)))return null;
  if(view==='lcd'&&(!editor.targets.length||invalidLcdReadings()))return null;
- return {op:'apply_fields'};
+ return offer?{op:'apply_fields',monitorOffer:offer}:{op:'apply_fields'};
+}
+function screenBinding(sourceState=state) {
+ const editor=sourceState?.editor;
+ if(view!=='devices'||editor?.page!=='devices'||!editor.deviceId)return null;
+ const binding=editor.screenBinding;
+ const source=editor.fields.find(field=>field.key==='screen_source')?.value;
+ if(!source||source==='@scene_edges'||binding?.source!==source||
+  !['applied','suggested','unavailable','choiceRequired'].includes(binding.status))return null;
+ return {...binding,scope:[sourceState.profileRevision,editor.deviceId,source],
+  enabled:editor.fields.find(field=>field.key==='enabled')?.value};
+}
+function reconcileScreenBinding() {
+ const screen=screenBinding();
+ if(!same(screen?.scope,screenOfferInFlight?.scope)||(screen?.status==='applied'&&!state.pending))screenOfferInFlight=null;
+ if(!same(screen?.scope,screenBindingIssue?.scope)||screen?.status==='applied')screenBindingIssue=null;
+}
+function waitingForMonitorSnapshot(nextState) {
+ const attempted=screenOfferInFlight;
+ if(!attempted)return false;
+ const screen=screenBinding(nextState);
+ if(!same(attempted.scope,screen?.scope))return false;
+ if(nextState.pending){
+  attempted.sawPending=true;
+  return true;
+ }
+ if(screen.status==='applied')return false;
+ if(!attempted.sawPending)return true;
+ // A canceled connection switch leaves the old binding and its staged fields.
+ submittedStages=[];
+ screenOfferInFlight=null;
+ return false;
+}
+function screenBindingFailure(message) {
+ const attempted=screenOfferInFlight;
+ screenOfferInFlight=null;
+ if(!attempted)return false;
+ const stale=message==='Screen monitor suggestion changed. Review the current source and try again.';
+ let text;
+ if(message==='Turn off the screen output before applying a suggested monitor.')text=ui(
+   'Перед применением предложенного монитора выключите экранную подсветку.',
+   'Turn off the screen output before applying a suggested monitor.');
+ if(stale)text=ui(
+   'Предложение монитора изменилось. Проверьте текущий источник и повторите.',
+   'Screen monitor suggestion changed. Review the current source and try again.');
+ if(!text)return false;
+ screenBindingIssue={scope:attempted.scope,offer:stale?attempted.offer:null,text};
+ if(stale)send({op:'snapshot'});
+ return true;
+}
+function screenBindingText(screen) {
+ if(!screen)return '';
+ const label=typeof screen.label==='string'?screen.label:'';
+ if(screen.status==='applied')return label?ui(
+  `Активная привязка: ${label}.`,`Active binding: ${label}.`):
+  ui('Привязка монитора активна.','The monitor binding is active.');
+ if(screen.status==='suggested'&&label){
+  if(screenBindingIssue?.offer===screen.offer)return ui(
+   'Проверьте монитор в «Подключениях» или дождитесь нового предложения.',
+   'Check the monitor in Connections or wait for a new suggestion.');
+  return screen.enabled==='false'?ui(
+   `Предлагаемый монитор: ${label}. Нажмите «Применить», чтобы сохранить привязку. Затем включите подсветку.`,
+   `Suggested monitor: ${label}. Select Apply to save the binding, then enable the screen output.`):ui(
+   `Предлагаемый монитор: ${label}. Выключите подсветку перед применением привязки.`,
+   `Suggested monitor: ${label}. Turn off the screen output before applying the binding.`);
+ }
+ if(screen.status==='choiceRequired')return ui('Выберите монитор вручную в «Подключениях».','Choose a monitor in Connections.');
+ if(screen.status==='unavailable')return ui('Монитор недоступен. Проверьте «Подключения».','The monitor is unavailable. Check Connections.');
+ return '';
 }
 const preferenceValue = key => formStages.get(stageKey('preference',key))?.value;
 function languagePreferenceStatus() {
@@ -490,8 +568,16 @@ function showError(message,fromCommand=false,{detail='',retrySearch=false,allowR
  box.innerHTML=`<button class="icon-button" data-action="dismiss-error" aria-label="${ui('Закрыть сообщение','Dismiss message')}">×</button><p>${esc(error)}</p>${stagedDirty()?`<button class="button" data-action="discard-fields">${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`:''}${recovery}${details}`;
 }
 function showRuntimeError(message,fromCommand=false) {
+ if(view==='sources'&&['Имя существующего датчика не меняется. Для нового имени создайте новый датчик.',
+  'Create a new sensor to use a different name.'].includes(message)){
+  sourceNameRejected=true;
+  syncSourceFeedback();
+  $('[data-native-field="1102"]')?.focus({preventScroll:true});
+  return;
+ }
  if(message==='Enabled ambient route has no local monitor binding'){
-  showError(ui('У источника нет активной привязки монитора. Выберите настроенный источник или края общей сцены.','This source has no active monitor binding. Choose a connected source or shared scene edges.'),fromCommand,{allowRetry:false});return;
+  showError(ui('У источника нет активной привязки монитора. Примените параметры с выключенной подсветкой. Затем откройте «Подключения», выберите источник экрана, найдите монитор и нажмите «Применить».',
+   'This source has no active monitor binding. Apply these settings with the output turned off. Then open Connections, select the screen source, find the monitor, and select Apply.'),fromCommand,{allowRetry:false});return;
  }
  if(message==='Выберите источник экранной подсветки перед включением.'){
   showError(ui(message,'Choose a screen lighting source before enabling the output.'),fromCommand,{allowRetry:false});return;
@@ -594,6 +680,15 @@ function syncDraftFeedback() {
   const more=entries.length>2?ui(` и ещё ${entries.length-2}`,` and ${entries.length-2} more`):'';
   text=ui(`Показания в черновике: ${labels}${more}. Нажмите «Применить».`,`Draft readings: ${labels}${more}. Select Apply.`);
  }
+ const sourceEdits=view==='sources'&&sourceHasEdits();
+ if(view==='sources'){
+  if(sourceReset)text=ui('Отменяем правки источника…','Discarding source changes…');
+  else if(sourceNameRejected)text=sourceNameRule();
+  else if(sourceEdits)text=ui('Правки источника не сохранены.','Source changes are unsaved.');
+ }
+ const discardSource=$('#discard-source-changes');
+ setBooleanIfChanged(discardSource,'hidden',!sourceEdits);
+ setBooleanIfChanged(discardSource,'disabled',busy()||!!sourceReset);
  const message=$('#draft-feedback-message');
  setTextIfChanged(message,text);
  setAttributeIfChanged(message,'title',english?problem||'':'');
@@ -665,6 +760,20 @@ function expireConnectionSave(request) {
  syncControls();
 }
 function syncControls(keepRetryFocus) {
+ if(view==='devices'){
+  const screen=screenBinding();
+  const status=$('#screen-binding-status'), issue=$('#screen-binding-error');
+  if(status){
+   const text=screenBindingText(screen);
+   setTextIfChanged(status,text);
+   setBooleanIfChanged(status,'hidden',!text);
+  }
+  if(issue){
+   const text=same(screen?.scope,screenBindingIssue?.scope)?screenBindingIssue?.text??'':'';
+   setTextIfChanged(issue,text);
+   setBooleanIfChanged(issue,'hidden',!text);
+  }
+ }else if(view==='sources'){syncSourceReading();syncSourceFeedback();}
  if(activeBrightnessDraft&&!sceneActivation?.activeBrightness&&!activeBrightnessMatches(activeBrightnessDraft))activeBrightnessDraft=null;
  syncDraftFeedback();
  const profileStatus=$('#profile-operation-status');
@@ -799,7 +908,10 @@ function syncControls(keepRetryFocus) {
  if(editorSceneResult&&!same(editorSceneResult.scene,draft))editorSceneResult=null;
  const status=$('.scene-status');
  if(status){
-  const message=editorSceneResult?.message??(changed()?ui('Изменения ещё не применены','Changes not yet applied'):sourceNeedsApply()?ui('Для источника нужно применить сцену','Apply the scene to use this source'):'');
+  const message=sceneActivation?.editor&&sceneActivation.pending?ui('Применяем сцену…','Applying the scene…'):
+   editorSceneResult?.message??(changed()?ui('Изменения ещё не применены','Changes not yet applied'):
+   sourceNeedsApply()?ui('Для источника нужно применить сцену','Apply the scene to use this source'):
+   ui('Черновик совпадает с активной сценой','Draft matches the active scene'));
   if(status.textContent!==message)status.textContent=message;
  }
  paintFooterPreview();
@@ -809,10 +921,11 @@ function palette(scene) {
  if(!sceneUsesPalette(scene))return '';
  return `<div class="palette-art" aria-label="${ui('Палитра сцены','Scene palette')}">${scene.colors.map(c=>`<span style="background:${hex(c)}"></span>`).join('')}</div>`;
 }
+function sceneFileAction() {
+ return window.sceneFile&&draft?action(ui('Файл сцены','Scene file'),'scene-file',false,'id="scene-file-launch"'):'';
+}
 function heading(title,description,actions='') {
- const sceneFileAction=window.sceneFile&&draft&&['library','editor'].includes(view)
-  ?action(ui('Файл сцены','Scene file'),'scene-file',false,'id="scene-file-launch"'):'';
- return `<div class="page-heading"><div><h1>${esc(title)}</h1><p>${esc(description)}</p></div><div class="heading-actions">${actions}${sceneFileAction}</div></div>`;
+ return `<div class="page-heading"><div><h1>${esc(title)}</h1><p>${esc(description)}</p></div><div class="heading-actions">${actions}${view==='library'?sceneFileAction():''}</div></div>`;
 }
 function action(label,code,primary=false,extra='') {return `<button class="button ${primary?'primary':''}" data-action="${code}" data-mutation ${disabled()} ${extra}>${label}</button>`;}
 function searchText(text) {
@@ -955,9 +1068,46 @@ function renderScene() {
  const saved=selectedId&&state.library.find(item=>item.id===selectedId);
  const lamp=sceneLampButton(saved);
  const lampHint=state.native&&!lamp?`<p class="parameter-note">${ui('Сохраните сцену в библиотеку, чтобы привязать лампу Алисы.','Save the scene to your library to link an Alice light.')}</p>`:'';
+ const more=`<details id="scene-more"${sceneMoreOpen?' open':''}>
+  <summary id="scene-more-trigger">${ui('Ещё','More')}</summary>
+  <div class="scene-more-actions">
+   ${action(ui('Создать копию сцены','Make a scene copy'),'clone')}
+   ${selectedId?action(ui('Переименовать в библиотеке','Rename in library'),'rename'):''}
+   ${sceneFileAction()}${lamp}${lampHint}
+  </div>
+ </details>`;
+ const objects=placementDevices();
+ if(!objects.some(object=>object.id===placementSelection))placementSelection=objects[0]?.id??null;
  const effectIds=Object.keys(effects);
  if(!Object.hasOwn(effects,draft.effect))effectIds.unshift(draft.effect);
- return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию сцены','Make a scene copy'),'clone')+(selectedId?action(ui('Переименовать в библиотеке','Rename in library'),'rename'):'')+lamp)+`${lampHint}<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout${placementOpen?' placement-editing':''}"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderDeviceLookPanel()}${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
+ return heading(draftDisplayName,ui('Черновик сцены','Scene draft'),
+  action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+more)+`
+  <p class="scene-status" role="status" aria-atomic="true"></p>
+  <p id="editor-lamp-status" class="scene-activation-status" role="status"></p>
+  <div class="editor-layout${placementOpen?' placement-editing':''}">
+   <section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}">
+    <div class="stage">
+     <canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas>
+     ${renderPlacementObjects()}
+    </div>
+    ${renderPlacementControls(objects)}
+    <p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p>
+    <div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label>
+     <select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select>
+    </div>
+    <div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2>
+     <label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label>
+     <label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label>
+     <button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button>
+    </div>
+   </section>
+   <aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">
+    ${range('brightness',ui('Яркость черновика','Draft brightness'),0,100,1,'%')}
+    ${objects.length?renderPlacementPicker(objects):''}
+    ${renderDeviceLookPanel(objects)}
+    <div id="scene-effect-parameters">${sceneParameters()}</div>
+   </aside>
+  </div>`;
 }
 function deviceLabel(device,devices) {
  const ids=[...new Set(devices.filter(item=>item.label===device.label).map(item=>item.id))].sort();
@@ -974,17 +1124,12 @@ function placementLabel(object) {
 function renderPlacementObjects() {
  if(!placementOpen||!state.draftMapRevision||!state.canvasPlacement)return '';
  const {width,height,objects}=state.canvasPlacement;
- if(!placementDevices().some(object=>object.id===placementSelection))placementSelection=objects[0]?.id??null;
  const markers=objects.filter(object=>object.bounds).map(object=>{
   const {id,bounds:[x,y,right,bottom]}=object;
   const name=esc(placementLabel(object));
-  const mapped=placementCanPreview();
-  const above=mapped&&y/height>=0.17;
-  const below=mapped&&!above&&(bottom+1)/height<=0.83;
   const left=(x+right+1)*50/width;
-  const top=above?y*100/height:below?(bottom+1)*100/height:(y+bottom+1)*50/height;
-  const anchor=above?' placement-marker-above':below?' placement-marker-below':'';
-  return `<button type="button" class="placement-object${anchor}" id="placement-${esc(id)}" data-placement-device="${esc(id)}" aria-pressed="${id===placementSelection}" aria-describedby="placement-help" aria-label="${name}" title="${name}" style="left:${left}%;top:${top}%">${name}</button>`;
+  const top=(y+bottom+1)*50/height;
+  return `<button type="button" class="placement-object" id="placement-${esc(id)}" data-placement-device="${esc(id)}" aria-pressed="${id===placementSelection}" aria-describedby="placement-help" aria-label="${name}" style="left:${left}%;top:${top}%"></button>`;
  }).join('');
  const corners=[
   ['nw',ui('Верхний левый угол','Top left corner')],
@@ -996,16 +1141,14 @@ function renderPlacementObjects() {
  return '<canvas id="placement-leds" aria-hidden="true"></canvas>'+markers+
   `<button type="button" id="placement-frame" aria-label="${ui('Переместить выбранное устройство','Move selected device')}" aria-describedby="placement-help" hidden></button>${corners}`;
 }
-function renderPlacementControls() {
- const objects=placementDevices();
- if(!objects.length)return '';
- if(!placementOpen)return action(state.sceneDeviceLooks
-  ?ui('Настроить RGB-устройства','Set up RGB devices'):ui('Разместить RGB','Position RGB devices'),
- 'open-placement',false,'id="open-placement"');
- if(!objects.some(object=>object.id===placementSelection))placementSelection=objects[0].id;
- const picker=`<label class="native-field placement-picker" for="placement-picker">${ui('RGB-устройство','RGB device')}
+function renderPlacementPicker(objects) {
+ return `<label class="native-field placement-picker" for="placement-picker">${ui('RGB-устройство','RGB device')}
   <select id="placement-picker">${objects.map(object=>`<option value="${esc(object.id)}" ${object.id===placementSelection?'selected':''}>${esc(placementLabel(object))}</option>`).join('')}</select>
  </label>`;
+}
+function renderPlacementControls(objects) {
+ if(!objects.length)return '';
+ if(!placementOpen)return action(ui('Разместить RGB','Position RGB devices'),'open-placement',false,'id="open-placement"');
  const transforms=placementCanPreview()?[
   ['shrink',ui('Уменьшить масштаб','Scale down')],
   ['grow',ui('Увеличить масштаб','Scale up')],
@@ -1014,7 +1157,6 @@ function renderPlacementControls() {
  ].map(([kind,label])=>`<button type="button" class="button" id="placement-${kind}" data-mutation
   data-action="transform-placement" data-placement-transform="${kind}">${label}</button>`).join(''):'';
  return `<div class="placement-actions" aria-label="${ui('Раскладка RGB','RGB layout')}">
-  ${picker}
   <button type="button" id="focus-placement" class="button" data-action="focus-placement" ${selectedPlacement()?.bounds?'':'disabled'}>${ui('К устройству','Go to device')}</button>
   <span id="placement-size"></span>
   ${transforms?`<div class="placement-transforms" role="group" aria-label="${ui('Масштаб и поворот RGB','RGB scale and rotation')}">${transforms}</div>`:''}
@@ -1025,14 +1167,10 @@ function renderPlacementControls() {
   ${action(ui('Отменить правки','Discard changes'),'revert-document')}
  </div>`;
 }
-function deviceLookTitle() {
- const object=selectedPlacement();
- return ui('Вид устройства','Device appearance')+(object?' · '+placementLabel(object):'');
-}
-function renderDeviceLookPanel() {
- return placementOpen&&state.sceneDeviceLooks===true
+function renderDeviceLookPanel(objects) {
+ return objects.length&&state.sceneDeviceLooks===true
   ? `<details id="device-look-details" class="parameter-panel device-look" ${deviceLookOpen?'open':''}>
-   <summary id="device-look-title">${esc(deviceLookTitle())}</summary><div id="device-look-panel">${renderDeviceLook()}</div>
+   <summary id="device-look-title">${ui('Вид устройства','Device appearance')}</summary><div id="device-look-panel">${renderDeviceLook()}</div>
   </details>`:'';
 }
 function currentDeviceLook() {
@@ -1040,7 +1178,7 @@ function currentDeviceLook() {
  return looks&&Object.hasOwn(looks,placementSelection)?looks[placementSelection]:{};
 }
 function deviceLookAvailable() {
- return view==='editor'&&placementOpen&&state?.sceneDeviceLooks===true&&!!selectedPlacement()?.bounds;
+ return view==='editor'&&state?.sceneDeviceLooks===true&&!!selectedPlacement()?.bounds;
 }
 function deviceLookEffectOptions() {
  return state?.effects?.filter(effect=>effect.perDevice===true)??[];
@@ -1077,10 +1215,9 @@ function renderDeviceLook() {
 }
 function refreshDeviceLook() {
  const panel=$('#device-look-panel');
- if(!panel||!placementOpen||!state?.sceneDeviceLooks)return;
+ if(!panel||!state?.sceneDeviceLooks)return;
  const focus=document.activeElement;
  const restore=focus?.closest?.('#device-look-panel')?focusKey(focus):null;
- $('#device-look-title').textContent=deviceLookTitle();
  panel.innerHTML=renderDeviceLook();
  if(restore)restoreFocus($(restore)&&!$(restore).disabled?restore:'#device-look-effect');
 }
@@ -1258,7 +1395,7 @@ function placementGesture(drag,clientX,clientY) {
 }
 function sceneParameters() {
  const noise=draft.effect==='noise_map';
- return `${!sceneUsesPalette(draft)?'':`<div class="control-block"><div class="control-label">${ui('Палитра','Palette')} <small>${draft.colors.length} / 8</small></div><div class="native-palette">${draft.colors.map((c,i)=>`<div class="native-palette-item"><label class="color-control"><input type="color" id="palette-color-${i}" data-color="${i}" value="${hex(c)}" aria-label="${ui('Цвет','Color')} ${i+1}" data-mutation ${disabled()}></label><button class="icon-button" data-remove-color="${i}" data-mutation aria-label="${ui('Удалить цвет','Remove color')} ${i+1}" ${draft.colors.length===1?'disabled':disabled()}>×</button></div>`).join('')}<button class="icon-button" data-action="add-color" aria-label="${ui('Добавить цвет','Add color')}" data-mutation ${draft.colors.length>=8?'disabled':disabled()}>${icon('plus')}</button></div>${paletteOrderMarkup()}</div>`}${sceneSourceControls()}${range('brightness',ui('Яркость','Brightness'),0,100,1,'%')}<details id="advanced-scene" ${advancedOpen?'open':''}><summary>${ui('Дополнительно','Advanced')}</summary>${range('fps',ui('Частота кадров','Frame rate'),1,144,1,' fps')}${range('temperature',ui('Температура','Temperature'),-100,100)}${range('tint',ui('Оттенок','Tint'),-100,100)}${patternScale()}${noise?`<div class="native-field control-block"><label for="noise-palette">${ui('Палитра шума','Noise palette')}</label><select id="noise-palette" data-scene-select="noise_palette" data-mutation ${disabled()}>${Object.entries({custom:ui('Своя палитра','Custom palette'),rainbow:ui('Радуга','Rainbow'),inverse_rainbow:ui('Обратная радуга','Reverse rainbow')}).map(([v,t])=>`<option value="${v}" ${draft.noise_palette===v?'selected':''}>${t}</option>`).join('')}</select></div>${range('noise.frequency',ui('Частота шума','Noise frequency'),0.0001,0.5,0.0001)}${range('noise.amplitude',ui('Амплитуда','Amplitude'),0.0001,5,0.0001)}${range('noise.lacunarity',ui('Лакунарность','Lacunarity'),0.0001,5,0.0001)}${range('noise.persistence',ui('Затухание','Falloff'),0.0001,5,0.0001)}${range('noise.octaves',ui('Октавы','Octaves'),1,20)}${range('noise.motion',ui('Направление движения','Motion direction'),0,3)}${range('noise.motion_speed',ui('Скорость движения','Motion speed'),0,99)}`:''}</details>`;
+ return `${!sceneUsesPalette(draft)?'':`<div class="control-block"><div class="control-label">${ui('Палитра','Palette')} <small>${draft.colors.length} / 8</small></div><div class="native-palette">${draft.colors.map((c,i)=>`<div class="native-palette-item"><label class="color-control"><input type="color" id="palette-color-${i}" data-color="${i}" value="${hex(c)}" aria-label="${ui('Цвет','Color')} ${i+1}" data-mutation ${disabled()}></label><button class="icon-button" data-remove-color="${i}" data-mutation aria-label="${ui('Удалить цвет','Remove color')} ${i+1}" ${draft.colors.length===1?'disabled':disabled()}>×</button></div>`).join('')}<button class="icon-button" data-action="add-color" aria-label="${ui('Добавить цвет','Add color')}" data-mutation ${draft.colors.length>=8?'disabled':disabled()}>${icon('plus')}</button></div>${paletteOrderMarkup()}</div>`}${sceneSourceControls()}<details id="advanced-scene" ${advancedOpen?'open':''}><summary>${ui('Дополнительно','Advanced')}</summary>${range('fps',ui('Частота кадров','Frame rate'),1,144,1,' fps')}${range('temperature',ui('Температура','Temperature'),-100,100)}${range('tint',ui('Оттенок','Tint'),-100,100)}${patternScale()}${noise?`<div class="native-field control-block"><label for="noise-palette">${ui('Палитра шума','Noise palette')}</label><select id="noise-palette" data-scene-select="noise_palette" data-mutation ${disabled()}>${Object.entries({custom:ui('Своя палитра','Custom palette'),rainbow:ui('Радуга','Rainbow'),inverse_rainbow:ui('Обратная радуга','Reverse rainbow')}).map(([v,t])=>`<option value="${v}" ${draft.noise_palette===v?'selected':''}>${t}</option>`).join('')}</select></div>${range('noise.frequency',ui('Частота шума','Noise frequency'),0.0001,0.5,0.0001)}${range('noise.amplitude',ui('Амплитуда','Amplitude'),0.0001,5,0.0001)}${range('noise.lacunarity',ui('Лакунарность','Lacunarity'),0.0001,5,0.0001)}${range('noise.persistence',ui('Затухание','Falloff'),0.0001,5,0.0001)}${range('noise.octaves',ui('Октавы','Octaves'),1,20)}${range('noise.motion',ui('Направление движения','Motion direction'),0,3)}${range('noise.motion_speed',ui('Скорость движения','Motion speed'),0,99)}`:''}</details>`;
 }
 const deviceFieldLabels=new Map([
  ['name','Name'],['enabled','Enabled'],['rate','Refresh rate'],['group','Lighting group'],
@@ -1269,7 +1406,6 @@ const deviceFieldLabels=new Map([
 const deviceFieldHints=new Map([
  ['name','Name in the profile.'],['enabled','Allows output when the device is connected.'],
  ['group','Devices in the same group can be turned on or off together.'],
- ['screen_source','Choose a monitor with an active binding, or use shared scene edges without screen capture.'],
  ['preset','To change the LED count, use Replace device and layout. The new family starts disabled.'],
  ['layout_line','x0,y0,x1,y1. Replaces the existing layout.'],
  ['layout_grid','x,y,width,height,columns,serpentine (true/false).'],
@@ -1286,6 +1422,12 @@ const deviceFieldChoices=new Map([
  ['screen_source:','Choose a source…'],['screen_source:@scene_edges','Shared scene edges'],
 ]);
 function deviceFieldHint(field) {
+ if(view==='devices'&&field.key==='screen_source'){
+  if(field.value==='@scene_edges')return ui('Подсветка повторяет края общей сцены без захвата монитора.',
+   'The output follows shared scene edges without capturing the monitor.');
+  return ui('Для захвата монитора примените его привязку в «Подключениях». Если источник новый, сначала примените параметры с выключенной подсветкой.',
+   'To capture a monitor, apply its binding in Connections. For a new source, apply these settings with the output turned off first.');
+ }
  if(!english||view!=='devices')return field.hint;
  if(field.key==='rate'){
   const type=state.draftDevices?.[state.editor.index]?.driver?.type;
@@ -1446,13 +1588,37 @@ const temperatureFields={
  input:['Reading input','The input must be connected to a provider to receive readings.'],
  members:['Sensors to average','Enter direct sensor names separated by commas. The average requires every reading to be fresh.'],
 };
+function renderOutputOwnerGuide() {
+ return `<details id="output-owner-guide" hidden>
+  <summary>${ui('Управление подсветкой из другой программы','Lighting control from another app')}</summary>
+  <p>${ui(
+   'Статус выхода не показывает, какая программа им управляет. Выбирайте действия ниже, если знаете, кому принадлежит этот выход. Не останавливайте мониторинг или охлаждение.',
+   'The output status does not identify its owner. Use these steps if you know which app controls this output. Keep monitoring and cooling running.')}</p>
+  <p><strong>OpenRGB</strong> · ${ui(
+   'Сначала убедитесь, что можно отключить всех SDK-клиентов отдельного OpenRGB. Если им нужно остаться подключёнными, оставьте управление в OpenRGB и выход выключенным в Prismestra. Если клиентов можно отключить, выберите SDK Server → Stop Server. Если устройство всё ещё занято, закройте только подтверждённый экземпляр OpenRGB для подсветки. Для возврата оставьте выход выключенным в Prismestra и при необходимости выберите Start Server.',
+   'First check whether all SDK clients of the separate OpenRGB instance can be disconnected. If they need to stay connected, keep control in OpenRGB and leave the output disabled in Prismestra. If they can be disconnected, choose SDK Server → Stop Server. If the device stays busy, exit only the confirmed lighting-only OpenRGB instance. To restore control, leave the output disabled in Prismestra and use Start Server if needed.')}</p>
+  <p><strong>SignalRGB</strong> · ${ui(
+   'Для нужного устройства откройте Devices → Settings и выключите Device Enabled, если настройка доступна и устройство используется только для подсветки. Для возврата сначала выключите выход в Prismestra, затем снова включите Device Enabled.',
+   'For the selected device, open Devices → Settings and turn off Device Enabled if the setting is available and the device is used only for lighting. To restore control, first disable the output in Prismestra, then turn Device Enabled back on.')}</p>
+  <p><strong>ASUS Armoury Crate</strong> · ${ui(
+   'В Aura Sync → Sync devices снимите отметку с нужного устройства. Для возврата сначала выключите этот выход в Prismestra и нажмите «Применить», затем снова отметьте устройство в Aura Sync. Выход может оставаться занятым отдельной подсветкой ASUS или её службами. Проверьте, что выход появился и реагирует.',
+   'In Aura Sync → Sync devices, deselect the device. To restore sync, first turn off this output in Prismestra and select Apply, then reselect the device in Aura Sync. Device lighting or ASUS services can still hold the output. Check that the selected output appears and responds.')}</p>
+  <p>${ui(
+   'Если выход всё ещё недоступен, оставьте управление у текущей программы и выключите только этот выход в Prismestra.',
+   'If the output remains unavailable, leave it with its current owner and disable only this output in Prismestra.')}</p>
+ </details>`;
+}
 function renderGenericField(field,index) {
  const id='field-'+index;
  const translation=english&&view==='temperatures'?temperatureFields[field.key]:null;
  const label=translation?.[0]??(english&&view==='devices'?deviceFieldLabels.get(field.key)??field.label:field.label);
  const outputAvailability=view==='devices'&&field.key==='enabled';
- const common=`id="${id}" data-field="${esc(field.key)}"${outputAvailability?' aria-describedby="unavailable-output-help"':''}`;
- const needsScreenSource=view==='devices'&&field.key==='enabled'&&state.editor?.fields.some(item=>item.key==='screen_source'&&!item.value);
+ const screenSource=view==='devices'&&field.key==='screen_source';
+ const screen=screenBinding();
+ const common=`id="${id}" data-field="${esc(field.key)}"${outputAvailability?' aria-describedby="unavailable-output-help"':
+  screenSource?' aria-describedby="screen-binding-status screen-binding-error"':''}`;
+ const needsScreenSource=outputAvailability&&(state.editor?.fields.some(item=>item.key==='screen_source'&&!item.value)||
+  (screen&&screen.status!=='applied'));
  const control=field.choices?.length
   ? `<select ${common} data-mutation ${disabled()}>${field.choices.map(choice=>{
    const localized=english&&view==='devices'?deviceFieldChoices.get(field.key+':'+choice.value):
@@ -1461,9 +1627,11 @@ function renderGenericField(field,index) {
    return `<option value="${esc(choice.value)}" ${String(choice.value)===String(field.value)?'selected':''}${unavailable?' disabled':''}>${esc(localized??choice.label)}</option>`;
   }).join('')}</select>`
   : `<div class="native-field-file"><input ${common} value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>${ui('Выбрать…','Choose…')}</button>`:''}</div>`;
- const hint=translation?.[1]??deviceFieldHint(field);
- const help=outputAvailability?'<small id="unavailable-output-help" role="status" hidden></small>':'';
- return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${hint?`<small>${esc(hint)}</small>`:''}${help}</div>`;
+ const bindingExplained=screenSource&&['applied','suggested'].includes(screen?.status)&&screenBindingText(screen);
+ const hint=bindingExplained?'':translation?.[1]??deviceFieldHint(field);
+ const screenHelp=screenSource?'<small id="screen-binding-status" role="status" hidden></small><small id="screen-binding-error" role="alert" hidden></small>':'';
+ const help=outputAvailability?'<small id="unavailable-output-help" role="status" hidden></small>'+renderOutputOwnerGuide():'';
+ return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${screenHelp}${hint?`<small>${esc(hint)}</small>`:''}${help}</div>`;
 }
 function lcdReadingField(editor) {
  const fields=editor?.fields??[];
@@ -1632,14 +1800,40 @@ function renderLcdSensorSearch(temperature) {
   </select></label>`:'';
  return `${search}${notice}${pick}`;
 }
-function temperatureNotice(fallback='') {
+function temperatureNoticeText(fallback='') {
  const status=state.temperatureStatus;
- const text=status?.message??({
+ return status?.message??({
   searching:ui('Ищем датчики…','Searching for sensors…'),
   stale:ui('Свежих показаний нет. Проверьте подключение датчика.','No fresh readings. Check the sensor connection.'),
   error:ui('Провайдер температур недоступен. Проверьте подключение или повторите поиск.','The temperature provider is unavailable. Check the connection or try searching again.'),
  })[status?.kind]??fallback;
+}
+function temperatureNotice(fallback='') {
+ const text=temperatureNoticeText(fallback);
  return text?`<p class="parameter-note" role="status">${esc(text)}</p>`:'';
+}
+function sourceSearchActive(form,status) {
+ return status?.kind==='searching'||(!status&&form.actions.some(action=>Number(action.id)===1141&&action.enabled));
+}
+function sourceReadingText(form) {
+ return temperatureNoticeText(form.notes[0]||
+  (sourceSearchActive(form,state.temperatureStatus)?ui('Ищем датчики…','Searching for sensors…'):''));
+}
+const sourceNameRule=()=>ui('Имя существующего датчика изменить нельзя. Создайте новый датчик.',
+ 'An existing sensor’s name can’t be changed. Create a new sensor.');
+function syncSourceFeedback() {
+ const field=$('[data-native-field="1102"]'),hint=$('#sensor-name-help');
+ if(!field||!hint)return;
+ setBooleanIfChanged(hint,'hidden',!(field.readOnly||sourceNameRejected));
+ if(sourceNameRejected)setAttributeIfChanged(field,'aria-invalid','true');
+ else if(field.hasAttribute('aria-invalid'))field.removeAttribute('aria-invalid');
+}
+function syncSourceReading() {
+ const node=$('#source-reading-status'),form=state?.nativeForm;
+ if(form?.page!=='sources'||!node)return;
+ const text=sourceReadingText(form);
+ setTextIfChanged(node,text);
+ setBooleanIfChanged(node,'hidden',!text);
 }
 const englishSourceFields={
  1100:'Sensor section',1101:'Sensor or search result',1102:'Sensor name',1103:'Family',
@@ -1994,12 +2188,12 @@ function renderNativeForm(form=nativeFormForView()) {
  const notice=form.notice?`<p class="parameter-note" role="status">${esc(form.notice)}</p>`:'';
  const sources=form.page==='sources';
  const sourceMode=sources?String(form.fields.find(field=>Number(field.id)===1100)?.value):null;
- const searching=sources&&(state.temperatureStatus?.kind==='searching'||
-  (!state.temperatureStatus&&form.actions.some(action=>Number(action.id)===1141&&action.enabled)));
- const [sourceNote]=sources?form.notes:[];
- const notes=form.notes.slice(sourceNote?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
- const sourceStatus=sources?temperatureNotice(sourceNote||
-  (searching?ui('Ищем датчики…','Searching for sensors…'):'')):'';
+ const searching=sources&&sourceSearchActive(form,state.temperatureStatus);
+ const sensorChoice=sources&&sourceMode==='0'?form.fields.find(field=>Number(field.id)===1101):null;
+ const existingSensor=sensorChoice?.choices.some(choice=>String(choice.value)===sensorChoice.value);
+ const notes=form.notes.slice(sources?1:0).map(note=>`<p class="parameter-note">${esc(note)}</p>`).join('');
+ const reading=sources?sourceReadingText(form):'';
+ const sourceStatus=sources?`<p id="source-reading-status" class="parameter-note" role="status"${reading?'':' hidden'}>${esc(reading)}</p>`:'';
  const bindingHelp=form.page==='connections'&&form.actions.some(item=>item.id===saveConnectionBinding&&item.accepts_staged_text)
   ? `<p class="parameter-note">${ui('Кнопка «Применить» сохранит привязку и предложит переключить подключения, если это доступно.','Apply saves the binding and offers to switch connections when available.')}</p>`
   : '';
@@ -2010,6 +2204,8 @@ function renderNativeForm(form=nativeFormForView()) {
  const journal=journalDevice(connectionDevice?.id)?recoveryJournalButton(connectionDevice.id):'';
  return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
   const help=field.id===connectionEndpointField?bleHelp:'';
+  const sensorName=sources&&Number(field.id)===1102&&field.kind==='text';
+  const fixedSensorName=existingSensor&&sensorName;
   const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''} ${help?'aria-describedby="ble-connection-help"':''}`;
   const label=english&&form.page==='sources'?englishSourceFields[field.id]??field.label:field.label;
   if(sources&&field.kind==='select'&&!field.choices.some(choice=>
@@ -2023,11 +2219,11 @@ function renderNativeForm(form=nativeFormForView()) {
     ? ({1100:['Sensors','Bindings','Discovery'],1108:['Lighting and LCD']}[field.id]?.[choice.value]??choice.label)
     : choice.label;
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
-  }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
-  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}</div>`;
+  }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}"${fixedSensorName?' readonly':''}${sensorName?' aria-describedby="sensor-name-help"':''}>`;
+  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}${sensorName?`<small id="sensor-name-help"${fixedSensorName||sourceNameRejected?'':' hidden'}>${sourceNameRule()}</small>`:''}</div>`;
  }).join('')}</div>${bindingHelp}<div class="native-property-actions">${journal}${form.actions.filter(item=>
-  !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
-    (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
+  !((form.page==='schedule'&&item.id===applySchedule)||(sources&&[saveSensor,1107].includes(item.id))||
+    (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}${sources?'':`<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button>`}</div>${notes}</div></section>`;
 }
 let signInSettingsVisible=false;
 function renderSignInStartup() {
@@ -2498,9 +2694,55 @@ function restoreLibraryFocus(id) {
  else if($('#search'))restoreFocus('#search',null,true);
  else focusHeading(true);
 }
+function sourceHasEdits() {
+ return currentPageStaged()||(state?.nativeForm?.page==='sources'&&state.nativeForm.dirty);
+}
+function askToLeaveSources(next,opener) {
+ sourceLeave={next,opener:focusKey(opener)};
+ $('#source-leave-message').textContent=sourceNameRejected?sourceNameRule():
+  ui('Правки источника не сохранены.','Source changes are unsaved.');
+ $('#source-leave').showModal();
+ $('#source-leave-stay').focus();
+}
+function closeSourceLeave() {
+ const leave=sourceLeave;
+ sourceLeave=null;
+ $('#source-leave').close();
+ return leave;
+}
+function stayInSources() {
+ const leave=closeSourceLeave();
+ restoreFocus(leave?.opener);
+}
+function discardSourceEdits(next=null) {
+ if(view!=='sources'||sourceReset||busy())return;
+ if(state.nativeForm?.dirty){
+  if(send({op:'native_action',id:1107},true)){
+   // Keep the staged text until the host publishes a clean source form.
+   submittedStages=[];
+   sourceReset={next};
+   syncControls();
+  }
+  return;
+ }
+ sourceNameRejected=false;
+ discardPageFields();
+ if(next)changeView(next);
+}
+function finishSourceReset() {
+ if(!sourceReset||view!=='sources'||state.pending||state.nativeForm?.page!=='sources'||state.nativeForm.dirty!==false)return false;
+ const {next}=sourceReset;
+ sourceReset=null;
+ discardSourceEdits(next);
+ return true;
+}
 function changeView(next, source, libraryEntryId=null) {
  if(!Object.hasOwn(pages,next)||!outputPageAvailable(next)||next===view||closing||pendingView)return;
- if(pageHasEdits()||draftAction){showDraftBlock(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));return;}
+ if(view==='sources'){
+  if(sourceReset||sourceLeave)return;
+  if(sourceHasEdits()){askToLeaveSources(next,source);return;}
+  sourceNameRejected=false;
+ }else if(pageHasEdits()||draftAction){showDraftBlock(ui('Примените или отмените изменения перед переходом в другой раздел.','Apply or discard changes before leaving this page.'));return;}
  const previous=view;
  const returningToEntry=previous==='editor'&&next==='library'&&libraryReturnId!==null;
  if(previous==='library'&&next==='editor')libraryReturnId=libraryEntryId;
@@ -2509,7 +2751,8 @@ function changeView(next, source, libraryEntryId=null) {
   ? '#main .settings-links '+focusKey(source)
   : null;
  placementOpen=false;
- deviceLookOpen=false;
+ deviceLookOpen=true;
+ sceneMoreOpen=false;
  placementSelection=null;
  placementPreview=null;
  placementProblem=null;
@@ -2600,14 +2843,18 @@ function activateScene(scene,entry=null,editor=false) {
  syncControls();
 }
 function activeBrightnessAvailable() {
- return ['editor','library'].includes(view)&&typeof state?.profileRevision==='string';
+ return !activeSceneSnapshotWait&&['editor','library'].includes(view)&&typeof state?.profileRevision==='string';
+}
+function reconcileActiveSceneSnapshot() {
+ if(activeSceneSnapshotWait&&(state.profileRevision!==activeSceneSnapshotWait.profileRevision||
+    state.lastSceneApplyRequest>=activeSceneSnapshotWait.request))activeSceneSnapshotWait=null;
 }
 function activeBrightnessMatches(edit) {
  return state?.profileRevision===edit.profileRevision&&(state.activeSceneId??null)===edit.id&&same(state.scene,edit.base);
 }
 function applyActiveBrightness() {
  const edit=activeBrightnessDraft;
- if(!edit||!activeBrightnessMatches(edit)||busy())return;
+ if(!edit||!activeBrightnessAvailable()||!activeBrightnessMatches(edit)||busy())return;
  const request=++sceneActivationRequest;
  if(!send({op:'apply_active_brightness',request,brightness:edit.brightness,expected_scene:edit.base,
   expected_id:edit.id,profile_revision:edit.profileRevision}))return;
@@ -2638,6 +2885,7 @@ function syncSceneUndo() {
     state.sceneUndo&&state.sceneUndo.token!==sceneUndoNotice.token))sceneUndoNotice=null;
  const status=!visible?'':pending?ui('Возвращаем предыдущее состояние…','Restoring the previous state…'):
   sceneActivation?.activeBrightness?ui('Применяем яркость активной сцены…','Applying active scene brightness…'):
+  activeSceneSnapshotWait?ui('Обновляем активную сцену. Подождите перед изменением яркости.','Updating the active scene. Wait before changing brightness.'):
   cancel?ui('Предпросмотр яркости активной сцены. Изменение ещё не применено.','Active scene brightness preview. The change is not applied.'):
   sceneUndoNotice?.text??brightnessReceiptMessage();
  setTextIfChanged($('#scene-undo-status'),status);
@@ -2732,6 +2980,10 @@ function receiveSceneActivation({request,status,output,message,lamp}) {
   sceneActivation=null;
   syncControls();
   return;
+ }
+ if(status==='applied'&&Number.isInteger(state.lastSceneApplyRequest)){
+  activeSceneSnapshotWait={request,profileRevision:sceneActivation.profileRevision};
+  reconcileActiveSceneSnapshot();
  }
  if(sceneActivation.editor){
   let result;
@@ -2904,6 +3156,7 @@ window.prismestraReceive = message => {
    if(pendingProfileFile?.request===null)pendingProfileFile=null;
    if(connectionSave!==null){closing=false;showRuntimeError(message.message,true);syncControls();return;}
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
+   sourceReset=null;
    settingsInFlight=null;
    if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading(true);}
    if(message.code==='startupDiscoveryRetry'){
@@ -2913,7 +3166,7 @@ window.prismestraReceive = message => {
     const language=$('#ui-language');
     if(language)language.value=preferenceValue('language')??state.preferredUiLanguage;
     showError(ui('Не удалось сохранить язык приложения.','Could not save the application language.'),true,{detail:message.message,allowRetry:false});
-   }else if(!captureDraftError(message.message))showRuntimeError(message.message,true);
+   }else if(!screenBindingFailure(message.message)&&!captureDraftError(message.message))showRuntimeError(message.message,true);
    syncControls();if(placementOpen&&!placementDrag)paintPlacement();return;
   }
   if(['scene_file','scene_file_frame','scene_file_lcd_frame'].includes(message.kind)){window.sceneFile?.receive(message);return;}
@@ -2923,11 +3176,13 @@ window.prismestraReceive = message => {
    if(Object.hasOwn(message,'connectionBindingSaved')&&!bindingSaved)return;
    if(bindingSaved&&performance.now()>=connectionSave.deadline){expireConnectionSave(connectionSave.request);return;}
    const waitingForBinding=connectionSave!==null&&!bindingSaved;
-   const acknowledged=awaitingCommandAck&&!waitingForBinding;
-   if(!waitingForBinding){awaitingCommandAck=false;completeStageAck();}
+   const waitingForCommand=waitingForBinding||waitingForMonitorSnapshot(message.state);
+   const acknowledged=awaitingCommandAck&&!waitingForCommand;
+   if(!waitingForCommand){awaitingCommandAck=false;completeStageAck();}
    if(bindingSaved)finishConnectionSave(message.connectionBindingSaved);
    if(retryScope()!==message.state.deviceActivity?.retryScope)outputRetries.clear();
    state=message.state;
+   reconcileScreenBinding();
    if(english&&state.editor&&outputPage(state.editor.page)){
     const editor=state.editor;
     const sceneEdges=editor.page==='ambient'&&editor.fields.some(field=>field.key==='source'&&field.value==='@scene_edges');
@@ -2935,6 +3190,7 @@ window.prismestraReceive = message => {
    }
    reconcileSceneLamp();
    reconcileAcceptedOutputScene();
+   reconcileActiveSceneSnapshot();
    sceneActivationRequest=Math.max(sceneActivationRequest,state.lastSceneApplyRequest??0);
    if(Array.isArray(state.effects)){
     effects=Object.create(null);
@@ -2947,7 +3203,7 @@ window.prismestraReceive = message => {
    reconcileRetryActivity(message.state.deviceActivity);
    window.outputMap?.update(state);
    if(acknowledged&&errorIsCommand&&!state.error){error='';errorIsCommand=false;$('#native-error').hidden=true;$('#native-error').innerHTML='';}
-   if(!waitingForBinding){commandPending=false;nativeAwaitingAck=false;}
+   if(!waitingForCommand){commandPending=false;nativeAwaitingAck=false;}
    if(pendingView){
     if(pendingView.next==='settings')settingsFocusReturn=settingsOpener;
     settingsOpener=pendingView.opener??null;
@@ -2981,8 +3237,10 @@ window.prismestraReceive = message => {
    }
    checkDraftOrigin();
    followActiveScene();
+   if(finishSourceReset())return;
    render();if(!busy())flushPreview();
   } else if(message.kind==='status'&&state) {
+   if(screenOfferInFlight&&message.state.pending)screenOfferInFlight.sawPending=true;
    const searchChanged=(view==='library'||view==='devices')&&Object.hasOwn(message.state,'startupDiscoveryRetry')
     && state.startupDiscoveryRetry!==message.state.startupDiscoveryRetry;
    const scanActiveChanged=view==='devices'&&Object.hasOwn(message.state,'startupStatus')&&
@@ -2995,9 +3253,14 @@ window.prismestraReceive = message => {
     (Object.hasOwn(message.state,'argbDevice')&&state.argbDevice!==message.state.argbDevice)
    );
    const journalChanged=Object.hasOwn(message.state,'recoveryJournal')&&state.recoveryJournal!==message.state.recoveryJournal;
-   const nativeFormChanged=journalChanged||(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
-   const temperatureChanged=['temperatures','sources'].includes(view)&&Object.hasOwn(message.state,'temperatureStatus')
+   const nextNativeForm=message.state.nativeForm;
+   const sourceReadingOnly=view==='sources'&&state.nativeForm?.page==='sources'&&nextNativeForm?.page==='sources'
+    &&same({...state.nativeForm,notes:state.nativeForm.notes.slice(1)},{...nextNativeForm,notes:nextNativeForm.notes.slice(1)});
+   const nativeFormChanged=journalChanged||(Object.hasOwn(message.state,'nativeForm')&&!sourceReadingOnly&&!same(state.nativeForm,nextNativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
+   const temperatureChanged=view==='temperatures'&&Object.hasOwn(message.state,'temperatureStatus')
     && !same(state.temperatureStatus,message.state.temperatureStatus);
+   const sourceSearchChanged=view==='sources'&&state.nativeForm?.page==='sources'&&Object.hasOwn(message.state,'temperatureStatus')
+    &&sourceSearchActive(state.nativeForm,state.temperatureStatus)!==sourceSearchActive(nextNativeForm??state.nativeForm,message.state.temperatureStatus);
    const lcdTemperatureChanged=view==='lcd'&&Object.hasOwn(message.state,'lcdTemperature')&&
     !same(lcdTemperatureShape(state.lcdTemperature),lcdTemperatureShape(message.state.lcdTemperature));
    const appliedSceneChanged=message.state.scene&&!same(state.scene,message.state.scene);
@@ -3018,7 +3281,7 @@ window.prismestraReceive = message => {
    followActiveScene();
    if(!state.pending&&!nativeAwaitingAck&&!savedSceneRequest)commandPending=false;
    if(editorPreviewVisible&&message.state.preview)frame=message.state.preview;
-   if(nativeFormChanged||foundChanged||searchChanged||scanActiveChanged||firstSetupPendingChanged||temperatureChanged||lcdTemperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
+   if(nativeFormChanged||foundChanged||searchChanged||scanActiveChanged||firstSetupPendingChanged||temperatureChanged||sourceSearchChanged||lcdTemperatureChanged||activeChanged||(!busy()&&!outputPageAvailable(view)))render();else {syncControls();syncDeviceAnnouncement();paintPreview();}if(!busy())flushPreview();
   }
  }catch(e){
   awaitingCommandAck=false;closing=false;commandPending=false;
@@ -3443,7 +3706,7 @@ document.addEventListener('change',event=>{
   draft.speed=Math.min(draft.effect==='breathing'?200:100,Math.max(draft.effect==='breathing'?10:1,draft.speed));
   const advanced=$('#advanced-scene');
   if(advanced)advancedOpen=advanced.open;
-  $('#scene-parameters').innerHTML=sceneParameters();
+  $('#scene-effect-parameters').innerHTML=sceneParameters();
   refreshDeviceLook();
   editDraft();
   return;
@@ -3473,6 +3736,12 @@ $('#play').onclick=()=>{if(!state)return;const on=!(state.groups.pc||state.group
 function applyFooter() {
  const command=footerCommand();
  if(!command)return;
+ if(command.monitorOffer){
+  screenOfferInFlight={scope:screenBinding().scope,offer:command.monitorOffer};
+  screenBindingIssue=null;
+  if(!send(command,true)){screenOfferInFlight=null;syncControls();}
+  return;
+ }
  if(command.op==='apply_active_brightness'){applyActiveBrightness();return;}
  if(command.op==='apply_scene'){applyEditorScene();return;}
  if(command.op==='native_action'){
@@ -3491,6 +3760,10 @@ function applyFooter() {
  sendDraftAction(command.op);
 }
 $('#footer-apply').onclick=applyFooter;
+$('#discard-source-changes').onclick=()=>discardSourceEdits();
+$('#source-leave-stay').onclick=stayInSources;
+$('#source-leave-discard').onclick=()=>discardSourceEdits(closeSourceLeave()?.next);
+$('#source-leave').addEventListener('cancel',event=>{event.preventDefault();stayInSources();});
 $('#scene-undo').onclick=undoSceneChange;
 $('#open-active').onclick=openActiveScene;
 $('.brand').onclick=event=>{event.preventDefault();changeView('library');};
@@ -3580,6 +3853,14 @@ for(const name of ['pointerover','pointerout','focusout','visibilitychange']){
 }
 reducedCardMotion?.addEventListener('change',syncCardMotion);
 document.addEventListener('keydown',event=>{
+ const more=event.target.closest?.('#scene-more');
+ if(event.key==='Escape'&&more?.open&&!event.defaultPrevented){
+  event.preventDefault();
+  more.open=false;
+  sceneMoreOpen=false;
+  $('#scene-more-trigger').focus();
+  return;
+ }
  if(event.key==='Escape'&&placementDrag){
   event.preventDefault();
   finishPlacementDrag();
@@ -3611,6 +3892,7 @@ window.addEventListener('resize',()=>{if(placementOpen&&!placementDrag)paintPlac
 document.addEventListener('toggle',event=>{
  if(event.target.id==='advanced-scene')advancedOpen=event.target.open;
  if(event.target.id==='device-look-details'&&event.target.isConnected)deviceLookOpen=event.target.open;
+ if(event.target.id==='scene-more'&&event.target.isConnected)sceneMoreOpen=event.target.open;
 },true);
 window.addEventListener('pagehide',()=>flushPreview(true));
 window.addEventListener('beforeunload',()=>flushPreview(true));

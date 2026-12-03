@@ -7,7 +7,7 @@ use crate::{
         document::Document,
         lcd, sensors,
     },
-    capture::ambient::Mode,
+    capture::ambient::{Mode, Zone},
     devices::{Driver, Role},
     lighting::ambient::Rect,
 };
@@ -527,12 +527,29 @@ impl Editor {
             });
             key
         };
+        let matrix = match &d.driver {
+            Driver::SkydimoSerial { model } => crate::transport::skydimo::model(model)
+                .ok_or("Unsupported Skydimo model")?
+                .matrix()?,
+            _ => None,
+        };
+        let zone = match matrix {
+            Some(matrix) => Zone {
+                mode: Mode::ScreenCopy,
+                width: matrix.width,
+                height: matrix.height,
+                map: matrix.cells,
+                leds: d.leds,
+                reverse: false,
+            },
+            None => Zone::linear(d.leds, false, Mode::ScreenCopy)?,
+        };
         next.ambient.routes.push(ambient::Route {
             device: device.into(),
             source,
             scene_edges: false,
             enabled: false,
-            zone: crate::capture::ambient::Zone::linear(d.leds, false, Mode::ScreenCopy)?,
+            zone,
             processing: Default::default(),
             output: Default::default(),
         });
@@ -1545,7 +1562,7 @@ mod tests {
             config::{Groups, Project},
             document::Lcd,
         },
-        capture::ambient::{OutputSettings, Settings, Zone},
+        capture::ambient::{OutputSettings, Settings},
         devices::{Canvas, Device, Driver, Role, Setup},
         schedule,
     };
@@ -1763,6 +1780,7 @@ mod tests {
             .push(crate::app::ambient_windows::Binding {
                 source: "main".into(),
                 device_name: r"\\.\DISPLAY1".into(),
+                fingerprint: None,
             });
         let restored = Document::decode(&next.encode().unwrap()).unwrap();
         local.validate(&restored).unwrap();
@@ -1902,7 +1920,88 @@ mod tests {
             assert_eq!(route.device, "screen");
             assert_eq!(route.source, "main");
             assert!(!route.enabled);
+            assert_eq!(
+                route.zone,
+                Zone::linear(2, false, Mode::ScreenCopy).unwrap()
+            );
         }
+    }
+
+    #[test]
+    fn new_skydimo_perimeter_route_samples_four_edges_in_wire_order() {
+        use crate::{
+            capture::{Backend, Frame, ambient::Processor},
+            lighting::{ambient::Image, color::Rgb},
+        };
+        use std::sync::Arc;
+
+        let mut editor = Editor {
+            document: document(),
+            page: Page::Ambient,
+            index: 0,
+        };
+        editor.document.ambient.routes.clear();
+        let device = &mut editor.document.lighting.setup.devices[0];
+        device.driver = Driver::SkydimoSerial {
+            model: "SK0L32".into(),
+        };
+        device.leds = 114;
+        editor.add_ambient_route("screen", Some("main")).unwrap();
+        let route = &editor.document.ambient.routes[0];
+        assert!(!route.enabled);
+
+        let (width, height) = (39, 22);
+        let [right, top, left, bottom, center] = [
+            Rgb::new(220, 10, 10),
+            Rgb::new(10, 220, 10),
+            Rgb::new(10, 10, 220),
+            Rgb::new(220, 220, 10),
+            Rgb::new(220, 10, 220),
+        ];
+        let pixels = (0..width * height)
+            .map(|cell| match (cell % width, cell / width) {
+                (_, 0) => top,
+                (_, y) if y == height - 1 => bottom,
+                (0, _) => left,
+                (x, _) if x == width - 1 => right,
+                _ => center,
+            })
+            .collect();
+        let frame = Frame {
+            image: Arc::new(Image::new(width, height, pixels).unwrap()),
+            observed_ms: 1,
+            new_pixels: true,
+            backend: Backend::Dxgi,
+            manual_crop: None,
+        };
+        let mut processor = Processor::new(route.zone.clone(), route.processing).unwrap();
+        processor.accept(&frame).unwrap();
+        let colors = processor
+            .render(
+                &[Rgb::default(); 114],
+                OutputSettings {
+                    smoothness: 0,
+                    ..route.output
+                },
+            )
+            .unwrap()
+            .unwrap();
+        for (range, color) in [
+            (0..20, right),
+            (20..57, top),
+            (57..77, left),
+            (77..114, bottom),
+        ] {
+            assert!(
+                colors[range.clone()].iter().all(|sample| *sample == color),
+                "wrong color on LEDs {range:?}"
+            );
+        }
+
+        let legacy_zone = Zone::linear(114, false, Mode::ScreenCopy).unwrap();
+        editor.document.ambient.routes[0].zone = legacy_zone.clone();
+        let reopened = Document::decode(&editor.document.encode().unwrap()).unwrap();
+        assert_eq!(reopened.ambient.routes[0].zone, legacy_zone);
     }
 
     #[test]

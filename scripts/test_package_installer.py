@@ -374,10 +374,19 @@ class InstallerPackaging(unittest.TestCase):
     def test_startup_changes_on_update_require_a_current_choice(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
         tasks = source.split("[Tasks]", 1)[1].split("[Files]", 1)[0]
-        for name in ("autostart", "disableautostart"):
+        for name, flags in (
+            ("preservestartup", "exclusive"),
+            ("autostart", "exclusive unchecked checkedonce"),
+            ("disableautostart", "exclusive unchecked checkedonce"),
+        ):
             upgrade = [line for line in tasks.splitlines() if f'Name: "{name}";' in line and "Check: IsStartupUpdate" in line]
             self.assertEqual(len(upgrade), 1)
-            self.assertIn("Flags: unchecked checkedonce;", upgrade[0])
+            self.assertIn('GroupDescription: "{cm:SignInStartupGroup}";', upgrade[0])
+            self.assertIn(f"Flags: {flags};", upgrade[0])
+        self.assertIn(
+            "not WizardIsTaskSelected('preservestartup') then\n      WizardSelectTasks('preservestartup');",
+            source,
+        )
         self.assertRegex(tasks, r'Name: "autostart"; Description: "\{cm:StartAtSignIn\}"; Check: IsFreshStartupInstall')
         prepare = source.split("function PrepareToInstall(", 1)[1]
         conflict = "WizardIsTaskSelected('autostart') and WizardIsTaskSelected('disableautostart')"
@@ -386,15 +395,35 @@ class InstallerPackaging(unittest.TestCase):
     def test_shortcuts_are_optional_and_start_the_installed_session(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
         tasks = source.split("[Tasks]", 1)[1].split("[Files]", 1)[0]
-        self.assertIn('Name: "startmenuicon"; Description: "{cm:CreateStartMenuShortcut}"\n', tasks)
+        self.assertIn('Name: "startmenuicon"; Description: "{cm:CreateStartMenuShortcut}"; Check: IsFreshStartupInstall', tasks)
         self.assertRegex(tasks, r'Name: "desktopicon"; Description: "\{cm:CreateDesktopIcon\}"; Check: IsFreshStartupInstall')
-        self.assertRegex(tasks, r'Name: "desktopicon";[^\n]*Flags: unchecked; Check: IsStartupUpdate')
+        for keep, add, remove in (
+            ("keepstartmenu", "startmenuicon", "removestartmenu"),
+            ("keepdesktop", "desktopicon", "removedesktop"),
+        ):
+            self.assertRegex(tasks, rf'Name: "{keep}";[^\n]*Flags: exclusive; Check: IsStartupUpdate')
+            for name in (add, remove):
+                self.assertRegex(tasks, rf'Name: "{name}";[^\n]*Flags: exclusive unchecked; Check: IsStartupUpdate')
         icons = source.split("[Icons]", 1)[1].split("[UninstallDelete]", 1)[0]
         self.assertRegex(icons, r'Name: "\{autoprograms\}[^\n]*Parameters: "--installed";[^\n]*Tasks: startmenuicon')
         self.assertRegex(icons, r'Name: "\{autodesktop\}[^\n]*Parameters: "--installed";[^\n]*Tasks: desktopicon')
         install = source.split("procedure CurStepChanged(", 1)[1].split("procedure RemoveLoadedRunEntries", 1)[0]
-        self.assertLess(install.index("UpdateFinalized := True"), install.index("DeleteFile(StartMenuShortcut)"))
-        self.assertIn("if StartupUpdate and not WizardIsTaskSelected('startmenuicon') and", install)
+        self.assertLess(install.index("UpdateFinalized := True"), install.index("if StartupUpdate then RemoveSelectedShortcuts"))
+        remove = source.split("procedure RemoveSelectedShortcuts;", 1)[1].split("#endif", 1)[0]
+        self.assertRegex(remove, r"if WizardIsTaskSelected\('removestartmenu'\) then begin\s+Shortcut := StartMenuShortcutPath;")
+        self.assertRegex(remove, r"if WizardIsTaskSelected\('removedesktop'\) then begin\s+Shortcut := ExpandConstant")
+
+    def test_setup_defaults_to_a_collapsed_update_confirmation(self):
+        source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
+        self.assertIn("UsePreviousTasks=no", source)
+        wizard = source.split("procedure InitializeWizard;", 1)[1].split("function StartMenuShortcutPath", 1)[0]
+        self.assertIn("if not StartupUpdate then Exit;", wizard)
+        self.assertIn("WizardForm.TasksList.Visible := False;", wizard)
+        self.assertIn("UpdateOptionsButton.OnClick := @ToggleUpdateOptions;", wizard)
+        page = source.split("procedure CurPageChanged(", 1)[1].split("if CurPageID <> wpFinished", 1)[0]
+        for caption in ("UpdatePageTitle", "UpdateButton"):
+            self.assertIn(f"CustomMessage('{caption}')", page)
+        self.assertIn("SetupMessage(msgButtonInstall)", page)
 
     def test_setup_uses_the_standard_finish_checkbox_without_elevated_launch(self):
         source = (installer.ROOT / "installer/Prismestra.iss").read_text(encoding="utf-8")
@@ -408,7 +437,7 @@ class InstallerPackaging(unittest.TestCase):
         self.assertIn("UpdateFinalized and not RebootRequired", offer)
         self.assertIn("(SetupOriginalSID <> '') and GuardInstall('Check')", offer)
         page = source.split("procedure CurPageChanged(", 1)[1].split("#endif", 1)[0]
-        self.assertIn("if WizardIsTaskSelected('startmenuicon') then", page)
+        self.assertIn("if FileExists(StartMenuShortcutPath) then", page)
         self.assertIn("CustomMessage('OpenFromInstallFolder')", page)
         self.assertIn("CustomMessage('StartupPreferenceDeferred')", page)
         self.assertRegex(
