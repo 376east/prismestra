@@ -546,19 +546,25 @@ impl Session {
             .card_motion
             .as_mut()
             .filter(|motion| motion.id == id && motion.high_detail == high_detail)?;
+        let effect = motion.renderer.scene().effect;
+        // Demo audio and legacy stateful effects advance per delivered frame.
+        // An elapsed-time effect must also wait for its next timeline slot.
+        let skipped = if effect.uses_audio()
+            || matches!(
+                effect,
+                crate::lighting::scene::Effect::NoiseMap
+                    | crate::lighting::scene::Effect::Breathing
+            ) {
+            0
+        } else {
+            let elapsed = now.saturating_duration_since(motion.started);
+            let slot = (elapsed.as_nanos() / interval.as_nanos()) as u64;
+            slot.checked_sub(motion.frame)?
+        };
         // Carry the deadline across short Win32 timer delays without serving
         // a catch-up burst after the UI has been blocked or the card was idle.
         self.card_next_frame =
             Some((self.card_next_frame.unwrap_or(now) + interval).max(now + interval / 2));
-        let elapsed = now.saturating_duration_since(motion.started);
-        let slot = (elapsed.as_nanos() / interval.as_nanos()) as u64;
-        // Demo audio builds its history from one sample per delivered frame.
-        // For the time-based renderer, select the current slot and draw once.
-        let skipped = if motion.renderer.scene().effect.uses_audio() {
-            0
-        } else {
-            slot.saturating_sub(motion.frame)
-        };
         feed_card_demo_audio(&mut motion.renderer, motion.frame, fps);
         let pixels = motion
             .renderer
@@ -3040,6 +3046,56 @@ mod tests {
                 Some(initial)
             );
         }
+    }
+
+    #[test]
+    fn card_preview_keeps_the_next_phase_slot_after_a_late_frame() {
+        let path = std::env::temp_dir().join(format!(
+            "prismestra-card-phase-boundary-{}",
+            std::process::id()
+        ));
+        let scene = crate::ui::catalog::plum_dawn().scene;
+        let id = "builtin:quiet-shore";
+        let mut reference = Session::load(&path, &scene).unwrap();
+        let mut delayed = Session::load(&path, &scene).unwrap();
+        let start = Instant::now();
+        reference.card_frame(id, true, true, start).unwrap();
+        delayed.card_frame(id, true, true, start).unwrap();
+        for slot in 1..5 {
+            reference
+                .card_frame(id, false, true, start + CARD_FRAME_INTERVAL * slot)
+                .unwrap();
+        }
+        let resumed = start + CARD_FRAME_INTERVAL * 5;
+        assert_eq!(
+            delayed.card_frame(id, false, true, resumed),
+            reference.card_frame(id, false, true, resumed)
+        );
+        assert!(
+            delayed
+                .card_frame(id, false, true, resumed + CARD_FRAME_INTERVAL / 2)
+                .is_none(),
+            "the next phase slot is not due during the same timeline interval"
+        );
+        let next = resumed + CARD_FRAME_INTERVAL;
+        assert_eq!(
+            delayed.card_frame(id, false, true, next),
+            reference.card_frame(id, false, true, next)
+        );
+        let restart = start + Duration::from_secs(2);
+        let delivered = (0..=62)
+            .filter(|&tick| {
+                delayed
+                    .card_frame(
+                        id,
+                        tick == 0,
+                        true,
+                        restart + Duration::from_millis(tick * 16),
+                    )
+                    .is_some()
+            })
+            .count();
+        assert_eq!(delivered, 24);
     }
 
     #[test]
