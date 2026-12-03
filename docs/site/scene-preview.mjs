@@ -1,117 +1,195 @@
-const columns = 4;
-const rows = 3;
-const frameCount = columns * rows;
+const roomCount = 12;
 const flipMs = 420;
 const sceneHoldMs = 600;
+const wideStartBuffer = 4;
+const wideLookahead = 6;
+const wideConcurrentPairs = 2;
+const shotMasks = new WeakMap();
 
-function shuffleFrames(current) {
-  const frames = Array.from({ length: frameCount }, (_, index) => index);
-  for (let index = frames.length - 1; index > 0; index--) {
+function shuffleRooms(current) {
+  const rooms = Array.from({ length: roomCount }, (_, index) => index + 1);
+  for (let index = rooms.length - 1; index > 0; index--) {
     const other = Math.floor(Math.random() * (index + 1));
-    [frames[index], frames[other]] = [frames[other], frames[index]];
+    [rooms[index], rooms[other]] = [rooms[other], rooms[index]];
   }
-  if (frames.at(-1) === current) {
-    const other = Math.floor(Math.random() * (frames.length - 1));
-    [frames[other], frames[frames.length - 1]] = [current, frames[other]];
+  if (rooms.at(-1) === current) {
+    const other = Math.floor(Math.random() * (rooms.length - 1));
+    [rooms[rooms.length - 1], rooms[other]] = [rooms[other], current];
   }
-  return frames;
+  return rooms;
 }
 
-async function loadAtlas(file) {
+async function decodeImage(url) {
   const image = new Image();
+  image.alt = '';
   image.fetchPriority = 'low';
-  image.crossOrigin = 'anonymous';
-  image.src = new URL(`./shots/flipbook/${file}`, import.meta.url);
+  image.src = url;
   await image.decode();
   return image;
+}
+
+async function fetchMask(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error('Room mask could not be loaded');
+  return response.blob();
+}
+
+async function prepareRoom(number, tier) {
+  const prefix = 'room-' + String(number).padStart(2, '0');
+  const photo = new URL('./shots/rooms/' + prefix + '-' + tier + '.webp', import.meta.url);
+  const mask = new URL('./shots/rooms/' + prefix + '-mask-' + tier + '.webp', import.meta.url);
+  let maskUrl;
+  try {
+    const [image, bytes] = await Promise.all([decodeImage(photo), fetchMask(mask)]);
+    maskUrl = URL.createObjectURL(bytes);
+    await decodeImage(maskUrl);
+    return { number, tier, image, maskUrl };
+  } catch {
+    if (maskUrl) URL.revokeObjectURL(maskUrl);
+    // Keep the current room if either half of the new pair fails.
+    return null;
+  }
+}
+
+function setRoom(shot, room) {
+  room.image.className = 'scene-photo';
+  shot.querySelector('img')?.remove();
+  shot.prepend(room.image);
+  const previousMask = shotMasks.get(shot);
+  shot.style.setProperty('--light-mask', 'url("' + room.maskUrl + '")');
+  shotMasks.set(shot, room.maskUrl);
+  if (previousMask) URL.revokeObjectURL(previousMask);
+  shot.dataset.shot = String(room.number);
+  shot.dataset.tier = room.tier;
+  shot.classList.add('scene-room');
 }
 
 function connectScenePreview() {
   const scene = document.getElementById('scene');
   const frame = scene.querySelector('.scene-frame');
   const shots = scene.querySelectorAll('.scene-shot');
+  const poster = shots[0].querySelector('picture img');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-  let frames = [];
-  let current = 0;
-  let timer;
-  let onScreen = false;
-  let loading = false;
-  let atlas;
+  const wide = matchMedia('(min-width: 100rem)');
+  const tier = () => wide.matches ? 'wide' : 'phone';
+  let rooms = shuffleRooms(1).filter(number => number !== 1);
+  let current = 1;
   let visible = 0;
+  let onScreen = false;
+  let posterReady = false;
+  const queue = [];
+  const failed = new Set();
+  let queueTier;
+  let playing = false;
+  let timer;
+  let nextAt;
   let holdUntil = 0;
 
-  scene.addEventListener('change', event => {
-    if (!event.target.matches('.scene-choice') || reducedMotion.matches) return;
-    holdUntil = performance.now() + sceneHoldMs;
-    clearTimeout(timer);
-    timer = undefined;
-    syncMotion();
-  });
-
-  async function prepareMontage() {
-    if (loading) return;
-    loading = true;
-    try {
-      const [photo, mask] = await Promise.all([loadAtlas('rooms.webp?v=aligned'), loadAtlas('lights.webp?v=aligned')]);
-      const secondPhoto = photo.cloneNode();
-      await secondPhoto.decode();
-      atlas = { photos: [photo, secondPhoto], mask: mask.src };
-    } catch {
-      // The poster and its lighting controls stay usable if the atlases fail.
-      loading = false;
-      return;
+  async function fitCurrentRoom() {
+    const shot = shots[visible];
+    const targetTier = tier();
+    if (!onScreen || document.hidden || !shot.dataset.tier || shot.dataset.tier === targetTier) return;
+    const previousPhoto = shot.querySelector('.scene-photo');
+    const room = await prepareRoom(current, targetTier);
+    if (!room) return;
+    if (tier() === targetTier && shots[visible] === shot &&
+        shot.querySelector('.scene-photo') === previousPhoto) {
+      setRoom(shot, room);
+    } else {
+      URL.revokeObjectURL(room.maskUrl);
     }
-    syncMotion();
-  }
-
-  function showNext() {
-    const next = visible === 0 ? 1 : 0;
-    const shot = shots[next];
-    if (!frames.length) frames = shuffleFrames(current);
-    current = frames.pop();
-    const column = current % columns;
-    const row = Math.floor(current / columns);
-    shot.style.setProperty('--photo-x', `${-column / columns * 100}%`);
-    shot.style.setProperty('--photo-y', `${-row / rows * 100}%`);
-    shot.style.setProperty('--mask-position', `${column / (columns - 1) * 100}% ${row / (rows - 1) * 100}%`);
-    shot.dataset.shot = String(current + 1);
-
-    if (!shot.classList.contains('scene-atlas')) {
-      const photo = atlas.photos[next];
-      photo.className = 'scene-photo';
-      photo.alt = '';
-      shot.querySelector('.scene-photo')?.remove();
-      shot.prepend(photo);
-      shot.style.setProperty('--light-mask', `url("${atlas.mask}")`);
-      shot.classList.add('scene-atlas');
-    }
-    shots[visible].classList.remove('is-current');
-    shot.classList.add('is-current');
-    visible = next;
-    timer = setTimeout(showNext, flipMs);
   }
 
   function syncMotion() {
     const stopped = !onScreen || document.hidden || reducedMotion.matches;
     scene.toggleAttribute('data-motion-stopped', stopped);
-    if (stopped) {
-      clearTimeout(timer);
-      timer = undefined;
-    } else if (!atlas) {
-      void prepareMontage();
-    } else if (timer === undefined) {
-      timer = setTimeout(showNext, Math.max(flipMs, holdUntil - performance.now()));
+    clearTimeout(timer);
+    const targetTier = tier();
+    if (queueTier !== targetTier) {
+      rooms.push(...queue.map(({ number }) => number).reverse());
+      for (const { room } of queue) {
+        if (room) URL.revokeObjectURL(room.maskUrl);
+      }
+      queue.length = 0;
+      failed.clear();
+      queueTier = targetTier;
+      playing = false;
+      nextAt = undefined;
     }
+    if (stopped || !posterReady) {
+      nextAt = undefined;
+      return;
+    }
+
+    while (queue[0]?.room === null) queue.shift();
+    const wideFrames = targetTier === 'wide';
+    const limit = wideFrames ? (playing ? wideLookahead : wideStartBuffer) : (playing || queue[0]?.room ? 3 : 1);
+    let loading = queue.filter(entry => entry.room === undefined).length;
+    while (queue.length < limit) {
+      if (wideFrames && loading >= wideConcurrentPairs) break;
+      if (!rooms.length) {
+        if (queue.length || failed.size === roomCount) break;
+        rooms = shuffleRooms(current).filter(number => !failed.has(number));
+        if (rooms.length === 1 && rooms[0] === current) break;
+      }
+      const entry = { number: rooms.pop(), room: undefined };
+      queue.push(entry);
+      loading++;
+      void prepareRoom(entry.number, targetTier).then(room => {
+        if (!queue.includes(entry)) {
+          if (room) URL.revokeObjectURL(room.maskUrl);
+          return;
+        }
+        entry.room = room;
+        if (!room) failed.add(entry.number);
+        syncMotion();
+      });
+    }
+    if (!queue[0]?.room) return;
+    // Keep the poster moving while the wide montage builds enough of a lead.
+    if (wideFrames && !playing &&
+        (queue.some(entry => entry.room === undefined) || (queue.length < wideStartBuffer && rooms.length))) return;
+    nextAt ??= performance.now() + flipMs;
+    timer = setTimeout(() => {
+      const { room } = queue.shift();
+      const other = 1 - visible;
+      const shot = shots[other];
+      shot.querySelector('picture')?.remove();
+      setRoom(shot, room);
+      shots[visible].classList.remove('is-current');
+      shot.classList.add('is-current');
+      visible = other;
+      current = room.number;
+      playing = true;
+      nextAt = performance.now() + flipMs;
+      syncMotion();
+    }, Math.max(0, nextAt - performance.now(), holdUntil - performance.now()));
   }
 
+  scene.addEventListener('change', event => {
+    if (!event.target.matches('.scene-choice') || reducedMotion.matches) return;
+    holdUntil = performance.now() + sceneHoldMs;
+    syncMotion();
+  });
   const observer = new IntersectionObserver(([entry]) => {
     onScreen = entry.isIntersecting;
+    void fitCurrentRoom();
     syncMotion();
   });
   observer.observe(frame);
   reducedMotion.addEventListener('change', syncMotion);
-  document.addEventListener('visibilitychange', syncMotion);
-  syncMotion();
+  wide.addEventListener('change', () => {
+    void fitCurrentRoom();
+    syncMotion();
+  });
+  document.addEventListener('visibilitychange', () => {
+    void fitCurrentRoom();
+    syncMotion();
+  });
+  poster.decode().catch(() => {}).then(() => {
+    posterReady = true;
+    syncMotion();
+  });
 }
 
 connectScenePreview();

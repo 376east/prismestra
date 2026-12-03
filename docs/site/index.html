@@ -8,9 +8,9 @@
   <title>Prismestra · Lighting for your PC and room</title>
   <link rel="icon" type="image/svg+xml" href="site-icon.svg?v=monochrome" sizes="any">
   <link rel="stylesheet" href="site.css?v=language-options">
-  <link rel="stylesheet" href="home.css?v=scene-motion">
+  <link rel="stylesheet" href="home.css?v=adaptive-rooms">
   <script type="module" src="home.mjs?v=language-paths"></script>
-  <script type="module" src="scene-preview.mjs?v=scene-motion"></script>
+  <script type="module" src="scene-preview.mjs?v=adaptive-rooms"></script>
 </head>
 <body class="home-page">
   <nav class="site-nav" id="site-navigation" aria-label="Project">
@@ -39,7 +39,10 @@
         <input class="scene-choice" type="radio" name="effect" id="scene-rainbow">
         <div class="scene-frame" id="scene-art" role="img" aria-label="Prismestra over a montage of different desks with synchronized lighting">
           <div class="scene-shot is-current" data-shot="1" aria-hidden="true">
-            <img class="scene-photo" src="shots/flipbook/poster.webp?v=aligned" alt="" width="720" height="480" fetchpriority="high">
+            <picture>
+              <source media="(min-width: 100rem)" srcset="shots/rooms/room-01-wide.webp">
+              <img class="scene-photo" src="shots/rooms/room-01-phone.webp" alt="" width="720" height="480" fetchpriority="high">
+            </picture>
             <div class="scene-light"></div>
           </div>
           <div class="scene-shot" aria-hidden="true"><div class="scene-light"></div></div>
