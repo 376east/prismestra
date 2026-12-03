@@ -60,6 +60,34 @@ pub struct Inventory {
     pub issues: Vec<String>,
     pub(crate) unconfigured_argb: Vec<crate::transport::openrgb::UnconfiguredArgb>,
     pub(crate) diagnostics: Vec<DiscoveryDiagnostic>,
+    #[cfg(windows)]
+    pub(crate) sdk_metadata: Option<Arc<SdkMetadata>>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SdkMetadata {
+    pub(crate) advertised: Option<usize>,
+    pub(crate) unreadable: Option<usize>,
+    pub(crate) ambiguous_motherboards: usize,
+    pub(crate) motherboards: Vec<SdkMotherboard>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SdkMotherboard {
+    pub(crate) identity: String,
+    pub(crate) topology: String,
+    pub(crate) channels: Option<Vec<SdkChannel>>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SdkChannel {
+    pub(crate) zone: usize,
+    pub(crate) leds: usize,
+    pub(crate) manual: bool,
+    pub(crate) led_c: bool,
 }
 impl Inventory {
     pub fn empty(target: Target) -> Self {
@@ -69,6 +97,8 @@ impl Inventory {
             issues: vec![],
             unconfigured_argb: vec![],
             diagnostics: vec![],
+            #[cfg(windows)]
+            sdk_metadata: None,
         }
     }
     #[cfg(windows)]
@@ -321,8 +351,59 @@ fn openrgb_inventory_factory(endpoint: std::net::SocketAddr, allow_partial: bool
             OpenRgbSession::connect_checked(endpoint, deadline(), &cancelled, |local, peer| {
                 cancel.check_socket(local, peer)
             })?;
-        let controllers = session.scan_inventory(deadline(), &cancelled)?;
+        let controllers =
+            session.scan_inventory_with_receipt(deadline(), &cancelled, !allow_partial)?;
         let mut inventory = Inventory::empty(target.clone());
+        #[cfg(windows)]
+        if !allow_partial {
+            let mut ambiguous_motherboards = 0;
+            let motherboards = controllers
+                .iter()
+                .filter_map(|entry| {
+                    let controller = entry
+                        .description
+                        .as_ref()
+                        .ok()
+                        .filter(|info| info.kind == "Motherboard")?;
+                    if inventory_identity_is_ambiguous(&controllers, controller.physical_identity())
+                    {
+                        ambiguous_motherboards += 1;
+                        return None;
+                    }
+                    Some(SdkMotherboard {
+                        identity: metadata::identity(controller),
+                        topology: metadata::topology(controller),
+                        channels: entry.motherboard_channels.as_ref().map(|channels| {
+                            channels
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, zone)| {
+                                    zone.mode == "manual"
+                                        || zone.label.eq_ignore_ascii_case("LED_C")
+                                })
+                                .map(|(index, zone)| SdkChannel {
+                                    zone: index + 1,
+                                    leds: zone.leds,
+                                    manual: zone.mode == "manual",
+                                    led_c: zone.label.eq_ignore_ascii_case("LED_C"),
+                                })
+                                .collect()
+                        }),
+                    })
+                })
+                .collect();
+            inventory.sdk_metadata = Some(Arc::new(SdkMetadata {
+                advertised: Some(controllers.len()),
+                unreadable: Some(
+                    controllers
+                        .iter()
+                        .filter(|entry| entry.description.is_err())
+                        .count(),
+                ),
+                ambiguous_motherboards,
+                motherboards,
+            }));
+        }
         for entry in &controllers {
             let name = entry.diagnostic_name();
             let identity = entry.identity_fields();
