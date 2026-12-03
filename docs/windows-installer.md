@@ -8,7 +8,7 @@ Download Setup from [Get Windows Setup](https://376east.github.io/prismestra/?do
 2. Leave **Launch Prismestra** selected on the final page and click **Finish**. If Setup asks you to restart, restart Windows and open Prismestra from Start. You can also use Start if you chose to open it later.
 3. Check what connected under **Devices**. To change the effect, select a scene and click **Apply scene**. Closing the editor leaves the scene running.
 
-If Setup says it could not change sign-in startup, run the same downloaded file again by double-clicking it from your usual Windows account. Choose **Turn on sign-in startup for this account** to enable it. Opening Setup already elevated can prevent Windows from identifying the ordinary account.
+If Setup says it could not change sign-in startup, double-click the same downloaded file again from your usual Windows account. In **Start Prismestra when you sign in**, choose **Turn on**. Opening Setup already elevated can prevent Windows from identifying the ordinary account.
 
 Prismestra 0.2.4 Light and Offline Setup are unsigned. If [Windows SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) shows **Windows protected your PC**, [verify the download](#verify-the-download) first. If the SHA-256 matches and you trust the download, select **More info**, then **Run anyway** if Windows offers it. If policy blocks Setup on a managed PC, contact your administrator.
 
@@ -20,7 +20,7 @@ Setup installs Prismestra in Program Files. Setup opens in Russian when Windows 
 
 ## Updates and uninstall
 
-Updates and repairs keep the current sign-in startup setting by default. Choose **Turn on sign-in startup for this account** or **Turn off sign-in startup for this account** to change it. For an unattended update, use `/MERGETASKS=autostart` to turn it on or `/MERGETASKS=disableautostart` to turn it off. Setup applies the change only for the verified ordinary account that opened it.
+During updates and repairs, **Start Prismestra when you sign in** defaults to **Keep the current setting**. Choose **Turn on** or **Turn off** to change it. For an unattended update, use `/MERGETASKS=autostart` to turn it on or `/MERGETASKS=disableautostart` to turn it off. Setup applies the change only for the verified ordinary account that opened it.
 
 Choose **Check for updates…** in the notification area to see the installed version and check the official Windows releases. Prismestra checks for newer public releases. After confirmation, Prismestra opens the release notes in your browser so you can download and run Setup. Portable and development builds without a known Setup version show their build version and skip the check.
 
