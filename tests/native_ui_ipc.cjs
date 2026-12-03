@@ -1982,7 +1982,8 @@ console.log('PASS: hidden output links, discovery access, configured offline rou
 
 {
  const timers=new Map(), stubSet=context.setTimeout, stubClear=context.clearTimeout;
- let timerId=0;
+ let timerId=0, clock=Date.parse('2026-12-03T01:59:40+03:00');
+ context.Date=class extends Date {static now(){return clock;}};
  context.setTimeout=(fn,delay)=>{timers.set(++timerId,{fn,delay});return timerId;};
  context.clearTimeout=id=>timers.delete(id);
  const run=delay=>{
@@ -2016,6 +2017,18 @@ console.log('PASS: hidden output links, discovery access, configured offline rou
  assert.match(find('#schedule-impact-now').textContent,/выключатся основной и дополнительный свет/);
  assert.match(find('#schedule-impact-next').textContent,/10:15 \(Europe\/Moscow\)/);
  assert.equal(find('#footer-apply').disabled,false);
+ const beforeBoundary=commands.length;
+ clock+=80_000;
+ find('#footer-apply').onclick();
+ assert.equal(commands.length,beforeBoundary,'a click after a clock jump only starts a new forecast');
+ assert.equal(find('#schedule-impact-next').textContent,'');
+ run(150);
+ const refreshed=commands.at(-1);
+ assert.equal(refreshed.op,'preview_schedule');
+ reply(current.request);
+ assert.equal(find('#footer-apply').disabled,true);
+ reply(refreshed.request);
+ assert.equal(find('#footer-apply').disabled,false);
  time.value='10:30';events.input({target:time});
  assert.equal(find('#schedule-impact-now').textContent,'');
  run(150);run(4000);
@@ -2028,7 +2041,7 @@ console.log('PASS: hidden output links, discovery access, configured offline rou
  assert.deepEqual(commands.at(-1).fields,[{id:403,value:'10:30'}]);
  receiveDeviceState('snapshot',{...base,nativeForm:{...form,dirty:false}});
  assert.equal(find('#schedule-impact').hidden,true);
- context.setTimeout=stubSet;context.clearTimeout=stubClear;
+ context.setTimeout=stubSet;context.clearTimeout=stubClear;delete context.Date;
 }
 console.log('PASS: schedule forecast correlates staged fields, ignores old replies and restores ordinary Apply if the preview times out');
 

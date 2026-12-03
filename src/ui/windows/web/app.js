@@ -384,6 +384,11 @@ function nativeValue(field) {return formStages.get(stageKey('native',field.id))?
 function currentGenericStages() {return (state?.editor?.page===view?state.editor.fields:[]).filter(field=>!field.choices?.length&&formStages.has(stageKey('generic',field.key))).map(field=>({key:field.key,value:genericValue(field)}));}
 function currentNativeStages() {return (nativeFormForView()?.page===view?nativeFormForView().fields:[]).filter(field=>field.enabled&&['text','secret'].includes(field.kind)&&formStages.has(stageKey('native',field.id))).map(field=>({id:field.id,value:nativeValue(field)}));}
 let scheduleForecast=null, scheduleForecastRequest=0, scheduleForecastTimer=null;
+const scheduleMinuteMs=60_000;
+function scheduleForecastExpired(now=Date.now()) {
+ const sentAt=scheduleForecast?.sentAt;
+ return sentAt!==undefined&&(now<sentAt||Math.floor(now/scheduleMinuteMs)!==Math.floor(sentAt/scheduleMinuteMs));
+}
 function syncScheduleForecast() {
  const form=state?.nativeForm;
  const available=view==='schedule'&&form?.page===view&&state.schedulePreview===true&&typeof state.profileRevision==='string';
@@ -391,7 +396,7 @@ function syncScheduleForecast() {
  const scope=available&&!busy()&&(form.dirty||fields.length)?JSON.stringify([
   state.profileRevision,state.groups?.pc,state.groups?.door,form.fields.map(field=>[field.id,nativeValue(field)]),
  ]):null;
- if(scope!==(scheduleForecast?.scope??null)){
+ if(scope!==(scheduleForecast?.scope??null)||(scheduleForecast?.result?.status==='ok'&&scheduleForecastExpired())){
   clearTimeout(scheduleForecastTimer);
   scheduleForecast=null;
   if(scope!==null){
@@ -400,11 +405,11 @@ function syncScheduleForecast() {
    scheduleForecast={scope,request,profileRevision,result:null};
    scheduleForecastTimer=setTimeout(()=>{
     if(scheduleForecast?.request!==request)return;
+    scheduleForecast.sentAt=Date.now();
+    scheduleForecastTimer=setTimeout(()=>finishScheduleForecast({request,profileRevision,status:'unavailable'}),4000);
     if(!send({op:'preview_schedule',request,profileRevision,fields})){
      finishScheduleForecast({request,profileRevision,status:'unavailable'});
-     return;
     }
-    scheduleForecastTimer=setTimeout(()=>finishScheduleForecast({request,profileRevision,status:'unavailable'}),4000);
    },150);
   }
  }
@@ -443,7 +448,13 @@ function finishScheduleForecast(message) {
   message.profileRevision!==scheduleForecast.profileRevision||message.profileRevision!==state?.profileRevision||
   !['ok','invalid','unavailable'].includes(message.status))return;
  clearTimeout(scheduleForecastTimer);
+ if(message.status==='ok'&&scheduleForecastExpired()){
+  scheduleForecast=null;
+  syncControls();
+  return;
+ }
  scheduleForecast.result=message;
+ if(message.status==='ok')scheduleForecastTimer=setTimeout(syncControls,scheduleMinuteMs-Date.now()%scheduleMinuteMs);
  syncControls();
 }
 function stageText(input) {
@@ -3930,6 +3941,10 @@ document.addEventListener('change',event=>{
 });
 $('#play').onclick=()=>{if(!state)return;const on=!(state.groups.pc||state.groups.door);send({op:'groups',pc:on,door:on},true);};
 function applyFooter() {
+ if(view==='schedule'&&scheduleForecast?.result?.status==='ok'&&scheduleForecastExpired()){
+  syncControls();
+  return;
+ }
  const command=footerCommand();
  if(!command)return;
  if(command.monitorOffer){
