@@ -519,7 +519,8 @@ console.log('PASS: the common Apply uses the active document or native form rath
 {
  const device={id:'sky',label:'SkyDimo',role:'ambient',enabled:false,leds:3};
  const source={key:'screen_source',label:'Источник',value:'',choices:[
-  {value:'',label:'Выберите источник…'},{value:'@scene_edges',label:'Края общей сцены'},
+  {value:'',label:'Выберите источник…'},{value:'screen-1',label:'screen-1'},
+  {value:'@scene_edges',label:'Края общей сцены'},
  ]};
  const enabled={key:'enabled',label:'Включено',value:'false',choices:[{value:'true',label:'Да'},{value:'false',label:'Нет'}]};
  const snapshot=(selected,active,dirty)=>{
@@ -531,20 +532,87 @@ console.log('PASS: the common Apply uses the active document or native form rath
  vm.runInContext('formStages.clear();view="devices";pendingView=null',context);
  snapshot('','false',true);
  assert.match(mainMarkup,/data-field="screen_source".*Выберите источник….*data-field="enabled".*value="true"\s+disabled/s);
- select('screen_source','@scene_edges');
- assert.deepEqual(commands.at(-1),{op:'set_field',key:'screen_source',value:'@scene_edges',fields:[]});
- snapshot('@scene_edges','false',true);
+ assert.match(mainMarkup,/Для захвата монитора примените его привязку в «Подключениях»/);
+ select('screen_source','screen-1');
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'screen_source',value:'screen-1',fields:[]});
+ snapshot('screen-1','false',true);
  assert.doesNotMatch(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true"\s+disabled/);
  select('enabled','true');
  assert.deepEqual(commands.at(-1),{op:'set_field',key:'enabled',value:'true',fields:[]});
- snapshot('@scene_edges','true',true);
+ snapshot('screen-1','true',true);
  find('#footer-apply').onclick();
  assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
  vm.runInContext('window.prismestraReceive({kind:"error",message:"Enabled ambient route has no local monitor binding"})',context);
- assert.match(find('#native-error').innerHTML,/нет активной привязки монитора/);
+ assert.match(find('#native-error').innerHTML,/нет активной привязки монитора.*выключенной подсветкой.*Подключения.*найдите монитор/);
+ assert.doesNotMatch(find('#native-error').innerHTML,/retry-document/);
+ select('enabled','false');
+ snapshot('screen-1','false',true);
+ find('#footer-apply').onclick();
+ snapshot('screen-1','false',false);
+ assert.match(mainMarkup,/value="screen-1" selected/,'a disabled draft can be applied before configuring the monitor');
+ const navigate=page=>events.click({target:{closest:()=>({dataset:{view:page},hasAttribute:()=>false})}});
+ navigate('connections');
+ assert.deepEqual(commands.at(-1),{op:'page',page:'connections'});
+ const target={id:1801,label:'Устройство или источник',kind:'select',enabled:true,value:'0',
+  choices:[{value:'0',label:'SkyDimo · sky'},{value:'1',label:'Экран · screen-1'}]};
+ const monitor={id:1803,label:'Найденный монитор',kind:'select',enabled:true,value:'',
+  choices:[{value:'0',label:'DISPLAY1'}]};
+ const scan={id:1802,label:'Найти',enabled:true};
+ const save={id:1811,label:'Сохранить',enabled:false,accepts_staged_text:true};
+ const apply={id:1818,label:'Применить',enabled:true};
+ const connections=(fields,needsApply=false,saved,ready=false)=>{
+  context.payload={kind:'snapshot',state:{...initial,devices:[device],
+   nativeForm:{page:'connections',dirty:ready,needsApply,fields,actions:[scan,{...save,enabled:ready},apply],notes:[]}}};
+  if(saved!==undefined)context.payload.connectionBindingSaved=saved;
+  vm.runInContext('window.prismestraReceive(payload)',context);
+ };
+ const selectNative=(id,value)=>events.change({target:Object.assign(new Node(),
+  {tagName:'SELECT',dataset:{nativeField:String(id)},value})});
+ connections([target]);
+ selectNative(target.id,'1');
+ assert.equal(commands.at(-1).id,target.id);
+ assert.equal(commands.at(-1).value,'1');
+ const selected={...target,value:'1'};
+ connections([selected]);
+ events.click({target:{closest:()=>({dataset:{nativeAction:String(scan.id)},hasAttribute:()=>false})}});
+ assert.equal(commands.at(-1).id,scan.id);
+ connections([selected,monitor]);
+ selectNative(monitor.id,'0');
+ assert.equal(commands.at(-1).id,monitor.id);
+ const found={...monitor,value:'0'};
+ connections([selected,found],false,undefined,true);
+ find('#footer-apply').onclick();
+ const saveCommand=commands.at(-1);
+ assert.equal(saveCommand.id,save.id);
+ connections([selected,found],true,saveCommand.request);
+ assert.equal(commands.at(-1).id,apply.id);
+ connections([selected,found]);
+ assert.equal(find('#footer-apply').disabled,true);
+
+ navigate('devices');
+ assert.deepEqual(commands.at(-1),{op:'page',page:'devices'});
+ snapshot('screen-1','false',false);
+ select('enabled','true');
+ snapshot('screen-1','true',true);
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ snapshot('screen-1','true',false);
+ assert.match(mainMarkup,/value="screen-1" selected/);
+ assert.match(mainMarkup,/data-field="enabled"[^>]*>\s*<option value="true" selected/);
+
+ select('screen_source','@scene_edges');
+ assert.deepEqual(commands.at(-1),{op:'set_field',key:'screen_source',value:'@scene_edges',fields:[]});
+ snapshot('@scene_edges','false',true);
+ assert.match(mainMarkup,/края общей сцены без захвата монитора/);
+ select('enabled','true');
+ snapshot('@scene_edges','true',true);
+ find('#footer-apply').onclick();
+ assert.deepEqual(commands.at(-1),{op:'apply_fields',fields:[]});
+ snapshot('@scene_edges','true',false);
+ assert.match(mainMarkup,/value="@scene_edges" selected/);
  vm.runInContext('view="connections"',context);
 }
-console.log('PASS: choose a screen source and enable SkyDimo from the same device draft');
+console.log('PASS: SkyDimo distinguishes monitor binding recovery from shared scene edges');
 
 // First-time portable setup uses the existing native action bridge.
 const portableAction={id:1822,label:'Настроить локальный OpenRGB…',enabled:true};

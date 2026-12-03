@@ -492,7 +492,8 @@ function showError(message,fromCommand=false,{detail='',retrySearch=false,allowR
 }
 function showRuntimeError(message,fromCommand=false) {
  if(message==='Enabled ambient route has no local monitor binding'){
-  showError(ui('У источника нет активной привязки монитора. Выберите настроенный источник или края общей сцены.','This source has no active monitor binding. Choose a connected source or shared scene edges.'),fromCommand,{allowRetry:false});return;
+  showError(ui('У источника нет активной привязки монитора. Примените параметры с выключенной подсветкой. Затем откройте «Подключения», выберите источник экрана, найдите монитор и нажмите «Применить».',
+   'This source has no active monitor binding. Apply these settings with the output turned off. Then open Connections, select the screen source, find the monitor, and select Apply.'),fromCommand,{allowRetry:false});return;
  }
  if(message==='Выберите источник экранной подсветки перед включением.'){
   showError(ui(message,'Choose a screen lighting source before enabling the output.'),fromCommand,{allowRetry:false});return;
@@ -1270,7 +1271,6 @@ const deviceFieldLabels=new Map([
 const deviceFieldHints=new Map([
  ['name','Name in the profile.'],['enabled','Allows output when the device is connected.'],
  ['group','Devices in the same group can be turned on or off together.'],
- ['screen_source','Choose a monitor with an active binding, or use shared scene edges without screen capture.'],
  ['preset','To change the LED count, use Replace device and layout. The new family starts disabled.'],
  ['layout_line','x0,y0,x1,y1. Replaces the existing layout.'],
  ['layout_grid','x,y,width,height,columns,serpentine (true/false).'],
@@ -1287,6 +1287,12 @@ const deviceFieldChoices=new Map([
  ['screen_source:','Choose a source…'],['screen_source:@scene_edges','Shared scene edges'],
 ]);
 function deviceFieldHint(field) {
+ if(view==='devices'&&field.key==='screen_source'){
+  if(field.value==='@scene_edges')return ui('Подсветка повторяет края общей сцены без захвата монитора.',
+   'The output follows shared scene edges without capturing the monitor.');
+  return ui('Для захвата монитора примените его привязку в «Подключениях». Если источник новый, сначала примените параметры с выключенной подсветкой.',
+   'To capture a monitor, apply its binding in Connections. For a new source, apply these settings with the output turned off first.');
+ }
  if(!english||view!=='devices')return field.hint;
  if(field.key==='rate'){
   const type=state.draftDevices?.[state.editor.index]?.driver?.type;
