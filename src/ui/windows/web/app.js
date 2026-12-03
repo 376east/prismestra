@@ -304,12 +304,21 @@ function focusKey(node=document.activeElement) {
  if(node.dataset?.aliceScene!==undefined)return `[data-alice-scene="${CSS.escape(node.dataset.aliceScene)}"]`;
  return null;
 }
-function restoreFocus(key, selection) {
+function restoreFocus(key, selection, reveal=false) {
  const node = key && $(key);
- if(node && !node.disabled) {node.focus({preventScroll:true}); if(selection && node.setSelectionRange) try{node.setSelectionRange(...selection);}catch{}}
+ if(node && !node.disabled) {
+  node.focus({preventScroll:true});
+  if(reveal)node.scrollIntoView?.({block:'nearest'});
+  if(selection && node.setSelectionRange) try{node.setSelectionRange(...selection);}catch{}
+ }
  else if(key) focusHeading();
 }
-function focusHeading() {const heading=$('h1');if(heading){heading.tabIndex=-1;heading.focus({preventScroll:true});}}
+function focusHeading(resetScroll=false) {
+ const heading=$('h1');
+ if(!heading)return;
+ if(resetScroll)window.scrollTo?.({top:0,behavior:'instant'});
+ heading.tabIndex=-1;heading.focus({preventScroll:true});
+}
 const recoveryOperation = op => ['revert_document','retry_document','classic'].includes(op);
 const recoveryAction = action => ['revert-document','retry-document','classic'].includes(action);
 function controlDisabled(node) {
@@ -1885,7 +1894,7 @@ function render() {
  if(view==='devices')window.outputMap?.mount(state,send,currentGenericStages);
  stopCardMotion();syncPlacementPreview();syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
  if(placementOpen)paintPlacement();
- if(returnKey)restoreFocus(returnKey);
+ if(returnKey)restoreFocus(returnKey,null,true);
  else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
  else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
  else restoreFocus(key,selection);
@@ -2167,10 +2176,10 @@ function changeView(next, source) {
  placementPreview=null;
  placementProblem=null;
  placementLastScalable=null;
- view=next;render();focusHeading();
+ view=next;render();focusHeading(true);
  if(!['library','editor'].includes(next)){
   pendingView={previous,next,opener};
-  if(!send({op:'page',page:next,device:source?.dataset.connectionDevice})){view=previous;pendingView=null;render();focusHeading();}
+  if(!send({op:'page',page:next,device:source?.dataset.connectionDevice})){view=previous;pendingView=null;render();focusHeading(true);}
  } else settingsOpener=null;
  if(next==='editor')requestPreview();
 }
@@ -2463,7 +2472,7 @@ window.prismestraReceive = message => {
    if(connectionSave!==null){closing=false;showRuntimeError(message.message,true);syncControls();return;}
    if(state?.editor?.page!=='devices')placementOpen=false;awaitingCommandAck=false;closing=false;submittedStages=[];savedSceneRequest=null;commandPending=false;nativeAwaitingAck=false;
    settingsInFlight=null;
-   if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading();}
+   if(pendingView){view=pendingView.previous;pendingView=null;render();focusHeading(true);}
    if(message.code==='startupDiscoveryRetry'){
     showError(ui('Не удалось повторить поиск устройств. Попробуйте снова, когда поиск станет доступен.',
      'Could not start device search. Try again when search is available.'),true,{detail:message.message,retrySearch:true});
