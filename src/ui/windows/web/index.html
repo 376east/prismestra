@@ -196,6 +196,7 @@
       <button id="draft-feedback-overlay" class="button" data-action="disable-lcd-overlay" data-mutation data-en="Turn off the panel" hidden>Выключить панель</button>
       <button id="draft-feedback-retry" class="button primary" data-action="retry-document" data-mutation data-en="Retry applying changes" hidden>Повторить применение</button>
       <button id="draft-feedback-discard" class="button" data-action="revert-document" data-mutation data-en="Discard changes" hidden>Отменить изменения</button>
+      <button id="discard-source-changes" class="button" hidden data-en="Discard source changes">Отменить правки источника</button>
     </div>
   </div>
   <button class="player-scene" id="open-active" title="Открыть запущенную сцену" data-en-title="Open the active scene"><canvas id="player-art" width="32" height="24" hidden aria-hidden="true"></canvas><span><strong id="player-name"></strong><small id="player-status"></small></span></button>
@@ -210,6 +211,14 @@
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <div id="device-discovery-announcement" class="sr-only" role="status" aria-atomic="true"></div>
 <div id="device-status-announcement" class="sr-only" role="status" aria-atomic="true"></div>
+<dialog id="source-leave" aria-labelledby="source-leave-title" aria-describedby="source-leave-message">
+  <h2 id="source-leave-title" data-en="Unsaved source changes">Правки источника не сохранены</h2>
+  <p id="source-leave-message"></p>
+  <div class="dialog-actions">
+    <button type="button" class="button" id="source-leave-stay" autofocus data-en="Stay and fix">Остаться и исправить</button>
+    <button type="button" class="button" id="source-leave-discard" data-en="Discard source changes and continue">Отменить правки источника и перейти</button>
+  </div>
+</dialog>
 <dialog id="name-dialog" aria-labelledby="dialog-title"><form id="name-form"><h2 id="dialog-title" data-en="New scene">Новая сцена</h2><label><span data-en="Name">Название</span><input id="scene-name" maxlength="48" required autocomplete="off"></label><p class="muted" data-en="A scene saves RGB settings. Device and LCD settings are saved separately in the profile.">Сцена сохраняет параметры RGB. Настройки устройств и LCD сохраняются отдельно в профиле.</p><div class="dialog-actions"><button type="button" id="cancel-name" class="button" data-en="Cancel">Отмена</button><button type="submit" class="button primary" data-en="Save">Сохранить</button></div></form></dialog>
 <dialog id="draft-switch" aria-labelledby="draft-switch-title" aria-describedby="draft-switch-description">
   <h2 id="draft-switch-title" data-en="Unsaved changes">Несохранённые изменения</h2>
