@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -96,6 +96,17 @@ function publishedCatalogDigest(html) {
   return catalogDigest(data);
 }
 
+export function stageRussianPages(site) {
+  for (const [file, base] of [['index.html', '../'], ['devices/index.html', '../../devices/']]) {
+    const source = readFileSync(join(site, file), 'utf8');
+    const russian = source.replace('<html lang="en">', '<html lang="ru">')
+      .replace('<head>', `<head>\n  <base href="${base}">`);
+    const folder = file.startsWith('devices/') ? 'ru/devices' : 'ru';
+    mkdirSync(join(site, folder), { recursive: true });
+    writeFileSync(join(site, 'ru', file), russian);
+  }
+}
+
 function bindOpenRGBCatalog(site) {
   const marker = '<!-- openrgb-catalog -->';
   const index = join(site, 'devices/index.html');
@@ -106,6 +117,7 @@ function bindOpenRGBCatalog(site) {
   // Keep the release catalog with its Setup link through an HTML cache rollover.
   const embedded = `<template id="openrgb-catalog">${encodeCatalogText(data)}</template>`;
   writeFileSync(index, html.replace(marker, () => embedded));
+  stageRussianPages(site);
   return catalogDigest(bytes);
 }
 
@@ -114,7 +126,7 @@ export async function verifyPublishedDownloads(site, setupURL, catalogSHA256, { 
   for (let attempt = 1; ; attempt++) {
     let page;
     try {
-      for (const path of ['', 'devices/']) {
+      for (const path of ['', 'devices/', 'ru/', 'ru/devices/']) {
         page = new URL(path, site);
         const request = new URL(page);
         request.searchParams.set('prismestra-verify', randomUUID());
@@ -138,7 +150,7 @@ export async function verifyPublishedDownloads(site, setupURL, catalogSHA256, { 
           const actual = links.map((link) => link ?? '(missing href)').join(', ') || 'none';
           throw new Error(`Expected Windows Setup link ${setupURL}, found ${actual}`);
         }
-        if (path === 'devices/') {
+        if (path.endsWith('devices/')) {
           const actual = publishedCatalogDigest(html);
           if (actual !== catalogSHA256) {
             throw new Error(`Expected OpenRGB catalog SHA-256 ${catalogSHA256}, found ${actual}`);
@@ -156,7 +168,9 @@ export async function verifyPublishedDownloads(site, setupURL, catalogSHA256, { 
 }
 
 async function main(command, ...args) {
-  if (command === 'prepare' && args.length === 3) {
+  if (command === 'stage-ru' && args.length === 1) {
+    stageRussianPages(args[0]);
+  } else if (command === 'prepare' && args.length === 3) {
     const [site, snapshotPath, sourcesPath] = args;
     const release = latestRelease();
     const snapshot = releaseSnapshot(release);
@@ -186,7 +200,7 @@ async function main(command, ...args) {
       await rm(directory, { recursive: true, force: true });
     }
   } else {
-    throw new Error('Use prepare <site directory> <snapshot JSON file> <sources ZIP file>, bind-catalog <site directory>, verify <snapshot JSON> or verify-deployed <snapshot JSON> <catalog SHA-256>');
+    throw new Error('Use stage-ru <site directory>, prepare <site directory> <snapshot JSON file> <sources ZIP file>, bind-catalog <site directory>, verify <snapshot JSON> or verify-deployed <snapshot JSON> <catalog SHA-256>');
   }
 }
 
