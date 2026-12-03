@@ -271,6 +271,7 @@ const sourceNeedsApply = () => !!state?.native && !!draft
 const savedDraft = () => selectedId && state?.library.find(item=>item.id===selectedId && same(item.scene,draft));
 const applyNeeded = () => changed() || sourceNeedsApply() || Boolean(state?.native && savedDraft()?.aliceLamp);
 let placementOpen=false, placementDrag=null, placementSelection=null;
+let deviceLookOpen=false;
 let placementProblem=null, placementLastScalable=null;
 let placementPreview=null, placementRequest=0, placementTimer=null;
 const placementCanPreview=()=>state?.canvasPlacement?.devicePreview===true||state?.cardPreviewIntervalMs>0;
@@ -315,6 +316,8 @@ function controlDisabled(node) {
  if(closing)return true;
  const code=node.dataset.action;
  if(code==='classic')return !state;
+ if(code==='device-look-add-color')return busy()||(currentDeviceLook().colors?.length??8)>=8;
+ if(code==='device-look-remove-color')return busy()||(currentDeviceLook().colors?.length??0)<=1;
  if(node.dataset.placementTransform!==undefined)return busy()||!state?.draftMapRevision||!placementScalable();
  if(code==='retry-startup-discovery')return !state?.startupDiscoveryRetry||busy()||stagedDirty();
  if(code==='revert-document')return !state || !(busy()||state.editor?.dirty||stagedDirty());
@@ -873,7 +876,7 @@ function renderScene() {
  const lampHint=state.native&&!lamp?`<p class="parameter-note">${ui('Сохраните сцену в библиотеку, чтобы привязать лампу Алисы.','Save the scene to your library to link an Alice light.')}</p>`:'';
  const effectIds=Object.keys(effects);
  if(!Object.hasOwn(effects,draft.effect))effectIds.unshift(draft.effect);
- return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):'')+lamp)+`${lampHint}<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout${placementOpen?' placement-editing':''}"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
+ return heading(draftDisplayName,ui('«Применить» меняет текущую подсветку. «Сохранить в библиотеку» сохраняет черновик, чтобы использовать его позже.','Apply updates the current lighting scene. Save to library keeps this draft for later.'),action(ui('Сохранить в библиотеку','Save to library'),'save-scene')+action(ui('Создать копию','Make a copy'),'clone')+(selectedId?action(ui('Переименовать','Rename'),'rename'):'')+lamp)+`${lampHint}<p class="scene-status" role="status" aria-atomic="true"></p><p id="editor-lamp-status" class="scene-activation-status" role="status"></p><div class="editor-layout${placementOpen?' placement-editing':''}"><section class="preview-panel" aria-label="${ui('Предпросмотр','Preview')}"><div class="stage"><canvas id="stage" aria-label="${ui('Предпросмотр черновика сцены','Scene draft preview')}"></canvas><div class="stage-bar"><span class="stage-chip">${ui('Предпросмотр','Preview')}</span></div><div class="stage-caption">${ui('Черновик сцены','Scene draft')}</div>${renderPlacementObjects()}</div>${renderDeviceLookPanel()}${renderPlacementControls()}<p class="preview-description">${ui('Переключатели ниже управляют передачей на подсветку и LCD.','The switches below control lighting and LCD output.')}</p><div class="native-field"><label for="scene-effect">${ui('Эффект','Effect')}</label><select id="scene-effect" data-mutation ${disabled()}>${effectIds.map(id=>effectOption(id,draft.effect)).join('')}</select></div><div class="parameter-panel" style="margin-top:20px"><h2>${ui('Выходы','Outputs')}</h2><label class="native-group"><input type="checkbox" data-group="pc" ${state.groups.pc?'checked':''} data-mutation ${disabled()}> ${ui('Основной свет · RGB и LCD','Primary lighting · RGB and LCD')}</label><label class="native-group"><input type="checkbox" data-group="door" ${state.groups.door?'checked':''} data-mutation ${disabled()}> ${ui('Дополнительный свет','Secondary lighting')}</label><button class="button" data-view="devices">${ui('Устройства и свойства','Devices and properties')}</button></div></section><aside class="parameter-panel" id="scene-parameters" aria-label="${ui('Параметры сцены','Scene parameters')}">${sceneParameters()}</aside></div>`;
 }
 function deviceLabel(device,devices) {
  const ids=[...new Set(devices.filter(item=>item.label===device.label).map(item=>item.id))].sort();
@@ -915,7 +918,9 @@ function renderPlacementObjects() {
 function renderPlacementControls() {
  const objects=placementDevices();
  if(!objects.length)return '';
- if(!placementOpen)return action(ui('Разместить RGB','Position RGB devices'),'open-placement',false,'id="open-placement"');
+ if(!placementOpen)return action(state.sceneDeviceLooks
+  ?ui('Настроить RGB-устройства','Set up RGB devices'):ui('Разместить RGB','Position RGB devices'),
+ 'open-placement',false,'id="open-placement"');
  if(!objects.some(object=>object.id===placementSelection))placementSelection=objects[0].id;
  const picker=`<label class="native-field placement-picker" for="placement-picker">${ui('RGB-устройство','RGB device')}
   <select id="placement-picker">${objects.map(object=>`<option value="${esc(object.id)}" ${object.id===placementSelection?'selected':''}>${esc(placementLabel(object))}</option>`).join('')}</select>
@@ -938,6 +943,79 @@ function renderPlacementControls() {
    : ui('Черновик раскладки','Layout draft')):''}</span>
   ${action(ui('Отменить правки','Discard changes'),'revert-document')}
  </div>`;
+}
+function deviceLookTitle() {
+ const object=selectedPlacement();
+ return ui('Вид устройства','Device appearance')+(object?' · '+placementLabel(object):'');
+}
+function renderDeviceLookPanel() {
+ return placementOpen&&state.sceneDeviceLooks===true
+  ? `<details id="device-look-details" class="parameter-panel device-look" ${deviceLookOpen?'open':''}>
+   <summary id="device-look-title">${esc(deviceLookTitle())}</summary><div id="device-look-panel">${renderDeviceLook()}</div>
+  </details>`:'';
+}
+function currentDeviceLook() {
+ const looks=draft?.device_looks;
+ return looks&&Object.hasOwn(looks,placementSelection)?looks[placementSelection]:{};
+}
+function deviceLookAvailable() {
+ return view==='editor'&&placementOpen&&state?.sceneDeviceLooks===true&&!!selectedPlacement()?.bounds;
+}
+function deviceLookEffectOptions() {
+ return state?.effects?.filter(effect=>effect.perDevice===true)??[];
+}
+function deviceLookUsesColors(effect) {
+ return sceneUsesPalette({...draft,effect,noise_palette:'custom'});
+}
+function renderDeviceLook() {
+ const object=selectedPlacement();
+ if(!object?.bounds)return `<p class="parameter-note">${ui('Выберите RGB-устройство с LED-раскладкой.','Select an RGB device with an LED layout.')}</p>`;
+ const look=currentDeviceLook();
+ const availableEffects=deviceLookEffectOptions();
+ const effective=look.effect??draft.effect;
+ const colors=look.colors;
+ const canUseColors=deviceLookUsesColors(effective);
+ const palette=colors?.map((color,index)=>`<div class="native-palette-item">
+  <label class="color-control"><input type="color" id="device-look-color-${index}" data-device-look-color="${index}" value="${hex(color)}"
+   aria-label="${ui('Цвет устройства','Device color')} ${index+1}" data-mutation ${disabled()}></label>
+  <button type="button" class="icon-button" id="device-look-remove-${index}" data-action="device-look-remove-color" data-index="${index}"
+   data-mutation ${colors.length===1?'disabled':disabled()} aria-label="${ui('Удалить цвет','Remove color')} ${index+1}">×</button></div>`).join('')??'';
+ const paletteActions=canUseColors?(colors
+  ? action(ui('Добавить цвет','Add color'),'device-look-add-color',false,`id="device-look-add" ${colors.length>=8?'disabled':''}`)
+   +action(ui('Общая палитра','Use scene palette'),'device-look-inherit-colors',false,'id="device-look-inherit"')
+  : action(ui('Своя палитра','Set a device palette'),'device-look-custom-colors',false,'id="device-look-custom"')):'';
+ return `<label class="native-field" for="device-look-effect">${ui('Эффект устройства','Device effect')}
+   <select id="device-look-effect" data-mutation ${disabled()}>
+    <option value="" ${look.effect?'':'selected'}>${ui('Эффект сцены','Scene effect')} · ${esc(effectLabel(draft.effect))}</option>
+    ${availableEffects.map(effect=>effectOption(effect.id,look.effect)).join('')}
+   </select></label>
+  ${canUseColors?(palette?`<div class="native-palette">${palette}</div>`:'')
+    :`<p class="parameter-note">${ui('Этот эффект не использует палитру.','This effect does not use a palette.')}</p>`}
+  <div class="device-look-actions">${paletteActions}${look.effect||colors
+   ?action(ui('Вернуть вид сцены','Use scene appearance'),'device-look-reset',false,'id="device-look-reset"'):''}</div>`;
+}
+function refreshDeviceLook() {
+ const panel=$('#device-look-panel');
+ if(!panel||!placementOpen||!state?.sceneDeviceLooks)return;
+ const focus=document.activeElement;
+ const restore=focus?.closest?.('#device-look-panel')?focusKey(focus):null;
+ $('#device-look-title').textContent=deviceLookTitle();
+ panel.innerHTML=renderDeviceLook();
+ if(restore)restoreFocus($(restore)&&!$(restore).disabled?restore:'#device-look-effect');
+}
+function setDeviceLook(patch,refresh=true) {
+ if(!deviceLookAvailable()||busy())return false;
+ const {effect,colors}={...currentDeviceLook(),...patch};
+ const look={...(effect?{effect}:{}),...(colors?{colors}:{})};
+ if(same(look,currentDeviceLook()))return false;
+ const looks={...draft.device_looks,[placementSelection]:look};
+ if(!Object.keys(look).length)delete looks[placementSelection];
+ const ids=Object.keys(looks).sort();
+ if(ids.length)draft.device_looks=Object.fromEntries(ids.map(id=>[id,looks[id]]));
+ else delete draft.device_looks;
+ if(refresh)refreshDeviceLook();
+ editDraft();
+ return true;
 }
 function openPlacement() {
  if(busy()||!state.canvasPlacement)return;
@@ -988,6 +1066,7 @@ function selectPlacement(device) {
  }
  syncPlacementPreview();
  updatePlacementPreview();
+ refreshDeviceLook();
 }
 function selectPlacementPoint(event) {
  if(!placementOpen||!placementPreview||placementPreview.revision!==state.draftMapRevision)return;
@@ -2083,6 +2162,7 @@ function changeView(next, source) {
   ? '#main .settings-links '+focusKey(source)
   : null;
  placementOpen=false;
+ deviceLookOpen=false;
  placementSelection=null;
  placementPreview=null;
  placementProblem=null;
@@ -2780,6 +2860,21 @@ document.addEventListener('click',event=>{
  case 'open-placement':openPlacement();break;
  case 'focus-placement':document.getElementById('placement-'+$('#placement-picker')?.value)?.focus();break;
  case 'transform-placement':if(!controlDisabled(b))transformPlacement(b.dataset.placementTransform);break;
+ case 'device-look-custom-colors':setDeviceLook({colors:[...draft.colors]});break;
+ case 'device-look-inherit-colors':setDeviceLook({colors:null});break;
+ case 'device-look-reset':setDeviceLook({effect:null,colors:null});break;
+ case 'device-look-add-color':{
+  const {colors}=currentDeviceLook();
+  if(colors?.length<8)setDeviceLook({colors:[...colors,colors.at(-1)]});
+  break;
+ }
+ case 'device-look-remove-color':{
+  const {colors}=currentDeviceLook();
+  const index=Number(b.dataset.index);
+  if(colors?.length>1&&Number.isInteger(index)&&index>=0&&index<colors.length)
+   setDeviceLook({colors:colors.filter((_,position)=>position!==index)});
+  break;
+ }
  case 'focus-lcd-reading':{const selector=lcdReadingRecovery();if(selector)$(selector)?.focus();break;}
  case 'lcd-find-sensors':{
   const temperature=view==='lcd'&&lcdTemperatureFor(renderedOutputEditor);
@@ -2817,6 +2912,14 @@ document.addEventListener('input',event=>{
   const option=$('#palette-position')?.options?.[index];
   if(option)option.textContent=palettePositionLabel(draft.colors[index],index);
   editDraft();
+ }
+ if(input.dataset.deviceLookColor!==undefined){
+  const index=Number(input.dataset.deviceLookColor),colors=currentDeviceLook().colors;
+  if(colors&&Number.isInteger(index)&&index>=0&&index<colors.length&&/^#[a-f0-9]{6}$/i.test(input.value)){
+   const next=colors.slice();
+   next[index]=Number.parseInt(input.value.slice(1),16);
+   setDeviceLook({colors:next},false);
+  }
  }
  if(input.id==='master-brightness'){
   const brightness=Number(input.value);
@@ -2886,7 +2989,12 @@ document.addEventListener('change',event=>{
   const advanced=$('#advanced-scene');
   if(advanced)advancedOpen=advanced.open;
   $('#scene-parameters').innerHTML=sceneParameters();
+  refreshDeviceLook();
   editDraft();
+  return;
+ }
+ if(input.id==='device-look-effect'){
+  if(!input.value||deviceLookEffectOptions().some(effect=>effect.id===input.value))setDeviceLook({effect:input.value||null});
   return;
  }
  if(input.dataset.group){send({op:'groups',...state.groups,[input.dataset.group]:input.checked},true);return;}
@@ -3062,7 +3170,10 @@ document.addEventListener('compositionstart',()=>{composing=true;},true);
 document.addEventListener('compositionend',()=>{composing=false;releaseGesture();},true);
 window.addEventListener('blur',()=>{stopCardMotion();finishPlacementDrag();pointerGesture=false;keyGesture=false;composing=false;releaseGesture();});
 window.addEventListener('resize',()=>{if(placementOpen&&!placementDrag)paintPlacement();});
-document.addEventListener('toggle',event=>{if(event.target.id==='advanced-scene')advancedOpen=event.target.open;},true);
+document.addEventListener('toggle',event=>{
+ if(event.target.id==='advanced-scene')advancedOpen=event.target.open;
+ if(event.target.id==='device-look-details'&&event.target.isConnected)deviceLookOpen=event.target.open;
+},true);
 window.addEventListener('pagehide',()=>flushPreview(true));
 window.addEventListener('beforeunload',()=>flushPreview(true));
 if(english){

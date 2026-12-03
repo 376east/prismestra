@@ -1167,6 +1167,69 @@ function restoreDraft(snapshot){
 function selectScene(id){
  events.click({target:{closest:()=>({dataset:{edit:id},disabled:false,hasAttribute:()=>true})}});
 }
+{
+ const canvasPlacement={width:10,height:10,devicePreview:true,objects:[
+  {id:'b',label:'RGB',bounds:[5,5,7,5]},{id:'a',label:'RGB',bounds:[1,1,3,1]}
+ ]};
+ const effects=[{id:'noise_map',name:'Шум',perDevice:true},{id:'breathing',name:'Дыхание',perDevice:true},
+  {id:'audio_level',name:'Музыка',perDevice:false,audio:true}];
+ const active={...scene,noise_palette:'rainbow'};
+ const base={...draftState,scene:active,canvasPlacement,sceneDeviceLooks:true,effects,draftMapRevision:'7',
+  draftScene:active,editor:{page:'devices',dirty:false}};
+ const update=(id,value)=>events.change({target:Object.assign(new Node(),{id,value})});
+ const click=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>false})}});
+ restoreDraft(base);
+ evaluate('view="editor";placementOpen=true;placementSelection="b";render()');
+ assert.match(evaluate('renderDeviceLookPanel()'),/Вид устройства · RGB · 2/);
+ assert.doesNotMatch(evaluate('renderDeviceLook()'),/value="audio_level"/);
+ update('device-look-effect','audio_level');
+ assert.equal(evaluate('draft.device_looks'),undefined);
+ click('device-look-custom-colors');
+ events.input({target:Object.assign(new Node(),{dataset:{deviceLookColor:'0'},value:'#007700'})});
+ update('placement-picker','a');
+ click('device-look-custom-colors');
+ events.input({target:Object.assign(new Node(),{dataset:{deviceLookColor:'0'},value:'#a12211'})});
+ update('device-look-effect','breathing');
+ evaluate('flushPreview()');
+ const preview=commands.findLast(command=>command.op==='preview_scene');
+ assert.deepEqual(Object.keys(preview.scene.device_looks),['a','b']);
+ assert.deepEqual(Object.keys(preview.scene.device_looks.a),['effect','colors']);
+ assert.deepEqual(preview.scene.device_looks,{
+  a:{effect:'breathing',colors:[0xa12211,0x00ff00]},b:{colors:[0x007700,0x00ff00]}
+ });
+ assert.deepEqual(preview.scene.colors,active.colors,'device palettes never edit the shared scene');
+ assert.equal(evaluate('state.scene.device_looks'),undefined);
+ evaluate('saveDraft("RGB by device")');
+ const save=commands.at(-1);
+ assert.equal(save.op,'save_scene');
+ assert.equal(save.id,null);
+ assert.deepEqual(save.scene,preview.scene,'the same full scene is saved');
+ const saved={id:'device-look',name:'RGB by device',scene:save.scene};
+ receiveDeviceState('snapshot',{...base,library:[...base.library,saved]});
+ evaluate('loadEntry(state.library.find(entry=>entry.id==="device-look"))');
+ evaluate('placementOpen=true;placementSelection="a";render()');
+ assert.match(evaluate('renderDeviceLook()'),/value="breathing" selected/);
+ assert.match(evaluate('renderDeviceLook()'),/value="#a12211"/);
+ evaluate('applyEditorScene()');
+ const apply=commands.at(-1);
+ assert.equal(apply.op,'apply_scene');
+ assert.deepEqual(apply.scene,save.scene);
+ evaluate(`window.prismestraReceive({kind:"scene_activation",request:${apply.request},status:"applied",output:"active_rgb"})`);
+ receiveDeviceState('snapshot',{...base,scene:apply.scene,library:[...base.library,saved]});
+ evaluate('placementOpen=true;placementSelection="a";render()');
+ assert.equal(evaluate('changed()'),false);
+ click('device-look-inherit-colors');
+ assert.deepEqual(JSON.parse(evaluate('JSON.stringify(draft.device_looks.a)')),{effect:'breathing'});
+ click('device-look-reset');
+ assert.equal(evaluate('Object.hasOwn(draft.device_looks,"a")'),false);
+ update('placement-picker','b');
+ click('device-look-reset');
+ assert.equal(evaluate('Object.hasOwn(draft,"device_looks")'),false);
+ evaluate('placementOpen=false;syncPlacementPreview()');
+ restoreDraft(draftState);
+}
+console.log('PASS: per-device scene effects and colors inherit, save, reopen and apply through the existing scene IPC');
+
 restoreDraft(draftState);
 selectScene(entryA.id);
 evaluate('draft.colors[0]=0xaabbcc;editDraft();flushPreview();changeView("library")');
