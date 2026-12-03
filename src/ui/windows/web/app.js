@@ -546,6 +546,16 @@ function reconcileDraftAction() {
   draftAction=null;
  }
 }
+function setTextIfChanged(node,text) {
+ if(node.textContent!==text)node.textContent=text;
+}
+function setAttributeIfChanged(node,attribute,text) {
+ if(node.getAttribute(attribute)!==text)node.setAttribute(attribute,text);
+}
+function setBooleanIfChanged(node,property,value) {
+ const enabled=Boolean(value);
+ if(node[property]!==enabled)node[property]=enabled;
+}
 function syncDraftFeedback() {
  const scope=draftScope();
  if(draftAction&&!same(draftAction,scope))draftAction=null;
@@ -581,13 +591,13 @@ function syncDraftFeedback() {
   text=ui(`Показания в черновике: ${labels}${more}. Нажмите «Применить».`,`Draft readings: ${labels}${more}. Select Apply.`);
  }
  const message=$('#draft-feedback-message');
- if(message.textContent!==text)message.textContent=text;
- message.title=english?problem||'':'';
- $('#draft-feedback').hidden=!text;
- $('#draft-feedback-reading').hidden=!addReading;
- $('#draft-feedback-overlay').hidden=!missing;
- $('#draft-feedback-retry').hidden=!feedback?.retry||!pendingDraftFault()||commandPending;
- $('#draft-feedback-discard').hidden=!feedback||!(state?.pending||pageHasEdits());
+ setTextIfChanged(message,text);
+ setAttributeIfChanged(message,'title',english?problem||'':'');
+ setBooleanIfChanged($('#draft-feedback'),'hidden',!text);
+ setBooleanIfChanged($('#draft-feedback-reading'),'hidden',!addReading);
+ setBooleanIfChanged($('#draft-feedback-overlay'),'hidden',!missing);
+ setBooleanIfChanged($('#draft-feedback-retry'),'hidden',!feedback?.retry||!pendingDraftFault()||commandPending);
+ setBooleanIfChanged($('#draft-feedback-discard'),'hidden',!feedback||!(state?.pending||pageHasEdits()));
 }
 function send(command, mutation=false) {
  if(closing)return false;
@@ -677,8 +687,8 @@ function syncControls(keepRetryFocus) {
  document.querySelectorAll('[data-mutation]').forEach(node=>{
   const disabled=controlDisabled(node) || (view==='lcd'&&node.dataset.field==='add_source'&&invalidLcdReadings());
   // Keep the row focusable across the command acknowledgement and list updates.
-  if(node.dataset.deviceId!==undefined||node.dataset.apply!==undefined||node.dataset.placementTransform!==undefined||node.id==='ui-language')node.setAttribute('aria-disabled',String(disabled));
-  else node.disabled=disabled;
+  if(node.dataset.deviceId!==undefined||node.dataset.apply!==undefined||node.dataset.placementTransform!==undefined||node.id==='ui-language')setAttributeIfChanged(node,'aria-disabled',String(disabled));
+  else setBooleanIfChanged(node,'disabled',disabled);
  });
  document.querySelectorAll('[data-native-control]').forEach(node=>node.disabled=nativeControlDisabled(node));
  const copyOutput=$('[data-copy-output]');if(copyOutput)copyOutput.disabled=closing||!!pendingView||commandPending;
@@ -688,16 +698,16 @@ function syncControls(keepRetryFocus) {
  }
  document.querySelectorAll('[data-local-discard]').forEach(node=>{node.hidden=!currentPageStaged();node.disabled=closing||commandPending;});
  const masterBrightness=$('#master-brightness');
- masterBrightness.disabled=busy()||!activeBrightnessAvailable()||placementDirty();
- masterBrightness.setAttribute('aria-label',ui('Яркость активной сцены','Active scene brightness'));
+ setBooleanIfChanged(masterBrightness,'disabled',busy()||!activeBrightnessAvailable()||placementDirty());
+ setAttributeIfChanged(masterBrightness,'aria-label',ui('Яркость активной сцены','Active scene brightness'));
  const footerApply=$('#footer-apply');
  const command=footerCommand();
- footerApply.textContent=ui('Применить','Apply');
- footerApply.title=command?.op==='apply_document'?ui('Применить раскладку RGB','Apply RGB layout'):
+ setTextIfChanged(footerApply,ui('Применить','Apply'));
+ setAttributeIfChanged(footerApply,'title',command?.op==='apply_document'?ui('Применить раскладку RGB','Apply RGB layout'):
   command?.op==='apply_active_brightness'?ui('Применить яркость активной сцены','Apply active scene brightness'):
   command?.op==='apply_scene'?ui('Применить сцену','Apply scene'):
-  ui('Применить изменения в открытом разделе','Apply changes on this page');
- footerApply.disabled=!command;
+  ui('Применить изменения в открытом разделе','Apply changes on this page'));
+ setBooleanIfChanged(footerApply,'disabled',!command);
  const languageStatus=$('#ui-language-status');
  if(view==='settings'&&state&&languageStatus){
   const text=languagePreferenceStatus();
@@ -705,22 +715,23 @@ function syncControls(keepRetryFocus) {
  }
  const startup=$('#sign-in-startup');
  if(startup&&view==='settings')startup.disabled=busy()||!!settingsInFlight||state?.signInStartup?.pending||typeof state?.signInStartup?.enabled!=='boolean';
- $('#play').disabled=busy();
- const light=!!(state?.groups?.pc||state?.groups?.door);$('#play').textContent=light?ui('Выключить свет','Turn lights off'):ui('Включить свет','Turn lights on');
+ const play=$('#play');
+ setBooleanIfChanged(play,'disabled',busy());
+ const light=!!(state?.groups?.pc||state?.groups?.door);
+ setTextIfChanged(play,light?ui('Выключить свет','Turn lights off'):ui('Включить свет','Turn lights on'));
  const activeScene=state?.library.find(entry=>entry.id===state.activeSceneId);
- $('#player-name').textContent=activeScene?sceneLabel(activeScene):state?effectLabel(state.scene.effect):'Prismestra';
+ setTextIfChanged($('#player-name'),activeScene?sceneLabel(activeScene):state?effectLabel(state.scene.effect):'Prismestra');
  const startupStatus=english?englishStartupStatus.get(state?.startupStatus):null;
  const playerStatus=$('#player-status');
  const runtimeStatus=state?.status==='Сцена изменена и ещё не сохранена.'?'':state?.status;
  const profileRepair=state?.startupStatus==='profileNeedsAttention'?runtimeStatusText(runtimeStatus):'';
  const repairNotice=$('#startup-profile-repair');
- if(repairNotice.textContent!==profileRepair)repairNotice.textContent=profileRepair;
- repairNotice.hidden=!profileRepair;
- playerStatus.textContent=profileRepair?ui('Предпросмотр','Preview'):startupStatus||runtimeStatusText(runtimeStatus)
-  ||(state?'':ui('Подключение к приложению…','Connecting to the app…'));
- const footerActionStatus=syncSceneUndo();
- if(footerActionStatus)playerStatus.textContent=footerActionStatus;
- playerStatus.title=playerStatus.textContent;
+ setTextIfChanged(repairNotice,profileRepair);
+ setBooleanIfChanged(repairNotice,'hidden',!profileRepair);
+ const statusText=syncSceneUndo()||(profileRepair?ui('Предпросмотр','Preview'):
+  startupStatus||runtimeStatusText(runtimeStatus)||(state?'':ui('Подключение к приложению…','Connecting to the app…')));
+ setTextIfChanged(playerStatus,statusText);
+ setAttributeIfChanged(playerStatus,'title',statusText);
  const runtimeDetail=$('#native-runtime-detail');
  if(runtimeDetail){
   const detail=state?.detail||'';
@@ -772,12 +783,15 @@ function syncControls(keepRetryFocus) {
     ?ui('Ищем поддерживаемые устройства…','Looking for supported devices…')
     :view==='devices'&&state?.startupStatus==='noNewDevices'
      ?ui('Новых устройств не найдено.','No new devices found.'):'';
-  emptySearch.hidden=!message;
-  if(emptySearch.textContent!==message)emptySearch.textContent=message;
+  setBooleanIfChanged(emptySearch,'hidden',!message);
+  setTextIfChanged(emptySearch,message);
  }
- $('#save-status').textContent=busy()&&state?ui('Выполняется…','Working…'):state?.dirty?ui('Профиль изменён','Profile modified'):ui('Локальный профиль','Local profile');
+ setTextIfChanged($('#save-status'),busy()&&state?ui('Выполняется…','Working…'):state?.dirty?ui('Профиль изменён','Profile modified'):ui('Локальный профиль','Local profile'));
  const brightness=activeBrightnessDraft?.brightness??state?.scene.brightness;
- if(brightness!==undefined){masterBrightness.value=brightness;$('#master-value').textContent=brightness+'%';}
+ if(brightness!==undefined){
+  masterBrightness.value=brightness;
+  setTextIfChanged($('#master-value'),brightness+'%');
+ }
  if(editorSceneResult&&!same(editorSceneResult.scene,draft))editorSceneResult=null;
  const status=$('.scene-status');
  if(status){
@@ -2612,18 +2626,17 @@ function syncSceneUndo() {
  const cancel=!!activeBrightnessDraft;
  const hide=!visible||!(cancel||undo||pending);
  if(hide&&document.activeElement===controls)$('#open-active').focus({preventScroll:true});
- controls.hidden=hide;
- controls.setAttribute('aria-disabled',String(!!busy()));
- controls.textContent=pending?ui('Возвращаем…','Restoring…'):cancel?ui('Отменить правку яркости','Discard brightness edit'):
-  undo?.kind==='brightness'?ui('Вернуть яркость','Restore brightness'):ui('Вернуть сцену','Restore scene');
+ setBooleanIfChanged(controls,'hidden',hide);
+ setAttributeIfChanged(controls,'aria-disabled',String(!!busy()));
+ setTextIfChanged(controls,pending?ui('Возвращаем…','Restoring…'):cancel?ui('Отменить правку яркости','Discard brightness edit'):
+  undo?.kind==='brightness'?ui('Вернуть яркость','Restore brightness'):ui('Вернуть сцену','Restore scene'));
  if(sceneUndoNotice&&(sceneUndoNotice.profile!==state?.profileRevision||
     state.sceneUndo&&state.sceneUndo.token!==sceneUndoNotice.token))sceneUndoNotice=null;
  const status=!visible?'':pending?ui('Возвращаем предыдущее состояние…','Restoring the previous state…'):
   sceneActivation?.activeBrightness?ui('Применяем яркость активной сцены…','Applying active scene brightness…'):
   cancel?ui('Предпросмотр яркости активной сцены. Изменение ещё не применено.','Active scene brightness preview. The change is not applied.'):
   sceneUndoNotice?.text??brightnessReceiptMessage();
- const live=$('#scene-undo-status');
- if(live.textContent!==status)live.textContent=status;
+ setTextIfChanged($('#scene-undo-status'),status);
  return status;
 }
 function brightnessReceiptMessage() {
@@ -2681,7 +2694,7 @@ function syncSceneActivation(id,result) {
  const message=sceneActivationMessage(result);
  if(status&&status.textContent!==message)status.textContent=message;
  const devices=$('#scene-devices-'+key);
- if(devices)devices.hidden=!(result?.applied&&state?.native);
+ if(devices)setBooleanIfChanged(devices,'hidden',!(result?.applied&&state?.native));
 }
 function receiveSceneActivation({request,status,output,message,lamp}) {
  if(!sceneActivation?.pending||request!==sceneActivation.request)return;
