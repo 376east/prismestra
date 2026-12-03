@@ -2,7 +2,7 @@
 
 Запустите один эффект на клавиатуре, светодиодных лентах и подсветке за монитором. На совместимом ЖК-экране можно показать изображение, анимацию или показания температуры. Подсветка продолжит работать после закрытия редактора.
 
-**[Установщик для Windows](https://376east.github.io/prismestra/?download=1&lang=ru)** · [Найти устройство](https://376east.github.io/prismestra/devices/?lang=ru) · [Помощь](#помощь) · [English](README.md)
+**[Установщик для Windows](https://376east.github.io/prismestra/ru/?download=1)** · [Найти устройство](https://376east.github.io/prismestra/ru/devices/) · [Помощь](#помощь) · [English](README.md)
 
 Windows 10 / 11 (x64) · [Помощь с установкой](docs/windows-installer.md)
 
