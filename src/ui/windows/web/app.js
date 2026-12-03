@@ -1833,7 +1833,8 @@ function receiveRecoveryJournal({request,status,entries,truncated}) {
   const incidents=new Map();
   let count=0;
   for(const entry of entries.slice(0,recoveryJournalLimit)){
-   if(!entry||!['frame_lost','frame_resumed'].includes(entry.event)||typeof entry.incidentId!=='string'||
+   if(!entry||entry.attribution!=='verified'||!['frame_lost','frame_resumed'].includes(entry.event)||
+      typeof entry.incidentId!=='string'||
       !Number.isSafeInteger(entry.occurredAtUtcMs)||Math.abs(entry.occurredAtUtcMs)>8640000000000000||
       (journal.device!==undefined&&entry.deviceId!==journal.device))continue;
    const device=journalDevice(entry.deviceId);

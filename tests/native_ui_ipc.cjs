@@ -2591,7 +2591,7 @@ async function checkOutputStatusCopy() {
  function response(request,status,entries=[],truncated=false){
   evaluate('window.prismestraReceive('+JSON.stringify({kind:'recovery_journal',request,status,entries,truncated})+')');
  }
- const lost={deviceId:target.id,event:'frame_lost',occurredAtUtcMs:1735689600000,incidentId:'shared',
+ const lost={deviceId:target.id,attribution:'verified',event:'frame_lost',occurredAtUtcMs:1735689600000,incidentId:'shared',
   fromGeneration:'7',generation:'7',buildVersion:'<0.2.4>',revision:'d'.repeat(40),raw:'private fixture text'};
  const resumed={...lost,event:'frame_resumed',occurredAtUtcMs:1735689601000,generation:'8'};
  response(first.request,'ok',[resumed,lost,{...resumed,deviceId:other.id}],true);
@@ -2619,13 +2619,31 @@ async function checkOutputStatusCopy() {
  click('recovery-journal-refresh');
  response(commands.at(-1).request,'ok');
  assert.match(find('#journal-status').textContent,/не найдено/);
- click('recovery-journal-refresh');
+ click('recovery-journal-close');
+ click('recovery-journal',opener);
  const old=commands.at(-1);
  receiveDeviceState('status',{profileRevision:'journal-B'});
  assert.equal(find('#recovery-journal-dialog').open,false);
  assert.equal(document.activeElement,opener);
+ const otherProfile={...target,label:'Profile B strip',driver:{type:'wled_ddp'}};
+ receiveDeviceState('snapshot',navFixture([otherProfile],{
+  recoveryJournal:true,profileRevision:'journal-B',editor:{...editor,targets:[otherProfile.label]}
+ }));
+ assert.match(mainMarkup,/Profile B strip/);
+ click('recovery-journal',opener);
+ const nextProfileRead=commands.at(-1);
+ assert.equal(nextProfileRead.device,old.device);
  response(old.request,'ok',[lost]);
+ assert.match(find('#journal-status').textContent,/Читаем журнал/);
  assert.equal(entries.innerHTML,'');
+ response(nextProfileRead.request,'ok',[{...lost,attribution:undefined},{...lost,attribution:'legacy'}]);
+ assert.match(find('#journal-status').textContent,/не найдено/);
+ assert.equal(entries.innerHTML,'','a fresh reply cannot attribute ID-only entries to another binding');
+ click('recovery-journal-refresh');
+ response(commands.at(-1).request,'ok',[{...lost,incidentId:'new-profile'}]);
+ assert.match(entries.innerHTML,/Profile B strip.*WLED/s);
+ assert.doesNotMatch(entries.innerHTML,/Fixture &lt;RGB&gt;/);
+ click('recovery-journal-close');
  evaluate('view="settings";render()');
  assert.match(mainMarkup,/Диагностика.*id="open-recovery-journal"/s);
  evaluate('view="connections";render()');
