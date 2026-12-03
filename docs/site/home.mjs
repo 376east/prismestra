@@ -1,9 +1,10 @@
 const params = new URLSearchParams(location.search);
 const devices = document.getElementById('devices');
-const russian = params.get('lang') === 'ru';
+const russian = document.documentElement.lang === 'ru';
+const catalog = russian ? 'ru/devices/' : 'devices/';
 
 if (['q', 'category', 'route'].some((key) => params.has(key))) {
-  location.replace(new URL('devices/' + location.search + location.hash, location.href));
+  location.replace(new URL(catalog + location.search + location.hash, document.baseURI));
 } else {
   if (russian) showRussian();
   if (params.get('download') === '1') {
@@ -52,16 +53,15 @@ function showRussian() {
   document.getElementById('scene-options').setAttribute('aria-label', 'Сцены подсветки');
   document.getElementById('scene-art').setAttribute('aria-label', 'Prismestra на фоне разных рабочих мест с синхронной подсветкой');
   document.getElementById('model').placeholder = 'Например, Dark Project KD98A';
-  document.getElementById('search-language').value = 'ru';
+  document.getElementById('model-form').action = catalog;
   document.getElementById('browse-types').setAttribute('aria-label', 'Каталог по типу устройства');
   for (const link of document.querySelectorAll('.browse-types a')) {
     const url = new URL(link.href);
-    url.searchParams.set('lang', 'ru');
-    link.href = url;
+    link.href = new URL(catalog + url.search + url.hash, document.baseURI);
   }
-  document.getElementById('home').href = '?lang=ru';
+  document.getElementById('home').href = 'ru/';
   document.getElementById('site-navigation').setAttribute('aria-label', 'Проект');
-  devices.href = 'devices/?lang=ru';
+  devices.href = catalog;
   document.getElementById('footer-links').setAttribute('aria-label', 'Ссылки проекта');
   document.getElementById('language-options').setAttribute('aria-label', 'Язык');
   document.getElementById('language-en').removeAttribute('aria-current');
