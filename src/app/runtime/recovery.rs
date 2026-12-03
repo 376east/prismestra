@@ -450,11 +450,26 @@ impl Runtime {
     }
 
     pub(super) fn reset_output_recovery(&mut self, id: &str) {
+        self.reset_output_retry_state(id, false);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn renew_managed_output_recovery(&mut self, id: &str) {
+        self.reset_output_retry_state(id, true);
+    }
+
+    fn reset_output_retry_state(&mut self, id: &str, _same_binding: bool) {
         self.lcd_arrivals.remove(id);
         if let Some(state) = self.output_recovery.get_mut(id) {
             let was_scheduled = state.retry_scheduled();
             *state = Recovery {
                 start_error: state.start_error.take(),
+                #[cfg(any(windows, test))]
+                frame_outage: if _same_binding {
+                    state.frame_outage
+                } else {
+                    None
+                },
                 ..Recovery::default()
             };
             if was_scheduled {
