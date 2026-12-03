@@ -386,10 +386,19 @@ impl Renderer {
         canvas: &Canvas,
         coordinate_scale: f32,
     ) -> Result<Vec<Rgb>, String> {
+        self.step_preview_after_skips(canvas, coordinate_scale, 0)
+    }
+
+    pub(crate) fn step_preview_after_skips(
+        &mut self,
+        canvas: &Canvas,
+        coordinate_scale: f32,
+        skipped: u64,
+    ) -> Result<Vec<Rgb>, String> {
         if canvas.points.len() > crate::devices::MAX_POINTS {
             return Err("Invalid render canvas".into());
         }
-        self.step_scaled(canvas, 0, coordinate_scale)
+        self.step_scaled(canvas, skipped, coordinate_scale)
     }
 
     pub(super) fn step_after_skips(

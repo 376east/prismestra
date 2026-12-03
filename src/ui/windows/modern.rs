@@ -279,6 +279,7 @@ const CARD_PREVIEW_SCALE: u32 = 3;
 struct CardMotion {
     id: String,
     renderer: crate::runtime::scene::Renderer,
+    started: Instant,
     frame: u64,
     high_detail: bool,
 }
@@ -536,6 +537,7 @@ impl Session {
             self.card_motion = Some(CardMotion {
                 id: id.into(),
                 renderer: crate::runtime::scene::Renderer::new(scene).ok()?,
+                started: now,
                 frame: 0,
                 high_detail,
             });
@@ -548,9 +550,21 @@ impl Session {
         // a catch-up burst after the UI has been blocked or the card was idle.
         self.card_next_frame =
             Some((self.card_next_frame.unwrap_or(now) + interval).max(now + interval / 2));
+        let elapsed = now.saturating_duration_since(motion.started);
+        let slot = (elapsed.as_nanos() / interval.as_nanos()) as u64;
+        // Demo audio builds its history from one sample per delivered frame.
+        // For the time-based renderer, select the current slot and draw once.
+        let skipped = if motion.renderer.scene().effect.uses_audio() {
+            0
+        } else {
+            slot.saturating_sub(motion.frame)
+        };
         feed_card_demo_audio(&mut motion.renderer, motion.frame, fps);
-        let pixels = motion.renderer.step_preview(canvas, scale).ok()?;
-        motion.frame += 1;
+        let pixels = motion
+            .renderer
+            .step_preview_after_skips(canvas, scale, skipped)
+            .ok()?;
+        motion.frame = motion.frame.saturating_add(skipped).saturating_add(1);
         let colors = pixels
             .into_iter()
             .map(|pixel| pixel.rrggbb())
@@ -2974,6 +2988,58 @@ mod tests {
             active_scene_id(&session, &scene, Some(&selection)),
             Some("desk-a")
         );
+    }
+
+    #[test]
+    fn card_preview_resumes_at_the_current_slot_without_replaying_frames() {
+        let path =
+            std::env::temp_dir().join(format!("prismestra-card-phase-test-{}", std::process::id()));
+        let scene = crate::ui::catalog::plum_dawn().scene;
+        let id = "builtin:quiet-shore";
+        for (high_detail, interval, pause) in [
+            (true, CARD_FRAME_INTERVAL, Duration::from_millis(200)),
+            (false, CARD_LEGACY_INTERVAL, Duration::from_millis(600)),
+        ] {
+            let mut reference = Session::load(&path, &scene).unwrap();
+            let mut delayed = Session::load(&path, &scene).unwrap();
+            let start = Instant::now();
+            let initial = reference.card_frame(id, true, high_detail, start).unwrap();
+            assert_eq!(
+                delayed.card_frame(id, true, high_detail, start),
+                Some(initial.clone())
+            );
+            let second = reference
+                .card_frame(id, false, high_detail, start + interval)
+                .unwrap();
+            let resumed = start + pause;
+            let mut latest = second.clone();
+            for slot in 2.. {
+                let at = start + interval * slot;
+                if at > resumed {
+                    break;
+                }
+                latest = reference.card_frame(id, false, high_detail, at).unwrap();
+            }
+            assert_ne!(latest, second);
+            assert_eq!(
+                delayed.card_frame(id, false, high_detail, resumed),
+                Some(latest)
+            );
+            assert!(
+                delayed
+                    .card_frame(id, false, high_detail, resumed)
+                    .is_none()
+            );
+            assert!(
+                delayed
+                    .card_frame(id, false, high_detail, resumed + Duration::from_millis(1))
+                    .is_none()
+            );
+            assert_eq!(
+                delayed.card_frame(id, true, high_detail, resumed + interval),
+                Some(initial)
+            );
+        }
     }
 
     #[test]
