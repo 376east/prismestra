@@ -194,6 +194,7 @@ const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '', libraryReturnId = null;
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
 let activeBrightnessDraft = null, activeBrightnessReceipt = null;
+let activeSceneSnapshotWait = null;
 let consumedSceneUndo = null, sceneUndoNotice = null;
 let acceptedOutputScene = null;
 let deviceInspection = null, deviceRemovalAnnouncement = null;
@@ -2606,14 +2607,18 @@ function activateScene(scene,entry=null,editor=false) {
  syncControls();
 }
 function activeBrightnessAvailable() {
- return ['editor','library'].includes(view)&&typeof state?.profileRevision==='string';
+ return !activeSceneSnapshotWait&&['editor','library'].includes(view)&&typeof state?.profileRevision==='string';
+}
+function reconcileActiveSceneSnapshot() {
+ if(activeSceneSnapshotWait&&(state.profileRevision!==activeSceneSnapshotWait.profileRevision||
+    state.lastSceneApplyRequest>=activeSceneSnapshotWait.request))activeSceneSnapshotWait=null;
 }
 function activeBrightnessMatches(edit) {
  return state?.profileRevision===edit.profileRevision&&(state.activeSceneId??null)===edit.id&&same(state.scene,edit.base);
 }
 function applyActiveBrightness() {
  const edit=activeBrightnessDraft;
- if(!edit||!activeBrightnessMatches(edit)||busy())return;
+ if(!edit||!activeBrightnessAvailable()||!activeBrightnessMatches(edit)||busy())return;
  const request=++sceneActivationRequest;
  if(!send({op:'apply_active_brightness',request,brightness:edit.brightness,expected_scene:edit.base,
   expected_id:edit.id,profile_revision:edit.profileRevision}))return;
@@ -2644,6 +2649,7 @@ function syncSceneUndo() {
     state.sceneUndo&&state.sceneUndo.token!==sceneUndoNotice.token))sceneUndoNotice=null;
  const status=!visible?'':pending?ui('Возвращаем предыдущее состояние…','Restoring the previous state…'):
   sceneActivation?.activeBrightness?ui('Применяем яркость активной сцены…','Applying active scene brightness…'):
+  activeSceneSnapshotWait?ui('Обновляем активную сцену. Подождите перед изменением яркости.','Updating the active scene. Wait before changing brightness.'):
   cancel?ui('Предпросмотр яркости активной сцены. Изменение ещё не применено.','Active scene brightness preview. The change is not applied.'):
   sceneUndoNotice?.text??brightnessReceiptMessage();
  setTextIfChanged($('#scene-undo-status'),status);
@@ -2738,6 +2744,10 @@ function receiveSceneActivation({request,status,output,message,lamp}) {
   sceneActivation=null;
   syncControls();
   return;
+ }
+ if(status==='applied'&&Number.isInteger(state.lastSceneApplyRequest)){
+  activeSceneSnapshotWait={request,profileRevision:sceneActivation.profileRevision};
+  reconcileActiveSceneSnapshot();
  }
  if(sceneActivation.editor){
   let result;
@@ -2941,6 +2951,7 @@ window.prismestraReceive = message => {
    }
    reconcileSceneLamp();
    reconcileAcceptedOutputScene();
+   reconcileActiveSceneSnapshot();
    sceneActivationRequest=Math.max(sceneActivationRequest,state.lastSceneApplyRequest??0);
    if(Array.isArray(state.effects)){
     effects=Object.create(null);
