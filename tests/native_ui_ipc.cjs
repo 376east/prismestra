@@ -2702,6 +2702,31 @@ async function checkOutputStatusCopy() {
  assert.match(entries.innerHTML,/Profile B strip.*WLED/s);
  assert.doesNotMatch(entries.innerHTML,/Fixture &lt;RGB&gt;/);
  click('recovery-journal-close');
+
+ const edited={id:'preview-B',name:'Room.json',format:'json'};
+ const previousOutput={...edited,id:'applied-A'};
+ const preview=navFixture([otherProfile],{recoveryJournal:true,profileRevision:'preview-B',
+  editor:{...editor,targets:[otherProfile.label]},profileFiles:{edited,output:previousOutput,startup:null}});
+ receiveDeviceState('snapshot',preview);
+ const priorRead=commands.filter(command=>command.op==='recovery_journal').length;
+ click('recovery-journal',opener);
+ assert.match(find('#journal-status').textContent,/Подсветка использует другой профиль/);
+ assert.equal(commands.filter(command=>command.op==='recovery_journal').length,priorRead);
+ response(nextProfileRead.request,'ok',[lost]);
+ assert.equal(entries.innerHTML,'','a verified event from the output profile must not show during a different preview');
+ receiveDeviceState('status',{profileFiles:{edited,output:edited,startup:null}});
+ const alignedRead=commands.at(-1);
+ assert.equal(alignedRead.op,'recovery_journal');
+ assert.equal(alignedRead.device,target.id);
+ response(alignedRead.request,'ok',[{...lost,incidentId:'applied-b'}]);
+ assert.match(entries.innerHTML,/Profile B strip.*WLED/s);
+ click('recovery-journal-refresh');
+ const pendingRead=commands.at(-1);
+ receiveDeviceState('status',{profileFiles:{edited,output:previousOutput,startup:null}});
+ response(pendingRead.request,'ok',[lost]);
+ assert.equal(entries.innerHTML,'','changing the output owner invalidates an in-flight reply');
+ assert.match(find('#journal-status').textContent,/Подсветка использует другой профиль/);
+ click('recovery-journal-close');
  evaluate('view="settings";render()');
  assert.match(mainMarkup,/Диагностика.*id="open-recovery-journal"/s);
  evaluate('view="connections";render()');

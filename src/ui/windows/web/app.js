@@ -663,7 +663,10 @@ function syncControls(keepRetryFocus) {
  });
  document.querySelectorAll('[data-native-control]').forEach(node=>node.disabled=nativeControlDisabled(node));
  const copyOutput=$('[data-copy-output]');if(copyOutput)copyOutput.disabled=closing||!!pendingView||commandPending;
- if(recoveryJournal && (state?.recoveryJournal!==true || recoveryJournal.profile!==state.profileRevision))closeRecoveryJournal();
+ if(recoveryJournal){
+  if(state?.recoveryJournal!==true||recoveryJournal.profile!==state.profileRevision)closeRecoveryJournal();
+  else if(!same(recoveryJournal.scope,recoveryJournalScope()))requestRecoveryJournal();
+ }
  document.querySelectorAll('[data-local-discard]').forEach(node=>{node.hidden=!currentPageStaged();node.disabled=closing||commandPending;});
  const masterBrightness=$('#master-brightness');
  masterBrightness.disabled=busy()||!activeBrightnessAvailable()||placementDirty();
@@ -1821,6 +1824,10 @@ $('#recovery-journal-dialog').addEventListener('close',()=>{
  if(!$('#recovery-journal-dialog').open)resetRecoveryJournal();
 });
 
+function recoveryJournalScope() {
+ const files=state?.profileFiles;
+ return files?[files.edited?.id??null,files.output?.id??null]:null;
+}
 function requestRecoveryJournal() {
  const journal=recoveryJournal;
  if(!journal||closing)return;
@@ -1830,10 +1837,20 @@ function requestRecoveryJournal() {
   device?deviceLabel(device,state.devices):ui('Выбранный выход','Selected output');
  $('#journal-all').hidden=journal.device===undefined;
  $('#journal-entries').innerHTML='';
+ journal.scope=recoveryJournalScope();
+ $('#journal-refresh').setAttribute('aria-disabled','true');
+ if(journal.scope&&journal.scope[0]!==journal.scope[1]){
+  journal.pending=false;
+  $('#journal-status').textContent=journal.scope[1]
+   ?ui('Журнал временно недоступен. Подсветка использует другой профиль.',
+    'The journal is temporarily unavailable. The lights are using a different profile.')
+   :ui('Журнал временно недоступен. Сначала примените профиль к выходам.',
+    'The journal is temporarily unavailable. Apply the profile to the outputs first.');
+  return;
+ }
  const request=recoveryJournalSequence=recoveryJournalSequence%0xffffffff+1;
  journal.request=request;
  journal.pending=true;
- $('#journal-refresh').setAttribute('aria-disabled','true');
  $('#journal-status').textContent=ui('Читаем журнал…','Reading the journal…');
  const payload={op:'recovery_journal',request};
  if(journal.device!==undefined)payload.device=journal.device;
@@ -1845,7 +1862,8 @@ function requestRecoveryJournal() {
 }
 function receiveRecoveryJournal({request,status,entries,truncated}) {
  const journal=recoveryJournal;
- if(!journal?.pending||request!==journal.request||journal.profile!==state?.profileRevision)return;
+ if(!journal?.pending||request!==journal.request||journal.profile!==state?.profileRevision||
+    !same(journal.scope,recoveryJournalScope()))return;
  journal.pending=false;
  clearTimeout(journal.timer);
  $('#journal-refresh').setAttribute('aria-disabled','false');
