@@ -1,4 +1,4 @@
-use super::{App, State, send};
+use super::{App, Client, State, send};
 use crate::{
     app::recovery_journal::{self, Entry, KnownOutputs},
     devices::{Role, Setup},
@@ -26,6 +26,27 @@ impl Scope {
             outputs: app.output_runtime().output_revision(),
         }
     }
+
+    fn capture(
+        output: &Client,
+        context: u64,
+        wanted: Option<&str>,
+    ) -> (Option<KnownOutputs>, Self) {
+        output.read(|runtime| {
+            let outputs = known_outputs(
+                &runtime.project().setup,
+                runtime.journal_output_tokens(),
+                wanted,
+            );
+            (
+                outputs,
+                Self {
+                    context,
+                    outputs: runtime.output_revision(),
+                },
+            )
+        })
+    }
 }
 
 pub(super) struct Pending {
@@ -34,6 +55,21 @@ pub(super) struct Pending {
     receive: Receiver<Records>,
     deadline: Instant,
     timed_out: bool,
+}
+
+impl Pending {
+    fn finish(self, current: Scope, records: Records) -> Option<Value> {
+        if self.timed_out {
+            return None;
+        }
+        Some(if self.scope != current {
+            reply(self.request, "stale", &[], false)
+        } else if let Some((entries, truncated)) = records {
+            reply(self.request, "ok", &entries, truncated)
+        } else {
+            reply(self.request, "unavailable", &[], false)
+        })
+    }
 }
 
 fn known_outputs(
@@ -69,23 +105,10 @@ pub(super) fn request(
     let captured = (|| {
         let apps = state.app.try_borrow().ok()?;
         let app = apps.as_ref()?;
-        let output = app.output_runtime();
-        let (outputs, revision) = output.read(|runtime| {
-            (
-                known_outputs(
-                    &runtime.project().setup,
-                    runtime.journal_output_tokens(),
-                    wanted,
-                ),
-                runtime.output_revision(),
-            )
-        });
-        Some((
-            outputs,
-            Scope {
-                context: app.context_revision,
-                outputs: revision,
-            },
+        Some(Scope::capture(
+            app.output_runtime(),
+            app.context_revision,
+            wanted,
         ))
     })();
     let Some((outputs, scope)) = captured else {
@@ -145,15 +168,7 @@ pub(super) fn maintain(state: &State) {
             }
         };
         let pending = session.recovery_journal.take()?;
-        if pending.timed_out {
-            None
-        } else if pending.scope != Scope::current(app) {
-            Some(reply(pending.request, "stale", &[], false))
-        } else if let Some((entries, truncated)) = records {
-            Some(reply(pending.request, "ok", &entries, truncated))
-        } else {
-            Some(reply(pending.request, "unavailable", &[], false))
-        }
+        pending.finish(Scope::current(app), records)
     })();
     if let Some(response) = response {
         let _ = send(state, &response);
@@ -164,9 +179,101 @@ pub(super) fn maintain(state: &State) {
 mod tests {
     use super::*;
     use crate::{
-        devices::{Canvas, Device, Driver},
-        ui::windows::modern::Command,
+        app::{
+            document::Document,
+            runtime::{OutputPlan, Runtime},
+        },
+        devices::{Binding, Canvas, Device, Driver, Point},
+        ui::windows::{Options, modern::Command, project, select_output_runtime},
     };
+
+    #[test]
+    fn recovery_journal_follows_the_applied_owner_across_profile_switches() {
+        let (mut project, _) = project(&Options::default()).unwrap();
+        let device = String::from("rgb");
+        project.setup.devices.push(Device {
+            id: device.clone(),
+            label: "Fixture RGB".into(),
+            driver: Driver::WledDdp,
+            role: Role::Canvas,
+            leds: 1,
+            rate_hz: 25,
+            enabled: true,
+        });
+        project.setup.canvas.points.push(Point {
+            device: device.clone(),
+            led: 0,
+            x: 0,
+            y: 0,
+        });
+        project.groups.pc.push(device.clone());
+        let document = Document::from_lighting(project).unwrap();
+        let client = |endpoint: &str, advance: bool| {
+            let mut runtime = Runtime::new(document.clone(), None).unwrap();
+            if advance {
+                runtime.request_outputs(OutputPlan::default()).unwrap();
+                runtime.tick(0, 1_800_000_000).unwrap();
+            }
+            let binding = Binding::WledDdp {
+                endpoint: endpoint.parse().unwrap(),
+                controller: None,
+            };
+            let token = recovery_journal::output_token(&device, &binding).unwrap();
+            runtime.register_journal_output_token(device.clone(), token.clone());
+            (Client::new(runtime, false).unwrap(), token)
+        };
+        let (a, token_a) = client("127.0.0.1:4048", true);
+        let (b, token_b) = client("127.0.0.2:4048", false);
+        assert_ne!(a.output_revision(), b.output_revision());
+        let revision_a = "a".repeat(40);
+        let revision_b = "b".repeat(40);
+        let event = |token: &str, revision: &str| {
+            format!(
+                "event=rgb_frame_lost v=2 pid=20 output={token} incident=20 from=2 gen=2 at_us=20 ver=0.2.4 revision={revision}"
+            )
+        };
+        let event_a = event(&token_a, &revision_a);
+        let event_b = event(&token_b, &revision_b);
+        let (outputs, initial) = Scope::capture(select_output_runtime(&a, None), 10, Some(&device));
+        let entry = recovery_journal::decode_fixture(&outputs.unwrap(), &event_a).unwrap();
+        let prior = serde_json::to_value(&entry).unwrap();
+        assert_eq!(prior["revision"], revision_a);
+
+        // Opening B for editing keeps A as the physical owner until Apply Connections.
+        let (outputs, preview) =
+            Scope::capture(select_output_runtime(&b, Some(&a)), 11, Some(&device));
+        assert_eq!(initial.outputs, preview.outputs);
+        let outputs = outputs.unwrap();
+        assert_eq!(
+            recovery_journal::decode_fixture(&outputs, &event_a).as_ref(),
+            Some(&entry)
+        );
+        assert!(recovery_journal::decode_fixture(&outputs, &event_b).is_none());
+
+        let request = NonZeroU32::new(1).unwrap();
+        let (_, receive) = mpsc::channel();
+        let pending = Pending {
+            request,
+            scope: preview,
+            receive,
+            deadline: Instant::now(),
+            timed_out: false,
+        };
+        let (outputs, applied) = Scope::capture(select_output_runtime(&b, None), 12, Some(&device));
+        assert_eq!(applied.outputs, b.output_revision());
+        assert_eq!(
+            pending.finish(applied, Some((vec![entry], false))).unwrap(),
+            reply(request, "stale", &[], false)
+        );
+
+        let outputs = outputs.unwrap();
+        assert!(recovery_journal::decode_fixture(&outputs, &event_a).is_none());
+        let next = recovery_journal::decode_fixture(&outputs, &event_b).unwrap();
+        let next = serde_json::to_value(next).unwrap();
+        assert_eq!(next["deviceId"], device);
+        assert_eq!(next["revision"], revision_b);
+        assert_ne!(next["incidentId"], prior["incidentId"]);
+    }
 
     #[test]
     fn recovery_journal_ipc_filters_applied_outputs_and_keeps_correlation() {

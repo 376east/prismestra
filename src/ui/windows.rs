@@ -625,11 +625,16 @@ struct PreviewOwner {
     location: ProfileLocation,
 }
 
+fn select_output_runtime<'a>(edited: &'a Client, retained: Option<&'a Client>) -> &'a Client {
+    retained.unwrap_or(edited)
+}
+
 impl App {
     fn output_runtime(&self) -> &Client {
-        self.preview_owner
-            .as_ref()
-            .map_or(&self.runtime, |owner| &owner.runtime)
+        select_output_runtime(
+            &self.runtime,
+            self.preview_owner.as_ref().map(|owner| &owner.runtime),
+        )
     }
 
     fn output_runtime_mut(&mut self) -> &mut Client {
