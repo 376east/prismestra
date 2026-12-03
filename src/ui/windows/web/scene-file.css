@@ -126,3 +126,5 @@
   grid-template-columns: minmax(0, 1fr);
  }
 }
+
+#scene-file-decision:not([hidden]){margin-top:16px;padding:12px;border:1px solid var(--ui-border);border-radius:var(--radius-field)}
