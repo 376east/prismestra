@@ -284,6 +284,7 @@ const CARD_PREVIEW_SCALE: u32 = 3;
 struct CardMotion {
     id: String,
     renderer: crate::runtime::scene::Renderer,
+    started: Instant,
     frame: u64,
     high_detail: bool,
 }
@@ -541,6 +542,7 @@ impl Session {
             self.card_motion = Some(CardMotion {
                 id: id.into(),
                 renderer: crate::runtime::scene::Renderer::new(scene).ok()?,
+                started: now,
                 frame: 0,
                 high_detail,
             });
@@ -549,13 +551,31 @@ impl Session {
             .card_motion
             .as_mut()
             .filter(|motion| motion.id == id && motion.high_detail == high_detail)?;
+        let effect = motion.renderer.scene().effect;
+        // Demo audio and legacy stateful effects advance per delivered frame.
+        // An elapsed-time effect must also wait for its next timeline slot.
+        let skipped = if effect.uses_audio()
+            || matches!(
+                effect,
+                crate::lighting::scene::Effect::NoiseMap
+                    | crate::lighting::scene::Effect::Breathing
+            ) {
+            0
+        } else {
+            let elapsed = now.saturating_duration_since(motion.started);
+            let slot = (elapsed.as_nanos() / interval.as_nanos()) as u64;
+            slot.checked_sub(motion.frame)?
+        };
         // Carry the deadline across short Win32 timer delays without serving
         // a catch-up burst after the UI has been blocked or the card was idle.
         self.card_next_frame =
             Some((self.card_next_frame.unwrap_or(now) + interval).max(now + interval / 2));
         feed_card_demo_audio(&mut motion.renderer, motion.frame, fps);
-        let pixels = motion.renderer.step_preview(canvas, scale).ok()?;
-        motion.frame += 1;
+        let pixels = motion
+            .renderer
+            .step_preview_after_skips(canvas, scale, skipped)
+            .ok()?;
+        motion.frame = motion.frame.saturating_add(skipped).saturating_add(1);
         let colors = pixels
             .into_iter()
             .map(|pixel| pixel.rrggbb())
@@ -3008,6 +3028,108 @@ mod tests {
             active_scene_id(&session, &scene, Some(&selection)),
             Some("desk-a")
         );
+    }
+
+    #[test]
+    fn card_preview_resumes_at_the_current_slot_without_replaying_frames() {
+        let path =
+            std::env::temp_dir().join(format!("prismestra-card-phase-test-{}", std::process::id()));
+        let scene = crate::ui::catalog::plum_dawn().scene;
+        let id = "builtin:quiet-shore";
+        for (high_detail, interval, pause) in [
+            (true, CARD_FRAME_INTERVAL, Duration::from_millis(200)),
+            (false, CARD_LEGACY_INTERVAL, Duration::from_millis(600)),
+        ] {
+            let mut reference = Session::load(&path, &scene).unwrap();
+            let mut delayed = Session::load(&path, &scene).unwrap();
+            let start = Instant::now();
+            let initial = reference.card_frame(id, true, high_detail, start).unwrap();
+            assert_eq!(
+                delayed.card_frame(id, true, high_detail, start),
+                Some(initial.clone())
+            );
+            let second = reference
+                .card_frame(id, false, high_detail, start + interval)
+                .unwrap();
+            let resumed = start + pause;
+            let mut latest = second.clone();
+            for slot in 2.. {
+                let at = start + interval * slot;
+                if at > resumed {
+                    break;
+                }
+                latest = reference.card_frame(id, false, high_detail, at).unwrap();
+            }
+            assert_ne!(latest, second);
+            assert_eq!(
+                delayed.card_frame(id, false, high_detail, resumed),
+                Some(latest)
+            );
+            assert!(
+                delayed
+                    .card_frame(id, false, high_detail, resumed)
+                    .is_none()
+            );
+            assert!(
+                delayed
+                    .card_frame(id, false, high_detail, resumed + Duration::from_millis(1))
+                    .is_none()
+            );
+            assert_eq!(
+                delayed.card_frame(id, true, high_detail, resumed + interval),
+                Some(initial)
+            );
+        }
+    }
+
+    #[test]
+    fn card_preview_keeps_the_next_phase_slot_after_a_late_frame() {
+        let path = std::env::temp_dir().join(format!(
+            "prismestra-card-phase-boundary-{}",
+            std::process::id()
+        ));
+        let scene = crate::ui::catalog::plum_dawn().scene;
+        let id = "builtin:quiet-shore";
+        let mut reference = Session::load(&path, &scene).unwrap();
+        let mut delayed = Session::load(&path, &scene).unwrap();
+        let start = Instant::now();
+        reference.card_frame(id, true, true, start).unwrap();
+        delayed.card_frame(id, true, true, start).unwrap();
+        for slot in 1..5 {
+            reference
+                .card_frame(id, false, true, start + CARD_FRAME_INTERVAL * slot)
+                .unwrap();
+        }
+        let resumed = start + CARD_FRAME_INTERVAL * 5;
+        assert_eq!(
+            delayed.card_frame(id, false, true, resumed),
+            reference.card_frame(id, false, true, resumed)
+        );
+        assert!(
+            delayed
+                .card_frame(id, false, true, resumed + CARD_FRAME_INTERVAL / 2)
+                .is_none(),
+            "the next phase slot is not due during the same timeline interval"
+        );
+        let next = resumed + CARD_FRAME_INTERVAL;
+        assert_eq!(
+            delayed.card_frame(id, false, true, next),
+            reference.card_frame(id, false, true, next)
+        );
+        let restart = start + Duration::from_secs(2);
+        let delivered = (0..=62)
+            .filter(|&tick| {
+                delayed
+                    .card_frame(
+                        id,
+                        tick == 0,
+                        true,
+                        restart + Duration::from_millis(tick * 16),
+                    )
+                    .is_some()
+            })
+            .count();
+        assert_eq!(delivered, 24);
     }
 
     #[test]
