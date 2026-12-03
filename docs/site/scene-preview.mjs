@@ -37,7 +37,7 @@ async function fetchMask(url) {
 async function prepareRoom(number, tier) {
   const prefix = 'room-' + String(number).padStart(2, '0');
   const photo = new URL('./shots/rooms/' + prefix + '-' + tier + '.webp', import.meta.url);
-  const mask = new URL('./shots/rooms/' + prefix + '-mask-' + tier + '.webp?v=mask-edges', import.meta.url);
+  const mask = new URL('./shots/rooms/' + prefix + '-mask-' + tier + '.webp?v=light-zones', import.meta.url);
   let maskUrl;
   try {
     const [image, bytes] = await Promise.all([decodeImage(photo), fetchMask(mask)]);
