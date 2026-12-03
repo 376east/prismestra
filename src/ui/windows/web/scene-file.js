@@ -5,6 +5,7 @@ window.sceneFile = (() => {
   const dialog = byId('dialog');
   const controls = byId('controls');
   const status = byId('status');
+  const decision = byId('decision');
   const stage = byId('canvas').parentElement;
   const positions = ['x','y','width','height'];
   const edges = [...byId('edges').querySelectorAll('input')];
@@ -12,6 +13,7 @@ window.sceneFile = (() => {
   let file = null;
   let baseline = null;
   let pending = null;
+  let leaveAction = null;
   let previewRequest = null;
   let sequence = 0;
   let previewTimer = null;
@@ -42,11 +44,12 @@ window.sceneFile = (() => {
   }
 
   function syncButtons() {
-    controls.disabled = !file || pending !== null;
-    byId('open').disabled = pending !== null;
-    byId('save').disabled = !file || pending !== null || !validDraft();
-    byId('close').disabled = pending !== null;
-    byId('revert').disabled = pending !== null || !hasUnsaved();
+    const locked = pending !== null || leaveAction !== null;
+    controls.disabled = !file || locked;
+    byId('open').disabled = locked;
+    byId('save').disabled = !file || locked || !validDraft();
+    byId('close').disabled = locked;
+    byId('revert').disabled = locked || !hasUnsaved();
     byId('add-color').disabled = !file || file.layers.length >= 8;
   }
 
@@ -171,31 +174,51 @@ window.sceneFile = (() => {
     if (validDraft()) previewTimer = setTimeout(refresh,100);
   }
 
-  function requestFile(type,args={}) {
-    if (pending) return;
+  function requestFile(type,args={},afterSave=null) {
+    if (pending) return false;
     const request = send(type,args);
     if (request === null) {
       status.textContent = ui('Не удалось связаться с редактором.','Could not contact the editor.');
-      return;
+      return false;
     }
-    pending = {type,request};
+    pending = {type,request,afterSave};
     status.textContent = '';
     status.title = '';
     syncButtons();
+    return true;
   }
 
-  function canLeave() {
+  function requestLeave(action) {
     if (pending) {
       status.textContent = ui('Дождитесь завершения операции с файлом.','Wait for the file operation to finish.');
-      return false;
+      return;
     }
-    if (!hasUnsaved()) return true;
-    status.textContent = ui('Сохраните файл или отмените правки.','Save the file or discard your changes.');
-    return false;
+    if (!hasUnsaved()) {
+      leave(action);
+      return;
+    }
+    if (leaveAction) return;
+    leaveAction = action;
+    byId('decision-message').textContent = action==='open'
+      ? ui('Сохранить правки перед открытием другого файла сцены?','Save changes before opening another scene file?')
+      : ui('Сохранить правки перед закрытием файла сцены?','Save changes before closing the scene file?');
+    byId('decision-save').disabled = !validDraft();
+    decision.hidden = false;
+    syncButtons();
+    byId('decision-stay').focus();
   }
 
-  function close() {
-    if (!canLeave()) return;
+  function clearDecision() {
+    leaveAction = null;
+    decision.hidden = true;
+    syncButtons();
+  }
+
+  function leave(action) {
+    if (action==='open') {
+      requestFile('open');
+      return;
+    }
     clearTimeout(previewTimer);
     previewRequest = null;
     stopLcdLayout(false);
@@ -219,7 +242,9 @@ window.sceneFile = (() => {
     }
     const data = message.data;
     if (message.request === pending?.request) {
+      const {type,afterSave} = pending;
       pending = null;
+      const fileName = data?.file?.name ? ' '+data.file.name+(data.file.format==='json'?' · JSON':'') : '';
       if (message.error) showFileError(status,'Could not complete the scene file operation.',message.error);
       else if (data?.document) {
         stopLcdLayout();
@@ -228,11 +253,19 @@ window.sceneFile = (() => {
         previewRequest = message.request;
         showDocument();
         showFrame(data.frame);
+        if (type==='open') status.textContent = ui('Файл сцены открыт в предпросмотре.','Scene file opened in preview.')+fileName;
       } else if (data?.saved) {
         baseline = copy(file);
-        status.textContent = ui('Файл сцены сохранён.','Scene file saved.');
+        status.textContent = ui('Файл сцены сохранён.','Scene file saved.')+fileName;
+        if (afterSave) {
+          leave(afterSave);
+          return;
+        }
+      } else if (data?.cancelled) {
+        status.textContent = type==='open'?ui('Открытие отменено.','Open cancelled.'):ui('Сохранение отменено.','Save cancelled.');
       }
       syncButtons();
+      if (type==='open'||type==='save') byId(type).focus({preventScroll:true});
       if (previewRequest === null) refresh();
     } else if (message.request === previewRequest) {
       if (message.error) showFileError(status,'Could not complete the scene file operation.',message.error);
@@ -245,7 +278,10 @@ window.sceneFile = (() => {
     dispatch = sendCommand;
     paint = renderPixels;
     dialog.showModal();
-    if (file) refresh();
+    if (file) {
+      showDocument();
+      refresh();
+    }
     else requestFile('from_effect',{scene:draft});
   }
 
@@ -332,10 +368,28 @@ window.sceneFile = (() => {
   lcdCard.onpointercancel = event => finishCardDrag(event,true);
   lcdCard.onlostpointercapture = event => finishCardDrag(event,true);
 
-  byId('open').onclick = () => { if (canLeave()) requestFile('open'); };
+  byId('open').onclick = () => requestLeave('open');
   byId('save').onclick = () => { if (file && validDraft()) requestFile('save',{file}); };
-  byId('close').onclick = close;
-  dialog.addEventListener('cancel',event=>{ event.preventDefault(); close(); });
+  byId('close').onclick = () => requestLeave('close');
+  byId('decision-stay').onclick = () => {
+    const action = leaveAction;
+    clearDecision();
+    if (action) byId(action).focus({preventScroll:true});
+  };
+  byId('decision-save').onclick = () => {
+    if (leaveAction && validDraft() && requestFile('save',{file},leaveAction)) clearDecision();
+  };
+  byId('decision-discard').onclick = () => {
+    const action = leaveAction;
+    clearDecision();
+    if (action==='close') file = copy(baseline);
+    if (action) leave(action);
+  };
+  dialog.addEventListener('cancel',event=>{
+    event.preventDefault();
+    if (leaveAction) byId('decision-stay').onclick();
+    else requestLeave('close');
+  });
   byId('revert').onclick = () => {
     file = copy(baseline);
     showDocument();
@@ -380,5 +434,9 @@ window.sceneFile = (() => {
     changed();
   };
 
-  return {open,receive,blockClose:()=>dialog.open&&!canLeave()};
+  return {open,receive,blockClose:()=>{
+    if (!dialog.open || (!pending && !hasUnsaved())) return false;
+    requestLeave('close');
+    return true;
+  }};
 })();

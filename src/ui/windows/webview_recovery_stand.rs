@@ -519,16 +519,26 @@ pub(super) fn exercise_profile_import(state: &State) -> Result<(), String> {
         let before = active_rgb().ok_or("Missing incumbent RGB")?;
         PROFILE_IMPORT_PATH.with(|slot| slot.replace(Some(path.clone())));
         if let Some(view) = &view {
-            wait(state, &format!("{case} WebView2 Open enabled"), || {
+            wait(state, &format!("{case} WebView2 Settings enabled"), || {
                 eval(
                     view,
-                    "!!state&&!state.pending&&!busy()&&!!document.querySelector('.native-project-actions [data-action=open]:enabled')",
+                    "!!state&&!state.pending&&!busy()&&!!document.querySelector('nav [data-view=settings]')",
                 )
                 .as_deref()
                     == Ok("true")
             })
             .map_err(diagnostics)?;
-            click_import_control(view, ".native-project-actions [data-action=open]")?;
+            click_import_control(view, "nav [data-view=settings]")?;
+            wait(state, &format!("{case} WebView2 Open enabled"), || {
+                eval(
+                    view,
+                    "!!state&&!state.pending&&!busy()&&!!document.querySelector('#profile-settings [data-action=open]:enabled')",
+                )
+                .as_deref()
+                    == Ok("true")
+            })
+            .map_err(diagnostics)?;
+            click_import_control(view, "#profile-settings [data-action=open]")?;
         } else {
             unsafe { SendMessageW(hwnd, WM_COMMAND, OPEN as usize, 0) };
         }

@@ -14,8 +14,8 @@
   <h2 id="scene-file-title" data-en="Portable scene">Переносимая сцена</h2>
   <p id="scene-file-scope" data-en="The file includes the name, canvas size, layers, and device display and strip assignments. Device data and connections stay in the profile. Opening a file shows a preview.">В файл входят название, размер холста, слои и назначения дисплея и ленты. Привязки и данные устройств остаются в профиле. Открытый файл показывается в предпросмотре.</p>
   <div class="scene-file-actions">
-    <button class="button" id="scene-file-open" data-en="Open file…">Открыть файл…</button>
-    <button class="button primary" id="scene-file-save" aria-describedby="scene-file-scope" data-en="Save file…">Сохранить файл…</button>
+    <button class="button" id="scene-file-open" data-en="Open scene file…">Открыть файл сцены…</button>
+    <button class="button primary" id="scene-file-save" aria-describedby="scene-file-scope" data-en="Save scene file…">Сохранить файл сцены…</button>
   </div>
   <p id="scene-file-status" role="status"></p>
   <fieldset id="scene-file-controls">
@@ -41,7 +41,7 @@
         </div>
       </div>
       <div class="scene-file-fields">
-        <label for="scene-file-name" data-en="Name">Название</label><input id="scene-file-name" type="text" maxlength="48">
+        <label for="scene-file-name" data-en="Name inside the file">Название внутри файла</label><input id="scene-file-name" type="text" maxlength="48">
         <h3 data-en="Layers">Слои</h3>
         <div id="scene-file-layers"></div>
         <button class="button" id="scene-file-add-color" data-en="Add color">Добавить цвет</button>
@@ -65,13 +65,21 @@
       </div>
     </div>
   </fieldset>
+  <section id="scene-file-decision" aria-labelledby="scene-file-decision-message" hidden>
+    <p id="scene-file-decision-message"></p>
+    <div class="dialog-actions">
+      <button type="button" class="button primary" id="scene-file-decision-save" data-en="Save and continue">Сохранить и продолжить</button>
+      <button type="button" class="button" id="scene-file-decision-discard" data-en="Discard and continue">Отбросить правки</button>
+      <button type="button" class="button" id="scene-file-decision-stay" data-en="Keep editing">Остаться в редакторе</button>
+    </div>
+  </section>
   <div class="dialog-actions">
     <button class="button" id="scene-file-revert" data-en="Discard changes">Отменить правки</button>
     <button class="button" id="scene-file-close" data-en="Close">Закрыть</button>
   </div>
 </dialog>
 <script src="scene-file.js"></script>
-<div class="shell"><header class="topbar"><div class="project-context"><span data-en="Local profile">Локальный профиль</span><small>Prismestra</small></div><div class="breadcrumb" id="breadcrumb" hidden data-en="Scenes">Библиотека</div><span class="save-status" id="save-status" data-en="Connecting…">Подключение…</span></header><section id="native-error" class="notice" role="alert" hidden></section><p id="startup-profile-repair" class="notice" role="status" hidden></p><main id="main"></main></div>
+<div class="shell"><header class="topbar"><div class="breadcrumb" id="breadcrumb" hidden data-en="Scenes">Библиотека</div><span class="save-status" id="save-status" data-en="Connecting…">Подключение…</span></header><section id="native-error" class="notice" role="alert" hidden></section><p id="startup-profile-repair" class="notice" role="status" hidden></p><main id="main"></main></div>
 <dialog id="output-map" aria-labelledby="output-map-title" aria-describedby="output-map-description output-map-mode output-map-connection output-map-status">
   <h2 id="output-map-title" data-en="Inspect LED map">Проверка LED-карты</h2>
   <p id="output-map-description"></p>
