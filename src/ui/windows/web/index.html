@@ -176,6 +176,18 @@
   </form>
 </dialog>
 <script src="argb-channel.js"></script>
+<dialog id="recovery-journal-dialog" aria-labelledby="journal-title" aria-describedby="journal-scope">
+  <h2 id="journal-title" tabindex="-1" data-en="Recovery journal">Журнал восстановления</h2>
+  <p id="journal-scope" class="muted"></p>
+  <div class="dialog-actions">
+    <button class="button" type="button" id="journal-all" data-action="recovery-journal-all" data-en="All outputs" hidden>Все выходы</button>
+    <button class="button" type="button" id="journal-refresh" data-action="recovery-journal-refresh" data-en="Refresh">Обновить</button>
+    <button class="button" type="button" data-action="recovery-journal-close" data-en="Close">Закрыть</button>
+  </div>
+  <p id="journal-status" class="parameter-note" role="status" aria-atomic="true"></p>
+  <p class="parameter-note" data-en="Older records without a verified output binding are omitted.">Старые записи без подтверждённой привязки пропускаются.</p>
+  <ul id="journal-entries" role="list"></ul>
+</dialog>
 <footer class="player" aria-label="Воспроизведение сцены" data-en-aria-label="Scene playback">
   <div id="draft-feedback" class="notice" hidden>
     <p id="draft-feedback-message" role="status" aria-atomic="true"></p>
@@ -188,7 +200,12 @@
   </div>
   <button class="player-scene" id="open-active" title="Открыть запущенную сцену" data-en-title="Open the active scene"><canvas id="player-art" width="32" height="24" hidden aria-hidden="true"></canvas><span><strong id="player-name"></strong><small id="player-status"></small></span></button>
   <div class="transport"><button class="button" id="play" data-en="Turn lights off">Выключить свет</button></div>
-  <label class="master-brightness"><span id="sun-icon"></span><input id="master-brightness" type="range" min="0" max="100" aria-label="Яркость сцены (черновик)" data-en-aria-label="Scene brightness (draft)"><output id="master-value"></output></label><button class="button primary" id="footer-apply" aria-describedby="draft-feedback-message" disabled data-en="Apply">Применить</button>
+  <label class="master-brightness"><span id="sun-icon"></span><input id="master-brightness" type="range" min="0" max="100" aria-label="Яркость активной сцены" data-en-aria-label="Active scene brightness"><output id="master-value"></output></label>
+  <div class="footer-actions">
+    <button class="button" id="scene-undo" aria-describedby="scene-undo-status" hidden>Вернуть сцену</button>
+    <button class="button primary" id="footer-apply" aria-describedby="draft-feedback-message scene-undo-status" disabled data-en="Apply">Применить</button>
+  </div>
+  <span id="scene-undo-status" class="sr-only" role="status" aria-atomic="true"></span>
 </footer>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <div id="device-discovery-announcement" class="sr-only" role="status" aria-atomic="true"></div>

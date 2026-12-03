@@ -30,7 +30,7 @@ pub struct View {
     pub error: Option<String>,
     pub temperature_ready: bool,
     pub autonomous_rgb: bool,
-    document_revision: u64,
+    pub(crate) document_revision: u64,
 }
 impl View {
     pub(crate) fn capture(runtime: &Runtime, old: Option<&Self>) -> Arc<Self> {

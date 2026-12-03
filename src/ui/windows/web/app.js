@@ -194,8 +194,9 @@ const libraryPageSize = 24;
 let libraryLimit = libraryPageSize, libraryEffect = '';
 let sceneActivation = null, sceneActivationRequest = 0, editorSceneResult = null;
 let activeBrightnessDraft = null;
+let consumedSceneUndo = null, sceneUndoNotice = null;
 let acceptedOutputScene = null;
-let deviceInspection = null;
+let deviceInspection = null, deviceRemovalAnnouncement = null;
 let visibleCandidateIds = new Set();
 const outputRetries = new Map();
 let retryRequest = 0;
@@ -407,8 +408,10 @@ function footerCommand() {
   return nativeAction(view==='schedule'?applySchedule:saveSensor);
  }
  if(view==='settings')return settingsCommand();
- if(view==='library')return activeBrightnessDraft?{op:'apply_active_brightness'}:null;
- if(view==='editor')return placementDirty()?{op:'apply_document'}:applyNeeded()?{op:'apply_scene'}:null;
+ if(view==='editor'&&placementDirty())return {op:'apply_document'};
+ if(activeBrightnessAvailable()&&activeBrightnessDraft)return {op:'apply_active_brightness'};
+ if(view==='library')return null;
+ if(view==='editor')return applyNeeded()?{op:'apply_scene'}:null;
  const editor=state.editor;
  if(editor?.page!==view||!(editor.dirty||currentGenericStages().length))return null;
  if(outputPage(view)&&(detachedOutputEdits()||fieldTarget(renderedOutputEditor)!==fieldTarget(editor)))return null;
@@ -416,6 +419,16 @@ function footerCommand() {
  return {op:'apply_fields'};
 }
 const preferenceValue = key => formStages.get(stageKey('preference',key))?.value;
+function languagePreferenceStatus() {
+ if(preferenceValue('language')!==undefined){
+  return settingsInFlight==='set_ui_language'?ui('Сохраняем язык…','Saving language…'):
+   ui('Язык ещё не сохранён. Нажмите «Применить». Интерфейс сменит язык после полного перезапуска.',
+    'Language is not saved yet. Select Apply. The interface will switch after a full restart.');
+ }
+ return state.preferredUiLanguage!==uiLanguage?
+  ui('Язык сохранён. Полностью выйдите из Prismestra и запустите её снова.','Language saved. Exit Prismestra completely and reopen it.'):
+  ui('Текущий язык редактора.','Current editor language.');
+}
 function stagePreference(key,value,confirmed) {
  const stage=stageKey('preference',key);
  if(value===confirmed)formStages.delete(stage);
@@ -650,11 +663,14 @@ function syncControls(keepRetryFocus) {
  });
  document.querySelectorAll('[data-native-control]').forEach(node=>node.disabled=nativeControlDisabled(node));
  const copyOutput=$('[data-copy-output]');if(copyOutput)copyOutput.disabled=closing||!!pendingView||commandPending;
+ if(recoveryJournal){
+  if(state?.recoveryJournal!==true||recoveryJournal.profile!==state.profileRevision)closeRecoveryJournal();
+  else if(!same(recoveryJournal.scope,recoveryJournalScope()))requestRecoveryJournal();
+ }
  document.querySelectorAll('[data-local-discard]').forEach(node=>{node.hidden=!currentPageStaged();node.disabled=closing||commandPending;});
  const masterBrightness=$('#master-brightness');
- masterBrightness.disabled=busy()||!draft||!['editor','library'].includes(view)||
-  (view==='library'&&typeof state?.profileRevision!=='string');
- masterBrightness.setAttribute('aria-label',view==='library'?ui('Яркость активной сцены','Active scene brightness'):ui('Яркость сцены (черновик)','Scene brightness (draft)'));
+ masterBrightness.disabled=busy()||!activeBrightnessAvailable()||placementDirty();
+ masterBrightness.setAttribute('aria-label',ui('Яркость активной сцены','Active scene brightness'));
  const footerApply=$('#footer-apply');
  const command=footerCommand();
  footerApply.textContent=ui('Применить','Apply');
@@ -663,11 +679,17 @@ function syncControls(keepRetryFocus) {
   command?.op==='apply_scene'?ui('Применить сцену','Apply scene'):
   ui('Применить изменения в открытом разделе','Apply changes on this page');
  footerApply.disabled=!command;
+ const languageStatus=$('#ui-language-status');
+ if(view==='settings'&&state&&languageStatus){
+  const text=languagePreferenceStatus();
+  if(languageStatus.textContent!==text)languageStatus.textContent=text;
+ }
  const startup=$('#sign-in-startup');
  if(startup&&view==='settings')startup.disabled=busy()||!!settingsInFlight||state?.signInStartup?.pending||typeof state?.signInStartup?.enabled!=='boolean';
  $('#play').disabled=busy();
  const light=!!(state?.groups?.pc||state?.groups?.door);$('#play').textContent=light?ui('Выключить свет','Turn lights off'):ui('Включить свет','Turn lights on');
- $('#player-name').textContent=state?effectLabel(state.scene.effect):'Prismestra';
+ const brightnessScene=activeBrightnessDraft&&state.library.find(entry=>entry.id===state.activeSceneId);
+ $('#player-name').textContent=brightnessScene?sceneLabel(brightnessScene):state?effectLabel(state.scene.effect):'Prismestra';
  const startupStatus=english?englishStartupStatus.get(state?.startupStatus):null;
  const playerStatus=$('#player-status');
  const runtimeStatus=state?.status==='Сцена изменена и ещё не сохранена.'?'':state?.status;
@@ -677,6 +699,8 @@ function syncControls(keepRetryFocus) {
  repairNotice.hidden=!profileRepair;
  playerStatus.textContent=profileRepair?ui('Предпросмотр','Preview'):startupStatus||runtimeStatusText(runtimeStatus)
   ||(state?'':ui('Подключение к приложению…','Connecting to the app…'));
+ const footerActionStatus=syncSceneUndo();
+ if(footerActionStatus)playerStatus.textContent=footerActionStatus;
  playerStatus.title=playerStatus.textContent;
  const runtimeDetail=$('#native-runtime-detail');
  if(runtimeDetail){
@@ -732,7 +756,7 @@ function syncControls(keepRetryFocus) {
   if(emptySearch.textContent!==message)emptySearch.textContent=message;
  }
  $('#save-status').textContent=busy()&&state?ui('Выполняется…','Working…'):state?.dirty?ui('Профиль изменён','Profile modified'):ui('Локальный профиль','Local profile');
- const brightness=view==='library'?(activeBrightnessDraft?.brightness??state?.scene.brightness):draft?.brightness;
+ const brightness=activeBrightnessDraft?.brightness??state?.scene.brightness;
  if(brightness!==undefined){masterBrightness.value=brightness;$('#master-value').textContent=brightness+'%';}
  if(editorSceneResult&&!same(editorSceneResult.scene,draft))editorSceneResult=null;
  const status=$('.scene-status');
@@ -1324,6 +1348,7 @@ function nativeProperties() {
   ? `<button id="open-argb" class="button" data-action="open-argb" data-mutation>${ui('Каналы ARGB','ARGB channels')}</button>` : '';
  const repair=state.devices.some(device=>device.id===editor.deviceId)
   ? `<button class="button" data-view="connections" data-connection-device="${esc(editor.deviceId)}" data-mutation ${disabled()}>${binding==='unbound'?ui('Настроить привязку','Set up binding'):ui('Открыть подключение устройства','Open device connection')}</button>` : '';
+ const journal=view==='devices'&&journalDevice(editor.deviceId)?recoveryJournalButton(editor.deviceId):'';
  const copy=view==='devices'&&repair
   ? `<button class="button" data-action="copy-output-status" data-copy-output="${esc(editor.deviceId)}">${ui('Скопировать статус','Copy status')}</button><span id="output-copy-result" class="muted" role="status"></span>` : '';
  const target = view==='temperatures'&&!editor.targets.length
@@ -1338,7 +1363,7 @@ function nativeProperties() {
   ? `<details id="native-runtime-diagnostics" ${state.detail?'':'hidden'}><summary>Technical details</summary><p id="native-runtime-detail">${esc(outputDetail(state.detail||''))}</p></details>`
   : `<p class="parameter-note" id="native-runtime-detail"${view==='devices'?'':' role="status"'}>${esc(outputDetail(state.detail||''))}</p>`;
  const empty=view==='temperatures'?'' : `<p class="muted">${ui('Параметров объекта нет.','No settings for this item.')}</p>`;
- return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}${management}</div>
+ return `<section class="native-properties"><div class="native-inline">${target}${repair}${argb}${copy}${journal}${management}</div>
   <div class="parameter-panel">${bindingHint?`<p id="device-binding-hint" class="parameter-note" role="status">${bindingHint}</p>`:''}${diagnostics}${view==='temperatures'?temperatureNotice():''}<div class="native-form">${fields||empty}</div>
   <div class="native-property-actions">${action(ui('Отменить изменения','Discard changes'),'revert-document')}${view==='lcd'?'':action(ui('Повторить','Retry'),'retry-document')}</div>${technicalId}</div>
  </section>${remaining&&(view!=='lcd'||remaining.fields.length||remaining.actions.length||remaining.notes.length||remaining.notice)?renderNativeForm(remaining):''}`;
@@ -1653,8 +1678,20 @@ async function copyOutputStatus(id) {
  }
 }
 function syncDeviceAnnouncement() {
- if(view!=='devices')deviceInspection=null;
+ if(view!=='devices'){
+  deviceInspection=null;
+  deviceRemovalAnnouncement=null;
+ }
  const region=$('#device-status-announcement');
+ if(deviceRemovalAnnouncement){
+  const devices=state.editor?.page==='devices'?(state.draftDevices??state.devices):state.devices;
+  if(devices.some(device=>device.id===deviceRemovalAnnouncement.id))deviceRemovalAnnouncement=null;
+  else {
+   const {text}=deviceRemovalAnnouncement;
+   if(region.textContent!==text)region.textContent=text;
+   return;
+  }
+ }
  const focus=document.activeElement;
  const selected=state?.editor?.page==='devices' && state.draftDevices?.[state.editor.index]?.id;
  const id=deviceInspection?.id;
@@ -1752,14 +1789,141 @@ function renderDevices(candidates) {
  const description=firstSetup
   ? (candidates.length===1?ui('Prismestra добавляет найденное устройство в профиль.','Prismestra is adding the device to this profile.'):ui('Prismestra добавляет найденные устройства в профиль.','Prismestra is adding the devices to this profile.'))
   : ui('Изменения действуют после «Применить». Профиль сохраняется отдельно.','Choose Apply to use your changes. The profile is saved separately.');
+ const editor=state.editor?.page==='devices'?state.editor:null;
+ const inspected=editor?.deviceId??(editor?(state.draftDevices??state.devices)[editor.index]?.id:null);
  return heading(pages.devices,description,shortcuts)
   + startupSearchSummary
   + `<p id="startup-discovery-help" class="device-summary" hidden>${ui('OpenRGB не определил тип одного из устройств. Проверьте, есть ли подходящий тип в «Добавить устройство». После применения можно настроить привязку в «Подключениях».','OpenRGB could not identify a device type. Look for a matching type under Add device. After applying it, configure the binding in Connections.')}</p>`
   + `<div class="device-list">${entries}</div>`
-  + (firstSetup||emptySearch?'':`<div id="device-properties" style="margin-top:24px">${nativeProperties()}</div>`);
+  + (firstSetup||emptySearch?'':`<div id="device-properties"${inspected?` data-inspected-device="${esc(inspected)}"`:''} style="margin-top:24px">${nativeProperties()}</div>`);
 }
 function discoveredArgbRef(controller) {
  return state?.native&&typeof controller?.setupRef==='string'&&controller.setupRef?controller.setupRef:null;
+}
+let recoveryJournal = null, recoveryJournalSequence = 0;
+const recoveryJournalLimit = 48;
+const journalDate = new Intl.DateTimeFormat(english?'en':'ru', {dateStyle:'medium',timeStyle:'medium'});
+function journalDevice(id) {
+ return state?.devices.find(device=>device.id===id&&['canvas','ambient'].includes(device.role)&&
+  !['home_assistant','unsupported'].includes(device.driver?.type));
+}
+function recoveryJournalButton(device) {
+ return state?.recoveryJournal===true?
+  `<button class="button" id="open-recovery-journal" data-action="recovery-journal"${device===undefined?'':` data-journal-device="${esc(device)}"`}>${ui('Журнал восстановления','Recovery journal')}</button>`:'';
+}
+function openRecoveryJournal(button) {
+ if(closing||recoveryJournal||state?.recoveryJournal!==true)return;
+ const device=button.dataset.journalDevice;
+ if(device!==undefined&&!journalDevice(device))return;
+ recoveryJournal={device,profile:state.profileRevision,opener:button,pending:false,timer:null};
+ $('#recovery-journal-dialog').showModal();
+ $('#journal-title').focus();
+ requestRecoveryJournal();
+}
+function resetRecoveryJournal() {
+ if(!recoveryJournal)return;
+ const {opener,timer}=recoveryJournal;
+ clearTimeout(timer);
+ recoveryJournal=null;
+ if(closing)return;
+ if(opener.isConnected)opener.focus({preventScroll:true});
+ else restoreFocus('#open-recovery-journal');
+}
+function closeRecoveryJournal() {
+ if(!recoveryJournal)return;
+ $('#recovery-journal-dialog').close();
+ resetRecoveryJournal();
+}
+$('#recovery-journal-dialog').addEventListener('close',()=>{
+ if(!$('#recovery-journal-dialog').open)resetRecoveryJournal();
+});
+
+function recoveryJournalScope() {
+ const files=state?.profileFiles;
+ return files?[files.edited?.id??null,files.output?.id??null]:null;
+}
+function requestRecoveryJournal() {
+ const journal=recoveryJournal;
+ if(!journal||closing)return;
+ clearTimeout(journal.timer);
+ const device=journalDevice(journal.device);
+ $('#journal-scope').textContent=journal.device===undefined?ui('Все выходы','All outputs'):
+  device?deviceLabel(device,state.devices):ui('Выбранный выход','Selected output');
+ $('#journal-all').hidden=journal.device===undefined;
+ $('#journal-entries').innerHTML='';
+ journal.scope=recoveryJournalScope();
+ $('#journal-refresh').setAttribute('aria-disabled','true');
+ if(journal.scope&&journal.scope[0]!==journal.scope[1]){
+  journal.pending=false;
+  $('#journal-status').textContent=journal.scope[1]
+   ?ui('Журнал временно недоступен. Подсветка использует другой профиль.',
+    'The journal is temporarily unavailable. The lights are using a different profile.')
+   :ui('Журнал временно недоступен. Сначала примените профиль к выходам.',
+    'The journal is temporarily unavailable. Apply the profile to the outputs first.');
+  return;
+ }
+ const request=recoveryJournalSequence=recoveryJournalSequence%0xffffffff+1;
+ journal.request=request;
+ journal.pending=true;
+ $('#journal-status').textContent=ui('Читаем журнал…','Reading the journal…');
+ const payload={op:'recovery_journal',request};
+ if(journal.device!==undefined)payload.device=journal.device;
+ if(!send(payload)){
+  receiveRecoveryJournal({request,status:'unavailable'});
+ }else if(journal.pending){
+  journal.timer=setTimeout(()=>receiveRecoveryJournal({request,status:'unavailable'}),10000);
+ }
+}
+function receiveRecoveryJournal({request,status,entries,truncated}) {
+ const journal=recoveryJournal;
+ if(!journal?.pending||request!==journal.request||journal.profile!==state?.profileRevision||
+    !same(journal.scope,recoveryJournalScope()))return;
+ journal.pending=false;
+ clearTimeout(journal.timer);
+ $('#journal-refresh').setAttribute('aria-disabled','false');
+ const notices={
+  unavailable:ui('Журнал недоступен. Попробуйте обновить.','The journal is unavailable. Try refreshing.'),
+  busy:ui('Журнал занят. Попробуйте обновить.','The journal is busy. Try refreshing.'),
+  invalid_device:ui('Выход больше недоступен. Откройте журнал всех выходов.','That output is unavailable. Open the journal for all outputs.'),
+  stale:ui('Данные изменились во время чтения. Обновите журнал.','The data changed during the request. Refresh the journal.')
+ };
+ let message=Object.hasOwn(notices,status)?notices[status]:notices.unavailable;
+ if(status==='ok'&&Array.isArray(entries)){
+  const incidents=new Map();
+  let count=0;
+  for(const entry of entries.slice(0,recoveryJournalLimit)){
+   if(!entry||entry.attribution!=='verified'||!['frame_lost','frame_resumed'].includes(entry.event)||
+      typeof entry.incidentId!=='string'||
+      !Number.isSafeInteger(entry.occurredAtUtcMs)||Math.abs(entry.occurredAtUtcMs)>8640000000000000||
+      (journal.device!==undefined&&entry.deviceId!==journal.device))continue;
+   const device=journalDevice(entry.deviceId);
+   if(!device)continue;
+   const key=JSON.stringify([device.id,entry.incidentId]);
+   const incident=incidents.get(key)??{device,events:[]};
+   incident.events.push(entry);
+   incidents.set(key,incident);
+   count++;
+  }
+  $('#journal-entries').innerHTML=[...incidents.values()].map(({device,events})=>{
+   const label=deviceLabel(device,state.devices);
+   const transport=transportLabels.get(device.driver?.type)??ui('Неизвестный транспорт','Unknown transport');
+   const outcomes=events.map(entry=>{
+    const time=new Date(entry.occurredAtUtcMs);
+    const label=entry.event==='frame_lost'?ui('Передача прервалась','Frame delivery stopped'):
+     ui('Передача возобновилась','Frame delivery resumed');
+    const revision=/^[a-f0-9]{40}$/i.test(entry.revision??'')?entry.revision.slice(0,8):'';
+    const build=typeof entry.buildVersion==='string'&&entry.buildVersion?
+     `<small>${ui('Сборка','Build')} ${esc(entry.buildVersion)}${revision?` · ${esc(revision)}`:''}</small>`:'';
+    return `<li><strong>${label}</strong> <time datetime="${time.toISOString()}">${esc(journalDate.format(time))}</time>${build}</li>`;
+   }).join('');
+   const complete=events.some(entry=>entry.event==='frame_lost')&&events.some(entry=>entry.event==='frame_resumed');
+   return `<li class="journal-incident"><h3>${esc(label)}</h3><p class="muted">${esc(transport)} · <code>${esc(device.id)}</code></p>
+    <ul>${outcomes}</ul>${complete?'':`<p class="muted">${ui('Парного события в этой выборке нет.','The matching event is absent from these results.')}</p>`}</li>`;
+  }).join('');
+  message=count?ui(`Событий: ${count}.`,`Events: ${count}.`):ui('Событий восстановления не найдено.','No recovery events found.');
+  if(truncated===true)message+=' '+ui('Показана только последняя доступная часть журнала.','Only the most recent available part of the journal is shown.');
+ }
+ $('#journal-status').textContent=message;
 }
 function openArgbChannels(device,label,restoreFocus,returnToDiscovery,fallbackChannels) {
  window.argbChannel?.open(device,label,{
@@ -1803,6 +1967,7 @@ function renderNativeForm(form=nativeFormForView()) {
  // Connections lists applied devices in profile order before any monitor targets.
  const connectionDevice=typeof selected==='string'&&/^\d+$/.test(selected)?state.devices[Number(selected)]:null;
  const bleHelp=bleBindingMethod(connectionDevice?.driver?.type);
+ const journal=journalDevice(connectionDevice?.id)?recoveryJournalButton(connectionDevice.id):'';
  return `<section class="native-properties"><div class="parameter-panel">${notice}${sourceStatus}<div class="native-form">${form.fields.map((field,index)=>{
   const help=field.id===connectionEndpointField?bleHelp:'';
   const id='native-field-'+index,common=`id="${id}" data-native-field="${esc(field.id)}" data-native-kind="${esc(field.kind)}" data-native-control ${nativeControlDisabled({dataset:{nativeField:String(field.id)}})?'disabled':''} ${help?'aria-describedby="ble-connection-help"':''}`;
@@ -1820,7 +1985,7 @@ function renderNativeForm(form=nativeFormForView()) {
    return `<option value="${esc(choice.value)}" ${String(choice.value)===field.value?'selected':''}>${esc(label)}</option>`;
   }).join('')}</select>`:`<input ${common} type="${field.kind==='secret'?'password':'text'}" autocomplete="off" value="${field.kind==='secret'?'':esc(nativeValue(field))}">`;
   return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${help?`<small id="ble-connection-help">${help}</small>`:''}</div>`;
- }).join('')}</div>${bindingHelp}<div class="native-property-actions">${form.actions.filter(item=>
+ }).join('')}</div>${bindingHelp}<div class="native-property-actions">${journal}${form.actions.filter(item=>
   !((form.page==='schedule'&&item.id===applySchedule)||(form.page==='sources'&&item.id===saveSensor)||
     (form.page==='connections'&&(item.id===saveConnectionBinding||item.id===applySavedConnections)))).map(item=>nativeActionButton(form,item)).join('')}<button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить незавершённый ввод','Discard unfinished input')}</button></div>${notes}</div></section>`;
 }
@@ -1921,7 +2086,7 @@ function renderSettings() {
     <option value="en" lang="en" ${draftLanguage==='en'?'selected':''}>English</option>
     <option value="ru" lang="ru" ${draftLanguage==='ru'?'selected':''}>Русский</option>
    </select></div>
-   <p id="ui-language-status" class="parameter-note" role="status">${preference!==uiLanguage?ui('Язык сохранён. Полностью выйдите из Prismestra и запустите её снова.','Language saved. Exit Prismestra completely and reopen it.'):ui('Текущий язык редактора.','Current editor language.')}</p>
+   <p id="ui-language-status" class="parameter-note" role="status">${languagePreferenceStatus()}</p>
   </section>` : '';
  const schedule = state.schedule?.enabled
   ? (state.schedule.paused ? ui('Расписание на паузе','Schedule paused') : ui('Расписание активно','Schedule active'))
@@ -1929,7 +2094,7 @@ function renderSettings() {
  return heading(pages.settings,ui('Настройки приложения и профиля.','Application and profile settings.'))
   + `<div class="settings-sections">${renderProfileSettings()}${renderSignInStartup()}${language}
     <button class="button" data-action="discard-page-fields" data-local-discard ${currentPageStaged()?'':'hidden'}>${ui('Отменить изменения настроек','Discard settings changes')}</button>
-    <section class="parameter-panel"><h2>${ui('Диагностика','Diagnostics')}</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources',ui('Источники температур','Temperature sources'))}</div></section>
+    <section class="parameter-panel"><h2>${ui('Диагностика','Diagnostics')}</h2><div class="settings-links">${pageButton('temperatures')}${pageButton('connections')}${pageButton('sources',ui('Источники температур','Temperature sources'))}${recoveryJournalButton()}</div></section>
     <section class="parameter-panel"><h2>${ui('Алиса','Alice')}</h2><div class="settings-links"><button class="button" data-action="alice-open">${ui('Управление лампами','Lamp controls')}</button></div></section>
     <section class="parameter-panel"><h2>${ui('Расписание','Schedule')}</h2><p class="parameter-note">${schedule}</p><div class="settings-links">${pageButton('schedule',ui('Управлять расписанием','Manage schedule'))}</div></section>
   </div>`;
@@ -1957,6 +2122,30 @@ function pageHasEdits() {
   || (state?.editor?.page===view&&state.editor.dirty);
 }
 
+function recoverRemovedDeviceFocus(id,oldRows) {
+ if($(deviceFocusKey(id)))return false;
+ const index=oldRows.findIndex(row=>row.dataset.deviceId===id);
+ if(index<0)return false;
+ const label=oldRows[index].closest('.device')?.querySelector('h2')?.textContent;
+ deviceInspection=null;
+ const text=label
+  ?ui(`${label} больше не в списке устройств.`,`${label} is no longer in the device list.`)
+  :ui('Выход больше не в списке устройств.','The output is no longer in the device list.');
+ deviceRemovalAnnouncement={id,text};
+ const remaining=[...document.querySelectorAll('.device-list [data-device-id]')].filter(row=>!row.disabled);
+ const ids=new Set(remaining.map(row=>row.dataset.deviceId));
+ let neighbor;
+ for(let distance=1;distance<oldRows.length&&!neighbor;distance++){
+  const right=oldRows[index+distance]?.dataset.deviceId;
+  const left=oldRows[index-distance]?.dataset.deviceId;
+  if(ids.has(right))neighbor=right;
+  else if(ids.has(left))neighbor=left;
+ }
+ neighbor??=remaining[Math.min(index,remaining.length-1)]?.dataset.deviceId;
+ if(neighbor)restoreFocus(deviceFocusKey(neighbor),null,true);
+ else focusHeading(true);
+ return true;
+}
 function render() {
  if(deferRender())return;renderQueued=false;
  if(!busy()&&!pendingView&&!pageHasEdits()&&!outputPageAvailable(view)){
@@ -1964,6 +2153,8 @@ function render() {
   return;
  }
  const key=focusKey(),node=document.activeElement,selection=typeof node?.selectionStart==='number'?[node.selectionStart,node.selectionEnd]:null;
+ const focusedDevice=view==='devices'?(node?.dataset?.deviceId??node?.closest?.('#device-properties')?.dataset?.inspectedDevice):null;
+ const oldRows=focusedDevice?[...document.querySelectorAll('.device-list [data-device-id]')]:[];
  const headingFocused = node === $('#main h1');
  const returnKey = view==='settings' && headingFocused ? settingsFocusReturn : null;
  settingsFocusReturn = null;
@@ -1979,10 +2170,12 @@ function render() {
  if(view==='devices')window.outputMap?.mount(state,send,currentGenericStages);
  stopCardMotion();syncPlacementPreview();syncControls(node?.dataset?.outputRetry);paintPreview();paintLibraryPreviews();
  if(placementOpen)paintPlacement();
- if(returnKey)restoreFocus(returnKey,null,true);
- else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
- else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
- else restoreFocus(key,selection);
+ if(!focusedDevice||!recoverRemovedDeviceFocus(focusedDevice,oldRows)){
+  if(returnKey)restoreFocus(returnKey,null,true);
+  else if(headingFocused || (node?.dataset?.field && detachedOutputEdits()))focusHeading();
+  else if(hiddenNavFocused)$('nav [data-view="devices"]')?.focus({preventScroll:true});
+  else restoreFocus(key,selection,view==='devices'&&!!node?.dataset?.deviceId);
+ }
  syncCardMotion();
  syncEditorPreview();
  announceDeviceDiscovery(candidates);
@@ -2000,20 +2193,28 @@ function flushPreview(force=false) {
 }
 function requestPreview() {if(closing)return;previewQueued=true;clearTimeout(previewTimer);previewTimer=setTimeout(()=>flushPreview(),90);}
 function editDraft() {syncControls();requestPreview();}
-let paintedFooterFrame;
+let paintedFooterFrame, paintedFooterBrightness;
 function paintFooterPreview() {
- const next=state?.footerPreview;
- if(next===paintedFooterFrame)return;
- paintedFooterFrame=next;
+ const full=activeBrightnessDraft&&state.footerPreviewFull;
+ const next=full||state?.footerPreview;
+ const brightness=full?activeBrightnessDraft.brightness/100:1;
+ if(next===paintedFooterFrame&&brightness===paintedFooterBrightness)return;
+ paintedFooterFrame=next;paintedFooterBrightness=brightness;
  const canvas=$('#player-art');
- canvas.hidden=!paintPixels(canvas,next);
+ canvas.hidden=!paintPixels(canvas,next,brightness);
 }
-function paintPixels(canvas,pixelsFrame) {
+function paintPixels(canvas,pixelsFrame,brightness=1) {
  if(!canvas || !pixelsFrame || !Number.isInteger(pixelsFrame.width)||!Number.isInteger(pixelsFrame.height)||pixelsFrame.width<1||pixelsFrame.height<1||pixelsFrame.width*pixelsFrame.height>1048576||!Array.isArray(pixelsFrame.colors)||pixelsFrame.colors.length!==pixelsFrame.width*pixelsFrame.height)return;
  if(canvas.width!==pixelsFrame.width)canvas.width=pixelsFrame.width;
  if(canvas.height!==pixelsFrame.height)canvas.height=pixelsFrame.height;
  const ctx=canvas.getContext('2d'),pixels=ctx.createImageData(pixelsFrame.width,pixelsFrame.height);
- pixelsFrame.colors.forEach((c,i)=>{pixels.data[i*4]=(c>>>16)&255;pixels.data[i*4+1]=(c>>>8)&255;pixels.data[i*4+2]=c&255;pixels.data[i*4+3]=255;});ctx.putImageData(pixels,0,0);
+ pixelsFrame.colors.forEach((c,i)=>{
+  pixels.data[i*4]=((c>>>16)&255)*brightness;
+  pixels.data[i*4+1]=((c>>>8)&255)*brightness;
+  pixels.data[i*4+2]=(c&255)*brightness;
+  pixels.data[i*4+3]=255;
+ });
+ ctx.putImageData(pixels,0,0);
  return true;
 }
 function paintPreview() {paintPixels($('#stage'),frame);}
@@ -2329,6 +2530,7 @@ function confirmDraftSwitch(target, name, displayName) {
 }
 function activateScene(scene,entry=null,editor=false) {
  if(busy())return;
+ sceneUndoNotice=null;
  const request=++sceneActivationRequest;
  const submitted=clone(scene);
  const command={op:'apply_scene',scene:submitted,request};
@@ -2343,6 +2545,9 @@ function activateScene(scene,entry=null,editor=false) {
  if(editor)editorSceneResult=null;
  syncControls();
 }
+function activeBrightnessAvailable() {
+ return ['editor','library'].includes(view)&&typeof state?.profileRevision==='string';
+}
 function activeBrightnessMatches(edit) {
  return state?.profileRevision===edit.profileRevision&&(state.activeSceneId??null)===edit.id&&same(state.scene,edit.base);
 }
@@ -2354,6 +2559,50 @@ function applyActiveBrightness() {
   expected_id:edit.id,profile_revision:edit.profileRevision}))return;
  if(sceneActivation?.id)syncSceneActivation(sceneActivation.id,null);
  sceneActivation={request,pending:true,activeBrightness:true,profileRevision:edit.profileRevision,scene:{...edit.base,brightness:edit.brightness}};
+ syncControls();
+}
+function availableSceneUndo() {
+ const undo=state?.sceneUndo;
+ if(!undo||typeof undo.token!=='string'||!undo.token||typeof undo.revision!=='string'||!undo.revision||
+    !['scene','brightness'].includes(undo.kind))return null;
+ return consumedSceneUndo?.token===undo.token&&consumedSceneUndo.profile===state.profileRevision?null:undo;
+}
+function syncSceneUndo() {
+ const controls=$('#scene-undo');
+ const visible=['editor','library'].includes(view);
+ const undo=availableSceneUndo();
+ const pending=sceneActivation?.undo;
+ const cancel=!!activeBrightnessDraft;
+ controls.hidden=!visible||!(cancel||undo||pending);
+ if(controls.hidden&&document.activeElement===controls)$('#open-active').focus({preventScroll:true});
+ controls.setAttribute('aria-disabled',String(!!busy()));
+ controls.textContent=pending?ui('Возвращаем…','Restoring…'):cancel?ui('Отменить правку яркости','Discard brightness edit'):
+  undo?.kind==='brightness'?ui('Вернуть яркость','Restore brightness'):ui('Вернуть сцену','Restore scene');
+ if(sceneUndoNotice&&(sceneUndoNotice.profile!==state?.profileRevision||
+    state.sceneUndo&&state.sceneUndo.token!==sceneUndoNotice.token))sceneUndoNotice=null;
+ const status=!visible?'':pending?ui('Возвращаем предыдущее состояние…','Restoring the previous state…'):
+  sceneActivation?.activeBrightness?ui('Применяем яркость активной сцены…','Applying active scene brightness…'):
+  cancel?ui('Предпросмотр яркости активной сцены. Изменение ещё не применено.','Active scene brightness preview. The change is not applied.'):
+  sceneUndoNotice?.text??'';
+ const live=$('#scene-undo-status');
+ if(live.textContent!==status)live.textContent=status;
+ return status;
+}
+function undoSceneChange() {
+ if(busy()||!['editor','library'].includes(view))return;
+ if(activeBrightnessDraft){
+  activeBrightnessDraft=null;
+  sceneUndoNotice=null;
+  syncControls();
+  return;
+ }
+ const undo=availableSceneUndo();
+ if(!undo)return;
+ const request=++sceneActivationRequest;
+ if(!send({op:'undo_active_scene',request,token:undo.token,expectedRevision:undo.revision}))return;
+ if(sceneActivation?.id)syncSceneActivation(sceneActivation.id,null);
+ sceneUndoNotice=null;
+ sceneActivation={request,pending:true,undo,profileRevision:state.profileRevision};
  syncControls();
 }
 function sceneActivationMessage(result) {
@@ -2382,6 +2631,21 @@ function syncSceneActivation(id,result) {
 }
 function receiveSceneActivation({request,status,output,message,lamp}) {
  if(!sceneActivation?.pending||request!==sceneActivation.request)return;
+ if(sceneActivation.undo){
+  if(status!=='applied'&&status!=='failed')return;
+  const {undo,profileRevision:profile}=sceneActivation;
+  sceneActivation=null;
+  if(profile===state.profileRevision){
+   const brightness=undo.kind==='brightness';
+   if(status==='applied')consumedSceneUndo={profile,token:undo.token};
+   sceneUndoNotice={profile,token:undo.token,text:status==='failed'
+    ?ui('Не удалось вернуть предыдущее состояние.','Could not restore the previous state.')
+    :brightness?ui('Предыдущая яркость восстановлена.','Previous brightness restored.')
+     :ui('Предыдущая сцена восстановлена.','Previous scene restored.')};
+  }
+  syncControls();
+  return;
+ }
  if(status==='applied'&&['active_rgb','no_active_rgb'].includes(output)&&sceneActivation.profileRevision===state.profileRevision){
   acceptedOutputScene={profile:state.profileRevision,scene:sceneActivation.scene};
  }
@@ -2491,7 +2755,7 @@ function receiveSceneLamp({request,message}) {
  syncControls();
 }
 function applyEditorScene() {
- if(!draft||placementDirty())return;
+ if(!draft||placementDirty()||activeBrightnessDraft)return;
  const entry=savedDraft();
  activateScene(draft,state?.native&&entry?.aliceLamp?entry:null,true);
 }
@@ -2534,6 +2798,7 @@ window.prismestraReceive = message => {
   if(message.kind==='canvas_device_preview'){receivePlacementPreview(message);return;}
   if(message.kind==='argb_channels'||message.kind==='argb_channel_saved'){window.argbChannel?.receive(message);return;}
   if(message.kind==='output_retry'){receiveOutputRetry(message);return;}
+  if(message.kind==='recovery_journal'){receiveRecoveryJournal(message);return;}
   if(message.kind==='scene_activation'){receiveSceneActivation(message);return;}
   if(message.kind==='card_preview'){
    if(message.poster===true)receiveCardPoster(message);
@@ -2647,7 +2912,8 @@ window.prismestraReceive = message => {
      (Object.hasOwn(message.state,'unconfiguredArgb')&&!same(state.unconfiguredArgb,message.state.unconfiguredArgb)) ||
     (Object.hasOwn(message.state,'argbDevice')&&state.argbDevice!==message.state.argbDevice)
    );
-   const nativeFormChanged=(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
+   const journalChanged=Object.hasOwn(message.state,'recoveryJournal')&&state.recoveryJournal!==message.state.recoveryJournal;
+   const nativeFormChanged=journalChanged||(Object.hasOwn(message.state,'nativeForm')&&!same(state.nativeForm,message.state.nativeForm))||(Object.hasOwn(message.state,'nativeAux')&&!same(state.nativeAux,message.state.nativeAux));
    const temperatureChanged=['temperatures','sources'].includes(view)&&Object.hasOwn(message.state,'temperatureStatus')
     && !same(state.temperatureStatus,message.state.temperatureStatus);
    const lcdTemperatureChanged=view==='lcd'&&Object.hasOwn(message.state,'lcdTemperature')&&
@@ -2657,7 +2923,10 @@ window.prismestraReceive = message => {
     (Object.hasOwn(message.state,'activeSceneId')&&state.activeSceneId!==message.state.activeSceneId)||
     appliedSceneChanged);
    if(message.state.deviceActivity&&retryScope()!==message.state.deviceActivity.retryScope)outputRetries.clear();
-   if(appliedSceneChanged&&!Object.hasOwn(message.state,'footerPreview'))state.footerPreview=null;
+   if(appliedSceneChanged){
+    if(!Object.hasOwn(message.state,'footerPreview'))state.footerPreview=null;
+    if(!Object.hasOwn(message.state,'footerPreviewFull'))state.footerPreviewFull=null;
+   }
    Object.assign(state,message.state);
    if(pendingDraftFault())captureDraftError(state.error,true);
    reconcileSceneLamp();
@@ -2876,12 +3145,25 @@ document.addEventListener('click',event=>{
    const id=b.dataset.deviceId;
    if(selectTarget({op:'select_device',id})){
     deviceInspection={id,status:null};
+    deviceRemovalAnnouncement=null;
     syncDeviceAnnouncement();
    }
   }
   return;
  }
  switch(b.dataset.action){
+ case 'recovery-journal':openRecoveryJournal(b);break;
+ case 'recovery-journal-refresh':
+  if(recoveryJournal&&!recoveryJournal.pending)requestRecoveryJournal();
+  break;
+ case 'recovery-journal-all':
+  if(recoveryJournal&&recoveryJournal.device!==undefined){
+   recoveryJournal.device=undefined;
+   $('#journal-refresh').focus();
+   requestRecoveryJournal();
+  }
+  break;
+ case 'recovery-journal-close':closeRecoveryJournal();break;
  case 'copy-output-status':void copyOutputStatus(b.dataset.copyOutput);break;
  case 'alice-open':openAlice();break;
  case 'alice-close':$('#alice-dialog').close();break;
@@ -3023,17 +3305,9 @@ document.addEventListener('input',event=>{
  if(input.id==='master-brightness'){
   const brightness=Number(input.value);
   if(!Number.isInteger(brightness)||brightness<0||brightness>100)return;
-  if(view==='library'){
-   if(typeof state.profileRevision!=='string')return;
-   activeBrightnessDraft=brightness===state.scene.brightness?null:{brightness,base:clone(state.scene),id:state.activeSceneId??null,profileRevision:state.profileRevision};
-   syncControls();
-   return;
-  }
-  if(view!=='editor')return;
-  draft.brightness=brightness;
-  const slider=$('[data-param="brightness"]');
-  if(slider){slider.value=brightness;document.getElementById('value-brightness').textContent=brightness+'%';}
-  editDraft();
+  if(busy()||!activeBrightnessAvailable()||placementDirty())return;
+  activeBrightnessDraft=brightness===state.scene.brightness?null:{brightness,base:clone(state.scene),id:state.activeSceneId??null,profileRevision:state.profileRevision};
+  syncControls();
  }
 });
 document.addEventListener('change',event=>{
@@ -3100,6 +3374,7 @@ document.addEventListener('change',event=>{
  if(input.hasAttribute('data-target')){
   if(input.value!=='' && selectTarget({op:'select_item',index:+input.value},input)){
    deviceInspection=null;
+   deviceRemovalAnnouncement=null;
    syncDeviceAnnouncement();
   }
   return;
@@ -3134,6 +3409,7 @@ function applyFooter() {
  sendDraftAction(command.op);
 }
 $('#footer-apply').onclick=applyFooter;
+$('#scene-undo').onclick=undoSceneChange;
 $('#open-active').onclick=openActiveScene;
 $('.brand').onclick=event=>{event.preventDefault();changeView('library');};
 $('#sun-icon').innerHTML=icon('sun');

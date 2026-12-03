@@ -828,6 +828,17 @@ console.log('PASS: targeted OpenRGB retry, duplicate click suppression, isolated
  updateDeviceStatus('Недоступно','Выключено');
  assert.equal(announcements.length,2,'Status changes outside the inspection stay silent');
  vm.runInContext('deviceInspection=null',context);
+ const removedText='WLED больше не в списке устройств.';
+ context.withoutOutput={...deviceSnapshot,devices:[other],draftDevices:[other]};
+ context.withOutput=deviceSnapshot;
+ context.repeatedRemovalFixture={id:wled.id,text:removedText};
+ for(let i=0;i<2;i++){
+  vm.runInContext('view="devices";state=withoutOutput;deviceRemovalAnnouncement=repeatedRemovalFixture;syncDeviceAnnouncement()',context);
+  assert.equal(announcements.at(-1),removedText);
+  vm.runInContext('state=withOutput;syncDeviceAnnouncement()',context);
+  assert.equal(live.textContent,'','a returning device resets the announcement');
+ }
+ assert.deepEqual(announcements.slice(2),[removedText,removedText]);
  console.log('PASS: selected device status changes only, spoken description, and logical focus return');
 }
 
@@ -1654,8 +1665,60 @@ console.log('PASS: scene activation survives an unrelated error, ignores stale r
  receiveDeviceState('status',{scene:breathing,activeSceneId:'other'});
  assert.equal(find('#master-brightness').value,34);
  assert.equal(find('#footer-apply').disabled,true,'a changed active scene invalidates the old edit');
+
+ const footerFrame={width:1,height:1,colors:[0]};
+ const fullFrame={width:1,height:1,colors:[0x804020]};
+ const restore={token:'undo-fixture',revision:'applied-2',kind:'brightness'};
+ const dimmed={...active,activeSceneId:'rainbow',scene:{...rainbow,brightness:0},footerPreview:footerFrame,footerPreviewFull:fullFrame,sceneUndo:restore};
+ receiveDeviceState('snapshot',dimmed);
+ const undo=find('#scene-undo');
+ const art=find('#player-art');
+ let pixels=[];
+ art.getContext=()=>({createImageData:()=>({data:new Uint8ClampedArray(4)}),
+  putImageData:frame=>{pixels=Array.from(frame.data);}});
+ slider.value='50';
+ events.input({target:slider});
+ assert.equal(find('#player-name').textContent,'Rainbow');
+ assert.deepEqual(pixels,[64,32,16,255],'a staged increase is visible even from confirmed zero');
+ assert.equal(undo.textContent,'Отменить правку яркости');
+ const noCommand=commands.length;
+ undo.onclick();
+ assert.equal(commands.length,noCommand,'discarding brightness makes no native call');
+ assert.equal(slider.value,0);
+ assert.deepEqual(pixels,[0,0,0,255]);
+ assert.equal(undo.textContent,'Вернуть яркость');
+ undo.onclick();
+ const undoRequest=commands.at(-1);
+ assert.deepEqual(undoRequest,{op:'undo_active_scene',request:undoRequest.request,token:'undo-fixture',expectedRevision:'applied-2'});
+ receiveDeviceState('snapshot',dimmed);
+ reply(undoRequest.request+1,'applied');
+ undo.onclick();
+ assert.equal(commands.at(-1).request,undoRequest.request,'an unrelated snapshot or reply does not clear a pending return');
+ reply(undoRequest.request,'failed');
+ assert.match(find('#scene-undo-status').textContent,/Не удалось вернуть/);
+ undo.onclick();
+ const retry=commands.at(-1);
+ assert.equal(retry.request,undoRequest.request+1);
+ reply(undoRequest.request,'applied');
+ assert.equal(undo.hidden,false);
+ reply(retry.request,'applied');
+ assert.equal(undo.hidden,true,'the consumed token stays hidden before the next snapshot');
+ assert.match(find('#scene-undo-status').textContent,/Предыдущая яркость восстановлена/);
+ assert.equal(vm.runInContext('draft.effect',context),'breathing');
+ receiveDeviceState('snapshot',{...active,sceneUndo:{token:'new-scene',revision:'applied-3',kind:'scene'}});
+ assert.equal(undo.hidden,false);
+ assert.equal(undo.textContent,'Вернуть сцену');
+ undo.onclick();
+ const sceneReturn=commands.at(-1);
+ assert.equal(sceneReturn.token,'new-scene');
+ receiveDeviceState('snapshot',{...active,scene:rainbow,activeSceneId:'rainbow',sceneUndo:null});
+ reply(sceneReturn.request,'applied');
+ assert.match(find('#scene-undo-status').textContent,/Предыдущая сцена восстановлена/);
+ assert.equal(vm.runInContext('draft.effect',context),'breathing');
+ art.getContext=Node.prototype.getContext;
 }
 console.log('PASS: library brightness targets the active scene, preserves another draft, and rejects stale replies');
+console.log('PASS: footer previews brightness from zero, discards locally, and restores only with a matching scene request');
 
 {
  const aliceDialog=find('#alice-dialog');
@@ -2571,6 +2634,121 @@ async function checkOutputStatusCopy() {
  console.log('PASS: selected runtime status copies only allowlisted text and its validated counter, with local clipboard feedback');
 
 {
+ const target={id:'journal-one',label:'Fixture <RGB>',role:'canvas',driver:{type:'open_rgb'},enabled:true};
+ const other={...target,id:'journal-two',label:'Other fixture'};
+ const lcd={...target,id:'journal-lcd',role:'lcd'};
+ const devices=[target,other,lcd];
+ const editor={page:'devices',deviceId:target.id,index:0,targets:devices.map(device=>device.label),fields:[],dirty:false};
+ const fixture=navFixture(devices,{recoveryJournal:true,profileRevision:'journal-A',editor});
+ evaluate('formStages.clear();view="devices";pendingView=null;commandPending=false');
+ receiveDeviceState('snapshot',{...fixture,recoveryJournal:false});
+ assert.doesNotMatch(mainMarkup,/open-recovery-journal/);
+ receiveDeviceState('status',{recoveryJournal:true});
+ assert.match(mainMarkup,/data-journal-device="journal-one"/);
+ const click=(action,node)=>{
+  const button=node??new Node();
+  button.dataset.action=action;
+  events.click({target:{closest:()=>button}});
+ };
+ const opener=new Node();
+ opener.isConnected=true;
+ opener.dataset={journalDevice:target.id};
+ click('recovery-journal',opener);
+ const first=commands.at(-1);
+ assert.deepEqual(first,{op:'recovery_journal',request:first.request,device:target.id});
+ assert.equal(find('#recovery-journal-dialog').open,true);
+ function response(request,status,entries=[],truncated=false){
+  evaluate('window.prismestraReceive('+JSON.stringify({kind:'recovery_journal',request,status,entries,truncated})+')');
+ }
+ const lost={deviceId:target.id,attribution:'verified',event:'frame_lost',occurredAtUtcMs:1735689600000,incidentId:'shared',
+  fromGeneration:'7',generation:'7',buildVersion:'<0.2.4>',revision:'d'.repeat(40),raw:'private fixture text'};
+ const resumed={...lost,event:'frame_resumed',occurredAtUtcMs:1735689601000,generation:'8'};
+ response(first.request,'ok',[resumed,lost,{...resumed,deviceId:other.id}],true);
+ const entries=find('#journal-entries');
+ assert.match(entries.innerHTML,/Fixture &lt;RGB&gt;.*OpenRGB · <code>journal-one<\/code>/s);
+ assert.match(entries.innerHTML,/Передача возобновилась.*Передача прервалась/s);
+ assert.match(entries.innerHTML,/&lt;0\.2\.4&gt; · dddddddd/);
+ assert.doesNotMatch(entries.innerHTML,/private fixture text|Other fixture|Парного события/);
+ assert.match(find('#journal-status').textContent,/последняя доступная часть/);
+ click('recovery-journal-refresh');
+ const refreshing=commands.at(-1);
+ click('recovery-journal-refresh');
+ assert.equal(commands.at(-1).request,refreshing.request,'only one read per refresh');
+ click('recovery-journal-all');
+ const all=commands.at(-1);
+ assert.deepEqual(all,{op:'recovery_journal',request:all.request});
+ response(refreshing.request,'invalid_device');
+ assert.match(find('#journal-status').textContent,/Читаем журнал/);
+ response(all.request,'ok',[resumed,lost,{...resumed,deviceId:other.id}]);
+ assert.match(entries.innerHTML,/Other fixture.*Парного события/s);
+ assert.equal((entries.innerHTML.match(/class="journal-incident"/g)||[]).length,2);
+ click('recovery-journal-refresh');
+ response(commands.at(-1).request,'busy');
+ assert.match(find('#journal-status').textContent,/Журнал занят/);
+ click('recovery-journal-refresh');
+ response(commands.at(-1).request,'ok');
+ assert.match(find('#journal-status').textContent,/не найдено/);
+ click('recovery-journal-close');
+ click('recovery-journal',opener);
+ const old=commands.at(-1);
+ receiveDeviceState('status',{profileRevision:'journal-B'});
+ assert.equal(find('#recovery-journal-dialog').open,false);
+ assert.equal(document.activeElement,opener);
+ const otherProfile={...target,label:'Profile B strip',driver:{type:'wled_ddp'}};
+ receiveDeviceState('snapshot',navFixture([otherProfile],{
+  recoveryJournal:true,profileRevision:'journal-B',editor:{...editor,targets:[otherProfile.label]}
+ }));
+ assert.match(mainMarkup,/Profile B strip/);
+ click('recovery-journal',opener);
+ const nextProfileRead=commands.at(-1);
+ assert.equal(nextProfileRead.device,old.device);
+ response(old.request,'ok',[lost]);
+ assert.match(find('#journal-status').textContent,/Читаем журнал/);
+ assert.equal(entries.innerHTML,'');
+ response(nextProfileRead.request,'ok',[{...lost,attribution:undefined},{...lost,attribution:'legacy'}]);
+ assert.match(find('#journal-status').textContent,/не найдено/);
+ assert.equal(entries.innerHTML,'','a fresh reply cannot attribute ID-only entries to another binding');
+ click('recovery-journal-refresh');
+ response(commands.at(-1).request,'ok',[{...lost,incidentId:'new-profile'}]);
+ assert.match(entries.innerHTML,/Profile B strip.*WLED/s);
+ assert.doesNotMatch(entries.innerHTML,/Fixture &lt;RGB&gt;/);
+ click('recovery-journal-close');
+
+ const edited={id:'preview-B',name:'Room.json',format:'json'};
+ const previousOutput={...edited,id:'applied-A'};
+ const preview=navFixture([otherProfile],{recoveryJournal:true,profileRevision:'preview-B',
+  editor:{...editor,targets:[otherProfile.label]},profileFiles:{edited,output:previousOutput,startup:null}});
+ receiveDeviceState('snapshot',preview);
+ const priorRead=commands.filter(command=>command.op==='recovery_journal').length;
+ click('recovery-journal',opener);
+ assert.match(find('#journal-status').textContent,/Подсветка использует другой профиль/);
+ assert.equal(commands.filter(command=>command.op==='recovery_journal').length,priorRead);
+ response(nextProfileRead.request,'ok',[lost]);
+ assert.equal(entries.innerHTML,'','a verified event from the output profile must not show during a different preview');
+ receiveDeviceState('status',{profileFiles:{edited,output:edited,startup:null}});
+ const alignedRead=commands.at(-1);
+ assert.equal(alignedRead.op,'recovery_journal');
+ assert.equal(alignedRead.device,target.id);
+ response(alignedRead.request,'ok',[{...lost,incidentId:'applied-b'}]);
+ assert.match(entries.innerHTML,/Profile B strip.*WLED/s);
+ click('recovery-journal-refresh');
+ const pendingRead=commands.at(-1);
+ receiveDeviceState('status',{profileFiles:{edited,output:previousOutput,startup:null}});
+ response(pendingRead.request,'ok',[lost]);
+ assert.equal(entries.innerHTML,'','changing the output owner invalidates an in-flight reply');
+ assert.match(find('#journal-status').textContent,/Подсветка использует другой профиль/);
+ click('recovery-journal-close');
+ evaluate('view="settings";render()');
+ assert.match(mainMarkup,/Диагностика.*id="open-recovery-journal"/s);
+ evaluate('view="connections";render()');
+ receiveDeviceState('snapshot',{...fixture,nativeForm:{page:'connections',fields:[{id:1801,value:'1',kind:'select',
+  label:'Device',choices:[],enabled:true}],actions:[],notes:[]}});
+ assert.match(mainMarkup,/data-journal-device="journal-two"/);
+ receiveDeviceState('snapshot',navFixture());
+ console.log('PASS: recovery journal scopes reads, pairs events, handles empty and busy results, and ignores stale profiles');
+}
+
+{
  const canvasPlacement={width:13,height:11,objects:[{id:'strip',label:'Strip <1>',bounds:[1,1,2,1]}]};
  restoreDraft({...draftState,canvasPlacement});
  evaluate('view="editor";pendingView=null;commandPending=false;awaitingCommandAck=false;openPlacement()');
@@ -2805,8 +2983,10 @@ function checkEnglishApplicationLanguage() {
  events.change({target:select});
  events.change({target:select});
  assert.equal(commands.length,beforeLanguage,'changing a preference only stages it');
+ assert.match(find('#ui-language-status').textContent,/Language is not saved yet.*full restart/);
  assert.equal(find('#footer-apply').disabled,false);
  find('#footer-apply').onclick();
+ assert.match(find('#ui-language-status').textContent,/Saving language/);
  assert.deepEqual(commands.slice(beforeLanguage),[{op:'set_ui_language',language:'ru'}]);
  preview.payload={kind:'error',code:'uiLanguage',message:'Write failed'};
  vm.runInContext('window.prismestraReceive(payload)',preview);
