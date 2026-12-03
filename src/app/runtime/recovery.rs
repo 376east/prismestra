@@ -137,7 +137,10 @@ struct FrameReceipt {
 #[cfg(any(windows, test))]
 impl FrameReceipt {
     fn message(self, id: &str) -> String {
-        let alias = crate::app::assets::digest(id.as_bytes());
+        #[cfg(windows)]
+        let alias = crate::app::recovery_journal::output_token(id);
+        #[cfg(not(windows))]
+        let alias = crate::app::assets::digest(id.as_bytes()).as_str()[..16].to_owned();
         let revision = option_env!("PRISMESTRA_BUILD_SHA")
             .or(option_env!("GITHUB_SHA"))
             .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -150,7 +153,7 @@ impl FrameReceipt {
         format!(
             "event={event} pid={} output={} incident={:x} from={:x} gen={:x} at_us={:x} ver={} revision={revision}",
             std::process::id(),
-            &alias.as_str()[..16],
+            alias,
             self.incident,
             self.lost_generation,
             self.resumed_generation.unwrap_or(self.lost_generation),
@@ -629,7 +632,10 @@ impl Runtime {
                     for receipt in state.frame_receipts(snapshot, now).into_iter().flatten() {
                         let message = receipt.message(id);
                         #[cfg(all(windows, not(test)))]
-                        crate::app::backend_diagnostics::queue_windows_event(6, message);
+                        crate::app::backend_diagnostics::queue_windows_event(
+                            crate::app::recovery_journal::EVENT_ID,
+                            message,
+                        );
                         #[cfg(test)]
                         self.rgb_frame_receipts.push(message);
                     }

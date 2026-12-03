@@ -211,6 +211,10 @@ enum Command {
         request: u32,
         ticket: String,
     },
+    RecoveryJournal {
+        request: std::num::NonZeroU32,
+        device: Option<String>,
+    },
     LcdFindSensors {
         device: String,
     },
@@ -256,6 +260,7 @@ struct CloseRequest {
 }
 
 mod profile_files;
+mod recovery_journal;
 mod scene_files;
 
 const CARD_FRAME_INTERVAL: Duration = Duration::from_millis(42);
@@ -299,6 +304,7 @@ pub(super) struct Session {
     draft_path: PathBuf,
     portable_preview: Option<scene_files::Running>,
     pending_profile_open: Option<profile_files::PendingOpen>,
+    recovery_journal: Option<recovery_journal::Pending>,
     lcd_layout_preview: Option<scene_files::Layout>,
     preview: Option<crate::runtime::scene::Renderer>,
     editor_preview_visible: bool,
@@ -361,6 +367,7 @@ impl Session {
             draft_path,
             portable_preview: None,
             pending_profile_open: None,
+            recovery_journal: None,
             lcd_layout_preview: None,
             preview: None,
             editor_preview_visible: false,
@@ -1407,6 +1414,7 @@ fn snapshot(state: &State) -> Result<Value, String> {
     value["state"]["lastSceneApplyRequest"] = json!(session.manual_apply.last());
     value["state"]["profileRevision"] = json!(app.profile_revision.to_string());
     value["state"]["profileFiles"] = profile_files::snapshot(app);
+    value["state"]["recoveryJournal"] = json!(true);
     let effects = Effect::ALL
         .iter()
         .copied()
@@ -1565,6 +1573,10 @@ fn execute(state: &State, command: Command) -> Result<bool, String> {
     }
     if let Command::SceneFile { request, operation } = command {
         scene_files::execute(state, hwnd, request, operation)?;
+        return Ok(false);
+    }
+    if let Command::RecoveryJournal { request, device } = command {
+        recovery_journal::request(state, request, device.as_deref())?;
         return Ok(false);
     }
     if !matches!(
@@ -2442,6 +2454,7 @@ pub(super) fn maintain(state: &State) {
         }
     }
     retry_output::maintain(state);
+    recovery_journal::maintain(state);
     argb_channels::maintain(state);
     argb_channels::save::maintain(state);
     let mut lamp_result = None;
