@@ -98,7 +98,7 @@ vm.runInContext('window.prismestraReceive({kind:"error",message:"Save connection
 vm.runInContext('changeView("schedule");window.prismestraReceive(payload)',context);assert.equal(vm.runInContext('pendingView',context),null,'snapshot acknowledges requested view');
 vm.runInContext('view="devices";state.editor={page:"devices",index:0,targets:["Device"],fields:[],dirty:true};render()',context);const beforeDirtyNavigation=commands.length;vm.runInContext('changeView("sources")',context);assert.equal(vm.runInContext('view',context),'devices');assert.equal(commands.length,beforeDirtyNavigation);assert.ok(find('#native-error').innerHTML.includes('Примените или отмените'));
 // Additional controls use details, keeping basic controls visible and open state across render.
-vm.runInContext('state.editor.dirty=false;view="editor";advancedOpen=false;render()',context);let markup=find('#main').innerHTML;assert.ok(markup.indexOf('data-param="brightness"')<markup.indexOf('<details'));assert.ok(markup.indexOf('data-param="speed"')<markup.indexOf('<details'));assert.ok(markup.indexOf('data-param="fps"')>markup.indexOf('<details'));assert.ok(markup.includes('Основной свет'));assert.ok(markup.includes('Дополнительный свет'));assert.ok(!markup.includes('Дверная лента'));events.toggle({target:{id:'advanced-scene',open:true}});vm.runInContext('render()',context);assert.ok(find('#main').innerHTML.includes('<details id="advanced-scene" open>'));
+vm.runInContext('state.editor.dirty=false;view="editor";advancedOpen=false;render()',context);let markup=find('#main').innerHTML;assert.ok(markup.indexOf('data-param="brightness"')<markup.indexOf('<details id="advanced-scene"'));assert.ok(markup.indexOf('data-param="speed"')<markup.indexOf('<details id="advanced-scene"'));assert.ok(markup.indexOf('data-param="fps"')>markup.indexOf('<details id="advanced-scene"'));assert.ok(markup.includes('Основной свет'));assert.ok(markup.includes('Дополнительный свет'));assert.ok(!markup.includes('Дверная лента'));events.toggle({target:{id:'advanced-scene',open:true}});vm.runInContext('render()',context);assert.ok(find('#main').innerHTML.includes('<details id="advanced-scene" open>'));
 // Palette structure edits reuse scene preview and leave the authoritative profile alone.
 const paletteScene={...structuredClone(scene),colors:[0x081426,0x154760,0x2db6ae,0xe3b769,0xf2d9a2]};
 context.paletteScene=paletteScene;
@@ -1662,7 +1662,8 @@ function selectScene(id){
  const click=action=>events.click({target:{closest:()=>({dataset:{action},hasAttribute:()=>false})}});
  restoreDraft(base);
  evaluate('view="editor";placementOpen=true;placementSelection="b";render()');
- assert.match(evaluate('renderDeviceLookPanel()'),/Вид устройства · RGB · 2/);
+ assert.match(evaluate('renderDeviceLookPanel(placementDevices())'),/Вид устройства/);
+ assert.match(evaluate('renderPlacementPicker(placementDevices())'),/value="b" selected>RGB · 2/);
  assert.doesNotMatch(evaluate('renderDeviceLook()'),/value="audio_level"/);
  update('device-look-effect','audio_level');
  assert.equal(evaluate('draft.device_looks'),undefined);
@@ -2013,7 +2014,7 @@ console.log('PASS: Settings return focus waits for acknowledgement and respects 
  assert.equal(document.activeElement,select);
  assert.equal(commands.length,beforeChoice,'changing the effect is a draft edit');
  assert.equal(vm.runInContext('draft.speed',context),10,'the effect-specific speed limit applies');
- const parameters=find('#scene-parameters').innerHTML;
+ const parameters=find('#scene-effect-parameters').innerHTML;
  assert.match(parameters,/<details id="advanced-scene" open>/);
  assert.doesNotMatch(parameters,/data-param="noise.frequency"/);
  vm.runInContext('flushPreview()',context);
@@ -2038,11 +2039,11 @@ console.log('PASS: 80 effect choices in provider order, shared escaped labels an
  assert.ok(Number.isInteger(request));
  receiveDeviceState('snapshot',{...initial,scene:camera,draftScene:null,effects,native:true,captureAuthorized:true});
  const status=find('.scene-status');
- assert.equal(status.textContent,'','a snapshot alone does not confirm the requested Apply');
+ assert.equal(status.textContent,'Применяем сцену…','a snapshot alone does not confirm the requested Apply');
  const reply=request=>vm.runInContext(
   'window.prismestraReceive('+JSON.stringify({kind:'scene_activation',request,status:'applied',output:'no_active_rgb'})+')',context);
  reply(request+1);
- assert.equal(status.textContent,'','stale scene replies do not confirm Apply');
+ assert.equal(status.textContent,'Применяем сцену…','stale scene replies do not confirm Apply');
  reply(request);
  assert.equal(status.textContent,'Сцена применена. Нет активных RGB-выходов.');
  assert.equal(find('#footer-apply').disabled,true,'an applied unchanged scene needs no second click');
@@ -3304,10 +3305,10 @@ async function checkOutputStatusCopy() {
  context.payload={kind:'snapshot',state:{...draftState,canvasPlacement,draftMapRevision:'7',editor:{page:'devices',dirty:false}}};
  evaluate('window.prismestraReceive(payload)');
  assert.match(evaluate('renderPlacementObjects()'),/Strip &lt;1&gt;/);
- assert.match(evaluate('renderPlacementControls()'),/value="strip" selected/);
+ assert.match(evaluate('renderPlacementPicker(placementDevices())'),/value="strip" selected/);
  canvasPlacement.objects.push({id:'overlap',label:'Strip <1>',bounds:[1,1,2,1]});
  events.change({target:{id:'placement-picker',value:'overlap'}});
- assert.match(evaluate('renderPlacementControls()'),/value="overlap" selected>Strip &lt;1&gt; · 1/);
+ assert.match(evaluate('renderPlacementPicker(placementDevices())'),/value="overlap" selected>Strip &lt;1&gt; · 1/);
  assert.match(evaluate('renderPlacementObjects()'),/aria-label="Strip &lt;1&gt; · 2"/);
  canvasPlacement.devicePreview=true;
  canvasPlacement.objects[0].bounds=[0,0,12,10];
@@ -3337,7 +3338,7 @@ async function checkOutputStatusCopy() {
  assert.equal(evaluate('placementSelection'),'strip');
  assert.equal(commands.length,beforeClick,'selecting a cached device sends no request');
  assert.match(evaluate('renderPlacementObjects()'),/id="placement-strip"[^>]*aria-pressed="true"/);
- assert.match(evaluate('renderPlacementControls()'),/id="placement-grow"[^>]*>Увеличить масштаб/);
+ assert.match(evaluate('renderPlacementControls(placementDevices())'),/id="placement-grow"[^>]*>Увеличить масштаб/);
  assert.equal((evaluate('renderPlacementObjects()').match(/data-placement-corner=/g)||[]).length,4);
  evaluate('placementPreview=null;syncPlacementPreview()');
  const page1=commands.at(-1),first24=Array.from({length:24},(_,led)=>({x:1+led%6,y:1+Math.floor(led/6),color:led,led}));
@@ -3985,7 +3986,7 @@ function checkOutputPageLanguage(target,isEnglish) {
  assert.match(mainMarkup,/data-preview="scene-2"[^>]+Моя сцена/);
  vm.runInContext('loadEntry(state.library[1]);view="editor";render()',target);
  assert.ok(mainMarkup.includes('<h1>'+translate(['Soft light','Мягкий свет'])+'</h1>'));
- assert.match(mainMarkup,isEnglish?/Apply updates the current lighting scene\. Save to library keeps this draft for later\./:/«Применить» меняет текущую подсветку\. «Сохранить в библиотеку» сохраняет черновик/);
+ assert.match(mainMarkup,isEnglish?/Draft brightness/:/Яркость черновика/);
  assert.match(mainMarkup,isEnglish?/aria-label="Scene draft preview"/:/aria-label="Предпросмотр черновика сцены"/);
  assert.equal(vm.runInContext('draftOrigin.name',target),'Мягкий свет');
  console.log(`PASS: ${isEnglish?'English':'Russian'} LCD and screen lighting presentation, unchanged IPC values and seeded scene labels`);
