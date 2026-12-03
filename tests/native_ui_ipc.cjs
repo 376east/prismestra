@@ -3800,6 +3800,9 @@ function checkEnglishApplicationLanguage() {
  checkOutputPageLanguage(context,false);
  assert.equal(vm.runInContext("outputStatusLabel('Команда выключения отправлена')",preview),'Off command sent');
  assert.equal(vm.runInContext("outputStatusLabel('Команда выключения отправлена')",context),'Команда выключения отправлена');
+ assert.equal(vm.runInContext("runtimeStatusText('Windows не обнаружила Bluetooth-адаптер.')",preview),'Windows did not find a Bluetooth adapter.');
+ assert.equal(vm.runInContext("runtimeStatusText('Fixed-target discovery timed out after 8 seconds; disconnected')",context),
+  'Поиск указанного BLE-устройства не завершился за 8 секунд. Подключение закрыто.');
  const installed={...initial,installedProfile:true};
  vm.runInContext('view="devices"',preview);
  receive('snapshot',{...installed,editor:{page:'devices',index:0,targets:[],fields:[],dirty:true}});
