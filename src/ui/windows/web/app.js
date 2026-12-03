@@ -251,7 +251,8 @@ function syncUnavailableOutputHelp() {
   ' To keep it off after a restart, open Settings → Profile and choose Save active profile.'):'';
  const text=visible?disableHelp+saveHelp:'';
  if(help.textContent!==text)help.textContent=text;
- help.hidden=!text;
+ setBooleanIfChanged(help,'hidden',!text);
+ setBooleanIfChanged($('#output-owner-guide'),'hidden',!text);
 }
 function syncOutputRetries(keepFocus) {
  document.querySelectorAll('[data-output-retry]').forEach(button=>{
@@ -1473,6 +1474,26 @@ const temperatureFields={
  input:['Reading input','The input must be connected to a provider to receive readings.'],
  members:['Sensors to average','Enter direct sensor names separated by commas. The average requires every reading to be fresh.'],
 };
+function renderOutputOwnerGuide() {
+ return `<details id="output-owner-guide" hidden>
+  <summary>${ui('Управление подсветкой из другой программы','Lighting control from another app')}</summary>
+  <p>${ui(
+   'Статус выхода не показывает, какая программа им управляет. Выбирайте действия ниже, если знаете, кому принадлежит этот выход. Не останавливайте мониторинг или охлаждение.',
+   'The output status does not identify its owner. Use these steps if you know which app controls this output. Keep monitoring and cooling running.')}</p>
+  <p><strong>OpenRGB</strong> · ${ui(
+   'Сначала убедитесь, что можно отключить всех SDK-клиентов отдельного OpenRGB. Если им нужно остаться подключёнными, оставьте управление в OpenRGB и выход выключенным в Prismestra. Если клиентов можно отключить, выберите SDK Server → Stop Server. Если устройство всё ещё занято, закройте только подтверждённый экземпляр OpenRGB для подсветки. Для возврата оставьте выход выключенным в Prismestra и при необходимости выберите Start Server.',
+   'First check whether all SDK clients of the separate OpenRGB instance can be disconnected. If they need to stay connected, keep control in OpenRGB and leave the output disabled in Prismestra. If they can be disconnected, choose SDK Server → Stop Server. If the device stays busy, exit only the confirmed lighting-only OpenRGB instance. To restore control, leave the output disabled in Prismestra and use Start Server if needed.')}</p>
+  <p><strong>SignalRGB</strong> · ${ui(
+   'Для нужного устройства откройте Devices → Settings и выключите Device Enabled, если настройка доступна и устройство используется только для подсветки. Для возврата сначала выключите выход в Prismestra, затем снова включите Device Enabled.',
+   'For the selected device, open Devices → Settings and turn off Device Enabled if the setting is available and the device is used only for lighting. To restore control, first disable the output in Prismestra, then turn Device Enabled back on.')}</p>
+  <p><strong>ASUS Armoury Crate</strong> · ${ui(
+   'В Aura Sync → Sync devices снимите отметку с нужного устройства. Для возврата сначала выключите этот выход в Prismestra и нажмите «Применить», затем снова отметьте устройство в Aura Sync. Выход может оставаться занятым отдельной подсветкой ASUS или её службами. Проверьте, что выход появился и реагирует.',
+   'In Aura Sync → Sync devices, deselect the device. To restore sync, first turn off this output in Prismestra and select Apply, then reselect the device in Aura Sync. Device lighting or ASUS services can still hold the output. Check that the selected output appears and responds.')}</p>
+  <p>${ui(
+   'Если выход всё ещё недоступен, оставьте управление у текущей программы и выключите только этот выход в Prismestra.',
+   'If the output remains unavailable, leave it with its current owner and disable only this output in Prismestra.')}</p>
+ </details>`;
+}
 function renderGenericField(field,index) {
  const id='field-'+index;
  const translation=english&&view==='temperatures'?temperatureFields[field.key]:null;
@@ -1489,7 +1510,7 @@ function renderGenericField(field,index) {
   }).join('')}</select>`
   : `<div class="native-field-file"><input ${common} value="${esc(genericValue(field))}" data-mutation ${disabled()}>${field.file?`<button class="button" data-asset="${esc(field.key)}" data-mutation ${disabled()}>${ui('Выбрать…','Choose…')}</button>`:''}</div>`;
  const hint=translation?.[1]??deviceFieldHint(field);
- const help=outputAvailability?'<small id="unavailable-output-help" role="status" hidden></small>':'';
+ const help=outputAvailability?'<small id="unavailable-output-help" role="status" hidden></small>'+renderOutputOwnerGuide():'';
  return `<div class="native-field"><label for="${id}">${esc(label)}</label>${control}${hint?`<small>${esc(hint)}</small>`:''}${help}</div>`;
 }
 function lcdReadingField(editor) {

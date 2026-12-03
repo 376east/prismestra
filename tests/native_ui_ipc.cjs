@@ -1025,6 +1025,7 @@ console.log('PASS: draft, unbound and bound device states target the correct log
    fields:[{...fields[0],value:String(draftEnabled)}],dirty:!draftEnabled,deviceBinding},
  });
  const help=find('#unavailable-output-help');
+ const guide=find('#output-owner-guide');
  const status=(label,reason)=>receiveDeviceState('status',{deviceActivity:{
   labels:{[target.id]:label,[neighbor.id]:'Кадры отправлены'},
   reasons:reason?{[target.id]:reason}:{},
@@ -1035,17 +1036,24 @@ console.log('PASS: draft, unbound and bound device states target the correct log
  assert.equal(help.hidden,false);
  assert.match(help.textContent,/^Если этим выходом управляет другая программа, .*Привязка сохранится\./);
  assert.match(help.textContent,/после перезапуска.*«Настройки» → «Профиль».*«Сохранить активный профиль»\.$/);
+ assert.doesNotMatch(help.textContent,/SignalRGB|Armoury Crate/,'the availability hint does not identify an owner');
+ assert.equal(guide.hidden,false);
+ const guideMarkup=mainMarkup.match(/<details id="output-owner-guide" hidden>([\s\S]*?)<\/details>/)?.[1];
+ assert.match(guideMarkup,/<summary>Управление подсветкой из другой программы<\/summary>/);
+ assert.doesNotMatch(guideMarkup,/data-action|<button|href=/,'help opens locally and has no command or navigation handler');
  snapshot(0,true,'bound',false);
  assert.doesNotMatch(help.textContent,/Сохранить активный профиль/);
  snapshot();
  status('Ожидает повтора','endpointLeaseBusy');
  assert.equal(help.hidden,true);
+ assert.equal(guide.hidden,true);
  status('Ожидает повтора');
  assert.equal(help.hidden,false);
  status('Кадры отправлены');
  assert.equal(help.hidden,true);
  snapshot(1);
  assert.equal(help.hidden,true);
+ assert.equal(guide.hidden,true);
  snapshot(0,false);
  assert.equal(help.hidden,true);
  snapshot(0,true,'unbound');
