@@ -2776,6 +2776,61 @@ fn recovery_reopens_only_failed_output_after_submission_and_restores_current_off
     drain(&mut runtime);
 }
 
+#[cfg(windows)]
+#[test]
+fn managed_openrgb_relaunch_preserves_the_outage_pair_and_independent_frames() {
+    let mut document = runtime().document().clone();
+    document.lighting.setup.devices[0].driver = Driver::OpenRgb;
+    let mut runtime = Runtime::new(document, None).unwrap();
+    let sdk = Arc::new(Link::default());
+    let independent = Arc::new(Link::default());
+    runtime
+        .attach_rgb("a", vec![], factory_for(&sdk, Driver::OpenRgb))
+        .unwrap();
+    runtime
+        .attach_rgb("b", vec![], factory(&independent))
+        .unwrap();
+    runtime.managed_backend_ids.insert("a".into());
+    runtime.accept_managed_backend_ready(1);
+    runtime.enable_registered_output_recovery();
+    let mut now = 0;
+    working(&mut runtime, "a", &mut now);
+    working(&mut runtime, "b", &mut now);
+    let sdk_generation = runtime.host.status("a").unwrap().generation;
+    let neighbor_generation = runtime.host.status("b").unwrap().generation;
+    let neighbor_frames = independent.frames.lock().unwrap().len();
+    disconnected(&mut runtime, &sdk, "a", &mut now);
+    assert_eq!(runtime.rgb_frame_receipts.len(), 1);
+    tick(&mut runtime, &mut now);
+    wait(|| independent.frames.lock().unwrap().len() > neighbor_frames);
+    assert_eq!(runtime.host.status("a").unwrap().phase, Phase::Failed);
+    runtime.accept_managed_backend_ready(2);
+    sdk.fail.store(false, Ordering::SeqCst);
+    tick(&mut runtime, &mut now);
+    now += 1_000_000;
+    working(&mut runtime, "a", &mut now);
+    assert_ne!(runtime.host.status("a").unwrap().generation, sdk_generation);
+    assert_eq!(
+        runtime.host.status("b").unwrap().generation,
+        neighbor_generation
+    );
+    assert_eq!(independent.calls.load(Ordering::SeqCst), 1);
+    let [lost, resumed] = runtime.rgb_frame_receipts.as_slice() else {
+        panic!(
+            "expected one matched outage and recovery, got {:?}",
+            runtime.rgb_frame_receipts
+        );
+    };
+    assert!(lost.contains("event=rgb_frame_lost"));
+    assert!(resumed.contains("event=rgb_frame_resumed"));
+    let incident = lost
+        .split_whitespace()
+        .find(|field| field.starts_with("incident="))
+        .unwrap();
+    assert!(resumed.split_whitespace().any(|field| field == incident));
+    drain(&mut runtime);
+}
+
 #[test]
 fn recovery_flap_exhausts_three_attempts_without_restarting_healthy_output() {
     let mut runtime = runtime();
