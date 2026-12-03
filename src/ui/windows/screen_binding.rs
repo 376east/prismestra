@@ -66,7 +66,12 @@ fn target<'a>(document: &'a Document, device: &str) -> Option<Target<'a>> {
     Some(Target {
         device: &device.id,
         source: &route.source,
-        output_off: !device.enabled && !route.enabled,
+        output_off: !device.enabled
+            && !document
+                .ambient
+                .routes
+                .iter()
+                .any(|entry| entry.source == route.source && entry.enabled && !entry.scene_edges),
     })
 }
 fn binding<'a>(local: &'a Local, source: &str) -> Option<&'a Binding> {

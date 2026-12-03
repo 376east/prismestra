@@ -162,6 +162,7 @@ struct Pending {
     local: Option<crate::app::lighting_outputs::Local>,
     previous: Previous,
     retry_unaccepted: bool,
+    monitor_workspace: Option<Workspace>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -958,16 +959,7 @@ impl App {
             .saved_pair
             .as_ref()
             .and_then(|saved| saved.local.as_ref());
-        let applied = self.native_lighting.as_ref().filter(|local| {
-            self.installed_profile_root.is_some()
-                && local
-                    .monitors
-                    .monitors
-                    .iter()
-                    .any(|monitor| monitor.fingerprint.is_some())
-        });
-        self.connections.workspace =
-            Some(Workspace::open_seeded(path, document, applied.or(saved))?);
+        self.connections.workspace = Some(Workspace::open_seeded(path, document, saved)?);
         let targets = self
             .runtime
             .document()
@@ -1880,7 +1872,7 @@ impl App {
         } else {
             SwitchKind::Apply
         };
-        self.queue_connection_switch(document, plan, local, journal, kind)?;
+        self.queue_connection_switch(document, plan, local, journal, kind, None)?;
         self.connections.managed_find_guard = None;
         Ok(None)
     }
@@ -1923,6 +1915,7 @@ impl App {
             Some(local),
             journal,
             SwitchKind::DeviceRemoval { reuse_applied },
+            None,
         )
     }
 
@@ -1933,6 +1926,7 @@ impl App {
         local: Option<Local>,
         journal: PathBuf,
         kind: SwitchKind,
+        monitor_workspace: Option<Workspace>,
     ) -> Result<(), String> {
         plan.validate(&document)?;
         let (runtime, current_local, stopped_local, location) = match self.preview_owner.as_mut() {
@@ -2035,6 +2029,7 @@ impl App {
             local,
             previous,
             retry_unaccepted,
+            monitor_workspace,
         });
         self.connections.watch_outputs = false;
         self.status = "Смена подключений: ожидаю завершения прежних потоков подсветки.".into();
@@ -2053,6 +2048,22 @@ impl App {
         if self.connection_switching() {
             return Err("Wait for the connection change to finish.".into());
         }
+        let current = self
+            .native_lighting
+            .as_ref()
+            .ok_or(super::screen_binding::CHANGED)?;
+        let mut added = local
+            .monitors
+            .monitors
+            .iter()
+            .filter(|monitor| !current.monitors.monitors.contains(monitor));
+        let monitor = added
+            .next()
+            .filter(|_| added.next().is_none())
+            .ok_or(super::screen_binding::CHANGED)?;
+        let mut workspace =
+            Workspace::open_seeded(&self.connections.path, &document, Some(current))?;
+        workspace.stage_confirmed_monitor(&document, monitor)?;
         let plan = local.prepare(&document, &self.asset_root)?;
         self.queue_connection_switch(
             document,
@@ -2060,6 +2071,7 @@ impl App {
             Some(local),
             journal,
             SwitchKind::EditorMonitor,
+            Some(workspace),
         )
     }
 
@@ -2083,7 +2095,23 @@ impl App {
         }
     }
 
-    fn publish_connection_switch(&mut self, pending: Pending) {
+    fn publish_connection_switch(&mut self, mut pending: Pending) {
+        if let Some(mut workspace) = pending.monitor_workspace.take() {
+            match workspace.save(self.runtime.document()) {
+                Ok(()) => self.connections.workspace = Some(workspace),
+                Err(error) => {
+                    // This source is off, so the committed document is valid with the prior Local.
+                    self.context_revision = self.context_revision.wrapping_add(1);
+                    let index = self.editor.as_ref().map_or(0, |editor| editor.index);
+                    self.reset_editor_preserving_device(index);
+                    self.status = format!("{} {error}", self.language.text(
+                        "Привязку монитора не удалось сохранить. Прежняя карта подключений сохранена.",
+                        "Could not save the monitor binding. The previous connection map is still applied.",
+                    ));
+                    return;
+                }
+            }
+        }
         let switched_profile = self.take_preview_owner().is_some();
         if switched_profile {
             self.sources.release_lighting();
@@ -2127,8 +2155,16 @@ impl App {
         }
         self.connections.watch_outputs = true;
         self.connections.verification_pending = self.installed_profile_root.is_some();
-        self.status =
-            "Подключения выбраны; ожидаю открытия устройств. Файл привязок не изменён.".into();
+        self.status = if matches!(pending.kind, SwitchKind::EditorMonitor) {
+            self.language
+                .text(
+                    "Привязка монитора сохранена и применена.",
+                    "Monitor binding saved and applied.",
+                )
+                .into()
+        } else {
+            "Подключения выбраны; ожидаю открытия устройств. Файл привязок не изменён.".into()
+        };
         if let Some(mut location) = restored_location {
             location.dirty |= self.saved_pair.as_ref().is_some_and(|saved| {
                 location.saved_baseline.as_ref() != Some(&saved.baseline)
